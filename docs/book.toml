@@ -1,0 +1,28 @@
+[book]
+title = "Elinvar"
+authors = ["Dilshod Tadjibaev"]
+language = "en"
+# The specifications in docs/ are chapters as they stand, so their links to
+# each other resolve in the book as they do on GitHub.
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/antimora/elinvar"
+
+[output.html.playground]
+runnable = false
+
+[output.html.fold]
+enable = true
+level = 0
+
+# The specifications link to documents beside docs/, outside the book.
+[output.html.redirect]
+"/AGENTS.html" = "https://github.com/antimora/elinvar/blob/main/AGENTS.md"
+"/REQUIREMENTS.html" = "https://github.com/antimora/elinvar/blob/main/REQUIREMENTS.md"
+"/README.html" = "https://github.com/antimora/elinvar/blob/main/README.md"
+"/NOTICES.html" = "https://github.com/antimora/elinvar/blob/main/NOTICES.md"

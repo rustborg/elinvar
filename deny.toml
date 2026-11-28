@@ -1,0 +1,24 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT"]
+
+[bans]
+multiple-versions = "warn"
+# AGENTS.md law 6 (R28): no C toolchain to build or test. These are the
+# crates a build script calls one through.
+deny = [
+    { name = "cc" },
+    { name = "cmake" },
+    { name = "bindgen" },
+    { name = "pkg-config" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

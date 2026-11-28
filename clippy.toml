@@ -1,0 +1,8 @@
+# AGENTS.md law 21: outside tests, `expect` with the invariant, never `unwrap`.
+allow-unwrap-in-tests = true
+
+# AGENTS.md law 16: nothing on a result path depends on hash order.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "AGENTS.md law 16: BTreeMap or a sorted Vec" },
+    { path = "std::collections::HashSet", reason = "AGENTS.md law 16: BTreeSet or a sorted Vec" },
+]
