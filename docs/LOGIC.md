@@ -32,7 +32,9 @@ index(a1, ..., ak) = a1 * n^(k-1) + a2 * n^(k-2) + ... + ak
 
 Tuples of the same arity are ordered by index. A tuple set has an arity and
 holds tuples of that arity, in order, each at most once; a tuple of another
-arity is an error (`tuples.arity`).
+arity is an error (`tuples.arity`), and so is one over another universe
+(`tuples.other_universe`). Two universes are the same when they have the
+same names in the same order.
 
 The number of tuples of an arity in use, `n^k`, is at most `2^64 - 1`, so
 that it and every index fit in 64 unsigned bits. A universe and an arity
@@ -194,6 +196,7 @@ is evaluated holds for an expression that is evaluated.
 | `universe.unknown_atom` | a tuple names an atom the universe lacks | the name |
 | `universe.capacity` | `n^k` is more than `2^64 - 1`, for a tuple set of arity `k` when it is built, or for an expression of arity `k` when its formula is evaluated, run, or checked | `n`, `k` |
 | `tuples.arity` | a tuple set is given a tuple of another arity | both arities |
+| `tuples.other_universe` | a tuple set is given a tuple, or combined with a tuple set, over a different universe | |
 | `bounds.arity` | a bound whose arity is not the relation's | both arities, the relation |
 | `bounds.lower_outside_upper` | a lower bound with a tuple the upper bound lacks | the relation, the first such tuple |
 | `bounds.other_universe` | a tuple set over a different universe | the relation |

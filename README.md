@@ -3,7 +3,7 @@
 Find the holes in a design before you build it. A relational model finder in Rust,
 inspired by [Alloy](https://alloytools.org/).
 
-**Status: nothing is built yet.** This repository holds the plan, in the
+**Status: the relational core and its evaluator are built (phase 1).** The plan is in the
 [documents](#documents) below. What is being worked on now is in [FOCUS.md](FOCUS.md).
 
 ## What it is

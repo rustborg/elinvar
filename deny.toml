@@ -7,6 +7,10 @@ version = 2
 [licenses]
 version = 2
 allow = ["Apache-2.0", "MIT"]
+# unicode-ident, a build-time dependency of serde_derive, carries Unicode's
+# character tables under Unicode-3.0, a permissive license. Nothing of it is
+# copied into Elinvar.
+exceptions = [{ name = "unicode-ident", allow = ["Unicode-3.0"] }]
 
 [bans]
 multiple-versions = "warn"
