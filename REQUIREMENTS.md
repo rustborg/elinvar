@@ -91,8 +91,8 @@ A checker with a bug says "no holes" when there are some. So:
 
 - **R19. Changing relations.** A relation is fixed or may change from step to step.
 - **R20. Temporal formulas.** always, eventually, after, until, releases; the past
-  operators before, historically, once, since; and the primed form for "in the next
-  state".
+  operators before, historically, once, since, triggered; and the primed form for "in the
+  next state".
 - **R21. Traces.** A counterexample is a finite list of states that loops back, with a
   limit on steps (`for 3 but 6 steps`).
 - **R22. Actions with frames.** A helper for writing a step as "this changes, everything
@@ -153,8 +153,9 @@ Added 2026-11-28.
 
 ## 7. Open decisions
 
-Proposed answers to 3, 4, 5 and 6, with their reasons, are in
-[docs/DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions). None is decided until confirmed.
+Decisions and their reasons are recorded in
+[docs/DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions). 3 and 5 have a recommended answer there and are
+still open.
 
 1. **Licence.** Decided 2026-11-28: MIT OR Apache-2.0. Alloy's repository says its code is
    under the MIT licence for now, and Kodkod and Pardinus are MIT. Code that follows their
@@ -165,12 +166,15 @@ Proposed answers to 3, 4, 5 and 6, with their reasons, are in
    (open 1).
 3. **The default solver.** Pure Rust candidates to compare: `splr`, `varisat`, `batsat`,
    and `rustsat` as the common interface. Names from memory; check each is maintained.
-4. **Whether to read `.als` at all** (phase 5). It makes Alloy's whole example and test
+4. **Whether to read `.als` at all** (phase 5). Decided 2026-11-28: yes, a documented
+   subset of Alloy 6, as the text form of a model. It makes Alloy's whole example and test
    suite usable as the corpus with no hand translation, at the cost of a parser and a type
    checker.
 5. **Time: which translation.** Alloy 6 unrolls a trace to a bounded number of steps. Start
    there.
-6. **One crate or several** (`elinvar`, `elinvar-core`, `elinvar-sat`).
+6. **One crate or several.** Decided 2026-11-28: `elinvar-logic` and `elinvar`, split so
+   that the evaluator cannot depend on the solver, with `elinvar-als` and `elinvar-cli` in
+   phase 5.
 
 ## 8. Where Elinvar goes past Alloy
 

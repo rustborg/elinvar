@@ -135,7 +135,7 @@ data. So the text form of a model should be Alloy's own
 
 ### 5.2 Crates
 
-Proposed 2026-11-28 ([section 13](#13-decisions-and-open-questions)); this answers open decision 6 of
+Decided 2026-11-28 ([section 13](#13-decisions-and-open-questions)); this answers open decision 6 of
 REQUIREMENTS.md.
 
 | Crate | Role | From phase |
@@ -302,6 +302,19 @@ default (`skolemDepth = 0` in `A4Options.java`). A quantifier over sets or
 relations that skolemization cannot remove is an error with a code, not a
 silent approximation.
 
+"Not inside an `all`" is not the whole of Kodkod's rule, and the rest
+matters, because a skolem relation is part of an instance and so of every
+count ([section 7.7](#77-more-instances)). At depth 0 the skolemizer in Alloy's copy of
+Pardinus replaces a `some` only where the formula around it must hold as a
+whole. It stops below `iff`, below `or` and `implies` where they are not
+negated, below `and` where it is negated, and below every temporal operator
+(`Skolemizer.java`, the `visit` methods for `BinaryFormula`, `NaryFormula`,
+and the temporal formulas). Under a negation the roles swap: an `all` is
+replaced, and `or` lets it through. Phase 2 specifies the same rule in
+LOGIC.md, position by position, before it is coded. How counts are compared
+when Alloy's rewriting of `no`, `one`, and `lone` puts a quantifier where
+Elinvar has none is open ([section 13](#13-decisions-and-open-questions)).
+
 ### 7.3 From circuit to clauses
 
 Each gate gets a variable, and clauses say the variable equals the gate
@@ -342,9 +355,13 @@ decision 3, as crates.io shows them on 2026-11-28:
 Recommended, not decided: `batsat`, used directly behind Elinvar's trait.
 `rustsat` is not the public interface, since that would put a pre-1.0
 third-party trait in Elinvar's signatures ([principle 8](#3-principles)). The choice is
-confirmed in phase 2 by three checks that are not made yet: assumptions and
-a conflict budget are available, and the same clauses give the same model on
-Linux, macOS, and Windows.
+confirmed in phase 2 by four checks that are not made yet: assumptions and
+a conflict budget are available; a solve stopped by its budget leaves the
+solver usable, for more clauses and another solve; and the same clauses give
+the same model on Linux, macOS, and Windows. The last includes reading how
+the solver uses floating point: activity scores from addition and
+multiplication repeat exactly across processors, a call into the platform's
+math library need not.
 
 A faster solver written in C is plugged in from outside the workspace: a
 crate that implements `Solver`, which may well go through `rustsat`. The
@@ -367,8 +384,21 @@ off. That is the setting the corpus counts under (R16).
 
 Kodkod also breaks the symmetries of relations declared to be total orders
 or acyclic by fixing their value (`SymmetryBreaker.java`, `breakTotalOrder`,
-`breakAcyclic`). Elinvar needs the first when it reads Alloy's
-`util/ordering`, in phase 5, and not before.
+`breakAcyclic`). For a total order it gives the order, its first, and its
+last exact bounds that follow the order of the atoms. That step does not
+depend on the symmetry option: in Alloy's copy of Pardinus, `Translator.java` calls
+`breakMatrixSymmetries` whatever `symmetryBreaking` is, and only
+`generateSBP` returns early at 0. Alloy does the same to `util/ordering`
+itself before Kodkod runs (`TranslateAlloyToKodkod.java`, `simplify`). So
+with symmetry breaking off, Alloy still counts one order, not every order.
+
+Elinvar therefore needs two things at two times. In phase 2 a corpus model
+that opens `util/ordering` is translated by hand, and the translation gives
+the order exact bounds in atom order, which is what Alloy solves. Finding a
+total order in a model and fixing it without being told is needed when
+Elinvar reads `util/ordering` itself, in phase 5, and not before.
+
+The predicate must not constrain shrinking ([section 9.6](#96-stories-and-shrinking)).
 
 ### 7.6 Verdicts and budgets
 
@@ -383,7 +413,7 @@ the rules together with the negation of an assertion: a counterexample
 | `none` | `run` | no instance up to this scope |
 | `counterexample` | `check` | an instance that breaks the promise, refereed and shrunk |
 | `holds` | `check` | no counterexample up to this scope, and the rules allow at least one case |
-| `vacuous` | `check` | no counterexample up to this scope, because the rules allow no case at all |
+| `vacuous` | `check` | no counterexample up to this scope, because the rules allow no case within it |
 | `unknown` | both | the budget ran out; says which budget and how far it got |
 
 `vacuous` costs one more solve, of the rules without the negated assertion,
@@ -392,6 +422,16 @@ whose rules contradict each other passes every check, and an agent that sees
 "holds" will report that the design is sound. This is new relative to
 REQUIREMENTS.md; its section 8 has the larger form, explaining which rules
 did the work.
+
+`vacuous` is scoped like every verdict: with time, it says no trace of the
+rules exists within this scope and this many steps. A larger scope may
+allow one.
+
+If the first solve shows there is no counterexample and the second runs out
+of budget, the verdict is `unknown`, and it says what is known: no
+counterexample up to this scope, and whether the rules allow any case not
+settled. It is not `holds`, which would claim the second half (AGENTS.md
+law 14).
 
 Every verdict carries the scope it was computed for. A budget is a count of
 solver conflicts, which is deterministic, or a time limit, which is not, or
@@ -404,8 +444,11 @@ law 22).
 The next instance (R13) is found by adding one clause that rules out the
 last one: not all of the relation variables take these values again. The
 clause covers the variables of relations, skolem relations included, and
-not the variables of gates. Alloy enumerates with Kodkod's `solveAll`
-(`A4Solution.java`), which is the same idea, from memory, unchecked.
+not the variables of gates. Alloy enumerates the same way: `A4Solution.java`
+calls `solveAll` on its bundled Pardinus, whose clause covers every primary
+variable, those of skolem relations among them (`ExtendedSolver.java`,
+`nextNonTrivialSolution`). Two instances that differ only in a witness are
+therefore two instances on both sides.
 
 ### 7.8 Determinism
 
@@ -446,11 +489,11 @@ default is 10 (`ScopeComputer.java`, `maxtrace`).
 ### 8.2 Temporal formulas
 
 The operators are those of R20: `always`, `eventually`, `after`, `until`,
-`releases`; the past operators `before`, `historically`, `once`, `since`;
-and the prime, for the value of an expression in the next state. Alloy 6
-has one more, `triggered`, the past form of `releases` (`Alloy.lex`;
-`TemporalOperator.java` in Pardinus). R20 does not list it. It is included,
-so that Alloy's temporal models can be read unchanged
+`releases`; the past operators `before`, `historically`, `once`, `since`,
+`triggered`; and the prime, for the value of an expression in the next
+state. `triggered`, the past form of `releases`, is in Alloy 6 (`Alloy.lex`;
+`TemporalOperator.java` in Pardinus) and was added to R20 on 2026-11-28, so
+that Alloy's temporal models can be read unchanged
 ([section 13](#13-decisions-and-open-questions)).
 
 The evaluator gets its own direct reading of these on a lasso, written from
@@ -612,7 +655,7 @@ elinvar serve --mcp                          the same verbs as MCP tools
 ### 9.4 Model text
 
 The text form of a model is Alloy 6's own syntax, a documented subset of it
-(proposed 2026-11-28; this answers open decision 4 of REQUIREMENTS.md with
+(decided 2026-11-28; this answers open decision 4 of REQUIREMENTS.md with
 "yes", for a new reason: it is the agent's door). The README's example, as
 an agent would write it:
 
@@ -700,13 +743,16 @@ pinned by golden files. A sketch of a failed check:
         "changed": { "shared": { "added": [["Item0", "Person0"]] } } }
     ]
   },
-  "broken_at": 2,
+  "broken_at": 3,
   "story": "..."
 }
 ```
 
 An instance lists its atoms and each relation's tuples (R24). A trace lists
-its states, what changed at each step, and where it loops. Errors and
+its states, what changed at each step, and where it loops. States and steps
+share one numbering: state 0 is the start, step `i` is the change that leads
+to state `i`, and `broken_at` and `loop_to` are state numbers. The story
+uses the same numbers, so "broken at step 3" is `"broken_at": 3`. Errors and
 warnings are entries with a code, a place, a message, and a fix. Atom names
 come from the set they belong to and a number, as Alloy's do.
 
@@ -742,6 +788,14 @@ order: fewer steps, then fewer atoms, then fewer tuples.
 - Fewer tuples: for each tuple of the instance in a fixed order, ask the
   solver for a counterexample without it, keeping the removal when one
   exists. These are solves under assumptions on the clauses already built.
+
+The symmetry predicate is left out of the solves that remove tuples. It
+keeps one representative of each group of renamed instances, and the
+smaller counterexample need not be the one it keeps, so with the predicate
+in force a removal can be refused though a smaller counterexample exists.
+The result would still be a true counterexample, only not the smallest.
+Either the predicate sits behind one literal that these solves assume
+false, or the clauses are rebuilt without it; phase 4 chooses.
 
 Every candidate is refereed, and the order is fixed, so shrinking is
 deterministic. The exact procedure, and its budget, are specified in phase 4
@@ -882,16 +936,15 @@ Decided on 2026-11-28, by the user:
 - License: MIT OR Apache-2.0, the Rust convention ([section 14](#14-naming-and-licensing)). This
   settles open decision 1 of REQUIREMENTS.md.
 
-Proposed in this draft on 2026-11-28. The rest of the document assumes
-them; each stands until the user says otherwise, and none is built on yet:
+Decided on 2026-11-28, by the user, as the first draft proposed them:
 
 - Crates: `elinvar-logic` and `elinvar` as the two libraries, split at the
   trust boundary, with `elinvar-als` and `elinvar-cli` in phase 5
   ([section 5.2](#52-crates)). Answers open decision 6 of REQUIREMENTS.md.
 - Model text is a subset of Alloy 6's syntax ([section 9.4](#94-model-text)). Answers open
   decision 4 with "yes".
-- `triggered` is included with the other temporal operators, though R20
-  does not list it ([section 8.2](#82-temporal-formulas)).
+- `triggered` is included with the other temporal operators, and added to
+  R20 ([section 8.2](#82-temporal-formulas)).
 - The `vacuous` verdict ([section 7.6](#76-verdicts-and-budgets)).
 - Domain and range restriction, and the quantifiers `no`, `one`, and `lone`,
   are core operators ([section 6.3](#63-expressions-and-formulas)).
@@ -908,7 +961,7 @@ Open:
    This draft read the operator lists, the option defaults, the symmetry
    classes, and Pardinus's temporal translator, for their design. No code
    follows them. A file that does follows AGENTS.md law 38.
-2. The default solver. Recommended: `batsat`, to be confirmed by the three
+2. The default solver. Recommended: `batsat`, to be confirmed by the four
    checks in [section 7.4](#74-the-solver).
 3. The time translation: state atoms as Pardinus does, or unrolling in the
    circuit ([section 8.3](#83-translation)).
@@ -928,6 +981,20 @@ Open:
    surprise; for the Rust builder, no default.
 8. Random formulas for the brute-force comparison: an in-house seeded
    generator, or `proptest` as a development dependency.
+9. How instance counts are compared with Alloy's when a command has
+   witnesses. Skolem relations count on both sides ([section 7.7](#77-more-instances)), so
+   the counts agree only if both skolemize the same quantifiers
+   ([section 7.2](#72-skolemization)). Alloy rewrites `no`, `one`, and `lone` before Kodkod
+   sees them, which can put a skolemizable quantifier where Elinvar's core
+   form has none. The plain case is a `check` of `no x: e | F`: Alloy
+   solves the negation of `all x: e | not F`, and the witness for `x` is
+   skolemized. `one` and `lone` over sets become the multiplicity of a
+   comprehension, and nothing inside a comprehension is skolemized
+   (`TranslateAlloyToKodkod.java`, `visit_qt`; `Skolemizer.java`,
+   `visit(Comprehension)`). Either Elinvar's skolemization mirrors what Alloy's
+   rewriting produces, or counts are compared only for commands where no
+   witness arises and verdicts for the rest. To be settled when phase 2
+   specifies skolemization.
 
 ## 14. Naming and licensing
 

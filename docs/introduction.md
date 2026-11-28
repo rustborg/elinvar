@@ -30,9 +30,9 @@ sections they summarize, and where the two disagree, the specification wins.
 
 | Phase | Builds | State |
 |---|---|---|
-| 0 | workspace, verbs, laws, the design | now |
-| 1 | the relational core and the evaluator | next |
-| 2 | finding: translation, solver, `run` and `check` | later |
+| 0 | workspace, verbs, laws, the design | done, but for a first CI run |
+| 1 | the relational core and the evaluator | now |
+| 2 | finding: translation, solver, `run` and `check` | next |
 | 3 | time: changing relations, traces | later |
 | 4 | answers: results as data, stories, the smallest counterexample | later |
 | 5 | the agent door: Alloy text, the command line, MCP | later |

@@ -46,8 +46,8 @@ Three rules of a sharing app:
 The promise: nobody leaves a note on an item they can no longer open.
 
 The hole: share, end the follow, leave a note. Rule 3 forgot to ask whether the follow is
-still on. Three people and three steps are enough to show it, which is why searching small
-cases works.
+still on. Two people, one item, and three steps are enough to show it, which is why
+searching small cases works.
 
 ## Documents
 

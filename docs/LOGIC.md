@@ -22,32 +22,55 @@ two universes with the same names in a different order are different
 universes.
 
 A tuple of arity `k`, `k` at least 1, is a sequence of `k` atoms of one
-universe. Its index is its atoms read as digits in base `n`, first atom most
-significant:
+universe. An arity of 0 is an error (`arity.zero`), and so is a tuple that
+names an atom the universe lacks (`universe.unknown_atom`). Its index is its
+atoms read as digits in base `n`, first atom most significant:
 
 ```
 index(a1, ..., ak) = a1 * n^(k-1) + a2 * n^(k-2) + ... + ak
 ```
 
 Tuples of the same arity are ordered by index. A tuple set has an arity and
-holds tuples of that arity, in order, each at most once. The largest index
-of the largest arity in use must fit in 64 unsigned bits; a universe and an
-arity that cannot are an error ([section 6](#6-errors), `universe.capacity`).
+holds tuples of that arity, in order, each at most once; a tuple of another
+arity is an error (`tuples.arity`).
+
+The number of tuples of an arity in use, `n^k`, is at most `2^64 - 1`, so
+that it and every index fit in 64 unsigned bits. A universe and an arity
+past that are an error ([section 6](#6-errors), `universe.capacity`). An expression
+has no universe of its own, so the check is made where an arity meets a
+universe: when a tuple set is built, and when a formula is evaluated, run,
+or checked.
 
 ## 2. Relations, bounds, instances
 
-A relation has a name and an arity of 1 or more. Two relations are the same
-only if they are the same declaration; the name is for people. A set is a
-relation of arity 1.
+A relation has a name and an arity of 1 or more (`arity.zero` otherwise).
+Two relations are the same only if they are the same declaration; the name
+is for people. A set is a relation of arity 1.
+
+Identity is compared for equality and for nothing else. Whatever it is made
+of may differ from one run to the next, so it has no order that means
+anything, and nothing on a result path sorts or iterates by it (AGENTS.md
+law 16). Order comes from the bounds.
 
 Bounds, over one universe, give each of a list of relations two tuple sets
 of its arity: a lower bound and an upper bound, with the lower inside the
-upper. The order of the list is the order the relations were declared in.
-An exact bound is one whose lower and upper are equal.
+upper. The order of the list is the order in which the relations were given
+their bounds. That is the declaration order every later section means: the
+model builder gives bounds in the order the model declares. A relation is in
+the list once (`bounds.duplicate_relation`), and the names in one list are
+distinct (`bounds.duplicate_name`). An exact bound is one whose lower and
+upper are equal.
 
 An instance, over the same universe, gives each relation a tuple set of its
 arity. It is within the bounds when, for every relation, the lower bound is
-inside its tuple set and its tuple set is inside the upper bound.
+inside its tuple set and its tuple set is inside the upper bound. An
+instance built by hand is checked as bounds are, under the `instance.`
+codes of [section 6](#6-errors).
+
+Because names are distinct within one bounds or instance, its serialized
+form names each relation by its name, in list order. Reading one back takes
+the list of relations it is for and matches them by name; identity itself
+is never written.
 
 ## 3. Expressions
 
@@ -118,8 +141,9 @@ A variable has a name and stands for one atom. Two variables are the same
 only if they are the same declaration, as with relations.
 
 A declaration `x: e` introduces `x`, where `e` is an expression of arity 1.
-A quantifier or a comprehension has a list of one or more declarations, and
-a later declaration's expression may use an earlier one's variable.
+A quantifier or a comprehension has a list of one or more declarations
+(`logic.no_declarations` for an empty list), and a later declaration's
+expression may use an earlier one's variable.
 
 A binding of `x1: e1, ..., xm: em` is a tuple `(a1, ..., am)` of atoms such
 that `a1` is in what `e1` denotes, `a2` is in what `e2` denotes with `x1`
@@ -132,6 +156,17 @@ declares it, and in the expressions of later declarations in the same list.
 Anywhere else it is free. A formula given to the evaluator, to `run`, or to
 `check` has no free variables.
 
+There is no shadowing: a variable is not declared where it is already bound
+(`logic.rebound_variable`). That rules out two cases and allows two.
+
+- Twice in one list is an error: `all x: s, x: t | F`.
+- Inside the body, or a later declaration, of a quantifier or comprehension
+  that declares it is an error: `all x: s | some x: t | F`.
+- In two places of which neither is inside the other's scope is fine, and
+  each is its own binding: `(all x: s | F) and (all x: t | G)`.
+- A declaration's own expression is outside its variable's scope, so
+  `all x: {x: s | F} | G` is fine.
+
 A declaration over sets or relations, such as `r: univ -> univ` or
 `s: set t`, is not in this phase ([section 11](#11-not-yet-specified)).
 
@@ -141,20 +176,41 @@ Arity errors are found when the node is built, and carry the place it was
 built ([DESIGN.md section 6.4](DESIGN.md#64-errors-at-build-time)). The others are found where the table says.
 Every code is explained by `elinvar explain` ([AGENTS.md](../AGENTS.md) law 21).
 
+An ill-formed node has no arity. A node built from an ill-formed part is
+ill-formed too. It keeps the errors of all its parts and records none of
+its own, so `(s + r) . r` reports the one `arity.mismatch` and nothing for
+the join, and `(s + r) + (r <: r)` reports both of its parts' errors and
+nothing for the outer `+`.
+
+The evaluator, `run`, and `check` refuse a formula with any error, and
+return all of them together ([section 7](#7-the-evaluator)). The evaluator takes an
+expression too, and what this section and the table say of a formula that
+is evaluated holds for an expression that is evaluated.
+
 | Code | When | Message carries |
 |---|---|---|
 | `universe.empty` | a universe with no atoms | |
 | `universe.duplicate_atom` | two atoms with one name | the name |
-| `universe.capacity` | `n^k` does not fit in 64 bits | `n`, `k` |
+| `universe.unknown_atom` | a tuple names an atom the universe lacks | the name |
+| `universe.capacity` | `n^k` is more than `2^64 - 1`, for a tuple set of arity `k` when it is built, or for an expression of arity `k` when its formula is evaluated, run, or checked | `n`, `k` |
+| `tuples.arity` | a tuple set is given a tuple of another arity | both arities |
 | `bounds.arity` | a bound whose arity is not the relation's | both arities, the relation |
 | `bounds.lower_outside_upper` | a lower bound with a tuple the upper bound lacks | the relation, the first such tuple |
 | `bounds.other_universe` | a tuple set over a different universe | the relation |
+| `bounds.duplicate_relation` | bounds are given for a relation that has them | the relation |
+| `bounds.duplicate_name` | two relations of one bounds have one name | the name |
+| `instance.arity` | a tuple set whose arity is not the relation's | both arities, the relation |
+| `instance.other_universe` | a tuple set over a different universe | the relation |
+| `instance.duplicate_relation` | a tuple set is given for a relation that has one | the relation |
+| `instance.duplicate_name` | two relations of one instance have one name | the name |
+| `arity.zero` | a relation or a tuple of arity 0 | |
 | `arity.mismatch` | `+`, `&`, `-`, `++`, `in`, `=`, if-then-else with unequal arities | the operator, both arities |
 | `arity.join` | a join of two expressions of arity 1 | |
 | `arity.not_binary` | `~`, `^`, `*` on an expression of arity other than 2 | the operator, the arity |
 | `arity.not_a_set` | the set side of `<:` or `:>`, or a declaration's expression, of arity other than 1 | the arity |
 | `logic.free_variable` | a formula with a free variable is evaluated, run, or checked | the variable |
-| `logic.rebound_variable` | one variable declared by two declarations | the variable |
+| `logic.no_declarations` | a quantifier or a comprehension with an empty list of declarations | |
+| `logic.rebound_variable` | a formula is evaluated, run, or checked, and declares a variable where it is already bound ([section 5](#5-declarations-and-variables)) | the variable |
 | `logic.unbound_relation` | a formula is run or checked and uses a relation the bounds lack | the relation |
 | `instance.missing_relation` | a formula is evaluated and uses a relation the instance lacks | the relation |
 | `enumerate.too_large` | brute-force enumeration over more free tuples than its cap | the count, the cap |
@@ -164,6 +220,13 @@ Every code is explained by `elinvar explain` ([AGENTS.md](../AGENTS.md) law 21).
 The evaluator takes an instance and an expression or a formula with no free
 variables, and returns the tuple set or the truth value that sections 3 to 5
 define. It keeps an environment that maps each bound variable to an atom.
+
+Before it computes anything it checks the whole expression or formula: the
+errors recorded when its nodes were built, free and rebound variables, relations
+the instance lacks, and capacity. It returns every error it finds,
+together, and computes only when there is none. So an error is never hidden
+by a part the computation would not reach, as in `false and F` or
+`all x: none | F`.
 
 It computes each definition as written:
 
@@ -187,7 +250,8 @@ order and by index within a relation: `t0, t1, ..., t(m-1)`. Instance
 number `j`, for `j` from 0 to `2^m - 1`, gives every relation its lower
 bound plus those `ti` of its own for which bit `i` of `j` is set.
 Enumeration goes through `j` in increasing order. The caller gives a cap on
-`m` (`enumerate.too_large`).
+`m` (`enumerate.too_large`). Whatever the cap, `m` above 63 is
+`enumerate.too_large`, so that `j` and the count fit in 64 bits.
 
 The count of a formula under bounds is the number of those instances under
 which the evaluator finds it true.
@@ -288,6 +352,20 @@ Errors, with `s` and `r` as above:
 | `~s` | `arity.not_binary` |
 | `r <: r` | `arity.not_a_set` |
 | `all x: r \| some x` | `arity.not_a_set` |
+| `(s + r) . r` | `arity.mismatch`, once |
+| `(s + r) + (r <: r)` | `arity.mismatch` and `arity.not_a_set`, once each |
+
+Checked before evaluation ([section 7](#7-the-evaluator)), with `x` and `y` variables:
+
+| Evaluated | Result |
+|---|---|
+| `x in s` | `logic.free_variable` |
+| `false and x in s` | `logic.free_variable` |
+| `all x: none \| y in s` | `logic.free_variable` |
+| `all x: s, x: t \| x in s` | `logic.rebound_variable` |
+| `all x: s \| some x: t \| x in s` | `logic.rebound_variable` |
+| `(all x: s \| x in s) and (all x: t \| x in t)` | true |
+| `all x: {x: s \| x in t} \| x in s` | true |
 
 ## 10. Compatibility with Alloy and Kodkod
 
@@ -296,11 +374,15 @@ Where Elinvar's logic differs from upstream, or depends on a fact about it
 
 | Topic | Upstream | Elinvar |
 |---|---|---|
-| expression operators | Kodkod has union, intersection, override, product, difference, join, transpose, closure, and reflexive closure (`kodkod/ast/operator/ExprOperator.java`), and no restriction operators | the same nine with the same meaning, and domain and range restriction as operators of the core, with the meaning of Alloy's `<:` and `:>` (from memory, unchecked) |
-| quantifiers | Kodkod has `all` and `some` (`kodkod/ast/operator/Quantifier.java`); Alloy rewrites `no`, `one`, and `lone` before Kodkod sees them (from memory, unchecked) | all five are core, counting bindings as [section 5](#5-declarations-and-variables) says |
+| which engine | Alloy 6.2.0 does not solve through the Kodkod repository. It uses the copy of Pardinus in its own tree, a fork of Kodkod (`org.alloytools.pardinus.core`, reached from `A4Solution.java` as `PardinusSolver`) | a claim about what Alloy answers is checked in that copy. The Kodkod repository is cited for the design the two share |
+| expression operators | Kodkod has union, intersection, override, product, difference, join, transpose, closure, and reflexive closure (`kodkod/ast/operator/ExprOperator.java`), and no restriction operators. Alloy builds `s <: a` as `a` intersected with `s -> univ -> ...`, and `a :> s` as `a` intersected with `... -> univ -> s`, for any arity of `a` (`TranslateAlloyToKodkod.java`, `visit(ExprBinary)`, cases `DOMAIN` and `RANGE`) | the same nine with the same meaning, and domain and range restriction as operators of the core, with the meaning Alloy gives them |
+| override | a tuple of the left operand is kept when the right has none in the same row, a row being the tuples that share a first atom (`kodkod/engine/bool/BooleanMatrix.java`, `override`) | the same ([section 3](#3-expressions)) |
+| quantifiers | Kodkod has `all` and `some` (`kodkod/ast/operator/Quantifier.java`). Alloy rewrites the others: `no` as `all` of the negated body; `one` and `lone` as the multiplicity of a comprehension when every declaration ranges over a set, and otherwise through `all` over two copies of the declarations (`TranslateAlloyToKodkod.java`, `visit_qt`) | all five are core, counting bindings as [section 5](#5-declarations-and-variables) says, which is what both of Alloy's forms count. The rewriting still matters to instance counts, through skolemization ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
 | multiplicity of an expression | `no`, `lone`, `one`, `some` (`kodkod/ast/operator/Multiplicity.java`) | the same four |
 | integer atoms | Alloy gives every command an integer bitwidth of 4 unless told otherwise, and so 16 integer atoms in the universe, whether or not the model uses integers (`ScopeComputer.java`: `shouldUseInts = true`, then `bitwidth = 4` and `1 << bitwidth` atoms) | no integers (REQUIREMENTS.md section 6). `univ`, `iden`, and `*` therefore range over fewer atoms than Alloy's. A corpus model whose answer depends on that is translated with 16 extra plain atoms ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
-| empty universe | from memory, unchecked: Kodkod rejects one | rejected (`universe.empty`) |
+| empty universe | Kodkod rejects one (`kodkod/instance/Universe.java`, both constructors) | rejected (`universe.empty`) |
+| the same variable in two quantifiers | from memory, unchecked: Kodkod allows one `Variable` in quantifiers that do not enclose each other | allowed; rebinding where it is already bound is an error ([section 5](#5-declarations-and-variables)) |
+| instances told apart | enumeration rules out the last instance with a clause over every primary variable, and skolem relations have primary variables (`ExtendedSolver.java`, `nextNonTrivialSolution`; `Skolemizer.java` adds each skolem relation to the bounds) | the same ([DESIGN.md section 7.7](DESIGN.md#77-more-instances)), so two instances that differ only in a witness count as two on both sides |
 
 ## 11. Not yet specified
 

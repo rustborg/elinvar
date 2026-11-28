@@ -40,7 +40,7 @@ wrong.
 | Group | Files | Disposition |
 |---|---|---|
 | static, no integers, opens no module | 33 | translate, phase 2 |
-| static, no integers, opens a module | 23 | translate, phase 2 after the first group; `util/ordering` needs a total order with its symmetry broken ([DESIGN.md section 7.5](DESIGN.md#75-symmetry-breaking)) |
+| static, no integers, opens a module | 23 | translate, phase 2 after the first group; a model that opens `util/ordering` is translated with the order fixed by exact bounds, as Alloy fixes it ([DESIGN.md section 7.5](DESIGN.md#75-symmetry-breaking)) |
 | changing relations and temporal formulas | 4 | translate, phase 3 |
 | integers | 17 | skip while integers are out of scope (REQUIREMENTS.md section 6) |
 | no command | 6 | skip: nothing to compare. Two are modules that other models open |
@@ -119,7 +119,11 @@ crates/elinvar/src/tests/corpus/      the same models in Rust, one file each,
 `cargo x corpus` builds in release mode, runs every command of every Rust
 model, and compares with the `.toml` beside the `.als`. From phase 5 it
 also reads each `.als` directly and compares the two translations with each
-other.
+other. For that comparison the reader is told to add the 16 atoms of
+[section 4](#4-expected-answers), which a hand translation adds where they matter. Whether
+`elinvar-als` adds them for a user by default is a difference from Alloy
+either way, and is decided when phase 5 specifies the subset
+([LOGIC.md section 10](LOGIC.md#10-compatibility-with-alloy-and-kodkod)).
 
 ## 4. Expected answers
 
@@ -151,10 +155,18 @@ law 2). CI never runs it; CI compares against the committed files.
 
 What "the same answer" means:
 
-- Verdicts match exactly.
+- Verdicts match. Alloy has two answers and Elinvar has more
+  ([DESIGN.md section 7.6](DESIGN.md#76-verdicts-and-budgets)): Alloy's "an instance exists" is `found` for a
+  `run` and `counterexample` for a `check`; Alloy's "none" is `none` for a
+  `run`, and for a `check` either `holds` or `vacuous`, which Alloy does not
+  tell apart. `unknown` matches nothing and fails the comparison.
 - Counts match with symmetry breaking off on both sides. With it on, the
   two tools may keep different representatives, so only verdicts are
   compared.
+- A total order from `util/ordering` is fixed on Alloy's side even with
+  symmetry breaking off, so the Rust translation fixes it too, with exact
+  bounds in atom order ([DESIGN.md section 7.5](DESIGN.md#75-symmetry-breaking)). Otherwise Elinvar would
+  count every order where Alloy counts one.
 - The universe matches. Alloy puts 16 integer atoms in every command's
   universe ([LOGIC.md section 10](LOGIC.md#10-compatibility-with-alloy-and-kodkod)). A Rust translation of a model that
   mentions `univ`, `iden`, or `*` declares 16 extra atoms in a set of their
@@ -162,8 +174,11 @@ What "the same answer" means:
   atoms. A model that mentions none of the three does not need them: atoms
   no relation can hold do not change a verdict or a count.
 - Skolem relations count. Alloy's enumeration tells apart two instances
-  that differ only in a witness, from memory, unchecked; this is checked
-  on the first model that has one, and the rule is written here.
+  that differ only in a witness: its blocking clause covers every primary
+  variable, and a skolem relation has them ([LOGIC.md section 10](LOGIC.md#10-compatibility-with-alloy-and-kodkod)). So a
+  count agrees only if both sides skolemize the same quantifiers, and
+  Alloy's rewriting of `no`, `one`, and `lone` decides where some of them
+  are. How that is handled is open ([DESIGN.md section 13](DESIGN.md#13-decisions-and-open-questions), item 9).
 
 An expected answer changes only through `cargo x oracle` (AGENTS.md law 30),
 and a change is reviewed like a change to a test.
