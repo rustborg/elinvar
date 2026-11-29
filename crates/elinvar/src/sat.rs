@@ -120,13 +120,13 @@ const TRUE: u8 = 1;
 const FALSE: u8 = 0;
 const UNDEF: u8 = 2;
 
-struct Clause {
-    lits: Vec<Lit>,
-    learnt: bool,
-    /// For a learnt clause, the number of distinct decision levels among
-    /// its literals when it was learnt (its LBD); lower is more useful.
-    lbd: u32,
-}
+/// Clauses live one after another in one arena, as in MiniSat, so that
+/// visiting one reads one place in memory: at a clause's offset its length,
+/// then its LBD shifted left by one with whether it is learnt in the low
+/// bit, then its literals. A learnt clause's LBD is the number of distinct
+/// decision levels among its literals when it was learnt; lower is more
+/// useful.
+const HEADER: usize = 2;
 
 /// A clause watching a literal, with another of its literals: when that
 /// one is true the clause is satisfied and need not be visited.
@@ -134,6 +134,9 @@ struct Clause {
 struct Watcher {
     cref: usize,
     blocker: Lit,
+    /// A clause of two literals: the blocker is the other one, so the
+    /// clause itself is read only when it propagates.
+    binary: bool,
 }
 
 fn value_of(values: &[u8], l: Lit) -> u8 {
@@ -155,7 +158,9 @@ enum Search {
 /// Elinvar's own conflict-driven solver.
 pub struct Cdcl {
     ok: bool,
-    clauses: Vec<Clause>,
+    arena: Vec<Lit>,
+    /// The number of clauses in the arena.
+    clause_count: usize,
     learnts: usize,
     max_learnts: f64,
     /// Buffers reused by clause minimization.
@@ -192,7 +197,8 @@ impl Cdcl {
     pub fn new() -> Cdcl {
         Cdcl {
             ok: true,
-            clauses: Vec::new(),
+            arena: Vec::new(),
+            clause_count: 0,
             learnts: 0,
             max_learnts: 0.0,
             stack: Vec::new(),
@@ -255,11 +261,38 @@ impl Cdcl {
         self.qhead = self.qhead.min(start);
     }
 
+    /// Puts a clause in the arena; its offset.
+    fn push_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> usize {
+        let cref = self.arena.len();
+        self.arena.push(Lit(lits.len() as u32));
+        self.arena.push(Lit(lbd << 1 | u32::from(learnt)));
+        self.arena.extend_from_slice(lits);
+        self.clause_count += 1;
+        cref
+    }
+
+    fn clause_len(&self, cref: usize) -> usize {
+        self.arena[cref].0 as usize
+    }
+
+    fn lits(&self, cref: usize) -> &[Lit] {
+        &self.arena[cref + HEADER..cref + HEADER + self.clause_len(cref)]
+    }
+
     fn attach(&mut self, cref: usize) {
-        let c = &self.clauses[cref];
-        let (a, b) = (c.lits[0], c.lits[1]);
-        self.watches[a.index()].push(Watcher { cref, blocker: b });
-        self.watches[b.index()].push(Watcher { cref, blocker: a });
+        let c = self.lits(cref);
+        let (a, b) = (c[0], c[1]);
+        let binary = c.len() == 2;
+        self.watches[a.index()].push(Watcher {
+            cref,
+            blocker: b,
+            binary,
+        });
+        self.watches[b.index()].push(Watcher {
+            cref,
+            blocker: a,
+            binary,
+        });
     }
 
     /// Unit propagation. Returns a conflicting clause, if any.
@@ -274,12 +307,34 @@ impl Cdcl {
             while i < ws.len() {
                 let w = ws[i];
                 i += 1;
-                if value_of(&self.values, w.blocker) == TRUE {
+                let blocker = value_of(&self.values, w.blocker);
+                if blocker == TRUE {
                     ws[j] = w;
                     j += 1;
                     continue;
                 }
-                let lits = &mut self.clauses[w.cref].lits;
+                if w.binary {
+                    ws[j] = w;
+                    j += 1;
+                    if blocker == FALSE {
+                        conflict = Some(w.cref);
+                        while i < ws.len() {
+                            ws[j] = ws[i];
+                            j += 1;
+                            i += 1;
+                        }
+                    } else {
+                        // Analysis reads a reason's implied literal first.
+                        let lits = &mut self.arena[w.cref + HEADER..w.cref + HEADER + 2];
+                        if lits[0] != w.blocker {
+                            lits.swap(0, 1);
+                        }
+                        self.enqueue(w.blocker, Some(w.cref));
+                    }
+                    continue;
+                }
+                let len = self.arena[w.cref].0 as usize;
+                let lits = &mut self.arena[w.cref + HEADER..w.cref + HEADER + len];
                 if lits[0] == false_lit {
                     lits.swap(0, 1);
                 }
@@ -287,6 +342,7 @@ impl Cdcl {
                 let kept = Watcher {
                     cref: w.cref,
                     blocker: first,
+                    binary: false,
                 };
                 if first != w.blocker && value_of(&self.values, first) == TRUE {
                     ws[j] = kept;
@@ -348,8 +404,8 @@ impl Cdcl {
         let mut index = self.trail.len();
         loop {
             let start = usize::from(p.is_some());
-            for k in start..self.clauses[confl].lits.len() {
-                let q = self.clauses[confl].lits[k];
+            for k in start..self.clause_len(confl) {
+                let q = self.arena[confl + HEADER + k];
                 let v = q.var().0 as usize;
                 if !self.seen[v] && self.level[v] > 0 {
                     self.bump(v);
@@ -434,8 +490,8 @@ impl Cdcl {
         while let Some(q) = stack.pop() {
             let c =
                 self.reason[q.var().0 as usize].expect("only literals with a reason are pushed");
-            for k in 1..self.clauses[c].lits.len() {
-                let l = self.clauses[c].lits[k];
+            for k in 1..self.clause_len(c) {
+                let l = self.arena[c + HEADER + k];
                 let v = l.var().0 as usize;
                 if !self.seen[v] && self.level[v] > 0 {
                     if self.reason[v].is_some() && self.abstract_level(v) & levels != 0 {
@@ -470,32 +526,42 @@ impl Cdcl {
     /// then longest, then oldest, at level 0.
     fn reduce(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
-        let mut learnt: Vec<(u32, usize, usize)> = self
-            .clauses
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.learnt && c.lits.len() > 2 && c.lbd > 2)
-            .map(|(i, c)| (c.lbd, c.lits.len(), i))
-            .collect();
+        // Offsets grow with age, so ordering by offset is oldest first.
+        let mut learnt: Vec<(u32, usize, usize)> = Vec::new();
+        let mut c = 0;
+        while c < self.arena.len() {
+            let (len, flags) = (self.clause_len(c), self.arena[c + 1].0);
+            if flags & 1 == 1 && len > 2 && flags >> 1 > 2 {
+                learnt.push((flags >> 1, len, c));
+            }
+            c += HEADER + len;
+        }
         learnt.sort_unstable();
         let drop: std::collections::BTreeSet<usize> = learnt[learnt.len() / 2..]
             .iter()
-            .map(|&(_, _, i)| i)
+            .map(|&(_, _, c)| c)
             .collect();
-        let old = std::mem::take(&mut self.clauses);
-        self.clauses = old
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !drop.contains(i))
-            .map(|(_, c)| c)
-            .collect();
+        let old = std::mem::take(&mut self.arena);
+        self.arena = Vec::with_capacity(old.len());
+        self.clause_count = 0;
+        let mut c = 0;
+        while c < old.len() {
+            let len = old[c].0 as usize;
+            if !drop.contains(&c) {
+                self.arena.extend_from_slice(&old[c..c + HEADER + len]);
+                self.clause_count += 1;
+            }
+            c += HEADER + len;
+        }
         self.learnts -= drop.len();
         for w in &mut self.watches {
             w.clear();
         }
         self.reason.fill(None);
-        for cref in 0..self.clauses.len() {
-            self.attach(cref);
+        let mut c = 0;
+        while c < self.arena.len() {
+            self.attach(c);
+            c += HEADER + self.clause_len(c);
         }
         // A watch rebuilt on a literal already false at level 0 is only
         // safe once that literal is propagated again.
@@ -525,7 +591,6 @@ impl Cdcl {
                 if learnt.len() == 1 {
                     self.enqueue(learnt[0], None);
                 } else {
-                    let cref = self.clauses.len();
                     let first = learnt[0];
                     let mut levels: Vec<u32> = learnt
                         .iter()
@@ -533,11 +598,7 @@ impl Cdcl {
                         .collect();
                     levels.sort_unstable();
                     levels.dedup();
-                    self.clauses.push(Clause {
-                        lits: learnt,
-                        learnt: true,
-                        lbd: levels.len() as u32,
-                    });
+                    let cref = self.push_clause(&learnt, true, levels.len() as u32);
                     self.learnts += 1;
                     self.attach(cref);
                     self.enqueue(first, Some(cref));
@@ -638,12 +699,7 @@ impl Solver for Cdcl {
                 }
             }
             _ => {
-                let cref = self.clauses.len();
-                self.clauses.push(Clause {
-                    lits: kept,
-                    learnt: false,
-                    lbd: 0,
-                });
+                let cref = self.push_clause(&kept, false, 0);
                 self.attach(cref);
             }
         }
@@ -657,7 +713,7 @@ impl Solver for Cdcl {
         self.cancel_until(0);
         let start = Instant::now();
         if self.max_learnts == 0.0 {
-            self.max_learnts = (self.clauses.len() as f64 / 3.0).max(1000.0);
+            self.max_learnts = (self.clause_count as f64 / 3.0).max(1000.0);
         }
         let mut spent = 0u64;
         let result = loop {
