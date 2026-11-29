@@ -54,3 +54,4 @@ fix, and its place (AGENTS.md law 21).
 | `als.arguments` | a predicate or function called with the wrong number of arguments | pass one argument per parameter |
 | `als.no_command` | a command name the file does not have | name a command of the file, or give none to run them all |
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | give the JSON of one result of `elinvar check --json` or `elinvar run --json` for this model |
+| `sql.skipped` | SQL import with `--strict` encountered a statement or constraint it does not read | rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments |

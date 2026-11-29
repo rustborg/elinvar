@@ -49,6 +49,11 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
         "`elinvar eval` is given a result it cannot read as an instance or trace of the model",
         "give the JSON of one result of `elinvar check --json` or `elinvar run --json` for this model",
     ),
+    elinvar::logic::Code::new(
+        "sql.skipped",
+        "SQL import with `--strict` encountered a statement or constraint it does not read",
+        "rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments",
+    ),
 ];
 
 pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Error {

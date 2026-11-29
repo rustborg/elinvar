@@ -176,7 +176,7 @@ fn codes_match_the_spec() {
         .lines()
         .filter_map(|l| l.strip_prefix("| `"))
         .filter_map(|l| l.split('`').next())
-        .filter(|c| c.starts_with("als.") || c.starts_with("eval."))
+        .filter(|c| c.starts_with("als.") || c.starts_with("eval.") || c.starts_with("sql."))
         .collect();
     let mut in_code: Vec<&str> = elinvar_als::ALS_CODES.iter().map(|c| c.code).collect();
     in_spec.sort_unstable();

@@ -438,20 +438,73 @@ pub fn diff_with_modules(
     }
 }
 
-/// `import`: turns SQL DDL (`CREATE TABLE`, foreign keys, `UNIQUE`, `NOT NULL`,
-/// `CHECK`) into an Alloy 6 model in Elinvar's subset (REQUIREMENTS.md section 8).
+/// `import`: turns SQL DDL (`CREATE TABLE`, `CREATE UNIQUE INDEX`, foreign
+/// keys, `UNIQUE`, `NOT NULL`, `CHECK`) into an Alloy 6 model in Elinvar's
+/// subset (REQUIREMENTS.md section 8).
 pub fn import_sql(file: &str, sql: &str) -> Output {
-    match elinvar_als::import_sql(file, sql) {
-        Ok(imp) => Output {
-            json: json!({
-                "elinvar": 1,
-                "tables": imp.tables,
-                "model": imp.model,
-            }),
-            text: imp.model,
-            status: 0,
-        },
-        Err(errors) => error_output("import", errors),
+    import_sql_with(file, sql, &elinvar_als::SqlImportOptions::default(), false).0
+}
+
+/// `import` with options and `--strict` handling. Also returns an optional
+/// one-line stderr summary when rules were skipped in non-strict mode.
+pub fn import_sql_with(
+    file: &str,
+    sql: &str,
+    opts: &elinvar_als::SqlImportOptions,
+    strict: bool,
+) -> (Output, Option<String>) {
+    match elinvar_als::import_sql_with(file, sql, opts) {
+        Ok(imp) => {
+            if strict && !imp.skipped.is_empty() {
+                let errors: Vec<Error> = imp
+                    .skipped
+                    .iter()
+                    .map(|s| {
+                        Error::with_fix(
+                            "sql.skipped",
+                            format!("not read: {} ({})", s.sql, s.reason),
+                            "rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments",
+                        )
+                        .at(s.place.clone())
+                    })
+                    .collect();
+                return (error_output("import", errors), None);
+            }
+            let skipped_json: Vec<Value> = imp
+                .skipped
+                .iter()
+                .map(|s| {
+                    json!({
+                        "place": s.place,
+                        "sql": s.sql,
+                        "reason": s.reason,
+                    })
+                })
+                .collect();
+            let note = if imp.skipped.is_empty() {
+                None
+            } else {
+                let n = imp.skipped.len();
+                let word = if n == 1 { "rule" } else { "rules" };
+                Some(format!(
+                    "elinvar import: skipped {n} {word} or statement(s) (see comments or --json)"
+                ))
+            };
+            (
+                Output {
+                    json: json!({
+                        "elinvar": 1,
+                        "tables": imp.tables,
+                        "skipped": skipped_json,
+                        "model": imp.model,
+                    }),
+                    text: imp.model,
+                    status: 0,
+                },
+                note,
+            )
+        }
+        Err(errors) => (error_output("import", errors), None),
     }
 }
 

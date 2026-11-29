@@ -956,6 +956,7 @@ that call themselves. Each is
 | `als.arguments` | a predicate or function called with the wrong number of arguments | both numbers |
 | `als.no_command` | a command name the file does not have | the name |
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | what is missing |
+| `sql.skipped` | `elinvar import --strict` found a SQL statement or constraint the importer does not read | the skipped SQL and reason |
 
 Every error's place is the file, line, and column in the model text. The
 errors of the logic, such as `arity.mismatch`, carry the place of the text

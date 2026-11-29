@@ -241,7 +241,11 @@ fn codes_match_the_spec() {
         .filter_map(|l| l.strip_prefix("| `"))
         .filter_map(|l| l.split('`').next())
         .filter(is_code)
-        .filter(|c| !["model.", "als.", "eval."].iter().any(|p| c.starts_with(p)))
+        .filter(|c| {
+            !["model.", "als.", "eval.", "sql."]
+                .iter()
+                .any(|p| c.starts_with(p))
+        })
         .collect();
     let mut in_code: Vec<&str> = CODES.iter().map(|c| c.code).collect();
     let mut sorted_spec = in_spec.clone();

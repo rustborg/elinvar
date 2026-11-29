@@ -98,11 +98,14 @@ fn tools() -> Value {
         },
         {
             "name": "import_sql",
-            "description": "Import SQL DDL (CREATE TABLE, PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY / REFERENCES, CHECK) into an Alloy 6 model in Elinvar's subset.",
+            "description": "Import SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY / REFERENCES, CHECK) into an Alloy 6 model in Elinvar's subset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sql": { "type": "string", "description": "SQL DDL schema text" }
+                    "sql": { "type": "string", "description": "SQL DDL schema text" },
+                    "strict": { "type": "boolean", "description": "fail if any SQL statement or constraint was skipped" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "import only these tables and their foreign-key targets" },
+                    "only_ruled": { "type": "boolean", "description": "omit columns not referenced by any key, index, constraint, or trigger" }
                 },
                 "required": ["sql"]
             }
@@ -217,7 +220,24 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         }
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
-            Ok(verbs::import_sql("schema.sql", sql))
+            let strict = opt_bool(args, "strict")?;
+            let only_ruled = opt_bool(args, "only_ruled")?;
+            let tables = match args.get("tables") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .ok_or("`tables` must be an array of table names")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("`tables` must be an array of table names".to_string()),
+            };
+            let opts = elinvar_als::SqlImportOptions::new()
+                .tables(tables)
+                .only_ruled(only_ruled);
+            Ok(verbs::import_sql_with("schema.sql", sql, &opts, strict).0)
         }
         "render" => {
             let format = match opt_str(args, "format")? {

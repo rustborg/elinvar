@@ -354,6 +354,26 @@ fn import_sql_produces_runnable_alloy_model() {
     assert_eq!(code, 0, "{out}");
     let (code, out) = elinvar(&["check", als_path.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
+
+    // N1: skipped rules reported in JSON, stderr, and rejected by `--strict`.
+    let skipped_sql = dir.join("skipped.sql");
+    std::fs::write(
+        &skipped_sql,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT CHECK (length(code) = 4), note TEXT);\n",
+    )
+    .unwrap();
+    let (code, json_out) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{json_out}");
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["skipped"].as_array().unwrap().len(), 1);
+    let (code, strict_out) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--strict"]);
+    assert_eq!(code, 3, "{strict_out}");
+    assert!(strict_out.contains("sql.skipped"), "{strict_out}");
+
+    // W3: `--only-ruled` omits unreferenced columns.
+    let (code, filtered) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--only-ruled"]);
+    assert_eq!(code, 0, "{filtered}");
+    assert!(!filtered.contains("note"), "{filtered}");
 }
 
 #[test]

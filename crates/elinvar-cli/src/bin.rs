@@ -88,16 +88,22 @@ flags:
 
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
-const IMPORT_HELP: &str = "elinvar import FILE [--json]
+const IMPORT_HELP: &str = "elinvar import FILE [--json] [--strict] [--tables A,B] [--only-ruled]
 
-Reads SQL DDL (CREATE TABLE statements with PRIMARY KEY, NOT NULL, UNIQUE,
-FOREIGN KEY / REFERENCES, and CHECK constraints) from FILE and emits an
-Alloy 6 model in Elinvar's subset.
+Reads SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL,
+UNIQUE, FOREIGN KEY / REFERENCES, and CHECK constraints) from FILE and emits
+an Alloy 6 model in Elinvar's subset.
+
+Any statement or constraint not carried into the model is noted as a `-- not
+read` comment, listed under `skipped` in `--json`, and summarized on stderr.
 
 flags:
-  --json        print `{ elinvar, tables, model }` as JSON
+  --json         print `{ elinvar, tables, skipped, model }` as JSON
+  --strict       fail with exit 3 if any SQL statement or rule was skipped
+  --tables A,B   import only these tables and those they reference via foreign keys
+  --only-ruled   omit columns not mentioned in any key, index, constraint, or trigger
 
-exit status: 0 imported; 3 errors.";
+exit status: 0 imported; 3 errors (or skipped rules with `--strict`).";
 
 const RENDER_HELP: &str =
     "elinvar render RESULT [--format dot|mermaid] [--dot] [--mermaid] [--state K] [--json]
@@ -144,6 +150,9 @@ struct Args {
     json: bool,
     help: bool,
     mcp: bool,
+    strict: bool,
+    tables: Vec<String>,
+    only_ruled: bool,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -156,6 +165,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         json: false,
         help: false,
         mcp: false,
+        strict: false,
+        tables: Vec::new(),
+        only_ruled: false,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -173,6 +185,22 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--explain" => a.over.explain = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
+            "--strict" => a.strict = true,
+            "--only-ruled" => a.only_ruled = true,
+            "--tables" => {
+                let raw = it
+                    .next()
+                    .ok_or("--tables needs a comma-separated list of table names")?;
+                for part in raw.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        a.tables.push(t.to_string());
+                    }
+                }
+                if a.tables.is_empty() {
+                    return Err("--tables needs at least one table name".to_string());
+                }
+            }
             "--dot" => {
                 a.format = elinvar::DiagramFormat::Dot;
                 a.format_set = true;
@@ -225,6 +253,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.mcp && verb != "serve" {
         return Err(format!("`--mcp` is only valid for `serve`, not `{verb}`"));
+    }
+    if (a.strict || a.only_ruled || !a.tables.is_empty()) && verb != "import" {
+        return Err(format!(
+            "`--strict`, `--tables`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+        ));
     }
     Ok(())
 }
@@ -394,7 +427,14 @@ fn main() -> ExitCode {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
             };
-            print(&verbs::import_sql(display_path(file), &sql), a.json)
+            let opts = elinvar_als::SqlImportOptions::new()
+                .tables(a.tables)
+                .only_ruled(a.only_ruled);
+            let (out, note) = verbs::import_sql_with(display_path(file), &sql, &opts, a.strict);
+            if let Some(msg) = note {
+                eprintln!("{msg}");
+            }
+            print(&out, a.json)
         }
         "render" => {
             let [result] = p[..] else {
