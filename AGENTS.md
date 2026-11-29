@@ -71,8 +71,9 @@ Several laws apply only there.
    depends on `serde` and on no other Elinvar crate. Only `elinvar-cli` reads
    files and stdin, and nothing touches the network.
 9. Edition 2024 and the stable toolchain for the whole workspace (R27). The
-   minimum supported Rust version is set at the first release, by a dated
-   decision in [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions).
+   minimum supported Rust version is 1.94, set by a dated decision in
+   [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); `cargo x msrv` checks it, and raising it is a
+   decision of the same kind.
 10. A new dependency needs a reason in its commit message, a license
     `cargo deny` accepts, and an exact version if it is pre-1.0. Pre-1.0
     dependencies stay behind an internal module, so an upgrade touches one
@@ -192,7 +193,8 @@ Agents are Elinvar's first users ([DESIGN.md section 9.1](docs/DESIGN.md#91-what
     | `cargo x bless <format>` | rewrite one format's golden files after an intended change; `instances` is the first instances of DESIGN.md section 7.8, `results` the README example's result | 2 |
     | `cargo x generate` | regenerate generated files: the result's JSON Schema and the table of error codes in `docs/CODES.md`; `--check` fails if they are out of date, as `verify` does | 4 |
     | `cargo x agents --agent CMD` | the agent suite ([DESIGN.md section 9.8](docs/DESIGN.md#98-measuring-it)); `--check` validates its tasks, as `verify` does | 5 |
-    | `cargo x dist` | build the release binary and package it with the licenses and `SKILL.md` into `target/dist/` | 5 |
+    | `cargo x msrv` | the workspace's tests on the minimum supported Rust version, 1.94, in `target/msrv/`. Needs that toolchain (`rustup toolchain install 1.94.0`); CI does not run it | 5 |
+| `cargo x dist` | build the release binary and package it with the licenses and `SKILL.md` into `target/dist/` | 5 |
 
     `cargo x` is an alias in `.cargo/config.toml` for
     `run --quiet --package xtask --`. `xtask` is a workspace crate that is

@@ -4,6 +4,7 @@ description = "The elinvar command line: check, run, eval, explain, and an MCP s
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

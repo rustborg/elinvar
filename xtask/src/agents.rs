@@ -143,6 +143,10 @@ pub fn run(root: &Path, cmd: &str) -> Outcome {
             .filter_map(|(i, _)| serde_json::from_str::<Value>(stdout[i..].trim()).ok())
             .next()
             .unwrap_or(Value::Null);
+        let dir = root.join("target/agents");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("agents: {e}"))?;
+        std::fs::write(dir.join(format!("{}.out", t.name)), stdout.as_bytes())
+            .map_err(|e| format!("agents: {e}"))?;
         let ok = passes(root, t, &answer).unwrap_or(false);
         passed += usize::from(ok);
         let line = format!("{} {}", if ok { "pass" } else { "fail" }, t.name);

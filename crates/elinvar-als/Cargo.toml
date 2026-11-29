@@ -4,6 +4,7 @@ description = "Reads a documented subset of Alloy 6 into an Elinvar model"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

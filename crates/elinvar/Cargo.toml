@@ -4,6 +4,7 @@ description = "Find the holes in a design before you build it: a relational mode
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

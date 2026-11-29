@@ -37,6 +37,7 @@ verbs:
            the agent suite: run CMD on each task in agents/tasks/ and replay
            its answer against the task's reference model; --check validates
            the tasks, as verify does
+  msrv     the workspace's tests on the minimum supported Rust version (1.94)
   dist     build the release binary and package it with the licenses and
            SKILL.md into target/dist/
   bless <format>
@@ -79,6 +80,7 @@ fn main() -> ExitCode {
         "verify" => verify(&root),
         "corpus" => corpus(&root).map(|_| ()),
         "dist" => dist(&root),
+        "msrv" => msrv(&root),
         "agents" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["--check"] => agents::check(&root),
             ["--agent", cmd] => agents::run(&root, cmd),
@@ -438,4 +440,17 @@ fn dist(root: &Path) -> Outcome {
         std::fs::copy(root.join(&from), dir.join(&to)).map_err(|e| format!("dist: {from}: {e}"))?;
     }
     Ok(())
+}
+
+/// AGENTS.md law 9: the tests on the minimum supported Rust version.
+fn msrv(root: &Path) -> Outcome {
+    let version = "1.94.0";
+    run(
+        "msrv",
+        Command::new("cargo")
+            .current_dir(root)
+            .arg(format!("+{version}"))
+            .args(["test", "--workspace", "--locked"])
+            .env("CARGO_TARGET_DIR", root.join("target/msrv")),
+    )
 }

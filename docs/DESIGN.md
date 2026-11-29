@@ -950,6 +950,9 @@ Decided on 2026-11-28, by the user:
   the `elinvar` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
 - Elinvar aims to be the best version of Alloy, not a copy: matching
   Alloy's verdicts matters, matching its internals does not.
+- The minimum supported Rust version is 1.94 (AGENTS.md law 9), the
+  version `macerator` needs; `cargo x msrv` runs the tests on it. Set with
+  the user on 2026-11-28; the crates are not published yet.
 - SIMD, through `macerator`, for brute-force enumeration: a bit-sliced
   counter in `elinvar` (section 10). The solver's hot path, unit
   propagation, walks pointers and gains nothing from SIMD, so it does not
@@ -988,7 +991,7 @@ Decided on 2026-11-28, by the user, as the first draft proposed them:
   Pardinus (`d3e7aea`, also its 1.2.4 tag) at the heads of their default
   branches on 2026-11-28.
 - No minimum supported Rust version until the first release (AGENTS.md
-  law 9).
+  law 9). Superseded: 1.94, decided on 2026-11-28 (above).
 
 Open:
 
