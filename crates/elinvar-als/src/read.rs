@@ -64,6 +64,11 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
         "warning: a step predicate updates some changing (`var`) relations while leaving others unconstrained",
         "add `r' = r` (or another constraint) in the step predicate for each changing relation it should leave unchanged",
     ),
+    elinvar::logic::Code::new(
+        "als.empty_by_type",
+        "warning: a join, intersection, or comparison combines expressions whose column types never overlap",
+        "check the column types on both sides; the join or intersection is always empty, or the comparison is trivially decided by types",
+    ),
 ];
 
 pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Error {
@@ -149,6 +154,9 @@ impl AlsModel {
         }
         if let Some(w) = spec.bitwidth {
             cmd = cmd.bitwidth(w);
+        }
+        if let Some(e) = spec.expect {
+            cmd = cmd.expect(e);
         }
         let bw = spec.bitwidth.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
         if let Some((ints, seq_int)) = &self.seq_int {
@@ -1757,10 +1765,11 @@ impl<'t> Reader<'t> {
             {
                 continue;
             }
-            // W1: register step predicate as a label without polluting errors/literals.
+            // W1: register step predicate as a label without polluting errors/literals/warnings.
             let saved_err = self.errors.len();
             let saved_lits = self.int_literals.len();
             let saved_vt = self.var_types.len();
+            let saved_warn = self.warnings.len();
             let mut env = Env::default();
             let mut vars = Vec::new();
             let mut ranges = Vec::new();
@@ -1809,6 +1818,7 @@ impl<'t> Reader<'t> {
             self.errors.truncate(saved_err);
             self.int_literals.truncate(saved_lits);
             self.var_types.truncate(saved_vt);
+            self.warnings.truncate(saved_warn);
         }
 
         // W4: warn when a step predicate primes some `var` relations while
@@ -2667,6 +2677,65 @@ impl<'t> Reader<'t> {
         Some((out, distinct))
     }
 
+    fn push_warning_once(&mut self, code: &'static str, msg: String, pos: Pos) {
+        let place = self.place(pos);
+        if !self
+            .warnings
+            .iter()
+            .any(|w| w.code == code && w.place.as_ref() == Some(&place))
+        {
+            self.warnings.push(als_error(code, msg, place));
+        }
+    }
+
+    /// B11: warns when `x.y` joins expressions whose connecting column types
+    /// share no top-level signature, so the join is always empty.
+    fn warn_disjoint_join(&mut self, x: &Expr, y: &Expr, pos: Pos) {
+        let (Some(tx), Some(ty)) = (self.col_types(x), self.col_types(y)) else {
+            return;
+        };
+        let (Some(last_x), Some(first_y)) = (tx.last(), ty.first()) else {
+            return;
+        };
+        if !last_x.is_empty() && !first_y.is_empty() && !last_x.iter().any(|t| first_y.contains(t))
+        {
+            self.push_warning_once(
+                "als.empty_by_type",
+                format!(
+                    "join `.` is always empty by type: left ends in {} and right starts with {}",
+                    last_x.join(" + "),
+                    first_y.join(" + ")
+                ),
+                pos,
+            );
+        }
+    }
+
+    /// B11: warns when `x op y` (`=`, `!=`, `in`, `!in`, `&`) compares or
+    /// intersects expressions whose column types never overlap.
+    fn warn_disjoint_pair(&mut self, op: &str, x: &Expr, y: &Expr, pos: Pos) {
+        let (Some(tx), Some(ty)) = (self.col_types(x), self.col_types(y)) else {
+            return;
+        };
+        if tx.len() != ty.len() || tx.is_empty() {
+            return;
+        }
+        for (cx, cy) in tx.iter().zip(&ty) {
+            if !cx.is_empty() && !cy.is_empty() && !cx.iter().any(|t| cy.contains(t)) {
+                self.push_warning_once(
+                    "als.empty_by_type",
+                    format!(
+                        "`{op}` combines disjoint types ({} vs {})",
+                        cx.join(" + "),
+                        cy.join(" + ")
+                    ),
+                    pos,
+                );
+                return;
+            }
+        }
+    }
+
     fn val_unplaced(&mut self, n: &Node, env: &Env) -> Option<Val> {
         Some(match &n.term {
             Term::Name(name) => return self.name(name, n.pos, env),
@@ -2818,7 +2887,10 @@ impl<'t> Reader<'t> {
                                 }
                             }
                         }
-                        Val::E(self.expr(a, env)?.join(&self.expr(b, env)?))
+                        let x = self.expr(a, env)?;
+                        let y = self.expr(b, env)?;
+                        self.warn_disjoint_join(&x, &y, n.pos);
+                        Val::E(x.join(&y))
                     }
                     "+" | "-" | "&" | "++" | "<:" | ":>" => {
                         let bop = match *op {
@@ -2831,6 +2903,12 @@ impl<'t> Reader<'t> {
                         };
                         let x = self.expr(a, env)?;
                         let y = self.expr(b, env)?;
+                        if *op == "&"
+                            && !matches!(a.term, Term::None)
+                            && !matches!(b.term, Term::None)
+                        {
+                            self.warn_disjoint_pair("&", &x, &y, n.pos);
+                        }
                         Val::E(x.apply_binary(bop, &y))
                     }
                     // LOGIC.md 15.1: integers compare as integers; `=` and `!=`
@@ -2855,6 +2933,9 @@ impl<'t> Reader<'t> {
                         }
                         let x = self.as_expr(va, a.pos)?;
                         let y = self.as_expr(vb, b.pos)?;
+                        if !matches!(a.term, Term::None) && !matches!(b.term, Term::None) {
+                            self.warn_disjoint_pair(op, &x, &y, n.pos);
+                        }
                         // `r in A -> lone B` also says what the arrow's
                         // multiplicity says of `r`.
                         let typed = if matches!(*op, "in" | "!in") && Self::has_mult(b) {

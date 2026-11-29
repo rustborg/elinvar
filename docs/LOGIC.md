@@ -816,6 +816,9 @@ writes and `cargo x verify` checks is current. Its fields:
 | `instance` | the instance, without changing relations |
 | `trace` | the trace: `fixed`, `states`, `loop_to`, and `steps`, one per state: the action and its arguments, and for each changing relation the tuples it gains and loses |
 | `broken_at` | for a counterexample to `always P`, to a block holding only `always P`, or to `A implies always P`, the first state where `P` fails |
+| `broken_witness` | optional; for a broken `always all x: S | ...` promise, the first variable bindings `(name, atom)` at `broken_at` that falsify the body |
+| `expect` | optional; the command's `expect 0` or `expect 1` annotation when present |
+| `expect_met` | optional; whether the verdict met `expect` (`null` when `unknown`) |
 | `note` | for `unknown`, which budget ran out and what is known |
 | `errors` | every error, each with `code`, `message`, `fix`, and `place` |
 | `warnings` | optional; non-fatal warnings about the model or command (such as wrapped integer literals or step predicates leaving changing relations unconstrained), each with `code`, `message`, `fix`, and `place` |
@@ -960,6 +963,7 @@ that call themselves. Each is
 | `sql.skipped` | `elinvar import --strict` found a SQL statement or constraint the importer does not read | the skipped SQL and reason |
 | `als.int_wrap` | warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps | the literal, bitwidth, range, and wrapped value |
 | `als.unframed_var` | warning: a step predicate primes some `var` relation(s) while leaving another `var` relation unconstrained | the predicate and unconstrained relation names |
+| `als.empty_by_type` | warning: a join or comparison combines expressions whose column types never overlap | the operator and the disjoint types |
 
 Every error's place is the file, line, and column in the model text. The
 errors of the logic, such as `arity.mismatch`, carry the place of the text

@@ -57,16 +57,33 @@ fn check_exit_statuses_and_json() {
     let Some(file) = hole("hierarchy.als") else {
         return;
     };
+    // W16: `EveryoneHasATop` has `expect 1` and finds a counterexample, so `expect` is met -> exit 0.
     let (code, text) = elinvar(&["check", &file, "EveryoneHasATop"]);
-    assert_eq!(code, 1, "{text}");
+    assert_eq!(code, 0, "{text}");
     assert!(text.contains("COUNTEREXAMPLE"));
+    assert!(text.contains("[expect 1: met]"), "{text}");
     let (code, json) = elinvar(&["check", &file, "EveryoneHasATop", "--json"]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 0);
     let v: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["verdict"], "counterexample");
+    assert_eq!(v["expect"], 1);
+    assert_eq!(v["expect_met"], true);
     assert_eq!(v["elinvar"], 1);
     let (code, _) = elinvar(&["check", &file, "check$2"]);
     assert_eq!(code, 0);
+
+    // Without `expect`, a counterexample exits 1; with an unmet `expect`, exit 1.
+    let (code, text) = elinvar_stdin(
+        &["check", "-"],
+        "sig A { r: lone A }\ncheck NoSelf { no a: A | a in a.r } for 2\n",
+    );
+    assert_eq!(code, 1, "{text}");
+    let (code, text) = elinvar_stdin(
+        &["check", "-"],
+        "sig A { r: lone A }\ncheck NoSelf { no a: A | a in a.r } for 2 expect 0\n",
+    );
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("[expect 0: NOT MET]"), "{text}");
 }
 
 #[test]

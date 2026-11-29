@@ -71,8 +71,12 @@ pub struct SqlImport {
     pub model: String,
     /// Table names imported, in declaration order.
     pub tables: Vec<String>,
-    /// Statements or constraints that were not carried into the model.
+    /// Rules or constraint-bearing statements that were not carried into the
+    /// model (`--strict` fails on these).
     pub skipped: Vec<SqlSkipped>,
+    /// Non-rule statements with nothing to constrain rows (such as non-unique
+    /// `CREATE INDEX`, `PRAGMA`, or `DROP`), kept apart from `skipped` (B9).
+    pub ignored: Vec<SqlSkipped>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -607,6 +611,7 @@ struct Parser<'a> {
     pos: usize,
     temporal: bool,
     top_skipped: Vec<SqlSkipped>,
+    top_ignored: Vec<SqlSkipped>,
 }
 
 impl<'a> Parser<'a> {
@@ -1587,6 +1592,16 @@ impl<'a> Parser<'a> {
                     }
                     continue;
                 }
+                if self.eat_kw("INDEX") {
+                    self.advance_past_stmt();
+                    let sql = self.slice_sql(stmt_start, self.pos);
+                    self.top_ignored.push(SqlSkipped {
+                        place,
+                        sql,
+                        reason: "non-unique index holds no constraint".to_string(),
+                    });
+                    continue;
+                }
                 if self.eat_kw("TRIGGER") {
                     if self.temporal {
                         match self.parse_trigger(stmt_start) {
@@ -1606,14 +1621,40 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
+            let first_kw = match self.toks.get(stmt_start) {
+                Some(Spanned {
+                    tok: Tok::Word(w), ..
+                }) => w.to_ascii_uppercase(),
+                _ => String::new(),
+            };
             self.advance_past_stmt();
             let sql = self.slice_sql(stmt_start, self.pos);
             if !sql.is_empty() {
-                self.top_skipped.push(SqlSkipped {
-                    place,
-                    sql,
-                    reason: "statement is not read by SQL import".to_string(),
-                });
+                // B9: non-rule statements (PRAGMA, DROP, transaction wrappers,
+                // ANALYZE, VACUUM, COMMENT) hold no constraint on rows.
+                if matches!(
+                    first_kw.as_str(),
+                    "PRAGMA"
+                        | "DROP"
+                        | "BEGIN"
+                        | "COMMIT"
+                        | "END"
+                        | "ANALYZE"
+                        | "VACUUM"
+                        | "COMMENT"
+                ) {
+                    self.top_ignored.push(SqlSkipped {
+                        place,
+                        sql,
+                        reason: "non-rule statement (nothing to model)".to_string(),
+                    });
+                } else {
+                    self.top_skipped.push(SqlSkipped {
+                        place,
+                        sql,
+                        reason: "statement is not read by SQL import".to_string(),
+                    });
+                }
             }
         }
         Ok(ParsedSchema {
@@ -3007,6 +3048,7 @@ pub fn import_sql_with(
         pos: 0,
         temporal: opts.temporal,
         top_skipped: Vec::new(),
+        top_ignored: Vec::new(),
     };
     let ParsedSchema {
         tables: mut raw_tables,
@@ -3014,6 +3056,7 @@ pub fn import_sql_with(
         triggers: mut raw_triggers,
     } = parser.parse_all().map_err(|e| vec![e])?;
     let mut top_skipped = parser.top_skipped;
+    let top_ignored = parser.top_ignored;
     if raw_tables.is_empty() {
         return Err(vec![
             Error::with_fix(
@@ -4070,6 +4113,7 @@ pub fn import_sql_with(
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
         skipped: all_skipped,
+        ignored: top_ignored,
     })
 }
 

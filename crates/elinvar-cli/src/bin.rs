@@ -58,7 +58,7 @@ flags:
   --steps N     at most N states in a trace
   --budget N    at most N solver conflicts per solve (default 10000000)
 
-exit status: 0 all hold; 1 a counterexample; 2 unknown or vacuous; 3 errors.";
+exit status: 0 all hold (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
     "elinvar run FILE [NAME] [--json] [--brief] [--scope N] [--steps N] [--budget N]
@@ -104,8 +104,9 @@ Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
 
 flags:
-  --json         print `{ elinvar, tables, skipped, model }` as JSON
-  --strict       fail with exit 3 if any SQL statement or rule was skipped
+  --json         print `{ elinvar, tables, skipped, ignored, model }` as JSON
+  --strict       fail with exit 3 if any SQL rule was skipped (non-rule statements
+                 such as `CREATE INDEX` and `PRAGMA` are listed under `ignored`)
   --temporal     emit stateful `var` tables, insert/update/delete steps, and triggers
   --tables A,B   import only these tables and those they reference via foreign keys
   --only-ruled   omit columns not mentioned in any key, index, constraint, or trigger

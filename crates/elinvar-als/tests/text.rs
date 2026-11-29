@@ -793,3 +793,54 @@ run Show { some Full and no Empty } for 2
     assert!(!brief.contains("order:"), "{brief}");
     assert!(brief.contains("Full = {"), "{brief}");
 }
+
+#[test]
+fn b8_single_state_b10_enum_aliases_b11_type_warnings_and_w9_witness() {
+    // B8: a check free of temporal ops/primes on a model with `var` fields uses 1 state.
+    let static_var = r#"
+sig Person { var follows: set Person }
+sig Item { owner: one Person, var shared: set Person }
+Static10: check { shared & owner.~follows in owner.~follows } for 5
+Static1:  check { shared & owner.~follows in owner.~follows } for 5 but 1 steps
+"#;
+    let m = elinvar_als::read("b8.als", static_var).unwrap();
+    let r10 = m.command(m.find("Static10").unwrap()).report();
+    let r1 = m.command(m.find("Static1").unwrap()).report();
+    assert_eq!(r10.verdict, Some(Verdict::Holds));
+    assert_eq!(r10.stats.primary_variables, r1.stats.primary_variables);
+
+    // B10: enum values appear by name (`Learner`, `Pupil`) in stories, not `Role0`.
+    let enum_als = r#"
+enum Role { Learner, Pupil }
+sig Account { var role: one Role }
+pred promote[a: Account] { a.role = Pupil and role' = role ++ a->Learner }
+pred nothing { role' = role }
+fact { some Account and (all a: Account | a.role = Pupil) and always (nothing or some a: Account | promote[a]) }
+assert AlwaysPupil { always all a: Account | a.role = Pupil }
+check AlwaysPupil for 2 but 3 steps
+"#;
+    let m = elinvar_als::read("b10.als", enum_als).unwrap();
+    let r = m.command(m.find("AlwaysPupil").unwrap()).report();
+    assert_eq!(r.verdict, Some(Verdict::Counterexample), "{}", r.story);
+    assert!(r.story.contains("Learner"), "{}", r.story);
+    assert!(r.story.contains("Pupil"), "{}", r.story);
+    assert!(!r.story.contains("Role0"), "{}", r.story);
+    // W9: broken_witness identifies the failing `a = Account0`.
+    assert_eq!(r.broken_witness.len(), 1, "{:?}", r.broken_witness);
+    assert!(r.story.contains("(for a = Account0)"), "{}", r.story);
+
+    // B11: empty-by-type join and disjoint comparison emit `als.empty_by_type` warnings.
+    let b11_als = r#"
+sig A { f: lone A }
+sig B { g: lone A }
+check X { all b: B | no b.f } for 3
+check Y { all b: B | b.g != b } for 3
+"#;
+    let m = elinvar_als::read("b11.als", b11_als).unwrap();
+    let rx = m.command(m.find("X").unwrap()).report();
+    assert!(
+        rx.warnings.iter().any(|w| w.code == "als.empty_by_type"),
+        "{:?}",
+        rx.warnings
+    );
+}

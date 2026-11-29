@@ -882,6 +882,8 @@ pub struct Command<'m> {
     /// Non-fatal warnings attached to this command (such as wrapped integer
     /// literals or unconstrained `var` relations).
     pub(crate) warnings: Vec<Error>,
+    /// Optional `expect 0` / `expect 1` annotation from model text (W16).
+    pub(crate) expect: Option<u64>,
     /// Facts specific to this command (such as `seq/Int` bounds).
     extra_facts: Vec<(String, Formula)>,
 }
@@ -899,8 +901,16 @@ impl<'m> Command<'m> {
             options: Options::default(),
             errors: Vec::new(),
             warnings: Vec::new(),
+            expect: None,
             extra_facts: Vec::new(),
         }
+    }
+
+    /// Records the command's expected outcome (`0` for no instance/counterexample,
+    /// `1` for an instance/counterexample).
+    pub fn expect(mut self, expect: u64) -> Command<'m> {
+        self.expect = Some(expect);
+        self
     }
 
     /// Attaches a non-fatal warning to this command's report.
@@ -1473,6 +1483,30 @@ impl<'m> Command<'m> {
     ///
     /// Errors: those of [`Command::bounds`], then every error of the
     /// formulas.
+    /// B8: when every conjunct of `facts` is either non-temporal or a pure
+    /// state invariant `always P` (with `P` free of temporal operators and
+    /// primes), and the command formula itself is free of temporal operators
+    /// and primes, any valid state extends to a 1-state stuttering trace, so
+    /// 1 step suffices.
+    fn effective_options(&self, facts: &Formula) -> Options {
+        fn is_state_or_always_state(f: &Formula) -> bool {
+            use elinvar_logic::{FormulaKind, TemporalOp};
+            if !f.is_temporal() {
+                return true;
+            }
+            match f.kind() {
+                FormulaKind::And(fs) => fs.iter().all(is_state_or_always_state),
+                FormulaKind::Temporal(TemporalOp::Always, inner) => !inner.is_temporal(),
+                _ => false,
+            }
+        }
+        let mut opts = self.options;
+        if opts.steps > 1 && !self.formula.is_temporal() && is_state_or_always_state(facts) {
+            opts.steps = 1;
+        }
+        opts
+    }
+
     pub fn solve_with<S, F>(&self, make_solver: F) -> Result<Outcome, Vec<Error>>
     where
         S: crate::sat::Solver + 'static,
@@ -1480,15 +1514,11 @@ impl<'m> Command<'m> {
     {
         let bounds = self.bounds()?;
         let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
         let mut out = if self.is_check {
-            check_with_solver(&bounds, &facts, &self.formula, &self.options, make_solver)?
+            check_with_solver(&bounds, &facts, &self.formula, &opts, make_solver)?
         } else {
-            run_with_solver(
-                &bounds,
-                &facts.and(&self.formula),
-                &self.options,
-                make_solver,
-            )?
+            run_with_solver(&bounds, &facts.and(&self.formula), &opts, make_solver)?
         };
         if let Some(trace) = &out.trace {
             out.labels = self.model.labels(trace);
@@ -1521,8 +1551,10 @@ impl<'m> Command<'m> {
         let mut rules = self.model.named_facts();
         rules.extend(self.scope_facts(Some(&bounds)));
         rules.extend(self.extra_facts.iter().cloned());
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
         // `!falsity == truth`, so `explain_core` minimizes the conflicting rules alone.
-        explain_core(&bounds, &rules, &Formula::falsity(), &self.options)
+        explain_core(&bounds, &rules, &Formula::falsity(), &opts)
     }
 
     pub(crate) fn explain_assertion(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
@@ -1533,7 +1565,9 @@ impl<'m> Command<'m> {
         let mut rules = self.model.named_facts();
         rules.extend(self.scope_facts(Some(&bounds)));
         rules.extend(self.extra_facts.iter().cloned());
-        explain_core(&bounds, &rules, &self.formula, &self.options)
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
+        explain_core(&bounds, &rules, &self.formula, &opts)
     }
 }
 

@@ -460,3 +460,16 @@ END;
     );
     assert_eq!(rep.verdict, Some(Verdict::None), "{}", rep.story);
 }
+
+#[test]
+fn b9_non_rule_statements_are_ignored_not_skipped() {
+    let sql = r#"
+PRAGMA foreign_keys = ON;
+DROP TABLE IF EXISTS old_t;
+CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);
+CREATE INDEX idx_users_email ON users (email);
+"#;
+    let imp = elinvar_als::import_sql("b9.sql", sql).unwrap();
+    assert!(imp.skipped.is_empty(), "skipped: {:?}", imp.skipped);
+    assert_eq!(imp.ignored.len(), 3, "ignored: {:?}", imp.ignored);
+}

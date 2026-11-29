@@ -21,6 +21,18 @@
     "instance": { "oneOf": [{ "$ref": "#/$defs/instance" }, { "type": "null" }] },
     "trace": { "oneOf": [{ "$ref": "#/$defs/trace" }, { "type": "null" }] },
     "broken_at": { "type": ["integer", "null"], "minimum": 0 },
+    "broken_witness": {
+      "description": "for a broken always-all promise, the variable bindings at broken_at that falsify the body",
+      "type": "array",
+      "items": {
+        "type": "array",
+        "prefixItems": [{ "type": "string" }, { "type": "string" }],
+        "minItems": 2,
+        "maxItems": 2
+      }
+    },
+    "expect": { "type": "integer", "minimum": 0 },
+    "expect_met": { "type": ["boolean", "null"] },
     "note": { "type": ["string", "null"] },
     "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
     "warnings": { "type": "array", "items": { "$ref": "#/$defs/error" } },

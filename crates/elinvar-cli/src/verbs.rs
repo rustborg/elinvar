@@ -34,6 +34,15 @@ fn status_of(r: &Report) -> u8 {
     if !r.errors.is_empty() {
         return 3;
     }
+    // W16: when a command carries `expect 0` or `expect 1`, meeting the
+    // expectation exits 0 and missing it exits 1 (unknown stays 2).
+    if r.expect.is_some() {
+        return match r.expect_met {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        };
+    }
     match r.verdict {
         Some(Verdict::Holds | Verdict::Found) => 0,
         Some(Verdict::Counterexample | Verdict::None) => 1,
@@ -555,13 +564,29 @@ pub fn import_sql_with(
                     })
                 })
                 .collect();
+            let ignored_json: Vec<Value> = imp
+                .ignored
+                .iter()
+                .map(|s| {
+                    json!({
+                        "place": s.place,
+                        "sql": s.sql,
+                        "reason": s.reason,
+                    })
+                })
+                .collect();
             let note = if imp.skipped.is_empty() {
                 None
             } else {
                 let n = imp.skipped.len();
                 let word = if n == 1 { "rule" } else { "rules" };
+                let extra = if imp.ignored.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} non-rule statement(s) ignored", imp.ignored.len())
+                };
                 Some(format!(
-                    "elinvar import: skipped {n} {word} or statement(s) (see comments or --json)"
+                    "elinvar import: skipped {n} {word}{extra} (see comments or --json)"
                 ))
             };
             (
@@ -570,6 +595,7 @@ pub fn import_sql_with(
                         "elinvar": 1,
                         "tables": imp.tables,
                         "skipped": skipped_json,
+                        "ignored": ignored_json,
                         "model": imp.model,
                     }),
                     text: imp.model,

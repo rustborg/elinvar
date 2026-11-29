@@ -5,10 +5,12 @@ use crate::model::Command;
 use crate::sat::{Budget, Cdcl, Solver};
 use crate::solve::{HoldsCore, Next, Outcome, Stats, StepLabel, Verdict, shrink_tuples};
 use elinvar_logic::{
-    Error, Formula, FormulaKind, Instance, TemporalOp, Trace, TupleSet, evaluate_trace_at,
+    Error, Formula, FormulaKind, Instance, Quantifier, TemporalOp, Trace, TupleSet, Variable,
+    evaluate_trace_at, evaluate_trace_expr_at,
 };
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// The version of the result's JSON schema (LOGIC.md 14.1).
@@ -39,6 +41,18 @@ pub const RESULT_SCHEMA: &str = r##"{
     "instance": { "oneOf": [{ "$ref": "#/$defs/instance" }, { "type": "null" }] },
     "trace": { "oneOf": [{ "$ref": "#/$defs/trace" }, { "type": "null" }] },
     "broken_at": { "type": ["integer", "null"], "minimum": 0 },
+    "broken_witness": {
+      "description": "for a broken always-all promise, the variable bindings at broken_at that falsify the body",
+      "type": "array",
+      "items": {
+        "type": "array",
+        "prefixItems": [{ "type": "string" }, { "type": "string" }],
+        "minItems": 2,
+        "maxItems": 2
+      }
+    },
+    "expect": { "type": "integer", "minimum": 0 },
+    "expect_met": { "type": ["boolean", "null"] },
     "note": { "type": ["string", "null"] },
     "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
     "warnings": { "type": "array", "items": { "$ref": "#/$defs/error" } },
@@ -256,6 +270,16 @@ pub struct Report {
     pub trace: Option<TraceReport>,
     /// For a counterexample to `always P`, the first state where `P` fails.
     pub broken_at: Option<usize>,
+    /// For a counterexample to `always all x: S | ...`, the first variable
+    /// bindings `(name, atom)` at `broken_at` that falsify the body (W9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_witness: Vec<(String, String)>,
+    /// The command's `expect 0` or `expect 1` annotation when present (W16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether the verdict met `expect` (`None` when `unknown` or no `expect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_met: Option<bool>,
     /// For `unknown`, which budget ran out and what is known.
     pub note: Option<String>,
     /// Every error.
@@ -331,8 +355,12 @@ fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
 }
 
 /// LOGIC.md 14.1: the first state where `P` fails, for `always P`, a
-/// single-formula block holding it, or `A implies always P`.
-fn broken_at(assertion: &Formula, trace: &Trace) -> Option<usize> {
+/// single-formula block holding it, or `A implies always P`, plus any
+/// universal quantifier witness bindings at that state (W9).
+fn broken_at_with_witness(
+    assertion: &Formula,
+    trace: &Trace,
+) -> (Option<usize>, Vec<(String, String)>) {
     let mut a = assertion;
     loop {
         match a.kind() {
@@ -342,9 +370,95 @@ fn broken_at(assertion: &Formula, trace: &Trace) -> Option<usize> {
         }
     }
     let FormulaKind::Temporal(TemporalOp::Always, p) = a.kind() else {
-        return None;
+        return (None, Vec::new());
     };
-    (0..trace.states().len()).find(|&k| evaluate_trace_at(trace, p, k, &[]) == Ok(false))
+    let Some(k) =
+        (0..trace.states().len()).find(|&k| evaluate_trace_at(trace, p, k, &[]) == Ok(false))
+    else {
+        return (None, Vec::new());
+    };
+    let witness = find_all_witness(p, trace, k);
+    (Some(k), witness)
+}
+
+/// W9: finds the first tuple of variable assignments falsifying `all x1: e1, ... | body`
+/// at state `k` of `trace`.
+fn find_all_witness(formula: &Formula, trace: &Trace, k: usize) -> Vec<(String, String)> {
+    let mut cur = formula;
+    let mut vars: Vec<Variable> = Vec::new();
+    let mut ranges = Vec::new();
+    loop {
+        match cur.kind() {
+            FormulaKind::And(fs) if fs.len() == 1 => cur = &fs[0],
+            FormulaKind::Quantified(Quantifier::All, decls, body) => {
+                for d in decls {
+                    if d.expr.arity() != Some(1) {
+                        return Vec::new();
+                    }
+                    vars.push(d.var.clone());
+                    ranges.push(d.expr.clone());
+                }
+                cur = body;
+            }
+            _ => break,
+        }
+    }
+    if vars.is_empty() {
+        return Vec::new();
+    }
+    let mut domains: Vec<Vec<usize>> = Vec::with_capacity(ranges.len());
+    for r in &ranges {
+        let Ok(ts) = evaluate_trace_expr_at(trace, r, k) else {
+            return Vec::new();
+        };
+        let atoms: Vec<usize> = ts.indices().map(|i| i as usize).collect();
+        if atoms.is_empty() {
+            return Vec::new();
+        }
+        domains.push(atoms);
+    }
+    let total: usize = domains
+        .iter()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d.len()))
+        .unwrap_or(0);
+    if total == 0 || total > 4096 {
+        return Vec::new();
+    }
+    for code in 0..total {
+        let mut atoms = vec![0usize; domains.len()];
+        let mut c = code;
+        for (slot, dom) in atoms.iter_mut().zip(&domains).rev() {
+            *slot = dom[c % dom.len()];
+            c /= dom.len();
+        }
+        let bindings: Vec<(Variable, usize)> =
+            vars.iter().cloned().zip(atoms.iter().copied()).collect();
+        if evaluate_trace_at(trace, cur, k, &bindings) == Ok(false) {
+            return vars
+                .iter()
+                .zip(atoms)
+                .map(|(v, idx)| {
+                    let atom = trace
+                        .universe()
+                        .atom(idx)
+                        .expect("atom index from trace universe")
+                        .to_string();
+                    (v.name().to_string(), atom)
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn check_expect_met(expect: Option<u64>, verdict: Option<Verdict>) -> Option<bool> {
+    let e = expect?;
+    let v = verdict?;
+    match v {
+        Verdict::Unknown => None,
+        Verdict::Found | Verdict::Counterexample => Some(e >= 1),
+        Verdict::Holds | Verdict::Vacuous | Verdict::None => Some(e == 0),
+    }
 }
 
 impl Report {
@@ -370,6 +484,9 @@ impl Report {
             instance: None,
             trace: None,
             broken_at: None,
+            broken_witness: Vec::new(),
+            expect: None,
+            expect_met: None,
             note: None,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -413,6 +530,7 @@ impl Command<'_> {
             self.scope_sizes(),
         );
         report.warnings = self.warnings.clone();
+        report.expect = self.expect;
         match self.solve_with(&mut make_solver) {
             Err(errors) => report.errors = errors,
             Ok(out) => {
@@ -425,12 +543,15 @@ impl Command<'_> {
                     out
                 };
                 report.verdict = Some(out.verdict);
+                report.expect_met = check_expect_met(report.expect, report.verdict);
                 report.note = out.note.clone();
                 report.stats = out.stats;
                 report.instance = out.instance.clone();
                 if let Some(trace) = &out.trace {
                     if self.is_check {
-                        report.broken_at = broken_at(&self.formula, trace);
+                        let (at, witness) = broken_at_with_witness(&self.formula, trace);
+                        report.broken_at = at;
+                        report.broken_witness = witness;
                     }
                     report.trace = Some(trace_report(trace, &out.labels));
                 }
@@ -555,8 +676,62 @@ impl Command<'_> {
     }
 }
 
-fn tuples_text(t: &TupleSet) -> String {
-    let parts: Vec<String> = t.iter().map(|x| x.names().join(" -> ")).collect();
+/// B10: maps atoms belonging uniquely to a singleton sub-signature (such as an
+/// `enum` constant `Learner = {Role0}` or a `one sig Admin extends User {}`)
+/// to that signature's name so stories show `Learner` instead of `Role0`.
+fn singleton_aliases(instance: &Instance) -> BTreeMap<String, String> {
+    let mut counts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (r, t) in instance.entries() {
+        if r.arity() != 1 || r.name().starts_with('$') || is_ordering_relation(r.name()) {
+            continue;
+        }
+        if t.len() != 1 {
+            continue;
+        }
+        let Some(tup) = t.iter().next() else { continue };
+        let Some(&atom) = tup.names().first() else {
+            continue;
+        };
+        // Skip a top-level set whose single atom is already named `{Set}0`.
+        if let Some(rest) = atom.strip_prefix(r.name())
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        // Skip integer atoms (e.g. `0`, `1`).
+        if atom.parse::<i64>().is_ok() {
+            continue;
+        }
+        counts
+            .entry(atom.to_string())
+            .or_default()
+            .push(r.name().to_string());
+    }
+    let mut aliases = BTreeMap::new();
+    for (atom, names) in counts {
+        if names.len() == 1 {
+            aliases.insert(atom, names.into_iter().next().expect("len is 1"));
+        }
+    }
+    aliases
+}
+
+fn display_atom<'a>(atom: &'a str, aliases: &'a BTreeMap<String, String>) -> &'a str {
+    aliases.get(atom).map(String::as_str).unwrap_or(atom)
+}
+
+fn tuples_text(t: &TupleSet, aliases: &BTreeMap<String, String>) -> String {
+    let parts: Vec<String> = t
+        .iter()
+        .map(|x| {
+            x.names()
+                .iter()
+                .map(|a| display_atom(a, aliases))
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        })
+        .collect();
     format!("{{{}}}", parts.join(", "))
 }
 
@@ -564,12 +739,27 @@ fn is_ordering_relation(name: &str) -> bool {
     name == "first" || name == "next" || name.ends_with("/first") || name.ends_with("/next")
 }
 
-fn instance_lines(out: &mut String, instance: &Instance, indent: &str, brief: bool) {
+fn instance_lines(
+    out: &mut String,
+    instance: &Instance,
+    indent: &str,
+    brief: bool,
+    aliases: &BTreeMap<String, String>,
+) {
     let mut empty_names: Vec<&str> = Vec::new();
     let mut order_lines: Vec<(&str, &TupleSet)> = Vec::new();
     for (r, t) in instance.entries() {
         if let Some(name) = r.name().strip_prefix('$') {
-            let atoms: Vec<String> = t.iter().map(|x| x.names().join(" -> ")).collect();
+            let atoms: Vec<String> = t
+                .iter()
+                .map(|x| {
+                    x.names()
+                        .iter()
+                        .map(|a| display_atom(a, aliases))
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                })
+                .collect();
             let _ = writeln!(out, "{indent}witness {name} = {}", atoms.join(", "));
         } else if is_ordering_relation(r.name()) {
             if !brief && !t.is_empty() {
@@ -580,13 +770,22 @@ fn instance_lines(out: &mut String, instance: &Instance, indent: &str, brief: bo
                 empty_names.push(r.name());
             }
         } else {
-            let _ = writeln!(out, "{indent}{} = {}", r.name(), tuples_text(t));
+            // Omit redundant `Learner = {Learner}` lines once `Role0` is aliased to `Learner`.
+            if r.arity() == 1
+                && t.len() == 1
+                && let Some(tup) = t.iter().next()
+                && let Some(&atom) = tup.names().first()
+                && aliases.get(atom).map(String::as_str) == Some(r.name())
+            {
+                continue;
+            }
+            let _ = writeln!(out, "{indent}{} = {}", r.name(), tuples_text(t, aliases));
         }
     }
     if !order_lines.is_empty() {
         let parts: Vec<String> = order_lines
             .into_iter()
-            .map(|(n, t)| format!("{n} = {}", tuples_text(t)))
+            .map(|(n, t)| format!("{n} = {}", tuples_text(t, aliases)))
             .collect();
         let _ = writeln!(out, "{indent}order: {}", parts.join("; "));
     }
@@ -637,9 +836,15 @@ fn format_story(r: &Report, brief: bool) -> String {
         return out;
     }
     let searched = format!("searched every case up to {}", sizes_text(&r.scope));
+    let expect_tag = match (r.expect, r.expect_met) {
+        (Some(e), Some(true)) => format!(" [expect {e}: met]"),
+        (Some(e), Some(false)) => format!(" [expect {e}: NOT MET]"),
+        (Some(e), None) => format!(" [expect {e}: unknown]"),
+        _ => String::new(),
+    };
     match r.verdict {
         Some(Verdict::Holds) => {
-            let _ = writeln!(out, "{title}: holds");
+            let _ = writeln!(out, "{title}: holds{expect_tag}");
             let _ = writeln!(out, "  {searched}; a larger case might still break it.");
             if let Some(core) = &r.core {
                 let used = if core.used.is_empty() {
@@ -654,7 +859,7 @@ fn format_story(r: &Report, brief: bool) -> String {
             }
         }
         Some(Verdict::Vacuous) => {
-            let _ = writeln!(out, "{title}: VACUOUS");
+            let _ = writeln!(out, "{title}: VACUOUS{expect_tag}");
             let _ = writeln!(
                 out,
                 "  the rules allow no case at all up to {}, so nothing can break the promise.",
@@ -667,11 +872,11 @@ fn format_story(r: &Report, brief: bool) -> String {
             }
         }
         Some(Verdict::None) => {
-            let _ = writeln!(out, "{title}: no instance");
+            let _ = writeln!(out, "{title}: no instance{expect_tag}");
             let _ = writeln!(out, "  {searched}.");
         }
         Some(Verdict::Unknown) | None => {
-            let _ = writeln!(out, "{title}: UNKNOWN");
+            let _ = writeln!(out, "{title}: UNKNOWN{expect_tag}");
             if let Some(n) = &r.note {
                 let _ = writeln!(out, "  {n}");
             }
@@ -688,23 +893,30 @@ fn format_story(r: &Report, brief: bool) -> String {
             };
             match &r.trace {
                 None => {
-                    let _ = writeln!(out, "{title}: {word} {prep} {}", sizes_text(size));
+                    let _ = writeln!(
+                        out,
+                        "{title}: {word} {prep} {}{expect_tag}",
+                        sizes_text(size)
+                    );
                     if let Some(i) = &r.instance {
-                        instance_lines(&mut out, i, "  ", brief);
+                        let aliases = singleton_aliases(i);
+                        instance_lines(&mut out, i, "  ", brief, &aliases);
                     }
                 }
                 Some(t) => {
+                    let aliases = singleton_aliases(&t.fixed);
                     let _ = writeln!(
                         out,
-                        "{title}: {word} in {} states, {prep} {}",
+                        "{title}: {word} in {} states, {prep} {}{expect_tag}",
                         t.states.len(),
                         sizes_text(size)
                     );
                     let _ = writeln!(out, "  start");
-                    instance_lines(&mut out, &t.fixed, "    ", brief);
+                    instance_lines(&mut out, &t.fixed, "    ", brief, &aliases);
                     if let Some(s0) = t.states.first() {
                         for (r, ts) in s0.entries().filter(|(_, ts)| !ts.is_empty()) {
-                            let _ = writeln!(out, "    {} = {}", r.name(), tuples_text(ts));
+                            let _ =
+                                writeln!(out, "    {} = {}", r.name(), tuples_text(ts, &aliases));
                         }
                     }
                     for s in &t.steps {
@@ -712,7 +924,11 @@ fn format_story(r: &Report, brief: bool) -> String {
                         // "nothing" is said only when nothing changes.
                         let action = match &s.action {
                             Some(a) if s.args.is_empty() => format!("  {a}"),
-                            Some(a) => format!("  {a}({})", s.args.join(", ")),
+                            Some(a) => {
+                                let args: Vec<&str> =
+                                    s.args.iter().map(|x| display_atom(x, &aliases)).collect();
+                                format!("  {a}({})", args.join(", "))
+                            }
                             None if s.changes.is_empty() => "  nothing changes".to_string(),
                             None => String::new(),
                         };
@@ -725,14 +941,14 @@ fn format_story(r: &Report, brief: bool) -> String {
                                     parts.push(format!(
                                         "{} gains {}",
                                         c.relation,
-                                        tuples_text(&c.gained)
+                                        tuples_text(&c.gained, &aliases)
                                     ));
                                 }
                                 if !c.lost.is_empty() {
                                     parts.push(format!(
                                         "{} loses {}",
                                         c.relation,
-                                        tuples_text(&c.lost)
+                                        tuples_text(&c.lost, &aliases)
                                     ));
                                 }
                                 parts.join(", ")
@@ -755,7 +971,18 @@ fn format_story(r: &Report, brief: bool) -> String {
                         );
                     }
                     if let Some(k) = r.broken_at {
-                        let _ = writeln!(out, "  broken at state {k}, as step {} begins", k + 1);
+                        let who = if r.broken_witness.is_empty() {
+                            String::new()
+                        } else {
+                            let pairs: Vec<String> = r
+                                .broken_witness
+                                .iter()
+                                .map(|(v, a)| format!("{v} = {}", display_atom(a, &aliases)))
+                                .collect();
+                            format!(" (for {})", pairs.join(", "))
+                        };
+                        let _ =
+                            writeln!(out, "  broken at state {k}, as step {} begins{who}", k + 1);
                     }
                 }
             }
