@@ -1,78 +1,143 @@
 # Elinvar
 
-Find the holes in a design before you build it. A relational model finder in Rust,
-inspired by [Alloy](https://alloytools.org/).
+Find the holes in a design before you build it.
 
-**Status: phases 1 to 5 are built: the library, Alloy text, the command line, and MCP.**
-Not yet released. What is owed is in [FOCUS.md](FOCUS.md), and the plan in the
-[documents](#documents) below.
+Elinvar is a fast, single-binary relational model finder in Rust, inspired by
+[Alloy](https://alloytools.org/). You describe the things in your system, the links
+between them, the rules, and a promise that must always hold. Elinvar exhaustively checks
+every small case and either tells you the promise holds up to that size, or shows you the
+smallest counterexample that breaks it.
 
-## What it is
+Zero Java, zero runtime dependencies. Works from the command line, inside Rust
+`cargo test`, and directly with AI coding agents (CLI or MCP).
 
-Elinvar checks designs, not code. You describe the things in your system, the links between
-them, and the rules. You state a promise that must always hold. Elinvar searches every small
-case and either finds none that breaks the promise, or shows you the exact steps that do.
+## What it helps you with
 
-It is built for coding agents first. An agent that is asked to change a design writes
-the rules and the promise, runs one command, and reads back a verdict as data and, when
-the promise breaks, a short story of how. People use the same doors.
+Every rule can look right on its own while the interaction between two rules hides a bug:
 
-It takes its ideas from Alloy and its engine, Kodkod: rules over sets and relations, turned
-into a satisfiability problem and handed to a solver. It is not a line-by-line port. The
-core follows theirs, so its answers can be checked against Alloy's, and it is meant to go
-further: models written in Rust that live beside the code and run in `cargo test`, the
-smallest failing example instead of the first, and a model read straight from a database
-schema.
+- **Permissions and revocation:** Can someone still access or annotate an item after their
+  group membership or follow is removed?
+- **Workflows and state machines:** Is there a sequence of valid steps that reaches an
+  illegal state?
+- **Database schemas:** Turn SQL `CREATE TABLE` statements straight into a checkable model
+  with `elinvar import` and test business invariants against your real constraints.
+- **Design changes:** Compare two revisions of a design with `elinvar diff` to see a
+  minimal case allowed by one and forbidden by the other.
+- **Contradictory rules:** Unlike a naive checker, Elinvar distinguishes "holds" from
+  "your rules contradict each other and allow no case at all" (`vacuous`), and explains
+  which rules did the work (`--explain`).
 
-## What it does
+## Quick start
 
-- Models things, links and rules as sets and relations.
-- Checks an "always" promise over every case up to a size you choose.
-- Follows steps through time, so it catches "share, leave, then write".
-- Shows a small failing example, not just "failed".
+Install the `elinvar` binary:
 
-## What it does not do
+```sh
+cargo install --path crates/elinvar-cli
+```
 
-- It does not prove a rule for every size, only up to the size you set.
-- It does not check your code. It checks the design you described.
+Check a design right from stdin (no temp file needed). Here, each employee has at most one
+manager, nobody is their own manager, and we promise everyone reaches someone at the top:
 
-## An example of a hole it should find
+```sh
+elinvar check - <<'EOF'
+sig Employee { manager: lone Employee }
+fact NoSelfManager { no e: Employee | e = e.manager }
+assert EveryoneHasATop {
+  all e: Employee | some top: Employee | top in e.*manager and no top.manager
+}
+check EveryoneHasATop for 3
+EOF
+```
 
-Three rules of a sharing app:
+Elinvar immediately finds the smallest bug, a two-employee cycle:
+
+```text
+check EveryoneHasATop: COUNTEREXAMPLE with Employee: 2
+  Employee = {Employee0, Employee1}
+  manager = {Employee0 -> Employee1, Employee1 -> Employee0}
+  witness e = Employee1
+  searched every case up to Employee: 3.
+```
+
+Fix the rule (`no e: Employee | e in e.^manager`), and pass `--explain` to confirm which
+rules actually matter:
+
+```text
+check EveryoneHasATop: holds
+  searched every case up to Employee: 4; a larger case might still break it.
+  used rules: field manager, fact Acyclic
+```
+
+## Catching multi-step bugs over time
+
+Take a sharing app with three rules:
 
 1. A reader shares an item with a follower.
 2. The reader can end the follow.
 3. Someone an item is shared with can leave a note on it.
 
-The promise: nobody leaves a note on an item they can no longer open.
+Promise: nobody leaves a note on an item they can no longer open.
 
-The hole: share, end the follow, leave a note. Rule 3 forgot to ask whether the follow is
-still on. Two people, one item, and three steps are enough to show it, which is why
-searching small cases works.
-
-## Using it
-
-From a model in Alloy 6 text (the subset of [LOGIC.md section 15](docs/LOGIC.md#15-model-text)):
-
+```sh
+elinvar check corpus/holes/sharing.als NotesNeedAccess
 ```
-cargo install --path crates/elinvar-cli
 
-elinvar check corpus/holes/sharing.als            every check in the file, as stories
-elinvar check corpus/holes/sharing.als --json     the same, as data
-elinvar check corpus/holes/sharing.als --explain  minimal unsat-core facts on holds/vacuous
+Elinvar finds the 3-step hole automatically (share, unfollow, note) and shrinks it to 2
+people and 1 item:
+
+```text
+check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
+  start
+    Person = {Person0, Person1}
+    Item = {Item0}
+    owner = {Item0 -> Person1}
+    follows = {Person0 -> Person1}
+  step 1  shared gains {Item0 -> Person0}
+  step 2  follows loses {Person0 -> Person1}
+  step 3  notes gains {Item0 -> Person0}
+  step 4  nothing changes, back to state 3
+  broken at state 2, as step 3 begins
+  searched every case up to Person: 3, Item: 3, steps: 6.
+```
+
+## Everyday CLI workflows
+
+```sh
+# Check a model (as stories, or structured JSON)
+elinvar check corpus/holes/sharing.als
+elinvar check corpus/holes/sharing.als --json
+
+# Explain which rules established `holds` or caused `vacuous`
+elinvar check model.als --explain
+
+# Import a SQL DDL schema into an Alloy 6 model
+elinvar import schema.sql > schema.als
+
+# Compare two design revisions (equivalent, tightened, loosened, or diverged)
+elinvar diff v1.als v2.als
+
+# Render a counterexample as Mermaid or Graphviz DOT
+elinvar check model.als --json | elinvar render - --mermaid
+
+# Inspect any expression on a saved result without re-solving
 elinvar eval corpus/holes/sharing.als result.json 'Item.canOpen' --state 2
-elinvar diff old.als new.als --json               compare two design revisions
-elinvar import schema.sql                         turn SQL DDL into an Alloy 6 model
-elinvar render result.json --mermaid              render an instance or trace as Mermaid or dot
-elinvar explain arity.mismatch                    an error code, in full
-elinvar serve --mcp                               the same verbs as MCP tools
+
+# Self-discover error codes, result JSON Schema, and the embedded agent guide
+elinvar explain arity.mismatch
+elinvar explain schema:result
+elinvar explain skill
 ```
 
-From Rust, beside the code, in `cargo test`: the README's example is
-[crates/elinvar/tests/readme.rs](crates/elinvar/tests/readme.rs), 32 lines, and
-`assert_holds` fails with the story:
+Pass `-` for any single file argument to read from stdin.
 
-```
+## Using Elinvar in Rust (`cargo test`)
+
+Put design checks right next to your code in `cargo test` using `elinvar::prelude::*`.
+The sharing example is 32 lines in
+[crates/elinvar/tests/readme.rs](crates/elinvar/tests/readme.rs), and `assert_holds()`
+fails with the shrunk 3-step story:
+
+```text
 check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
   start
     owner = {Item0 -> Person1}
@@ -83,25 +148,50 @@ check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
   broken at state 2, as step 3 begins
 ```
 
-Agents start from [skills/elinvar/SKILL.md](skills/elinvar/SKILL.md).
+See [Checking designs in Rust](docs/guide/rust.md) for a full walkthrough.
 
-## Documents
+## Using Elinvar with AI coding agents
 
-| Document | Contents |
+- **MCP server:** point Claude Code, Cursor, or any MCP client at `elinvar serve --mcp`.
+  It exposes all 7 tools (`check`, `run`, `diff`, `import_sql`, `render`, `eval`,
+  `explain`), server instructions on `initialize`, and embedded resources
+  (`skill://elinvar/SKILL.md` and `elinvar://schema/result-v1.json`).
+- **CLI agents:** any agent with shell access can run `elinvar explain skill` to load the
+  embedded guide directly from the binary, then pipe models with `elinvar check - --json`.
+
+See [Using Elinvar with coding agents](docs/guide/agents.md) and
+[skills/elinvar/SKILL.md](skills/elinvar/SKILL.md).
+
+## What Elinvar does not do
+
+- **Not an unbounded proof:** `holds` means no counterexample exists up to the scope you
+  searched. Small scopes catch most bugs, and you can raise `--scope` when needed.
+- **Checks designs, not code:** Elinvar verifies the model of your rules, not your
+  implementation directly.
+
+## Documentation
+
+| Guide | Contents |
 |---|---|
-| [REQUIREMENTS.md](REQUIREMENTS.md) | what Elinvar must do, by phase, and what is out of scope |
-| [docs/DESIGN.md](docs/DESIGN.md) | vision, principles, crates, the core, finding, time, front doors, verification, roadmap, decisions |
-| [docs/LOGIC.md](docs/LOGIC.md) | the relational logic: every operator's meaning, the error codes, worked examples |
-| [docs/CORPUS.md](docs/CORPUS.md) | the models checked against Alloy, and planted holes |
-| [docs/CODES.md](docs/CODES.md) | every error code, with when it is raised and how to fix it |
-| [AGENTS.md](AGENTS.md) | the laws for changing Elinvar, and the `cargo x` verbs |
-| [docs/introduction.md](docs/introduction.md) | the book: a guide for newcomers, with the documents above; `cargo x docs` serves it |
+| [Quick start](docs/guide/quickstart.md) | install, run your first check, read verdicts, fix a hole |
+| [Practical examples](docs/guide/examples.md) | permissions, state machines, SQL schemas, design diffs, vacuous rules |
+| [Command-line reference](docs/guide/cli.md) | every verb, flag, stdin piping, and exit code |
+| [Checking designs in Rust](docs/guide/rust.md) | writing models in Rust and asserting invariants in `cargo test` |
+| [Using Elinvar with coding agents](docs/guide/agents.md) | MCP setup, CLI agent loop, and prompt ideas |
+| [Finding holes in a design](docs/guide/finding-holes.md) | conceptual introduction, no background required |
+| [Alloy and Elinvar](docs/guide/alloy.md) | what Elinvar shares with Alloy and where it differs |
+
+For internals and specifications: [docs/DESIGN.md](docs/DESIGN.md),
+[docs/LOGIC.md](docs/LOGIC.md), [docs/CORPUS.md](docs/CORPUS.md),
+[docs/CODES.md](docs/CODES.md), [REQUIREMENTS.md](REQUIREMENTS.md),
+[FOCUS.md](FOCUS.md), and [AGENTS.md](AGENTS.md). Run `cargo x docs` to read the full
+book locally.
 
 ## The name
 
 Elinvar is an alloy whose springiness stays the same as it warms and cools. The name is
-short for the French for "invariable elasticity". This tool checks what must stay the same:
-invariants.
+short for the French for "invariable elasticity". This tool checks what must stay the
+same: invariants.
 
 ## Credit
 

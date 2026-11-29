@@ -1,0 +1,67 @@
+# Command-line reference
+
+Every Elinvar command is a verb (`elinvar <verb> ...`). Pass `--json` to any verb for
+machine-readable JSON output, or `--help` for full flag details.
+
+## Verbs at a glance
+
+| Command | What it does |
+|---|---|
+| `elinvar check FILE [NAME]` | Check every assertion in `FILE`, or only the named command |
+| `elinvar run FILE [NAME]` | Find a valid example instance for a `run` command |
+| `elinvar diff OLD NEW` | Compare two models and show minimal cases allowed by only one |
+| `elinvar import FILE` | Convert a SQL DDL schema (`CREATE TABLE`) into an Alloy 6 model |
+| `elinvar render RESULT` | Render a JSON result's instance or trace as Graphviz `dot` or Mermaid |
+| `elinvar eval FILE RESULT EXPR` | Evaluate an expression or formula on a saved result without re-solving |
+| `elinvar explain [SUBJECT]` | Explain an error code, print `schema:result`, print `skill`, or list all codes |
+| `elinvar serve --mcp` | Run the Model Context Protocol (MCP) server over stdio |
+| `elinvar --version` | Print the binary version (also `-V`) |
+
+## Reading from stdin (`-`)
+
+Pass `-` for any single input file argument to pipe input without creating temporary files:
+
+```sh
+# Check a model inline
+cat model.als | elinvar check - --json
+
+# Check and immediately render as Mermaid
+elinvar check model.als --json | elinvar render - --mermaid
+
+# Import SQL DDL from stdin
+pg_dump --schema-only mydb | elinvar import - > schema.als
+```
+
+Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not both.
+
+## Common flags
+
+| Flag | Applies to | Meaning |
+|---|---|---|
+| `--json` | all verbs and `--version` | Output structured JSON (including CLI usage and file errors) |
+| `--explain` | `check` | Extract minimal unsatisfiable core of rules on `holds` or `vacuous` |
+| `--scope N` | `check`, `run`, `diff` | Override the default atom limit per top-level signature |
+| `--steps N` | `check`, `run`, `diff` | Override the maximum trace length in states |
+| `--budget N` | `check`, `run`, `diff` | Maximum solver conflicts per solve (default `10000000`) |
+| `--dot` / `--mermaid` / `--format FMT` | `render` | Output format: `dot` (default) or `mermaid` |
+| `--state K` | `eval`, `render` | Pick one state `K` (0-indexed) of a trace |
+
+## Exit codes
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every promise holds (`check`), instance found (`run`), models are `equivalent` (`diff`), or utility command succeeded |
+| `1` | Counterexample found (`check`), no instance (`run`), or models differ (`diff`: `tightened`, `loosened`, `diverged`) |
+| `2` | Verdict is `vacuous` (contradictory rules) or `unknown` (solver budget reached) |
+| `3` | Model error (syntax, unknown name, arity mismatch), bad flag, or unreadable input |
+
+## Self-discovery commands
+
+You never need to look up error codes or JSON formats in the source code:
+
+```sh
+elinvar explain                   # list every error code
+elinvar explain arity.mismatch    # when a code triggers and how to fix it
+elinvar explain schema:result     # print the JSON Schema (v1) for results
+elinvar explain skill             # print the embedded agent skill guide
+```

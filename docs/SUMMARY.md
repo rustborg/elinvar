@@ -2,6 +2,14 @@
 
 [Introduction](introduction.md)
 
+# Using Elinvar
+
+- [Quick start](guide/quickstart.md)
+- [Practical examples](guide/examples.md)
+- [Command-line reference](guide/cli.md)
+- [Checking designs in Rust](guide/rust.md)
+- [Using Elinvar with coding agents](guide/agents.md)
+
 # Background
 
 - [Finding holes in a design](guide/finding-holes.md)
