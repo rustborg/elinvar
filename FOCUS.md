@@ -9,28 +9,35 @@ Updated 2026-11-28.
 
 ## Now
 
-Phase 2, finding: extend LOGIC.md first ([section 11](docs/LOGIC.md#11-not-yet-specified)), confirm the default solver
-([DESIGN.md section 7.4](docs/DESIGN.md#74-the-solver)), settle how counts are compared when a command has
-witnesses ([DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions), item 9), choose the first ten corpus models
-([CORPUS.md section 2](docs/CORPUS.md#2-inventory)).
+Phase 3, time: changing relations, temporal formulas, traces, the evaluator on traces,
+actions with frames (R19 to R22). LOGIC.md is extended first.
 
 Carried over from phase 0: CI has not yet run `cargo x verify` on the three platforms.
 `verify` has passed on macOS only (decided 2026-11-28 to go ahead meanwhile), and the first
 green run on Linux and Windows is still owed.
 
+Owed from phase 2: the first instances are golden files, but they are compared on three
+platforms only once CI runs; `cargo x oracle` is not written (no Java); one corpus command
+is slow ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
+
 ## Next, in order
 
-1. Phase 3, time: changing relations, temporal formulas, traces, actions with frames.
+1. Phase 4, answers: results as data, stories, shrinking.
+2. Phase 5, the agent door: Alloy text, the command line, MCP.
 
 ## Not now
 
-- Stories and shrinking (phase 4), the command line and Alloy text (phase 5).
 - Integers, a visualizer, unbounded checking (REQUIREMENTS.md section 6).
 - The ideas past Alloy in REQUIREMENTS.md section 8: a database schema as a model,
   explaining "no counterexample", checking as you type, comparing two designs.
 
 ## Done lately
 
+- 2026-11-28: phase 2. `elinvar` finds instances: skolemization, the circuit, clauses,
+  Elinvar's own CDCL solver, symmetry breaking, `run`, `check` with `holds` told from
+  `vacuous`, budgets, the next instance, the referee, and the model builder. The solver
+  agrees with brute force on 400 random problems; ten Alloy models agree with their
+  expected answers; two planted holes are found and their fixed siblings hold.
 - 2026-11-28: phase 1. `elinvar-logic` holds the universe, tuples, relations, bounds,
   instances, expressions and formulas with build-time errors, the evaluator, and
   brute-force counting. Every worked example of LOGIC.md section 9 and every known count of

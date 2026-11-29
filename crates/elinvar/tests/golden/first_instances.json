@@ -1,0 +1,137 @@
+{
+  "filesystem check RootTop": {
+    "atoms": [
+      "Object0",
+      "Object1",
+      "Object2"
+    ],
+    "relations": [
+      {
+        "arity": 1,
+        "name": "Object",
+        "tuples": [
+          [
+            "Object2"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "Dir",
+        "tuples": [
+          [
+            "Object2"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "Root",
+        "tuples": [
+          [
+            "Object2"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "File",
+        "tuples": []
+      },
+      {
+        "arity": 2,
+        "name": "contents",
+        "tuples": [
+          [
+            "Object2",
+            "Object2"
+          ]
+        ]
+      }
+    ]
+  },
+  "grandpa2 run ownGrandpa": {
+    "atoms": [
+      "Person0",
+      "Person1",
+      "Person2",
+      "Person3"
+    ],
+    "relations": [
+      {
+        "arity": 1,
+        "name": "Person",
+        "tuples": [
+          [
+            "Person2"
+          ],
+          [
+            "Person3"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "Man",
+        "tuples": [
+          [
+            "Person3"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "Woman",
+        "tuples": [
+          [
+            "Person2"
+          ]
+        ]
+      },
+      {
+        "arity": 2,
+        "name": "father",
+        "tuples": []
+      },
+      {
+        "arity": 2,
+        "name": "mother",
+        "tuples": [
+          [
+            "Person3",
+            "Person2"
+          ]
+        ]
+      },
+      {
+        "arity": 2,
+        "name": "wife",
+        "tuples": [
+          [
+            "Person3",
+            "Person2"
+          ]
+        ]
+      },
+      {
+        "arity": 2,
+        "name": "husband",
+        "tuples": [
+          [
+            "Person2",
+            "Person3"
+          ]
+        ]
+      },
+      {
+        "arity": 1,
+        "name": "$p",
+        "tuples": [
+          [
+            "Person3"
+          ]
+        ]
+      }
+    ]
+  }
+}

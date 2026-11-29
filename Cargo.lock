@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "elinvar"
+version = "0.1.0"
+dependencies = [
+ "elinvar-logic",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "elinvar-logic"
 version = "0.1.0"
 dependencies = [

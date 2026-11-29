@@ -1,6 +1,7 @@
 # The corpus
 
-Status: phase 0 inventory, 2026-11-28. No model is translated yet.
+Status: phase 2, 2026-11-28. Ten models are translated and agree with
+their expected answers ([section 6](#6-the-first-ten)); two planted holes are found.
 
 Elinvar never runs Alloy to build or test ([AGENTS.md](../AGENTS.md) law 2), so part of
 its evidence is a corpus of models with answers that Alloy gave once and
@@ -9,7 +10,7 @@ says where the models come from, which are used when, how the expected
 answers are made, and what a planted hole is.
 
 Contents: 1 Sources · 2 Inventory · 3 Layout · 4 Expected answers ·
-5 Planted holes
+5 Planted holes · 6 The first ten
 
 ## 1. Sources
 
@@ -102,22 +103,24 @@ skolemization.
 
 ## 3. Layout
 
-Proposed; nothing exists yet.
-
 ```
-corpus/
-  SOURCES.md                      where the copied files come from: repository,
-                                  commit, and terms (AGENTS.md law 39)
-  alloy/book/chapter4/grandpa1.als    copied unchanged, at its upstream path
-  alloy/book/chapter4/grandpa1.toml   expected answers, written by cargo x oracle
-  holes/sharing.als                   a planted hole, Elinvar's own
-  holes/sharing.toml                  what must be found
-crates/elinvar/src/tests/corpus/      the same models in Rust, one file each,
-                                      citing the .als file (AGENTS.md law 29)
+corpus/holes/hierarchy.als             planted holes, Elinvar's own, as Alloy
+corpus/holes/access.als                text with `expect` lines
+crates/elinvar/tests/corpus.rs         Alloy's models in Rust, each citing its
+                                       .als file at the pinned commit, with its
+                                       expected answers and where they come from
+crates/elinvar/tests/holes.rs          the planted holes in Rust
 ```
 
-`cargo x corpus` builds in release mode, runs every command of every Rust
-model, and compares with the `.toml` beside the `.als`. From phase 5 it
+Alloy's `.als` files are not copied: the terms of Alloy's LICENSE at
+6.2.0 are unclear, so AGENTS.md law 39 treats them as incompatible
+([DESIGN.md section 13](DESIGN.md#13-decisions-and-open-questions)). `cargo x fetch` puts them in `target/upstream/` for
+reading.
+
+`cargo x test` runs every corpus command but those marked slow.
+`cargo x corpus` builds in release mode and runs all of them, slow ones
+included, printing each command's verdict, size, and time; `cargo x bench
+corpus` sets those times beside a local baseline (R29). From phase 5 it
 also reads each `.als` directly and compares the two translations with each
 other. For that comparison the reader is told to add the 16 atoms of
 [section 4](#4-expected-answers), which a hand translation adds where they matter. Whether
@@ -127,8 +130,14 @@ either way, and is decided when phase 5 specifies the subset
 
 ## 4. Expected answers
 
-`cargo x oracle` runs the pinned Alloy release on each `.als` file and
-writes, per command:
+Until `cargo x oracle` runs, each expected answer says where it comes
+from: the model's own `expect` line, the comment its authors wrote beside
+the command, or reasoning written beside it in `corpus.rs`. The oracle is
+not written yet: no machine Elinvar was built on had Java, and a verb never
+run against Alloy would only look finished.
+
+`cargo x oracle`, once written, runs the pinned Alloy release on each `.als`
+file and writes, per command:
 
 - the verdict: an instance exists, or none does;
 - with symmetry breaking off, the number of instances, when enumeration
@@ -208,3 +217,32 @@ Rules for the set:
   referee, brute force, and its sibling alone.
 
 The agent suite retells these as prose ([DESIGN.md section 9.8](DESIGN.md#98-measuring-it)).
+
+## 6. The first ten
+
+The phase 2 corpus, by file under `org.alloytools.alloy.extra/extra/models/`,
+with the source of each expected answer. Every command agrees; times are
+from `cargo x corpus` on an Apple M-series laptop on 2026-11-28, release
+build.
+
+| Model | Commands | Expected answers from | Slowest |
+|---|---|---|---|
+| `book/chapter4/grandpa1` | 3 | comments in the file | 1 ms |
+| `book/chapter4/grandpa2` | 2 | comments in the file | under 1 ms |
+| `book/chapter4/grandpa3` | 3 | comments in the file | 2 ms |
+| `book/chapter4/filesystem` | 3 | comments in the file | under 1 ms |
+| `book/chapter5/sets1` | 1 | reasoning in `corpus.rs` | under 1 ms |
+| `book/chapter5/sets2` | 1 | reasoning in `corpus.rs` | 0.2 s |
+| `book/chapter5/lists` | 1 | reasoning in `corpus.rs`; `vacuous`, where Alloy says only "no counterexample" | 1 ms |
+| `examples/toys/ceilingsAndFloors` | 5 | `expect` lines | 75 s at scope 10, 28 ms at 6 |
+| `book/chapter2/addressBook1a` | 1 | an empty predicate: any case | under 1 ms |
+| `examples/systems/marksweepgc` | 3 | `expect` lines | 2 ms |
+
+One command is slow. `check BelowToo'' for 10` of `ceilingsAndFloors` is a
+counting argument in disguise: injective floors and ceilings among as many
+men as platforms. Its proof by clause learning grows like the pigeonhole
+principle's. Elinvar's solver takes 1.4 s at scope 8, 3 to 20 s at 9, and
+75 to 150 s at 10 on that machine, the spread from run to run being the
+machine's load, not the answer, which is the same every time. It is marked
+slow, so `cargo x test` skips it and `cargo x corpus` runs it. Stronger
+symmetry breaking is the known remedy and is not done.

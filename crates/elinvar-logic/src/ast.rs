@@ -4,6 +4,10 @@
 //! an ill-formed node records the error, with the caller's place, and
 //! returns a node without an arity. A node built from an ill-formed part is
 //! ill-formed too and records nothing of its own (LOGIC.md section 6).
+//!
+//! The syntax enums are exhaustive on purpose, unlike other growing types
+//! (AGENTS.md law 26): a new operator must fail to compile in every
+//! translation and evaluation that does not handle it yet.
 
 use crate::error::{Error, Place};
 use crate::relation::{Relation, Variable};
@@ -12,7 +16,6 @@ use std::sync::Arc;
 
 /// An operator on two expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum BinaryOp {
     /// `a + b`
     Union,
@@ -50,7 +53,6 @@ impl BinaryOp {
 
 /// An operator on one binary expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum UnaryOp {
     /// `~a`
     Transpose,
@@ -73,7 +75,6 @@ impl UnaryOp {
 
 /// A multiplicity of an expression: `some a`, `no a`, `one a`, `lone a`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Multiplicity {
     /// At least one tuple.
     Some,
@@ -99,7 +100,6 @@ impl Multiplicity {
 
 /// A quantifier (LOGIC.md section 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Quantifier {
     /// True under every binding.
     All,
@@ -147,7 +147,6 @@ impl Decl {
 
 /// What an expression is made of.
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub enum ExprKind {
     /// A relation.
     Relation(Relation),
@@ -182,7 +181,6 @@ pub struct Expr(pub(crate) Arc<ExprNode>);
 
 /// What a formula is made of.
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub enum FormulaKind {
     /// `true` or `false`
     Constant(bool),
@@ -414,6 +412,24 @@ impl Expr {
                 expr_node(kind, None, vec![e], place)
             }
         }
+    }
+
+    /// `self op other`, for any binary operator.
+    #[track_caller]
+    pub fn apply_binary(&self, op: BinaryOp, other: &Expr) -> Expr {
+        self.binary(op, other)
+    }
+
+    /// `op self`, for any unary operator.
+    #[track_caller]
+    pub fn apply_unary(&self, op: UnaryOp) -> Expr {
+        self.unary(op)
+    }
+
+    /// `m self`, for any multiplicity.
+    #[track_caller]
+    pub fn apply_multiplicity(&self, m: Multiplicity) -> Formula {
+        self.multiplicity(m)
     }
 
     /// `self + other`

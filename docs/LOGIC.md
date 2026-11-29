@@ -12,7 +12,8 @@ or Kodkod, and where it does not, is in [section 10](#10-compatibility-with-allo
 Contents: 1 Universe, atoms, tuples · 2 Relations, bounds, instances ·
 3 Expressions · 4 Formulas · 5 Declarations and variables · 6 Errors ·
 7 The evaluator · 8 Counting by brute force · 9 Worked examples ·
-10 Compatibility with Alloy and Kodkod · 11 Not yet specified
+10 Compatibility with Alloy and Kodkod · 11 Not yet specified ·
+12 Finding
 
 ## 1. Universe, atoms, tuples
 
@@ -196,6 +197,7 @@ is evaluated holds for an expression that is evaluated.
 | `universe.unknown_atom` | a tuple names an atom the universe lacks | the name |
 | `universe.capacity` | `n^k` is more than `2^64 - 1`, for a tuple set of arity `k` when it is built, or for an expression of arity `k` when its formula is evaluated, run, or checked | `n`, `k` |
 | `tuples.arity` | a tuple set is given a tuple of another arity | both arities |
+| `tuples.index` | a tuple set is given an index of no tuple of its arity, `n^k` or more | the index, `n^k` |
 | `tuples.other_universe` | a tuple set is given a tuple, or combined with a tuple set, over a different universe | |
 | `bounds.arity` | a bound whose arity is not the relation's | both arities, the relation |
 | `bounds.lower_outside_upper` | a lower bound with a tuple the upper bound lacks | the relation, the first such tuple |
@@ -392,19 +394,11 @@ Where Elinvar's logic differs from upstream, or depends on a fact about it
 Each item is written here, with its tests, before its code (AGENTS.md
 law 1). The design for each is in DESIGN.md.
 
-Phase 2 ([DESIGN.md section 7](DESIGN.md#7-finding)):
+Phase 2, after [section 12](#12-finding):
 
-- Declarations over sets and relations, and the skolemization that removes
-  a `some` over them; what is rejected, and under which code.
-- The model builder: sets with a size limit, subsets, fields with a
-  multiplicity, and how a scope becomes bounds.
-- The circuit: the table of a relation, each operator on tables, grounding
-  of quantifiers, the gate simplifications, and the numbering of variables.
-- Clauses: the encoding of each gate and the order of clauses.
-- Symmetry: the partition of the universe, and the predicate.
-- Verdicts, budgets, and the `vacuous` check.
-- The next instance: which variables the blocking clause covers.
-- Refereeing: within bounds, and the formula true as the user wrote it.
+- Declarations over sets and relations (`all r: univ -> univ | F`), and the
+  skolemization that removes a `some` over them. Until then a declaration
+  is over atoms only, as [section 5](#5-declarations-and-variables) says.
 
 Phase 3 ([DESIGN.md section 8](DESIGN.md#8-time)):
 
@@ -422,3 +416,164 @@ Phase 5:
 
 - The subset of Alloy 6 that `elinvar-als` reads, construct by construct,
   and the error code for each construct outside it.
+
+## 12. Finding
+
+Phase 2: how `run` and `check` find an instance with a SAT solver
+([DESIGN.md section 7](DESIGN.md#7-finding)). Everything here is a function of its input, so the
+same problem gives the same answer on every machine (AGENTS.md law 16).
+
+### 12.1 Problems and verdicts
+
+A problem is bounds and a formula with no free variables, checked as
+[section 7](#7-the-evaluator) checks it, against the bounds (`logic.unbound_relation`).
+
+- `run F` looks for an instance within the bounds under which `F` is true.
+  The verdict is `found`, with the instance, or `none`.
+- `check A` under rules `R` looks for an instance of `R and not A`. The
+  verdict is `counterexample`, with the instance; or, when there is none,
+  `holds` if `R` alone has an instance and `vacuous` if it has none, found
+  by a second solve of `R` alone.
+- A solve that runs out of its budget gives `unknown`, with the budget that
+  ran out. If the second solve of a `check` runs out, the verdict is
+  `unknown` and records that no counterexample exists within the bounds.
+
+### 12.2 Skolemization
+
+A quantifier is skolemized when it is an existential reached from the root
+through `and`, `not`, and the left side of a negated `implies` only, with
+no universal quantifier above it: a `some` with an even number of `not`
+above it, or an `all` with an odd number. `no`, `one`, and `lone` are never
+skolemized.
+
+Each declaration `x: e` of a skolemized quantifier becomes a fresh unary
+relation `$x` (`$x_2`, `$x_3`, and so on when the name is taken), in declaration order, bounded above by the upper
+approximation of `e` and below by nothing. The upper approximation of an
+expression is what it denotes when every relation holds its upper bound and
+a skolem relation stands for an earlier declaration, except that `a - b`
+is taken as `a`, `a ++ b` as `a + b`, a comprehension as the product of its
+declarations' approximations, and `F => a else b` as `a + b`. Every operator
+then only grows with its operands, so no instance within the bounds gives
+`e` an atom outside it. The quantifier is
+replaced by `one $x and $x in e and B`, where `e` and the body `B` have the
+earlier declarations' variables replaced by their relations. The skolem
+relations are added to the bounds after the user's, and are part of the
+instance the solver returns. The referee drops them and evaluates the
+formula as the user wrote it ([section 12.7](#127-the-referee)).
+
+### 12.3 The circuit
+
+A boolean value is the constant true, the constant false, a variable, or a
+gate. A gate is an `and` of two or more distinct values, sorted by number;
+`not` is a sign on a value, and `or` is the `not` of the `and` of the
+`not`s. Building a gate simplifies: an `and` with a false input is false,
+true inputs are dropped, an input together with its `not` gives false, a
+repeated input is kept once, an `and` of one input is that input, and an
+`and` of none is true. An `and` of the same inputs as an existing gate is
+that gate.
+
+Variables are numbered from 1, relation by relation in bounds order, and
+within a relation by tuple index, one for each tuple in the upper bound and
+not in the lower bound. These are the primary variables. Gates are numbered
+after them, in the order they are first built.
+
+An expression of arity `k` becomes a table: for each tuple index, a boolean
+value, false when absent. A relation's table is true on its lower bound and
+its variable on the rest of its upper bound. The operators of [section 3](#3-expressions)
+are computed entry by entry from their definitions, with `or` for "some
+pair", `and` for "both", and `not` for "not in"; closure is computed as
+`T = A`, then `T = T + T . T` repeated until `T` covers paths of length
+`n`. A variable bound to atom `a` is the table true on `a` alone.
+
+A quantifier is grounded over the atoms its declaration's table does not
+make false, in index order, first declaration outermost. Each binding gives
+a guard, the `and` of its declarations' entries, and the body's value under
+it. `all` is the `and` over bindings of `guard implies body`; `some` is the
+`or` of `guard and body`; `no` is the `not` of `some`. `lone` over values
+`v1, ..., vk`, each a binding's `guard and body`, is a sequential counter,
+as Kodkod's `BooleanMatrix.lone` is: with `p0` false and
+`pi = p(i-1) or vi`, it is the `and` over `i` of `not (vi and p(i-1))`.
+`one` is `lone and pk`. A multiplicity of an expression is the same over
+its table's entries. `a in b` is the `and` over `a`'s entries of
+`ai implies bi`, and `a = b` is that both ways, entry by entry.
+
+A node met again with the same values of its free variables gives the same
+value, without being computed again (R8).
+
+### 12.4 Clauses
+
+The root value is asserted. A gate `g = and(x1, ..., xm)` that the root
+reaches gives the clauses `(not g or xi)` for each `i`, then
+`(g or not x1 or ... or not xm)`, gates in number order. If the root is a
+constant, no clause is made: true is satisfied by every assignment of the
+primary variables, false by none.
+
+### 12.5 Symmetry breaking
+
+Atoms `a` and `b` are interchangeable when swapping them maps every lower
+and upper bound to itself. This is an equivalence relation; its classes,
+each listed in atom order, are the parts of the universe.
+
+For each part and each pair of neighbouring atoms `(a, b)` in it, the
+predicate compares two vectors: the primary variables, in number order,
+whose tuple the swap moves, and the variables of the tuples they are moved
+to. It asks that the first be no greater than the second in lexicographic
+order, false before true, comparing at most 20 entries. The predicate is
+on by default and can be turned off. With it on, instances that differ only
+by a renaming of atoms may be left out; a count of instances is meant with
+it off.
+
+### 12.6 The next instance
+
+After an instance, the next is found by adding one clause that rules out
+its values for all primary variables, skolem relations' included. The
+order instances come in is the solver's, which is deterministic.
+
+### 12.7 The referee
+
+Every instance the solver returns is checked before it is given out
+(AGENTS.md law 13): the user's relations are given their tuple sets from
+the solver, the bounds must admit that instance, and the evaluator must
+find the problem's formula, as the user wrote it, true. A failure is a bug
+in Elinvar and panics with a message naming the check.
+
+### 12.8 The solver
+
+The default solver is Elinvar's own, conflict-driven with clause learning,
+decided by the user on 2026-11-28. It is deterministic: variable activity
+breaks ties by the lower variable number, the first value tried is false,
+restarts follow the Luby sequence, and nothing is random. A budget is a
+number of conflicts, a time limit, or both; only running out can depend
+on the time.
+
+### 12.9 The model builder
+
+Most models are not written as bounds. The model builder of the `elinvar`
+crate declares sets and relations, and a command gives each set a scope; the
+builder turns them into bounds and facts (R11).
+
+- A top-level set gets its own atoms, named after it and numbered from 0:
+  `Person0`, `Person1`. Top-level sets are therefore disjoint. Under scope
+  `k` its upper bound is its `k` atoms and its lower bound is empty; with an
+  exact scope, the lower bound is all `k`. A `one` set has exactly one atom
+  whatever the scope.
+- A subset of a set has the parent's atoms as its upper bound, and the fact
+  that it is inside the parent. Subsets declared as extending the same
+  parent are disjoint from each other, and an abstract parent with
+  extensions is their union.
+- A relation over columns of sets has the product of the columns' upper
+  bounds as its upper bound, and the fact that it is inside the product of
+  the columns. A field, a binary relation from a domain to a range, may have
+  a multiplicity `m` of `one`, `lone`, or `some`, which adds
+  `all x: domain | m x.f`.
+- The universe is the atoms of the top-level sets in declaration order.
+  The builder's `univ` is the union of the top-level sets, and its `iden`
+  is `iden` restricted to it, because the logic's own `univ` also holds
+  atoms that a set under a smaller scope leaves out.
+- A command needs a scope for every top-level set that is not `one`: there
+  is no default in the Rust builder (DESIGN.md section 13, open item 7).
+
+| Code | When | Message carries |
+|---|---|---|
+| `model.no_scope` | a command leaves a top-level set without a scope | the set |
+| `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |

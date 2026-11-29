@@ -268,6 +268,29 @@ impl TupleSet {
             .insert(index_of_atoms(self.universe.size(), &tuple.atoms)))
     }
 
+    /// Adds the tuple with the given index (LOGIC.md section 1). Returns
+    /// whether it was new.
+    ///
+    /// Errors: `tuples.index`, for an index of no tuple of this arity.
+    pub fn insert_index(&mut self, index: u64) -> Result<bool, Error> {
+        let cap = capacity(self.universe.size(), self.arity).expect("checked by TupleSet::empty");
+        if index >= cap {
+            return Err(Error::new(
+                "tuples.index",
+                format!(
+                    "index {index} is past the last of the {cap} tuples of arity {}",
+                    self.arity
+                ),
+            ));
+        }
+        Ok(self.indices.insert(index))
+    }
+
+    /// Whether the set holds the tuple with the given index.
+    pub fn contains_index(&self, index: u64) -> bool {
+        self.indices.contains(&index)
+    }
+
     /// Whether the set holds the tuple.
     pub fn contains(&self, tuple: &Tuple) -> bool {
         tuple.universe == self.universe

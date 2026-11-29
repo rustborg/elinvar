@@ -20,7 +20,16 @@ verbs:
   docs [--build]
            serve the mdbook in docs/, rebuilt on change, and open it in a
            browser; --build only builds it into target/book/
-  verify   everything CI runs";
+  verify   everything CI runs
+  corpus   every corpus command and planted hole in a release build, slow
+           ones included, with each command's time
+  bench corpus [--save]
+           the corpus's times beside the local baseline; --save stores them
+           as the baseline in target/bench/
+  oracle   run Alloy on the corpus to record expected answers (needs Java)
+  bless <format>
+           rewrite one format's golden files after an intended change;
+           formats: instances";
 
 /// The result of a verb: `Err` carries the name of the step that failed.
 type Outcome = Result<(), String>;
@@ -32,7 +41,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let rest = &args[1..];
-    if verb != "docs" && !rest.is_empty() {
+    if !matches!(verb.as_str(), "docs" | "bench" | "bless") && !rest.is_empty() {
         eprintln!("cargo x {verb}: unexpected arguments {rest:?}\n\n{USAGE}");
         return ExitCode::FAILURE;
     }
@@ -52,6 +61,23 @@ fn main() -> ExitCode {
             }
         },
         "verify" => verify(&root),
+        "corpus" => corpus(&root).map(|_| ()),
+        "oracle" => oracle(),
+        "bench" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["corpus"] => bench(&root, false),
+            ["corpus", "--save"] => bench(&root, true),
+            _ => {
+                eprintln!("cargo x bench: expected `corpus` or `corpus --save`\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
+        "bless" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["instances"] => bless(&root, "instances", "golden"),
+            _ => {
+                eprintln!("cargo x bless: expected a format: instances\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         _ => {
             eprintln!("cargo x: unknown verb `{verb}`\n\n{USAGE}");
             return ExitCode::FAILURE;
@@ -180,4 +206,112 @@ fn verify(root: &Path) -> Outcome {
     doc(root)?;
     // AGENTS.md laws 6 and 10: licenses, advisories, and no C toolchain.
     run("deny", cargo(root).args(["deny", "--locked", "check"]))
+}
+
+/// Runs the corpus and the planted holes in a release build, slow commands
+/// included (CORPUS.md section 3), and returns the lines that report each
+/// command.
+fn corpus(root: &Path) -> Result<Vec<String>, String> {
+    let mut cmd = cargo(root);
+    cmd.args([
+        "test",
+        "--release",
+        "--locked",
+        "--package",
+        "elinvar",
+        "--test",
+        "corpus",
+        "--test",
+        "holes",
+        "--",
+        "--include-ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+    println!("$ cargo {}", args.join(" "));
+    let output = cmd
+        .output()
+        .map_err(|e| format!("corpus: could not run cargo: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    print!("{stdout}");
+    if !output.status.success() {
+        return Err("corpus".to_string());
+    }
+    Ok(stdout
+        .lines()
+        // The test harness may print `test name ... ` before the report.
+        .filter_map(|l| l.find("corpus ").map(|i| l[i..].to_string()))
+        .collect())
+}
+
+/// R29: each corpus command's time beside the stored local baseline. Alloy's
+/// own times come from `cargo x oracle`, which has not run yet, so they are
+/// not shown. Fails only if the corpus fails.
+fn bench(root: &Path, save: bool) -> Outcome {
+    let lines = corpus(root)?;
+    let times: Vec<(String, u128)> = lines
+        .iter()
+        .filter_map(|l| {
+            let (name, rest) = l.strip_prefix("corpus ")?.split_once(": ")?;
+            let ms = rest
+                .split(" in ")
+                .nth(1)?
+                .split(" ms")
+                .next()?
+                .parse()
+                .ok()?;
+            Some((name.to_string(), ms))
+        })
+        .collect();
+    let dir = root.join("target/bench");
+    let path = dir.join("corpus.txt");
+    let baseline: Vec<(String, u128)> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (ms, name) = l.split_once(' ')?;
+            Some((name.to_string(), ms.parse().ok()?))
+        })
+        .collect();
+    println!("\n{:>9} {:>9}  command", "ms", "baseline");
+    for (name, ms) in &times {
+        match baseline.iter().find(|(n, _)| n == name) {
+            Some((_, b)) => println!("{ms:>9} {b:>9}  {name}"),
+            None => println!("{ms:>9} {:>9}  {name}", "-"),
+        }
+    }
+    if save {
+        let text: String = times.iter().map(|(n, ms)| format!("{ms} {n}\n")).collect();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("bench: {e}"))?;
+        std::fs::write(&path, text).map_err(|e| format!("bench: {e}"))?;
+        println!("saved the baseline in {}", path.display());
+    }
+    Ok(())
+}
+
+/// CORPUS.md section 4: the one verb that runs Java. It is not written yet:
+/// no machine it was developed on had Java, and a verb that was never run
+/// against Alloy would only look finished (DESIGN.md section 13).
+fn oracle() -> Outcome {
+    let java = Command::new("java").arg("-version").output();
+    if java.is_err() {
+        eprintln!("oracle: Java is not installed, and the oracle needs it to run Alloy 6.2.0");
+    }
+    eprintln!(
+        "oracle: not written yet. Expected corpus answers come from the models' own `expect` \
+         lines and comments, and from reasoning written beside each (crates/elinvar/tests/corpus.rs)"
+    );
+    Err("oracle".to_string())
+}
+
+/// AGENTS.md law 30: golden files change only through this verb.
+fn bless(root: &Path, format: &str, test: &str) -> Outcome {
+    run(
+        "bless",
+        cargo(root)
+            .args(["test", "--locked", "--package", "elinvar", "--test", test])
+            .env("ELINVAR_BLESS", format),
+    )
 }

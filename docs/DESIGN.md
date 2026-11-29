@@ -1,6 +1,6 @@
 # Elinvar: design
 
-Status: draft 1, 2026-11-28. Phase 1 is built.
+Status: draft 1, 2026-11-28. Phases 1 and 2 are built.
 Companions: [REQUIREMENTS.md](../REQUIREMENTS.md) (what Elinvar must do; `R` numbers refer to it),
 [LOGIC.md](LOGIC.md) (the relational logic and its meaning),
 [CORPUS.md](CORPUS.md) (the models checked against Alloy),
@@ -352,7 +352,9 @@ decision 3, as crates.io shows them on 2026-11-28:
 | `varisat` | 0.2.2, 2020-09-09 | MIT or Apache-2.0 | no release in six years |
 | `rustsat` | 0.7.5, 2026-01-30 | MIT | a common interface and encodings, not a solver; its pure Rust backend, `rustsat-batsat`, wraps `batsat`, and its MiniSat and CaDiCaL backends compile C++ |
 
-Recommended, not decided: `batsat`, used directly behind Elinvar's trait.
+Decided on 2026-11-28: Elinvar's own solver, behind the trait, and not
+`batsat`; the table is kept as the record of what was considered.
+What follows was the case for `batsat`, used directly behind Elinvar's trait.
 `rustsat` is not the public interface, since that would put a pre-1.0
 third-party trait in Elinvar's signatures ([principle 8](#3-principles)). The choice is
 confirmed in phase 2 by four checks that are not made yet: assumptions and
@@ -935,6 +937,24 @@ Decided on 2026-11-28, by the user:
   AGENTS.md.
 - License: MIT OR Apache-2.0, the Rust convention ([section 14](#14-naming-and-licensing)). This
   settles open decision 1 of REQUIREMENTS.md.
+- The default solver is Elinvar's own conflict-driven solver, written in
+  the `elinvar` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
+- Elinvar aims to be the best version of Alloy, not a copy: matching
+  Alloy's verdicts matters, matching its internals does not.
+
+Assumed on 2026-11-28 while the user's answers are pending, each the
+recommended option of a question put to them; each is easy to reverse:
+
+- Counts are compared with Alloy only for commands where no skolem witness
+  arises; for the rest, verdicts only. Settles open item 9 for now.
+- Without Java on the development machine, expected corpus answers come
+  from brute-force enumeration and from reasoning recorded beside them,
+  each marked as not from Alloy, until `cargo x oracle` runs.
+- Alloy's example models are not copied into the repository: its LICENSE
+  at 6.2.0 is unclear (AGENTS.md law 39). Rust translations cite the
+  upstream file at the pinned commit.
+- Random formulas for the brute-force comparison come from an in-house
+  seeded generator, so no dependency is added. Settles open item 8.
 
 Decided on 2026-11-28, by the user, as the first draft proposed them:
 
@@ -961,8 +981,7 @@ Open:
    This draft read the operator lists, the option defaults, the symmetry
    classes, and Pardinus's temporal translator, for their design. No code
    follows them. A file that does follows AGENTS.md law 38.
-2. The default solver. Recommended: `batsat`, to be confirmed by the four
-   checks in [section 7.4](#74-the-solver).
+2. The default solver. Decided above: Elinvar's own.
 3. The time translation: state atoms as Pardinus does, or unrolling in the
    circuit ([section 8.3](#83-translation)).
 4. Whether phase 5, the agent door, should come before phase 4. For: it is
@@ -979,9 +998,10 @@ Open:
 7. Whether a default scope exists. Alloy's is 3 (`ScopeComputer.java`). The
    README says "a size you choose". For text, following Alloy is the least
    surprise; for the Rust builder, no default.
-8. Random formulas for the brute-force comparison: an in-house seeded
-   generator, or `proptest` as a development dependency.
-9. How instance counts are compared with Alloy's when a command has
+8. Random formulas for the brute-force comparison. Assumed above: an
+   in-house seeded generator.
+9. Assumed above: verdicts only where a witness arises. How instance
+   counts are compared with Alloy's when a command has
    witnesses. Skolem relations count on both sides ([section 7.7](#77-more-instances)), so
    the counts agree only if both skolemize the same quantifiers
    ([section 7.2](#72-skolemization)). Alloy rewrites `no`, `one`, and `lone` before Kodkod

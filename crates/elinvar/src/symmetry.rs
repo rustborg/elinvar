@@ -1,0 +1,97 @@
+//! Symmetry breaking (LOGIC.md section 12.5).
+
+use crate::circuit::{Bool, Circuit};
+use crate::translate::{Primary, Translator};
+use elinvar_logic::{Bounds, TupleSet};
+
+/// The predicate compares at most this many entries per pair of atoms, as
+/// Kodkod and Alloy do by default.
+pub const PREDICATE_LENGTH: usize = 20;
+
+fn swap_index(n: u64, arity: usize, mut i: u64, a: u64, b: u64) -> u64 {
+    let mut out = 0u64;
+    let mut mul = 1u64;
+    for _ in 0..arity {
+        let mut atom = i % n;
+        i /= n;
+        if atom == a {
+            atom = b;
+        } else if atom == b {
+            atom = a;
+        }
+        out += atom * mul;
+        mul *= n;
+    }
+    out
+}
+
+fn preserved(set: &TupleSet, n: u64, a: u64, b: u64) -> bool {
+    set.indices()
+        .all(|i| set.contains_index(swap_index(n, set.arity(), i, a, b)))
+}
+
+/// The parts of the universe: atoms that no bound tells apart, each part in
+/// atom order, parts in the order of their first atom.
+pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
+    let n = bounds.universe().size() as u64;
+    let swappable = |a: u64, b: u64| {
+        bounds
+            .entries()
+            .all(|(_, lower, upper)| preserved(lower, n, a, b) && preserved(upper, n, a, b))
+    };
+    let mut parts: Vec<Vec<u64>> = Vec::new();
+    for a in 0..n {
+        match parts.iter_mut().find(|p| swappable(p[0], a)) {
+            Some(p) => p.push(a),
+            None => parts.push(vec![a]),
+        }
+    }
+    parts
+}
+
+/// The lex-leader predicate over the primary variables.
+pub fn predicate(tr: &mut Translator<'_>, bounds: &Bounds, primaries: &[Primary]) -> Bool {
+    let n = bounds.universe().size() as u64;
+    let relations: Vec<_> = bounds.relations().cloned().collect();
+    let mut parts_out = Vec::new();
+    for part in partition(bounds) {
+        for pair in part.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for p in primaries {
+                if xs.len() == PREDICATE_LENGTH {
+                    break;
+                }
+                let r = &relations[p.relation];
+                let image = swap_index(n, r.arity(), p.tuple, a, b);
+                if image == p.tuple {
+                    continue;
+                }
+                let y = tr
+                    .relation_table(r)
+                    .entries
+                    .get(&image)
+                    .copied()
+                    .unwrap_or(Bool::FALSE);
+                xs.push(p.value);
+                ys.push(y);
+            }
+            parts_out.push(lex_leq(tr.circuit, &xs, &ys));
+        }
+    }
+    tr.circuit.and(parts_out)
+}
+
+/// `xs <= ys` in lexicographic order, false before true.
+fn lex_leq(c: &mut Circuit, xs: &[Bool], ys: &[Bool]) -> Bool {
+    let mut parts = Vec::new();
+    let mut equal_so_far = Bool::TRUE;
+    for (&x, &y) in xs.iter().zip(ys) {
+        let step = c.implies(x, y);
+        parts.push(c.implies(equal_so_far, step));
+        let same = c.iff(x, y);
+        equal_so_far = c.and([equal_so_far, same]);
+    }
+    c.and(parts)
+}

@@ -1,0 +1,599 @@
+//! From formulas to the circuit (LOGIC.md section 12.3).
+//!
+//! An expression of arity `k` becomes a table from tuple index to boolean
+//! value, absent meaning false. Quantifiers are grounded over the atoms
+//! their declarations can hold. A node met again with the same values of
+//! its free variables is translated once (R8).
+
+use crate::circuit::{Bool, Circuit};
+use elinvar_logic::{
+    BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
+    Relation, UnaryOp, Variable,
+};
+use std::collections::BTreeMap;
+
+/// A table: tuple index to value. Absent entries are false.
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    pub arity: usize,
+    pub entries: BTreeMap<u64, Bool>,
+}
+
+impl Table {
+    fn get(&self, i: u64) -> Bool {
+        self.entries.get(&i).copied().unwrap_or(Bool::FALSE)
+    }
+
+    fn insert(&mut self, i: u64, v: Bool) {
+        if v != Bool::FALSE {
+            self.entries.insert(i, v);
+        }
+    }
+}
+
+/// The translation of one problem: the circuit, the tables of the
+/// relations, and the caches.
+pub struct Translator<'c> {
+    pub circuit: &'c mut Circuit,
+    n: u64,
+    relations: Vec<(Relation, Table)>,
+    env: Vec<(Variable, u64)>,
+    free_vars: BTreeMap<usize, Vec<Variable>>,
+    expr_cache: BTreeMap<(usize, Vec<u64>), Table>,
+    formula_cache: BTreeMap<(usize, Vec<u64>), Bool>,
+}
+
+/// One primary variable: its relation's position in the bounds, the tuple,
+/// and the value.
+#[derive(Clone, Copy, Debug)]
+pub struct Primary {
+    pub relation: usize,
+    pub tuple: u64,
+    pub value: Bool,
+}
+
+impl<'c> Translator<'c> {
+    /// Makes the tables of the relations: true on the lower bound, a new
+    /// primary variable on the rest of the upper bound, relation by
+    /// relation and by tuple index (LOGIC.md 12.3).
+    pub fn new(circuit: &'c mut Circuit, bounds: &Bounds) -> (Translator<'c>, Vec<Primary>) {
+        let mut relations = Vec::new();
+        let mut primaries = Vec::new();
+        for (pos, (r, lower, upper)) in bounds.entries().enumerate() {
+            let mut t = Table {
+                arity: r.arity(),
+                entries: BTreeMap::new(),
+            };
+            let lower: Vec<u64> = lower.indices().collect();
+            for i in upper.indices() {
+                let v = if lower.binary_search(&i).is_ok() {
+                    Bool::TRUE
+                } else {
+                    let v = circuit.new_var();
+                    primaries.push(Primary {
+                        relation: pos,
+                        tuple: i,
+                        value: v,
+                    });
+                    v
+                };
+                t.insert(i, v);
+            }
+            relations.push((r.clone(), t));
+        }
+        (
+            Translator {
+                circuit,
+                n: bounds.universe().size() as u64,
+                relations,
+                env: Vec::new(),
+                free_vars: BTreeMap::new(),
+                expr_cache: BTreeMap::new(),
+                formula_cache: BTreeMap::new(),
+            },
+            primaries,
+        )
+    }
+
+    fn pow(&self, k: usize) -> u64 {
+        self.n.pow(k as u32)
+    }
+
+    fn arity(e: &Expr) -> usize {
+        e.arity()
+            .expect("problems are checked before translation, so every node is well formed")
+    }
+
+    /// The table of a relation.
+    pub fn relation_table(&self, r: &Relation) -> &Table {
+        &self
+            .relations
+            .iter()
+            .find(|(s, _)| s == r)
+            .expect("problems are checked before translation, so every relation is bounded")
+            .1
+    }
+
+    // Free variables, by first occurrence, for the cache key.
+
+    fn expr_free(&mut self, e: &Expr) -> Vec<Variable> {
+        let id = node_id_expr(e);
+        if let Some(v) = self.free_vars.get(&id) {
+            return v.clone();
+        }
+        let mut out = Vec::new();
+        match e.kind() {
+            ExprKind::Variable(v) => out.push(v.clone()),
+            ExprKind::Binary(_, a, b) => {
+                add_all(&mut out, self.expr_free(a));
+                add_all(&mut out, self.expr_free(b));
+            }
+            ExprKind::Unary(_, a) => add_all(&mut out, self.expr_free(a)),
+            ExprKind::Comprehension(decls, body) => {
+                let inner = self.formula_free(body);
+                add_all(&mut out, self.decls_free(decls, inner));
+            }
+            ExprKind::IfThenElse(c, a, b) => {
+                add_all(&mut out, self.formula_free(c));
+                add_all(&mut out, self.expr_free(a));
+                add_all(&mut out, self.expr_free(b));
+            }
+            _ => {}
+        }
+        self.free_vars.insert(id, out.clone());
+        out
+    }
+
+    fn decls_free(&mut self, decls: &[Decl], body: Vec<Variable>) -> Vec<Variable> {
+        let mut out = Vec::new();
+        for (i, d) in decls.iter().enumerate() {
+            let fv = self.expr_free(&d.expr);
+            add_all(
+                &mut out,
+                fv.into_iter()
+                    .filter(|v| !decls[..i].iter().any(|e| &e.var == v))
+                    .collect(),
+            );
+        }
+        add_all(
+            &mut out,
+            body.into_iter()
+                .filter(|v| !decls.iter().any(|d| &d.var == v))
+                .collect(),
+        );
+        out
+    }
+
+    fn formula_free(&mut self, f: &Formula) -> Vec<Variable> {
+        let id = node_id_formula(f);
+        if let Some(v) = self.free_vars.get(&id) {
+            return v.clone();
+        }
+        let mut out = Vec::new();
+        match f.kind() {
+            FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+                add_all(&mut out, self.expr_free(a));
+                add_all(&mut out, self.expr_free(b));
+            }
+            FormulaKind::Multiplicity(_, a) => add_all(&mut out, self.expr_free(a)),
+            FormulaKind::Not(g) => add_all(&mut out, self.formula_free(g)),
+            FormulaKind::And(fs) | FormulaKind::Or(fs) => {
+                for g in fs {
+                    add_all(&mut out, self.formula_free(g));
+                }
+            }
+            FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+                add_all(&mut out, self.formula_free(a));
+                add_all(&mut out, self.formula_free(b));
+            }
+            FormulaKind::Quantified(_, decls, body) => {
+                let inner = self.formula_free(body);
+                add_all(&mut out, self.decls_free(decls, inner));
+            }
+            _ => {}
+        }
+        self.free_vars.insert(id, out.clone());
+        out
+    }
+
+    fn key(&self, vars: &[Variable]) -> Vec<u64> {
+        vars.iter()
+            .map(|v| {
+                self.env
+                    .iter()
+                    .rev()
+                    .find(|(w, _)| w == v)
+                    .map(|(_, a)| *a)
+                    .expect("problems are checked before translation, so no variable is free")
+            })
+            .collect()
+    }
+
+    /// The table of an expression.
+    pub fn expr(&mut self, e: &Expr) -> Table {
+        let fv = self.expr_free(e);
+        let key = (node_id_expr(e), self.key(&fv));
+        if let Some(t) = self.expr_cache.get(&key) {
+            return t.clone();
+        }
+        let t = self.expr_uncached(e);
+        self.expr_cache.insert(key, t.clone());
+        t
+    }
+
+    fn expr_uncached(&mut self, e: &Expr) -> Table {
+        let n = self.n;
+        let arity = Self::arity(e);
+        let mut out = Table {
+            arity,
+            entries: BTreeMap::new(),
+        };
+        match e.kind() {
+            ExprKind::Relation(r) => return self.relation_table(r).clone(),
+            ExprKind::Variable(v) => {
+                let atom = self.key(std::slice::from_ref(v))[0];
+                out.insert(atom, Bool::TRUE);
+            }
+            ExprKind::None => {}
+            ExprKind::Univ => {
+                for a in 0..n {
+                    out.insert(a, Bool::TRUE);
+                }
+            }
+            ExprKind::Iden => {
+                for a in 0..n {
+                    out.insert(a * n + a, Bool::TRUE);
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let ta = self.expr(a);
+                let tb = self.expr(b);
+                return self.binary(*op, &ta, &tb, arity);
+            }
+            ExprKind::Unary(op, a) => {
+                let ta = self.expr(a);
+                return match op {
+                    UnaryOp::Transpose => {
+                        for (&i, &v) in &ta.entries {
+                            out.insert((i % n) * n + i / n, v);
+                        }
+                        out
+                    }
+                    UnaryOp::Closure => self.closure(&ta),
+                    UnaryOp::ReflexiveClosure => {
+                        let mut t = self.closure(&ta);
+                        for a in 0..n {
+                            t.entries.insert(a * n + a, Bool::TRUE);
+                        }
+                        t
+                    }
+                };
+            }
+            ExprKind::Comprehension(decls, body) => {
+                let mut values: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
+                let mut chosen = Vec::new();
+                let mut guards = Vec::new();
+                self.bindings(decls, &mut chosen, &mut guards, &mut |tr, atoms, guards| {
+                    let b = tr.formula(body);
+                    let mut all = guards.to_vec();
+                    all.push(b);
+                    let v = tr.circuit.and(all);
+                    let idx = atoms.iter().fold(0u64, |acc, &x| acc * n + x);
+                    values.entry(idx).or_default().push(v);
+                });
+                for (i, vs) in values {
+                    let v = self.circuit.or(vs);
+                    out.insert(i, v);
+                }
+            }
+            ExprKind::IfThenElse(c, a, b) => {
+                let cv = self.formula(c);
+                let ta = self.expr(a);
+                let tb = self.expr(b);
+                let keys: std::collections::BTreeSet<u64> = ta
+                    .entries
+                    .keys()
+                    .chain(tb.entries.keys())
+                    .copied()
+                    .collect();
+                for i in keys {
+                    let v = self.circuit.ite(cv, ta.get(i), tb.get(i));
+                    out.insert(i, v);
+                }
+            }
+        }
+        out
+    }
+
+    fn binary(&mut self, op: BinaryOp, a: &Table, b: &Table, arity: usize) -> Table {
+        let n = self.n;
+        let mut out = Table {
+            arity,
+            entries: BTreeMap::new(),
+        };
+        match op {
+            BinaryOp::Union => {
+                let keys: std::collections::BTreeSet<u64> =
+                    a.entries.keys().chain(b.entries.keys()).copied().collect();
+                for i in keys {
+                    let v = self.circuit.or([a.get(i), b.get(i)]);
+                    out.insert(i, v);
+                }
+            }
+            BinaryOp::Intersection => {
+                for (&i, &v) in &a.entries {
+                    let w = self.circuit.and([v, b.get(i)]);
+                    out.insert(i, w);
+                }
+            }
+            BinaryOp::Difference => {
+                for (&i, &v) in &a.entries {
+                    let w = self.circuit.and([v, !b.get(i)]);
+                    out.insert(i, w);
+                }
+            }
+            BinaryOp::Join => return self.join(a, b),
+            BinaryOp::Product => {
+                let shift = self.pow(b.arity);
+                for (&x, &va) in &a.entries {
+                    for (&y, &vb) in &b.entries {
+                        let v = self.circuit.and([va, vb]);
+                        out.insert(x * shift + y, v);
+                    }
+                }
+            }
+            BinaryOp::Override => {
+                // LOGIC.md 3: a tuple of A stays when B has no tuple with
+                // its first atom.
+                let row = self.pow(a.arity - 1);
+                let mut rows: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
+                for (&y, &vb) in &b.entries {
+                    rows.entry(y / row).or_default().push(vb);
+                }
+                let mut row_any: BTreeMap<u64, Bool> = BTreeMap::new();
+                for (r, vs) in rows {
+                    let v = self.circuit.or(vs);
+                    row_any.insert(r, v);
+                }
+                let keys: std::collections::BTreeSet<u64> =
+                    a.entries.keys().chain(b.entries.keys()).copied().collect();
+                for i in keys {
+                    let blocked = row_any.get(&(i / row)).copied().unwrap_or(Bool::FALSE);
+                    let keep = self.circuit.and([a.get(i), !blocked]);
+                    let v = self.circuit.or([keep, b.get(i)]);
+                    out.insert(i, v);
+                }
+            }
+            BinaryOp::DomainRestriction => {
+                let row = self.pow(b.arity - 1);
+                for (&y, &vb) in &b.entries {
+                    let v = self.circuit.and([vb, a.get(y / row)]);
+                    out.insert(y, v);
+                }
+            }
+            BinaryOp::RangeRestriction => {
+                for (&x, &va) in &a.entries {
+                    let v = self.circuit.and([va, b.get(x % n)]);
+                    out.insert(x, v);
+                }
+            }
+        }
+        out
+    }
+
+    fn join(&mut self, a: &Table, b: &Table) -> Table {
+        let n = self.n;
+        let tail = self.pow(b.arity - 1);
+        let mut by_first: BTreeMap<u64, Vec<(u64, Bool)>> = BTreeMap::new();
+        for (&y, &vb) in &b.entries {
+            by_first.entry(y / tail).or_default().push((y % tail, vb));
+        }
+        let mut sums: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
+        for (&x, &va) in &a.entries {
+            if let Some(ys) = by_first.get(&(x % n)) {
+                let prefix = x / n;
+                for &(rest, vb) in ys {
+                    let v = self.circuit.and([va, vb]);
+                    sums.entry(prefix * tail + rest).or_default().push(v);
+                }
+            }
+        }
+        let mut out = Table {
+            arity: a.arity + b.arity - 2,
+            entries: BTreeMap::new(),
+        };
+        for (i, vs) in sums {
+            let v = self.circuit.or(vs);
+            out.insert(i, v);
+        }
+        out
+    }
+
+    /// LOGIC.md 12.3: `T = A`, then `T = T + T . T` until `T` covers paths
+    /// of length `n`.
+    fn closure(&mut self, a: &Table) -> Table {
+        let mut t = a.clone();
+        let mut covered = 1u64;
+        while covered < self.n {
+            let tt = self.join(&t, &t);
+            t = self.binary(BinaryOp::Union, &t, &tt, 2);
+            covered *= 2;
+        }
+        t
+    }
+
+    /// Calls `visit` for each binding of the declarations, with the atoms
+    /// and the guards along the way (LOGIC.md 12.3).
+    fn bindings(
+        &mut self,
+        decls: &[Decl],
+        chosen: &mut Vec<u64>,
+        guards: &mut Vec<Bool>,
+        visit: &mut Visit<'_, 'c>,
+    ) {
+        let k = chosen.len();
+        if k == decls.len() {
+            visit(self, chosen, guards);
+            return;
+        }
+        let range = self.expr(&decls[k].expr);
+        for (atom, g) in range.entries {
+            self.env.push((decls[k].var.clone(), atom));
+            chosen.push(atom);
+            guards.push(g);
+            self.bindings(decls, chosen, guards, visit);
+            guards.pop();
+            chosen.pop();
+            self.env.pop();
+        }
+    }
+
+    /// LOGIC.md 12.3: `lone` as a sequential counter. With `p0` false and
+    /// `pi = p(i-1) or vi`, no `vi` is true when `p(i-1)` is. Returns the
+    /// condition and the last prefix, `pk`, which is `some`.
+    fn sequential(&mut self, vs: &[Bool]) -> (Bool, Bool) {
+        let mut parts = Vec::with_capacity(vs.len());
+        let mut prefix = Bool::FALSE;
+        for &v in vs {
+            let both = self.circuit.and([v, prefix]);
+            parts.push(!both);
+            prefix = self.circuit.or([prefix, v]);
+        }
+        (self.circuit.and(parts), prefix)
+    }
+
+    fn count(&mut self, m: Multiplicity, vs: Vec<Bool>) -> Bool {
+        match m {
+            Multiplicity::Some => self.circuit.or(vs),
+            Multiplicity::No => !self.circuit.or(vs),
+            Multiplicity::Lone => self.sequential(&vs).0,
+            Multiplicity::One => {
+                let (lone, some) = self.sequential(&vs);
+                self.circuit.and([lone, some])
+            }
+        }
+    }
+
+    /// The value of a formula.
+    pub fn formula(&mut self, f: &Formula) -> Bool {
+        let fv = self.formula_free(f);
+        let key = (node_id_formula(f), self.key(&fv));
+        if let Some(&b) = self.formula_cache.get(&key) {
+            return b;
+        }
+        let b = self.formula_uncached(f);
+        self.formula_cache.insert(key, b);
+        b
+    }
+
+    fn formula_uncached(&mut self, f: &Formula) -> Bool {
+        match f.kind() {
+            FormulaKind::Constant(true) => Bool::TRUE,
+            FormulaKind::Constant(false) => Bool::FALSE,
+            FormulaKind::Subset(a, b) => {
+                let ta = self.expr(a);
+                let tb = self.expr(b);
+                let mut parts = Vec::new();
+                for (&i, &va) in &ta.entries {
+                    parts.push(self.circuit.implies(va, tb.get(i)));
+                }
+                self.circuit.and(parts)
+            }
+            FormulaKind::Equal(a, b) => {
+                let ta = self.expr(a);
+                let tb = self.expr(b);
+                let keys: std::collections::BTreeSet<u64> = ta
+                    .entries
+                    .keys()
+                    .chain(tb.entries.keys())
+                    .copied()
+                    .collect();
+                // LOGIC.md 12.3: equality is inclusion both ways.
+                let mut parts = Vec::new();
+                for i in keys {
+                    let (a, b) = (ta.get(i), tb.get(i));
+                    parts.push(self.circuit.implies(a, b));
+                    parts.push(self.circuit.implies(b, a));
+                }
+                self.circuit.and(parts)
+            }
+            FormulaKind::Multiplicity(m, a) => {
+                let ta = self.expr(a);
+                let vs: Vec<Bool> = ta.entries.values().copied().collect();
+                self.count(*m, vs)
+            }
+            FormulaKind::Not(g) => !self.formula(g),
+            FormulaKind::And(fs) => {
+                let vs: Vec<Bool> = fs.iter().map(|g| self.formula(g)).collect();
+                self.circuit.and(vs)
+            }
+            FormulaKind::Or(fs) => {
+                let vs: Vec<Bool> = fs.iter().map(|g| self.formula(g)).collect();
+                self.circuit.or(vs)
+            }
+            FormulaKind::Implies(a, b) => {
+                let (va, vb) = (self.formula(a), self.formula(b));
+                self.circuit.implies(va, vb)
+            }
+            FormulaKind::Iff(a, b) => {
+                let (va, vb) = (self.formula(a), self.formula(b));
+                self.circuit.iff(va, vb)
+            }
+            FormulaKind::Quantified(q, decls, body) => {
+                let mut cases: Vec<(Bool, Bool)> = Vec::new();
+                let mut chosen = Vec::new();
+                let mut guards = Vec::new();
+                self.bindings(decls, &mut chosen, &mut guards, &mut |tr, _, guards| {
+                    let g = tr.circuit.and(guards.iter().copied());
+                    let b = tr.formula(body);
+                    cases.push((g, b));
+                });
+                match q {
+                    Quantifier::All => {
+                        let parts: Vec<Bool> = cases
+                            .iter()
+                            .map(|&(g, b)| self.circuit.implies(g, b))
+                            .collect();
+                        self.circuit.and(parts)
+                    }
+                    _ => {
+                        let vs: Vec<Bool> = cases
+                            .iter()
+                            .map(|&(g, b)| self.circuit.and([g, b]))
+                            .collect();
+                        let m = match q {
+                            Quantifier::Some => Multiplicity::Some,
+                            Quantifier::No => Multiplicity::No,
+                            Quantifier::One => Multiplicity::One,
+                            Quantifier::Lone | Quantifier::All => Multiplicity::Lone,
+                        };
+                        self.count(m, vs)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What [`Translator::bindings`] calls for each binding: the atoms and the
+/// guards.
+type Visit<'v, 'c> = dyn FnMut(&mut Translator<'c>, &[u64], &[Bool]) + 'v;
+
+fn add_all(out: &mut Vec<Variable>, vs: Vec<Variable>) {
+    for v in vs {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+}
+
+/// A key for a node: its address, used for lookup only. Distinct live
+/// nodes have distinct addresses, and every node stays alive while the
+/// formula does.
+fn node_id_expr(e: &Expr) -> usize {
+    (e.kind() as *const ExprKind) as usize
+}
+
+fn node_id_formula(f: &Formula) -> usize {
+    (f.kind() as *const FormulaKind) as usize
+}

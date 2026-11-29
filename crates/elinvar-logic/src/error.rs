@@ -77,6 +77,17 @@ impl Error {
         }
     }
 
+    /// An error with a code from another table than [`CODES`], such as the
+    /// engine's. The caller keeps that table and explains its codes.
+    pub fn with_fix(code: &'static str, message: impl Into<String>, fix: &'static str) -> Error {
+        Error {
+            code,
+            message: message.into(),
+            fix,
+            place: None,
+        }
+    }
+
     /// The same error at a place.
     #[must_use]
     pub fn at(mut self, place: Place) -> Error {
@@ -108,8 +119,15 @@ pub struct Code {
     pub fix: &'static str,
 }
 
+impl Code {
+    /// An entry of a code table.
+    pub const fn new(code: &'static str, when: &'static str, fix: &'static str) -> Code {
+        Code { code, when, fix }
+    }
+}
+
 const fn code(code: &'static str, when: &'static str, fix: &'static str) -> Code {
-    Code { code, when, fix }
+    Code::new(code, when, fix)
 }
 
 /// Every error code of the logic, as LOGIC.md section 6 lists them.
@@ -143,6 +161,11 @@ pub const CODES: &[Code] = &[
         "tuples.other_universe",
         "a tuple set is given a tuple, or combined with a tuple set, over a different universe",
         "build every tuple and tuple set from the same universe",
+    ),
+    code(
+        "tuples.index",
+        "a tuple set is given an index of no tuple of its arity",
+        "give an index below n^k for n atoms and arity k",
     ),
     code(
         "bounds.arity",
