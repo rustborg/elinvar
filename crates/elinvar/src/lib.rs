@@ -4,6 +4,24 @@
 //! `run` finds an instance and `check` finds a counterexample, through a
 //! boolean circuit and a SAT solver. Every instance is refereed by the
 //! evaluator of `elinvar-logic` before it is returned (AGENTS.md law 13).
+//!
+//! ```
+//! use elinvar::prelude::*;
+//!
+//! let mut m = Model::new();
+//! let person = m.set("Person");
+//! let knows = m.field("knows", &person, &person);
+//!
+//! // Nobody knows themselves: broken by a self-loop.
+//! let no_self = knows.intersection(&Expr::iden()).no();
+//! let report = m.check(&no_self).named("NoSelf").scope(3).report();
+//! assert_eq!(report.verdict, Some(Verdict::Counterexample));
+//!
+//! // Add the missing rule and check again.
+//! m.fact(no_self.clone());
+//! let report = m.check(&no_self).named("NoSelf").scope(3).report();
+//! assert_eq!(report.verdict, Some(Verdict::Holds));
+//! ```
 
 mod bitslice;
 mod circuit;

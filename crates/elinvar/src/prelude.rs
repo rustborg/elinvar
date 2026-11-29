@@ -1,5 +1,25 @@
 //! What a model written in Rust needs, in one import (R23):
 //! `use elinvar::prelude::*;`.
+//!
+//! ```
+//! use elinvar::prelude::*;
+//!
+//! let mut m = Model::new();
+//! let item = m.set("Item");
+//! let active = m.changing_subset("Active", &item);
+//! m.fact(active.no());
+//! let _activate = m.action("activate", [&item], |s, [i]| {
+//!     s.when(i.is_in(&active).not());
+//!     s.add(&active, i);
+//! });
+//! let report = m
+//!     .check(&always(active.is_in(&item)))
+//!     .named("ActiveAreItems")
+//!     .scope(2)
+//!     .steps(3)
+//!     .report();
+//! assert_eq!(report.verdict, Some(Verdict::Holds));
+//! ```
 
 pub use crate::logic::{Decl, Expr, Formula, Multiplicity, Quantifier, Variable};
 pub use crate::{Action, Command, Model, Options, Report, Step, Verdict};

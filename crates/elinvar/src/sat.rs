@@ -105,6 +105,19 @@ impl Budget {
 
 /// A SAT solver: the one public trait without two implementations, because
 /// R9 asks for it (AGENTS.md law 25).
+///
+/// ```
+/// use elinvar::sat::{Budget, Cdcl, Lit, Solved, Solver};
+///
+/// let mut solver = Cdcl::new();
+/// let a = solver.new_var();
+/// let b = solver.new_var();
+/// solver.add_clause(&[Lit::positive(a), Lit::positive(b)]);
+/// solver.add_clause(&[Lit::negative(a)]);
+/// assert_eq!(solver.solve(&[], &Budget::conflicts(100)), Solved::Sat);
+/// assert!(!solver.value(a));
+/// assert!(solver.value(b));
+/// ```
 pub trait Solver {
     /// A new variable.
     fn new_var(&mut self) -> Var;

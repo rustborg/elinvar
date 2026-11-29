@@ -492,6 +492,23 @@ impl<'f> Engine<'f> {
 /// A search for the instances, or traces, of one problem, one after
 /// another. With changing relations, it tries the shapes of LOGIC.md 13.4
 /// in order: by number of states, then by loop target.
+///
+/// ```
+/// use elinvar::logic::{Bounds, Expr, Relation, Universe};
+/// use elinvar::{Finder, Next, Options};
+///
+/// let u = Universe::new(["A", "B"]).unwrap();
+/// let s = Relation::unary("S");
+/// let mut b = Bounds::new(&u);
+/// b.bound_upper(&s, u.all(1).unwrap()).unwrap();
+///
+/// let mut finder = Finder::new(&b, &Expr::relation(&s).some(), &Options::default()).unwrap();
+/// let mut found = 0;
+/// while let Next::Instance(_) = finder.next_instance() {
+///     found += 1;
+/// }
+/// assert!(found >= 1);
+/// ```
 pub struct Finder(Engine<'static>);
 
 impl Finder {
@@ -819,6 +836,19 @@ impl Outcome {
 
 /// Looks for an instance of `formula` within `bounds`; with changing
 /// relations, a trace of at most `options.steps` states.
+///
+/// ```
+/// use elinvar::logic::{Bounds, Expr, Relation, Universe};
+/// use elinvar::{Options, Verdict, run};
+///
+/// let u = Universe::new(["A", "B"]).unwrap();
+/// let s = Relation::unary("S");
+/// let mut b = Bounds::new(&u);
+/// b.bound_upper(&s, u.all(1).unwrap()).unwrap();
+///
+/// let out = run(&b, &Expr::relation(&s).one(), &Options::default()).unwrap();
+/// assert_eq!(out.verdict, Verdict::Found);
+/// ```
 pub fn run(bounds: &Bounds, formula: &Formula, options: &Options) -> Result<Outcome, Vec<Error>> {
     run_with_solver(bounds, formula, options, Cdcl::new)
 }
@@ -854,6 +884,23 @@ where
 /// Looks for a counterexample to `assertion` under `rules` within
 /// `bounds`; when there is none, tells `holds` from `vacuous` (LOGIC.md
 /// 12.1 and 13.4).
+///
+/// ```
+/// use elinvar::logic::{Bounds, Expr, Relation, Universe};
+/// use elinvar::{Options, Verdict, check};
+///
+/// let u = Universe::new(["A", "B"]).unwrap();
+/// let s = Relation::unary("S");
+/// let mut b = Bounds::new(&u);
+/// b.bound_upper(&s, u.all(1).unwrap()).unwrap();
+/// let se = Expr::relation(&s);
+///
+/// let out = check(&b, &se.some(), &se.is_in(&Expr::univ()), &Options::default()).unwrap();
+/// assert_eq!(out.verdict, Verdict::Holds);
+///
+/// let vacuous = check(&b, &se.some().and(&se.no()), &se.some(), &Options::default()).unwrap();
+/// assert_eq!(vacuous.verdict, Verdict::Vacuous);
+/// ```
 pub fn check(
     bounds: &Bounds,
     rules: &Formula,
