@@ -156,12 +156,15 @@ struct Reader<'t> {
     m: Model,
     /// Open orderings: alias and ordering (LOGIC.md 15.1).
     orderings: Vec<(String, elinvar::Ordering)>,
+    /// With several orderings open, the one an unqualified `first` or
+    /// `next` means where the context's type says so.
+    prefer: Option<usize>,
     sigs: Vec<(String, Expr)>,
     /// Fields: name, relation, and the signature that declares it.
     fields: Vec<(String, Expr, String)>,
     /// The top-level sets each variable's columns range over, for telling
     /// overloaded fields apart and for typing fields (LOGIC.md 15.1).
-    var_types: Vec<(Variable, Vec<String>)>,
+    var_types: Vec<(Variable, Vec<Vec<String>>)>,
     /// Each signature's parent, for its ancestors' fields.
     parents: Vec<(String, String)>,
     preds: Vec<&'t ParamsT>,
@@ -544,6 +547,7 @@ fn read_inner(
         file,
         m: Model::new(),
         orderings: Vec::new(),
+        prefer: None,
         sigs: Vec::new(),
         fields: Vec::new(),
         var_types: Vec::new(),
@@ -841,19 +845,31 @@ impl<'t> Reader<'t> {
         self.m.top_of(set).map(|e| e.to_string())
     }
 
-    /// The top-level sets an expression's columns range over, by name;
-    /// `None` when they cannot be told, as for `univ` or a union of
-    /// different signatures.
-    fn col_types(&self, e: &Expr) -> Option<Vec<String>> {
+    /// The top-level sets each of an expression's columns ranges over, by
+    /// name, a column of a union having several; `None` when they cannot be
+    /// told, as for `univ`.
+    fn col_types(&self, e: &Expr) -> Option<Vec<Vec<String>>> {
         use elinvar::logic::ExprKind as K;
-        match e.kind() {
-            K::Relation(r) => Some(
-                self.m
-                    .column_tops(r)?
-                    .iter()
-                    .map(ToString::to_string)
+        let merge = |a: Vec<Vec<String>>, b: Vec<Vec<String>>| -> Option<Vec<Vec<String>>> {
+            if a.len() != b.len() {
+                return None;
+            }
+            Some(
+                a.into_iter()
+                    .zip(b)
+                    .map(|(mut x, y)| {
+                        for t in y {
+                            if !x.contains(&t) {
+                                x.push(t);
+                            }
+                        }
+                        x
+                    })
                     .collect(),
-            ),
+            )
+        };
+        match e.kind() {
+            K::Relation(r) => self.m.column_sets(r),
             K::Variable(v) => self
                 .var_types
                 .iter()
@@ -874,8 +890,7 @@ impl<'t> Reader<'t> {
                     Some(t)
                 }
                 BinaryOp::Union | BinaryOp::Override => {
-                    let (ta, tb) = (self.col_types(a)?, self.col_types(b)?);
-                    (ta == tb).then_some(ta)
+                    merge(self.col_types(a)?, self.col_types(b)?)
                 }
                 BinaryOp::Intersection | BinaryOp::Difference | BinaryOp::RangeRestriction => {
                     self.col_types(a)
@@ -888,10 +903,7 @@ impl<'t> Reader<'t> {
                 Some(t)
             }
             K::Unary(_, a) | K::Prime(a) => self.col_types(a),
-            K::IfThenElse(_, a, b) => {
-                let (ta, tb) = (self.col_types(a)?, self.col_types(b)?);
-                (ta == tb).then_some(ta)
-            }
+            K::IfThenElse(_, a, b) => merge(self.col_types(a)?, self.col_types(b)?),
             K::Comprehension(decls, _) => {
                 let mut t = Vec::new();
                 for d in decls {
@@ -1004,7 +1016,8 @@ impl<'t> Reader<'t> {
                     let mut declared_here = Vec::new();
                     for (fname, fpos) in &d.names {
                         let this = Variable::new("this");
-                        self.var_types.push((this.clone(), vec![owner_top.clone()]));
+                        self.var_types
+                            .push((this.clone(), vec![vec![owner_top.clone()]]));
                         let te = Expr::variable(&this);
                         let env = Env {
                             vars: vec![("this".to_string(), Val::E(te.clone()))],
@@ -1021,12 +1034,15 @@ impl<'t> Reader<'t> {
                             );
                             continue;
                         };
-                        let mut cols = vec![owner.clone()];
-                        cols.extend(tops.iter().filter_map(|t| self.sig(t)));
-                        if cols.len() != tops.len() + 1 {
+                        // Each column over the signatures of its type; a union
+                        // of signatures has several.
+                        let mut cols: Vec<Vec<Expr>> = vec![vec![owner.clone()]];
+                        for column in &tops {
+                            cols.push(column.iter().filter_map(|t| self.sig(t)).collect());
+                        }
+                        if cols.iter().any(Vec::is_empty) {
                             continue;
                         }
-                        let col_refs: Vec<&Expr> = cols.iter().collect();
                         // A second field of one name is named after its
                         // signature too, so relations keep distinct names.
                         let rel_name = if self.fields.iter().any(|(n, _, _)| n == fname) {
@@ -1034,11 +1050,9 @@ impl<'t> Reader<'t> {
                         } else {
                             fname.clone()
                         };
-                        let rel = if d.var {
-                            self.m.changing_relation(&rel_name, &col_refs)
-                        } else {
-                            self.m.relation(&rel_name, &col_refs)
-                        };
+                        let col_refs: Vec<Vec<&Expr>> =
+                            cols.iter().map(|c| c.iter().collect()).collect();
+                        let rel = self.m.relation_over_unions(&rel_name, &col_refs, d.var);
                         let tf = te.join(&rel);
                         let mut facts = vec![tf.is_in(&ty)];
                         if ty.arity() == Some(1) {
@@ -1110,8 +1124,104 @@ impl<'t> Reader<'t> {
             .count()
     }
 
-    fn overloaded(&mut self, x: &Expr, f: &str, pos: Pos) -> Option<Expr> {
-        let last = self.col_types(x).and_then(|t| t.last().cloned());
+    /// Whether `n` names a function of `util/ordering` without its alias
+    /// while several orderings are open, and nothing else has the name.
+    fn ambiguous_ordering(&self, n: &Node, env: &Env) -> bool {
+        let Term::Name(f) = &n.term else {
+            return false;
+        };
+        self.orderings.len() > 1
+            && !f.contains('/')
+            && ORDERING_FNS.iter().any(|(x, _)| x == f)
+            && !env.vars.iter().any(|(v, _)| v == f)
+            && self.sig(f).is_none()
+            && self.same_named_fields(f) == 0
+            && !self.preds.iter().chain(&self.funs).any(|p| &p.name == f)
+    }
+
+    /// The ordering of one of `sigs`, if exactly one is.
+    fn ordering_of(&self, sigs: &[String]) -> Option<usize> {
+        let found: Vec<usize> = self
+            .orderings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, o))| self.top_name(&o.set).is_some_and(|t| sigs.contains(&t)))
+            .map(|(i, _)| i)
+            .collect();
+        match found.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// Argument `i` of `args` to a call of `f`. An unqualified `first` or
+    /// `last` with several orderings open means the ordering of the
+    /// parameter's signature (LOGIC.md 15.1).
+    fn argument(&mut self, f: &str, i: usize, args: usize, a: &Node, env: &Env) -> Option<Val> {
+        if self.prefer.is_some() || !self.ambiguous_ordering(a, env) {
+            return self.val(a, env);
+        }
+        let name = self.resolve(f);
+        let param = self
+            .preds
+            .iter()
+            .chain(&self.funs)
+            .filter(|p| p.name == name)
+            .find(|p| p.params.iter().map(|d| d.names.len()).sum::<usize>() == args)
+            .and_then(|p| {
+                p.params
+                    .iter()
+                    .flat_map(|d| d.names.iter().map(move |_| &d.expr))
+                    .nth(i)
+            })
+            .cloned();
+        let sig = match param.map(|n| n.term) {
+            Some(Term::Name(t)) => self.sig(&t).and_then(|e| self.top_name(&e)),
+            _ => None,
+        };
+        let Some(o) = sig.and_then(|t| self.ordering_of(&[t])) else {
+            return self.val(a, env);
+        };
+        let old = self.prefer.replace(o);
+        let out = self.val(a, env);
+        self.prefer = old;
+        out
+    }
+
+    /// LOGIC.md 15.1: with several orderings open, an unqualified `first`
+    /// or `next` beside an expression means the ordering of that side's
+    /// type: its last column after a join, its first otherwise. `None`
+    /// when no operand is such a name, or the type does not settle it.
+    fn infix_ordering(&mut self, op: &str, a: &Node, b: &Node, env: &Env) -> Option<usize> {
+        if self.prefer.is_some() {
+            return None;
+        }
+        let other = if self.ambiguous_ordering(b, env) {
+            a
+        } else if self.ambiguous_ordering(a, env) {
+            b
+        } else {
+            return None;
+        };
+        self.ordering_by_type(other, op == ".", env)
+    }
+
+    /// The ordering of the signature of `n`'s last column (or first), if
+    /// exactly one ordering is of it.
+    fn ordering_by_type(&mut self, n: &Node, last: bool, env: &Env) -> Option<usize> {
+        // Elaborated only for its type; its errors come again when it is
+        // elaborated for real.
+        let errors = self.errors.len();
+        let e = self.expr(n, env);
+        self.errors.truncate(errors);
+        let t = self.col_types(&e?)?;
+        let column = if last { t.last() } else { t.first() };
+        self.ordering_of(column?)
+    }
+
+    /// The field named `f` whose first column (or last, when `first` is
+    /// false) ranges over one of `sigs`.
+    fn pick_field(&mut self, f: &str, sigs: &[String], first: bool, pos: Pos) -> Option<Expr> {
         let candidates: Vec<Expr> = self
             .fields
             .iter()
@@ -1122,12 +1232,18 @@ impl<'t> Reader<'t> {
             .iter()
             .filter(|e| {
                 self.col_types(e)
-                    .and_then(|t| t.first().cloned())
-                    .is_some_and(|t| Some(&t) == last.as_ref())
+                    .and_then(|t| {
+                        if first {
+                            t.first().cloned()
+                        } else {
+                            t.last().cloned()
+                        }
+                    })
+                    .is_some_and(|t| t.iter().any(|x| sigs.contains(x)))
             })
             .collect();
         match chosen.as_slice() {
-            [one] => Some(x.join(one)),
+            [one] => Some((*one).clone()),
             _ => {
                 self.err(
                     "als.unsupported",
@@ -1141,6 +1257,25 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// `f`, `^f`, `*f`, or `~f` for an overloaded field `f`, if `n` is one.
+    fn overloaded_term<'n>(
+        &self,
+        n: &'n Node,
+        env: &Env,
+    ) -> Option<(&'n str, Option<&'static str>)> {
+        let (name, op) = match &n.term {
+            Term::Name(f) => (f.as_str(), None),
+            Term::Prefix(op @ ("^" | "*" | "~"), inner) => match &inner.term {
+                Term::Name(f) => (f.as_str(), Some(*op)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let shadowed = env.vars.iter().any(|(v, _)| v == name)
+            || env.this_fields.iter().any(|(v, _)| v == name);
+        (self.same_named_fields(name) > 1 && !shadowed).then_some((name, op))
+    }
+
     fn sig_facts(&mut self, sigs: &'t [SigT]) {
         for s in sigs {
             let Some(body) = &s.fact else { continue };
@@ -1150,7 +1285,7 @@ impl<'t> Reader<'t> {
                 };
                 let this = Variable::new("this");
                 if let Some(t) = self.top_name(&owner) {
-                    self.var_types.push((this.clone(), vec![t]));
+                    self.var_types.push((this.clone(), vec![vec![t]]));
                 }
                 // A signature's fields, and its ancestors': in its fact each
                 // is read as `this.f`, as Alloy reads it.
@@ -1335,7 +1470,7 @@ impl<'t> Reader<'t> {
         let o = match alias {
             Some(a) => self.orderings.iter().position(|(x, _)| x == a)?,
             None if self.orderings.len() == 1 => 0,
-            None => return None,
+            None => self.prefer?,
         };
         Some((o, k))
     }
@@ -1607,17 +1742,59 @@ impl<'t> Reader<'t> {
                     Val::F(self.formula(a, env)?.temporal(op))
                 }
             },
+            Term::Infix(op, a, b) if let Some(o) = self.infix_ordering(op, a, b, env) => {
+                let old = self.prefer.replace(o);
+                let out = self.val_unplaced(n, env);
+                self.prefer = old;
+                return out;
+            }
             Term::Infix(op, a, b) => match *op {
-                "." if matches!(&b.term, Term::Name(f)
-                    if self.same_named_fields(f) > 1
-                        && !env.vars.iter().any(|(n, _)| n == f)
-                        && !env.this_fields.iter().any(|(n, _)| n == f)) =>
-                {
-                    let Term::Name(f) = &b.term else {
-                        unreachable!("matched above")
-                    };
+                // An overloaded field after a join, a restriction, or under
+                // a closure or a transpose: the one the other side's type
+                // picks out.
+                "." | "<:" if self.overloaded_term(b, env).is_some() => {
+                    let (f, tr) = self.overloaded_term(b, env).expect("checked in the guard");
                     let x = self.expr(a, env)?;
-                    Val::E(self.overloaded(&x, f, b.pos)?)
+                    // The left side's last column, which for `<:` is its only
+                    // one, meets the field's first, or under `~` its last.
+                    let sigs: Vec<String> = self
+                        .col_types(&x)
+                        .and_then(|t| t.last().cloned())
+                        .unwrap_or_default();
+                    let field = self.pick_field(f, &sigs, tr != Some("~"), b.pos)?;
+                    let field = match tr {
+                        Some("^") => field.closure(),
+                        Some("*") => field.reflexive_closure(),
+                        Some("~") => field.transpose(),
+                        _ => field,
+                    };
+                    Val::E(if *op == "." {
+                        x.join(&field)
+                    } else {
+                        x.domain_restriction(&field)
+                    })
+                }
+                ":>" | "." if self.overloaded_term(a, env).is_some() => {
+                    let (f, tr) = self.overloaded_term(a, env).expect("checked in the guard");
+                    let y = self.expr(b, env)?;
+                    // The right side's first column, which for `:>` is its
+                    // only one, meets the field's last, or under `~` its first.
+                    let sigs: Vec<String> = self
+                        .col_types(&y)
+                        .and_then(|t| t.first().cloned())
+                        .unwrap_or_default();
+                    let field = self.pick_field(f, &sigs, tr == Some("~"), a.pos)?;
+                    let field = match tr {
+                        Some("^") => field.closure(),
+                        Some("*") => field.reflexive_closure(),
+                        Some("~") => field.transpose(),
+                        _ => field,
+                    };
+                    Val::E(if *op == "." {
+                        field.join(&y)
+                    } else {
+                        field.range_restriction(&y)
+                    })
                 }
                 "." => {
                     // `a.p` calls `p` with `a` when `p` has parameters; a
@@ -1704,6 +1881,20 @@ impl<'t> Reader<'t> {
                     }
                 }
             }
+            Term::Box(e, args)
+                if self.prefer.is_none()
+                    && self.ambiguous_ordering(e, env)
+                    && let Some(o) = args
+                        .first()
+                        .and_then(|a| self.ordering_by_type(a, false, env)) =>
+            {
+                // LOGIC.md 15.1: `min [ks]` with several orderings open is
+                // the ordering of its argument's type.
+                let old = self.prefer.replace(o);
+                let out = self.val_unplaced(n, env);
+                self.prefer = old;
+                return out;
+            }
             Term::Box(e, args) => {
                 // `f[x]` calls `f` when it has parameters; a function with
                 // none is a relation, and `f[x]` joins it: `x.f`.
@@ -1712,8 +1903,8 @@ impl<'t> Reader<'t> {
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
                     let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.val(a, env)?);
+                    for (i, a) in args.iter().enumerate() {
+                        vals.push(self.argument(f, i, args.len(), a, env)?);
                     }
                     return self.call(f, vals, e.pos);
                 }

@@ -63,7 +63,8 @@ struct SetDecl {
 #[derive(Clone, Debug)]
 struct RelationDecl {
     relation: Relation,
-    columns: Vec<usize>,
+    /// Each column, as the union of the sets it ranges over.
+    columns: Vec<Vec<usize>>,
     multiplicity: Option<Multiplicity>,
 }
 
@@ -370,7 +371,19 @@ impl Model {
             return Some(vec![top(i)]);
         }
         if let Some(d) = self.relations.iter().find(|d| &d.relation == r) {
-            return Some(d.columns.iter().map(|&c| top(c)).collect());
+            // A column over several top-level sets has none of its own.
+            return d
+                .columns
+                .iter()
+                .map(|c| {
+                    let mut tops: Vec<usize> = c.iter().map(|&i| self.top(i)).collect();
+                    tops.dedup();
+                    match tops.as_slice() {
+                        [one] => Some(top(*one)),
+                        _ => None,
+                    }
+                })
+                .collect();
         }
         self.orderings.iter().find_map(|(i, f, n)| {
             if f == r {
@@ -381,6 +394,31 @@ impl Model {
                 None
             }
         })
+    }
+
+    /// The top-level sets each of a relation's columns ranges over, by
+    /// name and in declaration order, a union having several.
+    pub fn column_sets(&self, r: &Relation) -> Option<Vec<Vec<String>>> {
+        let name = |i: usize| self.sets[self.top(i)].relation.name().to_string();
+        if let Some(d) = self.relations.iter().find(|d| &d.relation == r) {
+            return Some(
+                d.columns
+                    .iter()
+                    .map(|c| {
+                        let mut tops: Vec<String> = Vec::new();
+                        for &i in c {
+                            let t = name(i);
+                            if !tops.contains(&t) {
+                                tops.push(t);
+                            }
+                        }
+                        tops
+                    })
+                    .collect(),
+            );
+        }
+        self.column_tops(r)
+            .map(|t| t.iter().map(|e| vec![e.to_string()]).collect())
     }
 
     /// The top-level set a set of this model is inside.
@@ -507,7 +545,39 @@ impl Model {
         multiplicity: Option<Multiplicity>,
         changing: bool,
     ) -> Expr {
-        let columns: Vec<usize> = columns.iter().map(|c| self.parent(c)).collect();
+        let columns: Vec<Vec<usize>> = columns.iter().map(|c| vec![self.parent(c)]).collect();
+        self.add_relation_columns(name, columns, multiplicity, changing)
+    }
+
+    /// A relation whose columns each range over a union of sets: Alloy's
+    /// `f: set A + B` (LOGIC.md 15.1).
+    ///
+    /// # Panics
+    ///
+    /// If a column names a set that is not this model's, or is empty.
+    pub fn relation_over_unions(
+        &mut self,
+        name: &str,
+        columns: &[Vec<&Expr>],
+        changing: bool,
+    ) -> Expr {
+        let columns: Vec<Vec<usize>> = columns
+            .iter()
+            .map(|c| {
+                assert!(!c.is_empty(), "a column ranges over at least one set");
+                c.iter().map(|e| self.parent(e)).collect()
+            })
+            .collect();
+        self.add_relation_columns(name, columns, None, changing)
+    }
+
+    fn add_relation_columns(
+        &mut self,
+        name: &str,
+        columns: Vec<Vec<usize>>,
+        multiplicity: Option<Multiplicity>,
+        changing: bool,
+    ) -> Expr {
         let relation = if changing {
             self.note_changing(name);
             Relation::changing(name, columns.len())
@@ -625,7 +695,15 @@ impl Model {
             let cols: Vec<Expr> = r
                 .columns
                 .iter()
-                .map(|&c| Expr::relation(&self.sets[c].relation))
+                .map(|c| {
+                    let sets: Vec<Expr> = c
+                        .iter()
+                        .map(|&i| Expr::relation(&self.sets[i].relation))
+                        .collect();
+                    sets[1..]
+                        .iter()
+                        .fold(sets[0].clone(), |acc, x| acc.union(x))
+                })
                 .collect();
             let product = cols[1..]
                 .iter()
@@ -908,8 +986,16 @@ impl<'m> Command<'m> {
         for r in &m.relations {
             let mut upper = TupleSet::empty(&u, r.columns.len()).map_err(one)?;
             let mut indices = vec![0u64];
-            for &c in &r.columns {
-                let atoms: Vec<u64> = ranges[m.top(c)].clone().collect();
+            for c in &r.columns {
+                let mut atoms: Vec<u64> = Vec::new();
+                for &i in c {
+                    for a in ranges[m.top(i)].clone() {
+                        if !atoms.contains(&a) {
+                            atoms.push(a);
+                        }
+                    }
+                }
+                atoms.sort_unstable();
                 indices = indices
                     .iter()
                     .flat_map(|&i| atoms.iter().map(move |&a| i * n + a))

@@ -146,11 +146,10 @@ none. It first ran on 2026-11-28, with a JDK unpacked under
 every command of every model Elinvar reads with those answers
 (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them
 with Alloy's 16 integer atoms in every universe, a model's own modules
-read beside it, and a budget of 2,000,000 conflicts per command: 126
+read beside it, and a budget of 2,000,000 conflicts per command: 146
 commands agree, none disagrees, and one, the third of
 `appendixE/p306-hotel`, runs out of its budget (Alloy takes 14 s on it).
-The 26 files it does not read use integers, `first` with two orderings
-open, fields whose columns no signature bounds, or the other constructs of
+The 17 files it does not read use integers, `#`, or the other constructs of
 LOGIC.md section 15.2; two commands of `temporal/trash` ask for unbounded
 steps.
 

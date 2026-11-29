@@ -21,8 +21,7 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 - `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
   unmodified; the other models that open it use constructs not yet read
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
-- 26 of the 86 corpus files are not read: integers, `first` with two orderings open, fields
-  whose columns no signature bounds ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)). One readable command runs out
+- 17 of the 86 corpus files are not read: integers and `#`, mostly ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)). One readable command runs out
   of its comparison budget.
 - Three corpus commands are slow, the scope-10 counting problem above all
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)); stronger symmetry breaking is the remedy.

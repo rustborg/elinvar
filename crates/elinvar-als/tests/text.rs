@@ -322,3 +322,53 @@ fn inherited_fields_in_signature_facts() {
     let r = model.command(&model.commands[0]).report();
     assert_eq!(r.verdict, Some(Verdict::Counterexample), "{}", r.story);
 }
+
+/// LOGIC.md 15.1: with two orderings open, `first` alone means the one of
+/// the type it meets: `Time` beside `t`, `Key` as `init`'s argument.
+#[test]
+fn first_with_two_orderings_open() {
+    let text = "open util/ordering[Time] as to
+                open util/ordering[Key] as ko
+                sig Time {}
+                sig Key { at: set Time }
+                pred init [k: Key] { first in k.at }
+                fact { init [first] }
+                check { ko/first.at = to/first } for exactly 2 Time, exactly 2 Key
+                check { first in ko/first.at } for exactly 2 Time, exactly 2 Key";
+    let model = elinvar_als::read("t.als", text).unwrap();
+    let verdicts: Vec<_> = model
+        .commands
+        .iter()
+        .map(|c| model.command(c).report().verdict)
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![Some(Verdict::Counterexample), Some(Verdict::Holds)]
+    );
+}
+
+/// LOGIC.md 15.1: a field over a union of signatures ranges over both, and
+/// a field named in two signatures is the one the type picks out, on
+/// either side of a join.
+#[test]
+fn union_columns_and_fields_of_one_name() {
+    let text = "sig A { f: set A + B }
+                sig B { f: set A }
+                run { some a: A | some a.f & B } for 2
+                check { all b: B | b.f in A } for 2
+                check { no f.B } for 2";
+    let model = elinvar_als::read("t.als", text).unwrap();
+    let verdicts: Vec<_> = model
+        .commands
+        .iter()
+        .map(|c| model.command(c).report().verdict)
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![
+            Some(Verdict::Found),
+            Some(Verdict::Holds),
+            Some(Verdict::Counterexample)
+        ]
+    );
+}
