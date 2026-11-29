@@ -374,6 +374,28 @@ fn import_sql_produces_runnable_alloy_model() {
     let (code, filtered) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--only-ruled"]);
     assert_eq!(code, 0, "{filtered}");
     assert!(!filtered.contains("note"), "{filtered}");
+
+    // N6: `--temporal` emits `var` tables, insert/update/delete steps, and triggers.
+    let trig_sql = dir.join("trig.sql");
+    std::fs::write(
+        &trig_sql,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY);\n\
+         CREATE TRIGGER keep_items BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'kept'); END;\n",
+    )
+    .unwrap();
+    let (code, temporal_als) = elinvar(&[
+        "import",
+        trig_sql.to_str().unwrap(),
+        "--temporal",
+        "--strict",
+    ]);
+    assert_eq!(code, 0, "{temporal_als}");
+    assert!(temporal_als.contains("var sig items"), "{temporal_als}");
+    assert!(temporal_als.contains("pred delete_items"), "{temporal_als}");
+    let temporal_path = dir.join("trig.als");
+    std::fs::write(&temporal_path, temporal_als).unwrap();
+    let (code, run_out) = elinvar(&["run", temporal_path.to_str().unwrap(), "Show"]);
+    assert_eq!(code, 0, "{run_out}");
 }
 
 #[test]

@@ -104,6 +104,7 @@ fn tools() -> Value {
                 "properties": {
                     "sql": { "type": "string", "description": "SQL DDL schema text" },
                     "strict": { "type": "boolean", "description": "fail if any SQL statement or constraint was skipped" },
+                    "temporal": { "type": "boolean", "description": "emit stateful var tables, insert/update/delete steps, and triggers" },
                     "tables": { "type": "array", "items": { "type": "string" }, "description": "import only these tables and their foreign-key targets" },
                     "only_ruled": { "type": "boolean", "description": "omit columns not referenced by any key, index, constraint, or trigger" }
                 },
@@ -221,6 +222,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
             let strict = opt_bool(args, "strict")?;
+            let temporal = opt_bool(args, "temporal")?;
             let only_ruled = opt_bool(args, "only_ruled")?;
             let tables = match args.get("tables") {
                 None | Some(Value::Null) => Vec::new(),
@@ -235,6 +237,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 Some(_) => return Err("`tables` must be an array of table names".to_string()),
             };
             let opts = elinvar_als::SqlImportOptions::new()
+                .temporal(temporal)
                 .tables(tables)
                 .only_ruled(only_ruled);
             Ok(verbs::import_sql_with("schema.sql", sql, &opts, strict).0)

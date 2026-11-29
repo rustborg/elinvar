@@ -370,3 +370,93 @@ CREATE TABLE c (id INTEGER PRIMARY KEY, label TEXT);
     let show = als.command(als.find("Show").unwrap()).report();
     assert_eq!(show.verdict, Some(Verdict::Found), "{}", show.story);
 }
+
+fn run_temporal_extra(sql: &str, extra_als: &str) -> (elinvar_als::SqlImport, elinvar::Report) {
+    let opts = elinvar_als::SqlImportOptions::new().temporal(true);
+    let imp = elinvar_als::import_sql_with("schema.sql", sql, &opts).unwrap();
+    let full = format!("{}\n{extra_als}\n", imp.model);
+    let als = elinvar_als::read("schema.als", &full)
+        .unwrap_or_else(|e| panic!("failed to read temporal model:\n{full}\nerrors: {e:#?}"));
+    let cmd = als.commands.last().expect("extra command");
+    let rep = als.command(cmd).report();
+    assert!(
+        rep.errors.is_empty(),
+        "errors: {:#?}\nmodel:\n{full}",
+        rep.errors
+    );
+    (imp, rep)
+}
+
+#[test]
+fn n6_temporal_tables_fk_actions_and_refusing_and_writing_triggers() {
+    // 1. BEFORE DELETE refusing trigger prevents deleting any row.
+    let kept_sql = r#"
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('open', 'done')));
+CREATE TRIGGER jobs_kept BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT, 'kept'); END;
+"#;
+    let (imp, rep) = run_temporal_extra(
+        kept_sql,
+        "assert NeverDeleted { always (jobs in jobs') }\ncheck NeverDeleted for 2 but 3 steps",
+    );
+    assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+    assert_eq!(rep.verdict, Some(Verdict::Holds), "{}", rep.story);
+
+    // 2. ON DELETE CASCADE removes child rows when parent is deleted.
+    let cascade_sql = r#"
+CREATE TABLE parent (id INTEGER PRIMARY KEY);
+CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id) ON DELETE CASCADE);
+"#;
+    let (imp, rep) = run_temporal_extra(
+        cascade_sql,
+        "run CascadeDel { some child and eventually (no parent and no child) } for 2 but 3 steps",
+    );
+    assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+    assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
+
+    // 3. ON DELETE SET NULL clears child FK when parent is deleted.
+    let set_null_sql = r#"
+CREATE TABLE parent (id INTEGER PRIMARY KEY);
+CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE SET NULL);
+"#;
+    let (imp, rep) = run_temporal_extra(
+        set_null_sql,
+        "run SetNullDel { some c: child | some c.parent_id and after (c in child and no (c.parent_id)) } for 2 but 3 steps",
+    );
+    assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+    assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
+
+    // 4. BEFORE INSERT trigger with NOT EXISTS guard + AFTER UPDATE writing trigger.
+    let trig_sql = r#"
+CREATE TABLE payer (
+  id INTEGER PRIMARY KEY,
+  active BOOLEAN NOT NULL,
+  policy TEXT NOT NULL CHECK (policy IN ('a', 'b'))
+);
+CREATE TABLE hist (
+  payer_id INTEGER NOT NULL REFERENCES payer(id),
+  policy TEXT NOT NULL CHECK (policy IN ('a', 'b'))
+);
+CREATE TRIGGER only_active_hist BEFORE INSERT ON hist
+WHEN NOT EXISTS (SELECT 1 FROM payer p WHERE p.id = NEW.payer_id AND p.active = TRUE)
+BEGIN
+  SELECT RAISE(ABORT, 'inactive');
+END;
+CREATE TRIGGER log_policy AFTER UPDATE OF policy ON payer
+BEGIN
+  INSERT INTO hist (payer_id, policy) VALUES (NEW.id, NEW.policy);
+END;
+"#;
+    let (imp, rep) = run_temporal_extra(
+        trig_sql,
+        "assert PolicyChangeLogsHist {\n  always (all p: payer & payer' | (p.policy)' != p.policy implies some h: hist' - hist | (h.payer_id)' = p)\n}\ncheck PolicyChangeLogsHist for 2 but 3 steps",
+    );
+    assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+    assert_eq!(rep.verdict, Some(Verdict::Holds), "{}", rep.story);
+
+    // BEFORE INSERT trigger with NOT EXISTS refuses direct insert_hist for an inactive payer.
+    let (_, rep) = run_temporal_extra(
+        trig_sql,
+        "run InactiveHistInsert { some h: hist_row | insert_hist[h] and (h.payer_id)'.active = SqlFalse } for 2 but 2 steps",
+    );
+    assert_eq!(rep.verdict, Some(Verdict::None), "{}", rep.story);
+}

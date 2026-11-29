@@ -88,11 +88,13 @@ flags:
 
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
-const IMPORT_HELP: &str = "elinvar import FILE [--json] [--strict] [--tables A,B] [--only-ruled]
+const IMPORT_HELP: &str =
+    "elinvar import FILE [--json] [--strict] [--temporal] [--tables A,B] [--only-ruled]
 
 Reads SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL,
-UNIQUE, FOREIGN KEY / REFERENCES, and CHECK constraints) from FILE and emits
-an Alloy 6 model in Elinvar's subset.
+UNIQUE, FOREIGN KEY / REFERENCES, CHECK constraints, and with `--temporal`,
+CREATE TRIGGER statements) from FILE and emits an Alloy 6 model in Elinvar's
+subset.
 
 Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
@@ -100,6 +102,7 @@ read` comment, listed under `skipped` in `--json`, and summarized on stderr.
 flags:
   --json         print `{ elinvar, tables, skipped, model }` as JSON
   --strict       fail with exit 3 if any SQL statement or rule was skipped
+  --temporal     emit stateful `var` tables, insert/update/delete steps, and triggers
   --tables A,B   import only these tables and those they reference via foreign keys
   --only-ruled   omit columns not mentioned in any key, index, constraint, or trigger
 
@@ -151,6 +154,7 @@ struct Args {
     help: bool,
     mcp: bool,
     strict: bool,
+    temporal: bool,
     tables: Vec<String>,
     only_ruled: bool,
     over: Overrides,
@@ -166,6 +170,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         help: false,
         mcp: false,
         strict: false,
+        temporal: false,
         tables: Vec::new(),
         only_ruled: false,
         over: Overrides::default(),
@@ -186,6 +191,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
+            "--temporal" => a.temporal = true,
             "--only-ruled" => a.only_ruled = true,
             "--tables" => {
                 let raw = it
@@ -254,9 +260,9 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.mcp && verb != "serve" {
         return Err(format!("`--mcp` is only valid for `serve`, not `{verb}`"));
     }
-    if (a.strict || a.only_ruled || !a.tables.is_empty()) && verb != "import" {
+    if (a.strict || a.temporal || a.only_ruled || !a.tables.is_empty()) && verb != "import" {
         return Err(format!(
-            "`--strict`, `--tables`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+            "`--strict`, `--temporal`, `--tables`, and `--only-ruled` are only valid for `import`, not `{verb}`"
         ));
     }
     Ok(())
@@ -428,6 +434,7 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             let opts = elinvar_als::SqlImportOptions::new()
+                .temporal(a.temporal)
                 .tables(a.tables)
                 .only_ruled(a.only_ruled);
             let (out, note) = verbs::import_sql_with(display_path(file), &sql, &opts, a.strict);

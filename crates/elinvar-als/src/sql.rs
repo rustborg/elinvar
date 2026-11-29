@@ -348,6 +348,43 @@ struct ParsedCheck {
     sql: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TriggerTiming {
+    Before,
+    After,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TriggerEvent {
+    Insert,
+    Delete,
+    Update { cols: Vec<String> },
+}
+
+#[derive(Clone, Debug)]
+enum TriggerAction {
+    Raise,
+    Insert {
+        target_table: String,
+        cols: Vec<String>,
+        values: Vec<SqlExpr>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ParsedTrigger {
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    table: String,
+    when: Option<SqlExpr>,
+    action: TriggerAction,
+    place: Place,
+    sql: String,
+}
+
 #[derive(Clone, Debug)]
 struct ParsedUniqueIndex {
     name: String,
@@ -396,6 +433,11 @@ enum SqlExpr {
         negated: bool,
     },
     Cmp(Box<SqlExpr>, String, Box<SqlExpr>),
+    Exists {
+        table: String,
+        alias: Option<String>,
+        filter: Option<Box<SqlExpr>>,
+    },
     Col {
         qual: Option<String>,
         name: String,
@@ -415,6 +457,7 @@ impl SqlExpr {
                 | SqlExpr::InList { .. }
                 | SqlExpr::Between { .. }
                 | SqlExpr::Cmp(_, _, _)
+                | SqlExpr::Exists { .. }
                 | SqlExpr::Lit(SqlLit::Bool(_))
         )
     }
@@ -439,9 +482,122 @@ impl SqlExpr {
             SqlExpr::Col { qual: None, name } => {
                 out.insert(name.to_ascii_lowercase());
             }
-            SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+            SqlExpr::Col {
+                qual: Some(q),
+                name,
+            } if q.eq_ignore_ascii_case("new") || q.eq_ignore_ascii_case("old") => {
+                out.insert(name.to_ascii_lowercase());
+            }
+            SqlExpr::Exists {
+                filter: Some(f), ..
+            } => {
+                // Only collect NEW/OLD qualified columns for the outer trigger table.
+                f.collect_qualified_new_old(out);
+            }
+            SqlExpr::Exists { filter: None, .. } | SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
         }
     }
+
+    fn collect_qualified_new_old(&self, out: &mut BTreeSet<String>) {
+        match self {
+            SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::Is(a, b, _)
+            | SqlExpr::Cmp(a, _, b) => {
+                a.collect_qualified_new_old(out);
+                b.collect_qualified_new_old(out);
+            }
+            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+                a.collect_qualified_new_old(out);
+            }
+            SqlExpr::Between { expr, lo, hi, .. } => {
+                expr.collect_qualified_new_old(out);
+                lo.collect_qualified_new_old(out);
+                hi.collect_qualified_new_old(out);
+            }
+            SqlExpr::Col {
+                qual: Some(q),
+                name,
+            } if q.eq_ignore_ascii_case("new") || q.eq_ignore_ascii_case("old") => {
+                out.insert(name.to_ascii_lowercase());
+            }
+            SqlExpr::Exists {
+                filter: Some(f), ..
+            } => f.collect_qualified_new_old(out),
+            _ => {}
+        }
+    }
+
+    fn collect_exists_table_cols(&self, out: &mut BTreeMap<String, BTreeSet<String>>) {
+        match self {
+            SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::Is(a, b, _)
+            | SqlExpr::Cmp(a, _, b) => {
+                a.collect_exists_table_cols(out);
+                b.collect_exists_table_cols(out);
+            }
+            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+                a.collect_exists_table_cols(out);
+            }
+            SqlExpr::Between { expr, lo, hi, .. } => {
+                expr.collect_exists_table_cols(out);
+                lo.collect_exists_table_cols(out);
+                hi.collect_exists_table_cols(out);
+            }
+            SqlExpr::Exists {
+                table,
+                alias,
+                filter: Some(f),
+            } => {
+                let mut cols = BTreeSet::new();
+                collect_subquery_cols(f, table, alias.as_deref(), &mut cols);
+                out.entry(table.to_ascii_lowercase())
+                    .or_default()
+                    .extend(cols);
+                f.collect_exists_table_cols(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_subquery_cols(
+    expr: &SqlExpr,
+    table: &str,
+    alias: Option<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        SqlExpr::And(a, b) | SqlExpr::Or(a, b) | SqlExpr::Is(a, b, _) | SqlExpr::Cmp(a, _, b) => {
+            collect_subquery_cols(a, table, alias, out);
+            collect_subquery_cols(b, table, alias, out);
+        }
+        SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+            collect_subquery_cols(a, table, alias, out);
+        }
+        SqlExpr::Between { expr, lo, hi, .. } => {
+            collect_subquery_cols(expr, table, alias, out);
+            collect_subquery_cols(lo, table, alias, out);
+            collect_subquery_cols(hi, table, alias, out);
+        }
+        SqlExpr::Col { qual: None, name } => {
+            out.insert(name.to_ascii_lowercase());
+        }
+        SqlExpr::Col {
+            qual: Some(q),
+            name,
+        } if q.eq_ignore_ascii_case(table) || alias.is_some_and(|a| q.eq_ignore_ascii_case(a)) => {
+            out.insert(name.to_ascii_lowercase());
+        }
+        _ => {}
+    }
+}
+
+struct ParsedSchema {
+    tables: Vec<ParsedTable>,
+    unique_indexes: Vec<ParsedUniqueIndex>,
+    triggers: Vec<ParsedTrigger>,
 }
 
 struct Parser<'a> {
@@ -449,6 +605,7 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Spanned>,
     pos: usize,
+    temporal: bool,
     top_skipped: Vec<SqlSkipped>,
 }
 
@@ -705,6 +862,46 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Option<SqlExpr> {
+        if self.eat_kw("EXISTS") {
+            if !self.eat_sym("(") || !self.eat_kw("SELECT") {
+                return None;
+            }
+            // Skip projection list up to FROM (e.g. `1`, `*`, `id`).
+            while self.pos < self.toks.len() && !self.is_kw("FROM") && !self.is_sym(")") {
+                self.pos += 1;
+            }
+            if !self.eat_kw("FROM") {
+                return None;
+            }
+            let table = self.table_name().ok()?;
+            let alias = if self.eat_kw("AS")
+                || (!self.is_kw("WHERE")
+                    && !self.is_sym(")")
+                    && matches!(
+                        self.peek(),
+                        Some(Spanned {
+                            tok: Tok::Word(_),
+                            ..
+                        })
+                    )) {
+                Some(self.word().ok()?)
+            } else {
+                None
+            };
+            let filter = if self.eat_kw("WHERE") {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            if !self.eat_sym(")") {
+                return None;
+            }
+            return Some(SqlExpr::Exists {
+                table,
+                alias,
+                filter,
+            });
+        }
         if self.eat_sym("(") {
             let inner = self.parse_expr()?;
             if !self.eat_sym(")") {
@@ -1179,9 +1376,198 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_all(&mut self) -> Result<(Vec<ParsedTable>, Vec<ParsedUniqueIndex>), Error> {
+    fn parse_trigger(&mut self, stmt_start: usize) -> Result<ParsedTrigger, SqlSkipped> {
+        let place = self.place_at(stmt_start);
+        if self.eat_kw("IF") {
+            let _ = self.eat_kw("NOT");
+            let _ = self.eat_kw("EXISTS");
+        }
+        let Ok(name) = self.table_name() else {
+            return Err(self.skip_stmt_rest(stmt_start, place, "malformed CREATE TRIGGER name"));
+        };
+        let timing = if self.eat_kw("BEFORE") {
+            TriggerTiming::Before
+        } else if self.eat_kw("AFTER") {
+            TriggerTiming::After
+        } else {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "trigger timing must be BEFORE or AFTER",
+            ));
+        };
+        let event = if self.eat_kw("INSERT") {
+            TriggerEvent::Insert
+        } else if self.eat_kw("DELETE") {
+            TriggerEvent::Delete
+        } else if self.eat_kw("UPDATE") {
+            let mut cols = Vec::new();
+            if self.eat_kw("OF") {
+                while !self.is_kw("ON") && self.pos < self.toks.len() {
+                    if let Ok(c) = self.word() {
+                        cols.push(c);
+                    } else {
+                        break;
+                    }
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+            }
+            TriggerEvent::Update { cols }
+        } else {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "trigger event must be INSERT, UPDATE, or DELETE",
+            ));
+        };
+        if !self.eat_kw("ON") {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "CREATE TRIGGER is missing ON table clause",
+            ));
+        }
+        let Ok(table) = self.table_name() else {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "CREATE TRIGGER is missing table name",
+            ));
+        };
+        if self.eat_kw("FOR") {
+            let _ = self.eat_kw("EACH");
+            let _ = self.eat_kw("ROW");
+        }
+        let when = if self.eat_kw("WHEN") {
+            let saved = self.pos;
+            if let Some(expr) = self.parse_expr()
+                && self.is_kw("BEGIN")
+            {
+                Some(expr)
+            } else {
+                self.pos = saved;
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "unsupported WHEN expression in CREATE TRIGGER",
+                ));
+            }
+        } else {
+            None
+        };
+        if !self.eat_kw("BEGIN") {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "CREATE TRIGGER is missing BEGIN ... END block",
+            ));
+        }
+        let action = if self.eat_kw("SELECT") && self.eat_kw("RAISE") && self.eat_sym("(") {
+            let ok_kind = self.eat_kw("ABORT") || self.eat_kw("ROLLBACK") || self.eat_kw("FAIL");
+            if !ok_kind {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "only RAISE(ABORT|ROLLBACK|FAIL, ...) triggers are read",
+                ));
+            }
+            if self.eat_sym(",") {
+                // Skip error message literal.
+                while !self.is_sym(")") && self.pos < self.toks.len() {
+                    self.pos += 1;
+                }
+            }
+            if !self.eat_sym(")") || !self.eat_sym(";") || !self.eat_kw("END") {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "trigger body must contain a single SELECT RAISE(...) statement",
+                ));
+            }
+            TriggerAction::Raise
+        } else if self.eat_kw("INSERT") && self.eat_kw("INTO") {
+            let Ok(target_table) = self.table_name() else {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "trigger INSERT INTO is missing target table",
+                ));
+            };
+            let cols = if self.is_sym("(") {
+                match self.col_list() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err(self.skip_stmt_rest(
+                            stmt_start,
+                            place,
+                            "malformed column list in trigger INSERT INTO",
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if !self.eat_kw("VALUES") || !self.eat_sym("(") {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "trigger INSERT INTO must use VALUES (...)",
+                ));
+            }
+            let mut values = Vec::new();
+            while !self.is_sym(")") && self.pos < self.toks.len() {
+                let Some(v) = self.parse_primary() else {
+                    return Err(self.skip_stmt_rest(
+                        stmt_start,
+                        place,
+                        "unsupported value expression in trigger INSERT INTO",
+                    ));
+                };
+                values.push(v);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if !self.eat_sym(")") || !self.eat_sym(";") || !self.eat_kw("END") {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "trigger body must contain a single INSERT INTO ... VALUES (...) statement",
+                ));
+            }
+            TriggerAction::Insert {
+                target_table,
+                cols,
+                values,
+            }
+        } else {
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                "trigger body is outside the supported subset (SELECT RAISE or INSERT INTO)",
+            ));
+        };
+        let end_before_semi = self.pos;
+        let _ = self.eat_sym(";");
+        let sql = self.slice_sql(stmt_start, end_before_semi);
+        Ok(ParsedTrigger {
+            name,
+            timing,
+            event,
+            table,
+            when,
+            action,
+            place,
+            sql,
+        })
+    }
+
+    fn parse_all(&mut self) -> Result<ParsedSchema, Error> {
         let mut tables = Vec::new();
         let mut unique_indexes = Vec::new();
+        let mut triggers = Vec::new();
         while self.pos < self.toks.len() {
             if self.eat_sym(";") {
                 continue;
@@ -1201,14 +1587,22 @@ impl<'a> Parser<'a> {
                     }
                     continue;
                 }
-                if self.is_kw("TRIGGER") {
-                    self.advance_past_stmt();
-                    let sql = self.slice_sql(stmt_start, self.pos);
-                    self.top_skipped.push(SqlSkipped {
-                        place,
-                        sql,
-                        reason: "triggers are not read in static mode (use --temporal)".to_string(),
-                    });
+                if self.eat_kw("TRIGGER") {
+                    if self.temporal {
+                        match self.parse_trigger(stmt_start) {
+                            Ok(tr) => triggers.push(tr),
+                            Err(s) => self.top_skipped.push(s),
+                        }
+                    } else {
+                        self.advance_past_stmt();
+                        let sql = self.slice_sql(stmt_start, self.pos);
+                        self.top_skipped.push(SqlSkipped {
+                            place,
+                            sql,
+                            reason: "triggers are not read in static mode (use --temporal)"
+                                .to_string(),
+                        });
+                    }
                     continue;
                 }
             }
@@ -1222,7 +1616,11 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        Ok((tables, unique_indexes))
+        Ok(ParsedSchema {
+            tables,
+            unique_indexes,
+            triggers,
+        })
     }
 }
 
@@ -1478,11 +1876,14 @@ struct ResolvedCol {
 struct ResolvedTable {
     sql_name: String,
     alloy_name: String,
+    /// Pool signature `{tid}_row` used in `--temporal` mode.
+    row_sig_name: String,
     columns: Vec<ResolvedCol>,
     col_by_lower: BTreeMap<String, usize>,
     #[allow(dead_code)]
     pks: Vec<usize>,
     uniques: Vec<Vec<usize>>,
+    single_fk_actions: BTreeMap<usize, FkDeleteAction>,
     composite_fks: Vec<ResolvedCompositeFk>,
 }
 
@@ -1539,51 +1940,110 @@ impl UnionFind {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RowBinding {
+    table_idx: usize,
+    row_var: Option<String>,
+    primed: bool,
+}
+
+impl RowBinding {
+    fn self_expr(&self) -> String {
+        self.row_var.clone().unwrap_or_else(|| "this".to_string())
+    }
+
+    fn col_access(&self, tables: &[ResolvedTable], col_idx: usize) -> String {
+        let cname = &tables[self.table_idx].columns[col_idx].alloy_name;
+        match (&self.row_var, self.primed) {
+            (Some(v), true) => format!("({v}.{cname})'"),
+            (Some(v), false) => format!("{v}.{cname}"),
+            (None, true) => format!("{cname}'"),
+            (None, false) => cname.clone(),
+        }
+    }
+
+    fn col_nonnull(&self, tables: &[ResolvedTable], col_idx: usize) -> AlloyF {
+        let col = &tables[self.table_idx].columns[col_idx];
+        if col.not_null {
+            AlloyF::True
+        } else {
+            let acc = self.col_access(tables, col_idx);
+            AlloyF::atom(format!("some {acc}"), Some(format!("no {acc}")))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedColRef {
+    binding: RowBinding,
+    col_idx: usize,
+}
+
 struct EmitCtx<'a> {
     tables: &'a [ResolvedTable],
+    table_by_lower: &'a BTreeMap<String, usize>,
     ordered: &'a [OrderedGroup],
-    table_idx: usize,
-    /// Prefix for column access: `None` inside a sig fact (`col`), or
-    /// `Some("a")` inside a quantified fact (`a.col`).
-    row_var: Option<&'a str>,
+    /// Default row binding for unqualified column names (e.g. `this` or subquery row).
+    default: Option<RowBinding>,
+    /// Named qualifier bindings (lowercased), such as `"new"`, `"old"`, table name, or alias.
+    quals: BTreeMap<String, RowBinding>,
+    /// Whether `EXISTS (SELECT ...)` subqueries are allowed (triggers only).
+    allow_exists: bool,
+    /// Counter for unique subquery variable names `q1`, `q2`, ...
+    sub_counter: usize,
     /// Collected integer literals for bitwidth calculation.
     int_lits: Vec<i64>,
 }
 
 impl<'a> EmitCtx<'a> {
-    fn self_expr(&self) -> String {
-        self.row_var.unwrap_or("this").to_string()
-    }
-
-    fn col_access(&self, col_idx: usize) -> String {
-        let cname = &self.tables[self.table_idx].columns[col_idx].alloy_name;
-        match self.row_var {
-            Some(v) => format!("{v}.{cname}"),
-            None => cname.clone(),
+    fn for_table(
+        tables: &'a [ResolvedTable],
+        table_by_lower: &'a BTreeMap<String, usize>,
+        ordered: &'a [OrderedGroup],
+        table_idx: usize,
+        row_var: Option<&str>,
+    ) -> Self {
+        let binding = RowBinding {
+            table_idx,
+            row_var: row_var.map(str::to_string),
+            primed: false,
+        };
+        let mut quals = BTreeMap::new();
+        quals.insert(
+            tables[table_idx].sql_name.to_ascii_lowercase(),
+            binding.clone(),
+        );
+        Self {
+            tables,
+            table_by_lower,
+            ordered,
+            default: Some(binding),
+            quals,
+            allow_exists: false,
+            sub_counter: 0,
+            int_lits: Vec::new(),
         }
     }
 
-    fn col_nonnull(&self, col_idx: usize) -> AlloyF {
-        let col = &self.tables[self.table_idx].columns[col_idx];
-        if col.not_null {
-            AlloyF::True
-        } else {
-            let acc = self.col_access(col_idx);
-            AlloyF::atom(format!("some {acc}"), Some(format!("no {acc}")))
-        }
-    }
-
-    fn resolve_col(&self, qual: &Option<String>, name: &str) -> Result<usize, String> {
-        let t = &self.tables[self.table_idx];
-        if let Some(q) = qual
-            && !q.eq_ignore_ascii_case(&t.sql_name)
-        {
-            return Err(format!("unknown qualifier `{q}` in `{q}.{name}`"));
-        }
-        t.col_by_lower
+    fn resolve_col(&self, qual: &Option<String>, name: &str) -> Result<ResolvedColRef, String> {
+        let binding = match qual {
+            Some(q) => self
+                .quals
+                .get(&q.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| format!("unknown qualifier `{q}` in `{q}.{name}`"))?,
+            None => self
+                .default
+                .clone()
+                .ok_or_else(|| format!("unqualified column `{name}` requires NEW. or OLD."))?,
+        };
+        let t = &self.tables[binding.table_idx];
+        let col_idx = t
+            .col_by_lower
             .get(&name.to_ascii_lowercase())
             .copied()
-            .ok_or_else(|| format!("unknown column `{name}` on table `{}`", t.sql_name))
+            .ok_or_else(|| format!("unknown column `{name}` on table `{}`", t.sql_name))?;
+        Ok(ResolvedColRef { binding, col_idx })
     }
 
     fn note_int(&mut self, n: i64) -> Result<(), String> {
@@ -1634,8 +2094,8 @@ impl<'a> EmitCtx<'a> {
             SqlExpr::IsNull(inner, is_null) => {
                 let null_f = match inner.as_ref() {
                     SqlExpr::Col { qual, name } => {
-                        let ci = self.resolve_col(qual, name)?;
-                        self.col_nonnull(ci).not()
+                        let cr = self.resolve_col(qual, name)?;
+                        cr.binding.col_nonnull(self.tables, cr.col_idx).not()
                     }
                     SqlExpr::Lit(SqlLit::Null) => AlloyF::True,
                     SqlExpr::Lit(_) => AlloyF::False,
@@ -1681,7 +2141,7 @@ impl<'a> EmitCtx<'a> {
                 let SqlExpr::Col { qual, name } = expr.as_ref() else {
                     return Err("IN requires a column on the left-hand side".to_string());
                 };
-                let ci = self.resolve_col(qual, name)?;
+                let cr = self.resolve_col(qual, name)?;
                 let has_null = list.iter().any(|l| matches!(l, SqlLit::Null));
                 if has_null {
                     // Desugar to OR of comparisons so NULL in the IN list keeps SQL semantics.
@@ -1707,9 +2167,9 @@ impl<'a> EmitCtx<'a> {
                     };
                     return self.emit_tv(&full);
                 }
-                let nonnull = self.col_nonnull(ci);
-                let col = &self.tables[self.table_idx].columns[ci];
-                let acc = self.col_access(ci);
+                let nonnull = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
+                let acc = cr.binding.col_access(self.tables, cr.col_idx);
                 let in_set = match &col.kind {
                     ResolvedKind::Enum { values, .. } => {
                         let mut names = Vec::new();
@@ -1859,12 +2319,67 @@ impl<'a> EmitCtx<'a> {
                     f: both.and(cmp_f),
                 })
             }
+            SqlExpr::Exists {
+                table,
+                alias,
+                filter,
+            } => {
+                if !self.allow_exists {
+                    return Err("EXISTS subqueries are only supported in triggers".to_string());
+                }
+                let Some(&sub_ti) = self.table_by_lower.get(&table.to_ascii_lowercase()) else {
+                    return Err(format!("EXISTS references unknown table `{table}`"));
+                };
+                self.sub_counter += 1;
+                let qvar = format!("q{}", self.sub_counter);
+                let sub_t = &self.tables[sub_ti];
+                let sub_bind = RowBinding {
+                    table_idx: sub_ti,
+                    row_var: Some(qvar.clone()),
+                    primed: false,
+                };
+                let mut sub_quals = self.quals.clone();
+                sub_quals.insert(sub_t.sql_name.to_ascii_lowercase(), sub_bind.clone());
+                if let Some(a) = alias {
+                    sub_quals.insert(a.to_ascii_lowercase(), sub_bind.clone());
+                }
+                let mut sub_ctx = EmitCtx {
+                    tables: self.tables,
+                    table_by_lower: self.table_by_lower,
+                    ordered: self.ordered,
+                    default: Some(sub_bind),
+                    quals: sub_quals,
+                    allow_exists: true,
+                    sub_counter: self.sub_counter,
+                    int_lits: Vec::new(),
+                };
+                let body = match filter {
+                    Some(f) => sub_ctx.emit_tv(f)?.t,
+                    None => AlloyF::True,
+                };
+                self.sub_counter = sub_ctx.sub_counter;
+                self.int_lits.extend(sub_ctx.int_lits);
+                let pos = if body == AlloyF::True {
+                    format!("some {}", sub_t.alloy_name)
+                } else {
+                    format!("(some {qvar}: {} | {})", sub_t.alloy_name, body.render())
+                };
+                let neg = if body == AlloyF::True {
+                    format!("no {}", sub_t.alloy_name)
+                } else {
+                    format!("(no {qvar}: {} | {})", sub_t.alloy_name, body.render())
+                };
+                Ok(Tv {
+                    t: AlloyF::atom(pos.clone(), Some(neg.clone())),
+                    f: AlloyF::atom(neg, Some(pos)),
+                })
+            }
             SqlExpr::Col { qual, name } => {
-                let ci = self.resolve_col(qual, name)?;
-                let col = &self.tables[self.table_idx].columns[ci];
+                let cr = self.resolve_col(qual, name)?;
+                let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
                 if matches!(col.kind, ResolvedKind::Bool) {
-                    let nn = self.col_nonnull(ci);
-                    let acc = self.col_access(ci);
+                    let nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                    let acc = cr.binding.col_access(self.tables, cr.col_idx);
                     return Ok(Tv {
                         t: nn.clone().and(AlloyF::atom(
                             format!("{acc} = SqlTrue"),
@@ -1960,34 +2475,34 @@ impl<'a> EmitCtx<'a> {
         if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) = (a, b) {
             let ca = self.resolve_col(qa, na)?;
             let cb = self.resolve_col(qb, nb)?;
-            let nna = self.col_nonnull(ca);
-            let nnb = self.col_nonnull(cb);
-            let acc_a = self.col_access(ca);
-            let acc_b = self.col_access(cb);
-            let ka = &self.tables[self.table_idx].columns[ca].kind;
-            let kb = &self.tables[self.table_idx].columns[cb].kind;
+            let nna = ca.binding.col_nonnull(self.tables, ca.col_idx);
+            let nnb = cb.binding.col_nonnull(self.tables, cb.col_idx);
+            let acc_a = ca.binding.col_access(self.tables, ca.col_idx);
+            let acc_b = cb.binding.col_access(self.tables, cb.col_idx);
+            let ka = &self.tables[ca.binding.table_idx].columns[ca.col_idx].kind;
+            let kb = &self.tables[cb.binding.table_idx].columns[cb.col_idx].kind;
 
-            // B3: FK referencing `this` table's key compared with that key column.
+            // B3: FK referencing `cb`'s table and key compared with that key column.
             if let ResolvedKind::Ref {
                 target_table,
                 target_col,
             } = ka
-                && *target_table == self.table_idx
-                && *target_col == cb
+                && *target_table == cb.binding.table_idx
+                && *target_col == cb.col_idx
                 && is_eq_op
             {
-                let (ct, cf) = eq_atoms(&acc_a, &self.self_expr(), norm_op);
+                let (ct, cf) = eq_atoms(&acc_a, &cb.binding.self_expr(), norm_op);
                 return Ok((nna, nnb, ct, cf));
             }
             if let ResolvedKind::Ref {
                 target_table,
                 target_col,
             } = kb
-                && *target_table == self.table_idx
-                && *target_col == ca
+                && *target_table == ca.binding.table_idx
+                && *target_col == ca.col_idx
                 && is_eq_op
             {
-                let (ct, cf) = eq_atoms(&self.self_expr(), &acc_b, norm_op);
+                let (ct, cf) = eq_atoms(&ca.binding.self_expr(), &acc_b, norm_op);
                 return Ok((nna, nnb, ct, cf));
             }
 
@@ -2011,8 +2526,8 @@ impl<'a> EmitCtx<'a> {
             }
 
             // General case: dereference any FK to its target column (`fk.target_col`).
-            let (expr_a, eff_ka) = self.effective_col_expr(ca, &acc_a);
-            let (expr_b, eff_kb) = self.effective_col_expr(cb, &acc_b);
+            let (expr_a, eff_ka) = self.effective_col_expr(&ca, &acc_a);
+            let (expr_b, eff_kb) = self.effective_col_expr(&cb, &acc_b);
             let (ct, cf) = self.compare_typed(&expr_a, &eff_ka, norm_op, &expr_b, &eff_kb)?;
             return Ok((nna, nnb, ct, cf));
         }
@@ -2049,15 +2564,23 @@ impl<'a> EmitCtx<'a> {
         Err("unsupported operands in SQL comparison".to_string())
     }
 
-    fn effective_col_expr(&self, col_idx: usize, acc: &str) -> (String, ResolvedKind) {
-        let col = &self.tables[self.table_idx].columns[col_idx];
+    fn effective_col_expr(&self, cr: &ResolvedColRef, acc: &str) -> (String, ResolvedKind) {
+        let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
         match &col.kind {
             ResolvedKind::Ref {
                 target_table,
                 target_col,
             } => {
                 let target = &self.tables[*target_table].columns[*target_col];
-                (format!("{acc}.{}", target.alloy_name), target.kind.clone())
+                if cr.binding.primed {
+                    let raw = cr.binding.row_var.as_deref().map_or_else(
+                        || format!("({}.{})'", col.alloy_name, target.alloy_name),
+                        |v| format!("({v}.{}.{})'", col.alloy_name, target.alloy_name),
+                    );
+                    (raw, target.kind.clone())
+                } else {
+                    (format!("{acc}.{}", target.alloy_name), target.kind.clone())
+                }
             }
             other => (acc.to_string(), other.clone()),
         }
@@ -2071,11 +2594,13 @@ impl<'a> EmitCtx<'a> {
         lit: &SqlLit,
         flipped: bool,
     ) -> Result<(AlloyF, AlloyF, AlloyF, AlloyF), String> {
-        let ci = self.resolve_col(qual, name)?;
-        let nn = self.col_nonnull(ci);
-        let acc = self.col_access(ci);
-        let (eff_expr, eff_kind) = self.effective_col_expr(ci, &acc);
-        let col_sql_name = self.tables[self.table_idx].columns[ci].sql_name.clone();
+        let cr = self.resolve_col(qual, name)?;
+        let nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+        let acc = cr.binding.col_access(self.tables, cr.col_idx);
+        let (eff_expr, eff_kind) = self.effective_col_expr(&cr, &acc);
+        let col_sql_name = self.tables[cr.binding.table_idx].columns[cr.col_idx]
+            .sql_name
+            .clone();
         let eff_op = if flipped { flip_op(op) } else { op };
 
         match (&eff_kind, lit) {
@@ -2366,7 +2891,7 @@ fn scan_expr_usage(
                 str_lits,
             );
         }
-        SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+        SqlExpr::Exists { .. } | SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
     }
 }
 
@@ -2480,9 +3005,14 @@ pub fn import_sql_with(
         src: sql,
         toks,
         pos: 0,
+        temporal: opts.temporal,
         top_skipped: Vec::new(),
     };
-    let (mut raw_tables, mut raw_indexes) = parser.parse_all().map_err(|e| vec![e])?;
+    let ParsedSchema {
+        tables: mut raw_tables,
+        unique_indexes: mut raw_indexes,
+        triggers: mut raw_triggers,
+    } = parser.parse_all().map_err(|e| vec![e])?;
     let mut top_skipped = parser.top_skipped;
     if raw_tables.is_empty() {
         return Err(vec![
@@ -2550,6 +3080,7 @@ pub fn import_sql_with(
             .map(|t| t.name.to_ascii_lowercase())
             .collect();
         raw_indexes.retain(|idx| kept_names.contains(&idx.table.to_ascii_lowercase()));
+        raw_triggers.retain(|tr| kept_names.contains(&tr.table.to_ascii_lowercase()));
     }
 
     // W3: when `--only-ruled` is set, drop columns not mentioned in any key,
@@ -2619,6 +3150,36 @@ pub fn import_sql_with(
             }
             if let Some(f) = &idx.filter {
                 f.collect_cols(entry);
+            }
+        }
+        for tr in &raw_triggers {
+            let tkey = tr.table.to_ascii_lowercase();
+            if let TriggerEvent::Update { cols } = &tr.event {
+                let entry = used_cols.entry(tkey.clone()).or_default();
+                for c in cols {
+                    entry.insert(c.to_ascii_lowercase());
+                }
+            }
+            if let Some(w) = &tr.when {
+                w.collect_cols(used_cols.entry(tkey.clone()).or_default());
+                w.collect_exists_table_cols(&mut used_cols);
+            }
+            if let TriggerAction::Insert {
+                target_table,
+                cols,
+                values,
+            } = &tr.action
+            {
+                let target_entry = used_cols
+                    .entry(target_table.to_ascii_lowercase())
+                    .or_default();
+                for c in cols {
+                    target_entry.insert(c.to_ascii_lowercase());
+                }
+                let src_entry = used_cols.entry(tkey).or_default();
+                for v in values {
+                    v.collect_cols(src_entry);
+                }
             }
         }
         for t in &mut raw_tables {
@@ -2827,6 +3388,31 @@ pub fn import_sql_with(
             );
         }
     }
+    for tr in &raw_triggers {
+        if let Some(&ti) = table_by_lower.get(&tr.table.to_ascii_lowercase())
+            && let TriggerAction::Insert {
+                target_table,
+                cols,
+                values,
+            } = &tr.action
+            && let Some(&target_ti) = table_by_lower.get(&target_table.to_ascii_lowercase())
+        {
+            let target_cis: Vec<usize> = if cols.is_empty() {
+                (0..raw_tables[target_ti].columns.len()).collect()
+            } else {
+                cols.iter()
+                    .filter_map(|c| col_maps[target_ti].get(&c.to_ascii_lowercase()).copied())
+                    .collect()
+            };
+            for (&tci, v) in target_cis.iter().zip(values) {
+                if let SqlExpr::Col { name, .. } = v
+                    && let Some(&sci) = col_maps[ti].get(&name.to_ascii_lowercase())
+                {
+                    uf.union((ti, sci), (target_ti, tci));
+                }
+            }
+        }
+    }
 
     // Group connected components and decide which become Ordered or shared Domain.
     let mut comps: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
@@ -2854,6 +3440,14 @@ pub fn import_sql_with(
         .iter()
         .map(|t| alloc_unique(&t.name, &mut used_top))
         .collect();
+    let table_row_sig_names: Vec<String> = if opts.temporal {
+        table_alloy_names
+            .iter()
+            .map(|tid| alloc_unique(&format!("{tid}_row"), &mut used_top))
+            .collect()
+    } else {
+        table_alloy_names.clone()
+    };
 
     // Determine ordered groups (N7) and shared domain sig names.
     let mut ordered_groups: Vec<OrderedGroup> = Vec::new();
@@ -3029,13 +3623,21 @@ pub fn import_sql_with(
                 idxs.filter(|v| !v.is_empty())
             })
             .collect();
+        let mut single_fk_actions = BTreeMap::new();
+        for ci in 0..t.columns.len() {
+            if let Some((_, _, act)) = single_fks.get(&(ti, ci)) {
+                single_fk_actions.insert(ci, act.clone());
+            }
+        }
         resolved_tables.push(ResolvedTable {
             sql_name: t.name.clone(),
             alloy_name: tid,
+            row_sig_name: table_row_sig_names[ti].clone(),
             columns: cols,
             col_by_lower: col_maps[ti].clone(),
             pks: table_pks[ti].clone(),
             uniques,
+            single_fk_actions,
             composite_fks: composite_fks[ti].clone(),
         });
     }
@@ -3044,16 +3646,17 @@ pub fn import_sql_with(
     // unique indexes, and collect integer literals for N7 bitwidth.
     let mut table_checks_alloy: Vec<Vec<String>> = vec![Vec::new(); resolved_tables.len()];
     let mut all_int_lits: Vec<i64> = Vec::new();
+    let check_row_var = if opts.temporal { Some("this") } else { None };
 
     for (ti, t) in raw_tables.iter().enumerate() {
         for chk in &t.checks {
-            let mut ctx = EmitCtx {
-                tables: &resolved_tables,
-                ordered: &ordered_groups,
-                table_idx: ti,
-                row_var: None,
-                int_lits: Vec::new(),
-            };
+            let mut ctx = EmitCtx::for_table(
+                &resolved_tables,
+                &table_by_lower,
+                &ordered_groups,
+                ti,
+                check_row_var,
+            );
             match ctx.emit_tv(&chk.expr) {
                 Ok(tv) => {
                     let rule = tv.f.not();
@@ -3073,11 +3676,51 @@ pub fn import_sql_with(
         }
     }
 
+    let wrap_fact = |name: &str, body: &str| -> String {
+        if opts.temporal {
+            format!("fact {name} {{\n  always {{\n    {body}\n  }}\n}}")
+        } else {
+            format!("fact {name} {{\n  {body}\n}}")
+        }
+    };
+
     // Emit facts (single-col UNIQUE, multi-col UNIQUE, composite FKs, unique indexes).
     let mut used_facts: BTreeSet<String> = used_top.clone();
     let mut facts: Vec<String> = Vec::new();
     for (ti, t) in resolved_tables.iter().enumerate() {
         let tid = &t.alloy_name;
+        if opts.temporal {
+            if !t.columns.is_empty() {
+                let dname = alloc_unique(&format!("{tid}_domain"), &mut used_facts);
+                let empties: Vec<String> = t
+                    .columns
+                    .iter()
+                    .map(|c| format!("no x.{}", c.alloy_name))
+                    .collect();
+                facts.push(wrap_fact(
+                    &dname,
+                    &format!(
+                        "all x: {} - {tid} | {}",
+                        t.row_sig_name,
+                        empties.join(" and ")
+                    ),
+                ));
+            }
+            if !table_checks_alloy[ti].is_empty() {
+                let cname = alloc_unique(&format!("{tid}_checks"), &mut used_facts);
+                facts.push(wrap_fact(
+                    &cname,
+                    &format!(
+                        "all this: {tid} | {}",
+                        table_checks_alloy[ti]
+                            .iter()
+                            .map(|c| format!("({c})"))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                ));
+            }
+        }
         for c in &t.columns {
             if c.unique {
                 let cid = &c.alloy_name;
@@ -3087,8 +3730,9 @@ pub fn import_sql_with(
                 } else {
                     format!("some a.{cid} implies a.{cid} != b.{cid}")
                 };
-                facts.push(format!(
-                    "fact {fname} {{\n  all disj a, b: {tid} | {guard}\n}}"
+                facts.push(wrap_fact(
+                    &fname,
+                    &format!("all disj a, b: {tid} | {guard}"),
                 ));
             }
         }
@@ -3108,9 +3752,9 @@ pub fn import_sql_with(
                     }
                 })
                 .collect();
-            facts.push(format!(
-                "fact {fname} {{\n  no disj a, b: {tid} | {}\n}}",
-                eqs.join(" and ")
+            facts.push(wrap_fact(
+                &fname,
+                &format!("no disj a, b: {tid} | {}", eqs.join(" and ")),
             ));
         }
         for (idx, cfk) in t.composite_fks.iter().enumerate() {
@@ -3174,7 +3818,7 @@ pub fn import_sql_with(
             } else {
                 format!("({}) implies ({rhs})", nonnulls.join(" and "))
             };
-            facts.push(format!("fact {fname} {{\n  all x: {tid} | {body}\n}}"));
+            facts.push(wrap_fact(&fname, &format!("all x: {tid} | {body}")));
         }
     }
 
@@ -3204,20 +3848,20 @@ pub fn import_sql_with(
         };
         let mut conds = Vec::new();
         if let Some(filter) = &idx.filter {
-            let mut ctx_a = EmitCtx {
-                tables: &resolved_tables,
-                ordered: &ordered_groups,
-                table_idx: ti,
-                row_var: Some("a"),
-                int_lits: Vec::new(),
-            };
-            let mut ctx_b = EmitCtx {
-                tables: &resolved_tables,
-                ordered: &ordered_groups,
-                table_idx: ti,
-                row_var: Some("b"),
-                int_lits: Vec::new(),
-            };
+            let mut ctx_a = EmitCtx::for_table(
+                &resolved_tables,
+                &table_by_lower,
+                &ordered_groups,
+                ti,
+                Some("a"),
+            );
+            let mut ctx_b = EmitCtx::for_table(
+                &resolved_tables,
+                &table_by_lower,
+                &ordered_groups,
+                ti,
+                Some("b"),
+            );
             match (ctx_a.emit_tv(filter), ctx_b.emit_tv(filter)) {
                 (Ok(tva), Ok(tvb)) => {
                     all_int_lits.extend(ctx_a.int_lits);
@@ -3254,12 +3898,28 @@ pub fn import_sql_with(
             &format!("{}_uniq_{}", t.alloy_name, idx.name),
             &mut used_facts,
         );
-        facts.push(format!(
-            "fact {fname} {{\n  no disj a, b: {} | {}\n}}",
-            t.alloy_name,
-            conds.join(" and ")
+        facts.push(wrap_fact(
+            &fname,
+            &format!("no disj a, b: {} | {}", t.alloy_name, conds.join(" and ")),
         ));
     }
+
+    // N6: Temporal step predicates (`insert`, `update`, `delete`, `nothing`),
+    // triggers, and `fact trace`.
+    let temporal_preds = if opts.temporal {
+        emit_temporal_steps(
+            &resolved_tables,
+            &table_by_lower,
+            &ordered_groups,
+            &raw_triggers,
+            &mut used_facts,
+            &mut all_int_lits,
+            &mut table_skipped,
+            &mut top_skipped,
+        )
+    } else {
+        Vec::new()
+    };
 
     // Assemble the Alloy 6 output text.
     let mut out = String::from("-- Generated by Elinvar from SQL DDL\n\n");
@@ -3295,6 +3955,10 @@ pub fn import_sql_with(
     }
 
     for (ti, t) in resolved_tables.iter().enumerate() {
+        let var_kw = if opts.temporal { "var " } else { "" };
+        if opts.temporal {
+            let _ = writeln!(out, "sig {} {{}}", t.row_sig_name);
+        }
         let fields: Vec<String> =
             t.columns
                 .iter()
@@ -3310,15 +3974,20 @@ pub fn import_sql_with(
                         ResolvedKind::Enum { sig_name, .. }
                         | ResolvedKind::Domain { sig_name, .. } => sig_name.clone(),
                     };
-                    format!("  {}: {mult} {target}", c.alloy_name)
+                    format!("  {var_kw}{}: {mult} {target}", c.alloy_name)
                 })
                 .collect();
-        if fields.is_empty() {
-            let _ = write!(out, "sig {} {{}}", t.alloy_name);
+        let header = if opts.temporal {
+            format!("var sig {} in {}", t.alloy_name, t.row_sig_name)
         } else {
-            let _ = write!(out, "sig {} {{\n{}\n}}", t.alloy_name, fields.join(",\n"));
+            format!("sig {}", t.alloy_name)
+        };
+        if fields.is_empty() {
+            let _ = write!(out, "{header} {{}}");
+        } else {
+            let _ = write!(out, "{header} {{\n{}\n}}", fields.join(",\n"));
         }
-        if table_checks_alloy[ti].is_empty() {
+        if opts.temporal || table_checks_alloy[ti].is_empty() {
             out.push('\n');
         } else {
             let _ = writeln!(out, " {{\n  {}\n}}", table_checks_alloy[ti].join("\n  "));
@@ -3335,6 +4004,9 @@ pub fn import_sql_with(
 
     for f in &facts {
         let _ = writeln!(out, "{f}\n");
+    }
+    for p in &temporal_preds {
+        let _ = writeln!(out, "{p}\n");
     }
     for sk in &top_skipped {
         let _ = writeln!(
@@ -3355,6 +4027,9 @@ pub fn import_sql_with(
             .any(|c| matches!(c.kind, ResolvedKind::Int))
     });
     let mut buts = Vec::new();
+    if opts.temporal {
+        buts.push("4 steps".to_string());
+    }
     let bw = required_bitwidth(&all_int_lits);
     if uses_int && bw > 4 {
         buts.push(format!("{bw} Int"));
@@ -3396,6 +4071,599 @@ pub fn import_sql_with(
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
         skipped: all_skipped,
     })
+}
+
+fn frame_table(t: &ResolvedTable) -> String {
+    if t.columns.is_empty() {
+        format!("{}' = {}", t.alloy_name, t.alloy_name)
+    } else {
+        let eqs: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| format!("(x.{})' = x.{}", c.alloy_name, c.alloy_name))
+            .collect();
+        format!(
+            "{}' = {} and (all x: {} | {})",
+            t.alloy_name,
+            t.alloy_name,
+            t.row_sig_name,
+            eqs.join(" and ")
+        )
+    }
+}
+
+fn frame_other_rows(t: &ResolvedTable, excluded: &str) -> Option<String> {
+    if t.columns.is_empty() {
+        return None;
+    }
+    let eqs: Vec<String> = t
+        .columns
+        .iter()
+        .map(|c| format!("(x.{})' = x.{}", c.alloy_name, c.alloy_name))
+        .collect();
+    Some(format!(
+        "(all x: {} - ({excluded}) | {})",
+        t.row_sig_name,
+        eqs.join(" and ")
+    ))
+}
+
+fn trigger_ctx<'a>(
+    tables: &'a [ResolvedTable],
+    table_by_lower: &'a BTreeMap<String, usize>,
+    ordered: &'a [OrderedGroup],
+    ti: usize,
+    has_old: bool,
+    has_new: bool,
+) -> EmitCtx<'a> {
+    let mut quals = BTreeMap::new();
+    if has_old {
+        quals.insert(
+            "old".to_string(),
+            RowBinding {
+                table_idx: ti,
+                row_var: Some("r".to_string()),
+                primed: false,
+            },
+        );
+    }
+    if has_new {
+        quals.insert(
+            "new".to_string(),
+            RowBinding {
+                table_idx: ti,
+                row_var: Some("r".to_string()),
+                primed: true,
+            },
+        );
+    }
+    EmitCtx {
+        tables,
+        table_by_lower,
+        ordered,
+        default: None,
+        quals,
+        allow_exists: true,
+        sub_counter: 0,
+        int_lits: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_trigger_fire_cond(
+    tr: &ParsedTrigger,
+    ti: usize,
+    tables: &[ResolvedTable],
+    table_by_lower: &BTreeMap<String, usize>,
+    ordered: &[OrderedGroup],
+    has_old: bool,
+    has_new: bool,
+    int_lits: &mut Vec<i64>,
+) -> Result<AlloyF, String> {
+    let mut cond = AlloyF::True;
+    if let TriggerEvent::Update { cols } = &tr.event
+        && !cols.is_empty()
+    {
+        let t = &tables[ti];
+        let mut changed = AlloyF::False;
+        for c in cols {
+            let Some(&ci) = t.col_by_lower.get(&c.to_ascii_lowercase()) else {
+                return Err(format!("trigger UPDATE OF names unknown column `{c}`"));
+            };
+            let cname = &t.columns[ci].alloy_name;
+            changed = changed.or(AlloyF::atom(
+                format!("(r.{cname})' != r.{cname}"),
+                Some(format!("(r.{cname})' = r.{cname}")),
+            ));
+        }
+        cond = cond.and(changed);
+    }
+    if let Some(when) = &tr.when {
+        let mut ctx = trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
+        let tv = ctx.emit_tv(when)?;
+        int_lits.extend(ctx.int_lits);
+        cond = cond.and(tv.t);
+    }
+    Ok(cond)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_trigger_insert_assignment(
+    ctx: &mut EmitCtx<'_>,
+    target_ti: usize,
+    target_ci: usize,
+    val: &SqlExpr,
+    wvar: &str,
+) -> Result<String, String> {
+    let target_col = &ctx.tables[target_ti].columns[target_ci];
+    let lhs = format!("({wvar}.{})'", target_col.alloy_name);
+    match val {
+        SqlExpr::Lit(SqlLit::Null) => Ok(format!("no {lhs}")),
+        SqlExpr::Lit(SqlLit::Num(n)) => {
+            if matches!(target_col.kind, ResolvedKind::Int) {
+                ctx.note_int(*n)?;
+                Ok(format!("int[{lhs}] = {n}"))
+            } else if matches!(target_col.kind, ResolvedKind::Bool) && (*n == 0 || *n == 1) {
+                let b = if *n == 1 { "SqlTrue" } else { "SqlFalse" };
+                Ok(format!("{lhs} = {b}"))
+            } else {
+                Err(format!(
+                    "integer literal `{n}` incompatible with target column `{}`",
+                    target_col.sql_name
+                ))
+            }
+        }
+        SqlExpr::Lit(SqlLit::Bool(b)) => {
+            if matches!(target_col.kind, ResolvedKind::Bool) {
+                let bname = if *b { "SqlTrue" } else { "SqlFalse" };
+                Ok(format!("{lhs} = {bname}"))
+            } else {
+                Err(format!(
+                    "boolean literal incompatible with target column `{}`",
+                    target_col.sql_name
+                ))
+            }
+        }
+        SqlExpr::Lit(SqlLit::Str(s)) => match &target_col.kind {
+            ResolvedKind::Enum { values, .. } => values
+                .get(s)
+                .map(|ev| format!("{lhs} = {ev}"))
+                .ok_or_else(|| {
+                    format!(
+                        "string `{s}` is not in target column `{}`'s values",
+                        target_col.sql_name
+                    )
+                }),
+            ResolvedKind::Domain { literals, .. } => literals
+                .get(s)
+                .map(|ev| format!("{lhs} = {ev}"))
+                .ok_or_else(|| {
+                    format!(
+                        "string `{s}` is not registered on target column `{}`",
+                        target_col.sql_name
+                    )
+                }),
+            _ => Err(format!(
+                "string literal incompatible with target column `{}`",
+                target_col.sql_name
+            )),
+        },
+        SqlExpr::Col { qual, name } => {
+            let cr = ctx.resolve_col(qual, name)?;
+            let src_col = &ctx.tables[cr.binding.table_idx].columns[cr.col_idx];
+            // B3-style row-ref match: `VALUES (NEW.id)` into an FK referencing this table's `id`.
+            if let ResolvedKind::Ref {
+                target_table: fk_t,
+                target_col: fk_c,
+            } = &target_col.kind
+                && *fk_t == cr.binding.table_idx
+                && *fk_c == cr.col_idx
+            {
+                return Ok(format!("{lhs} = {}", cr.binding.self_expr()));
+            }
+            let src_acc = cr.binding.col_access(ctx.tables, cr.col_idx);
+            if same_alloy_domain(&src_col.kind, &target_col.kind) {
+                return Ok(format!("{lhs} = {src_acc}"));
+            }
+            let (eff_src, eff_k) = ctx.effective_col_expr(&cr, &src_acc);
+            if same_alloy_domain(&eff_k, &target_col.kind) {
+                return Ok(format!("{lhs} = {eff_src}"));
+            }
+            if let (ResolvedKind::Enum { values: sv, .. }, ResolvedKind::Enum { values: tv, .. }) =
+                (&eff_k, &target_col.kind)
+            {
+                let mut parts = Vec::new();
+                for (s_lit, s_ev) in sv {
+                    let Some(t_ev) = tv.get(s_lit) else {
+                        return Err(format!(
+                            "enum value `{s_lit}` on `{}` is not allowed on `{}`",
+                            src_col.sql_name, target_col.sql_name
+                        ));
+                    };
+                    parts.push(format!("({eff_src} = {s_ev} implies {lhs} = {t_ev})"));
+                }
+                if !src_col.not_null {
+                    parts.push(format!("(no {eff_src} implies no {lhs})"));
+                }
+                return Ok(format!("({})", parts.join(" and ")));
+            }
+            Err(format!(
+                "source column `{}` is incompatible with target column `{}` in trigger INSERT",
+                src_col.sql_name, target_col.sql_name
+            ))
+        }
+        _ => Err("unsupported expression in trigger INSERT VALUES".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_temporal_steps(
+    tables: &[ResolvedTable],
+    table_by_lower: &BTreeMap<String, usize>,
+    ordered: &[OrderedGroup],
+    triggers: &[ParsedTrigger],
+    used_names: &mut BTreeSet<String>,
+    all_int_lits: &mut Vec<i64>,
+    table_skipped: &mut [Vec<SqlSkipped>],
+    top_skipped: &mut Vec<SqlSkipped>,
+) -> Vec<String> {
+    // Index triggers by `(table_idx, event_kind)`.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum EvKind {
+        Insert,
+        Update,
+        Delete,
+    }
+    let mut by_table: BTreeMap<(usize, EvKind), Vec<&ParsedTrigger>> = BTreeMap::new();
+    for tr in triggers {
+        let Some(&ti) = table_by_lower.get(&tr.table.to_ascii_lowercase()) else {
+            top_skipped.push(SqlSkipped {
+                place: tr.place.clone(),
+                sql: tr.sql.clone(),
+                reason: format!("trigger references unknown table `{}`", tr.table),
+            });
+            continue;
+        };
+        let ek = match tr.event {
+            TriggerEvent::Insert => EvKind::Insert,
+            TriggerEvent::Update { .. } => EvKind::Update,
+            TriggerEvent::Delete => EvKind::Delete,
+        };
+        by_table.entry((ti, ek)).or_default().push(tr);
+    }
+
+    let mut preds = Vec::new();
+    let nothing_name = alloc_unique("nothing", used_names);
+    let all_frames: Vec<String> = tables.iter().map(frame_table).collect();
+    preds.push(format!(
+        "pred {nothing_name} {{\n  {}\n}}",
+        all_frames.join("\n  ")
+    ));
+
+    let mut trace_arms = vec![nothing_name];
+
+    for (ti, t) in tables.iter().enumerate() {
+        let tid = &t.alloy_name;
+        let rsig = &t.row_sig_name;
+
+        for ek in [EvKind::Insert, EvKind::Update, EvKind::Delete] {
+            let (prefix, has_old, has_new) = match ek {
+                EvKind::Insert => ("insert", false, true),
+                EvKind::Update => ("update", true, true),
+                EvKind::Delete => ("delete", true, false),
+            };
+            let pname = alloc_unique(&format!("{prefix}_{tid}"), used_names);
+            let mut lines: Vec<String> = Vec::new();
+            let mut modified_tables: BTreeSet<usize> = BTreeSet::new();
+            modified_tables.insert(ti);
+
+            match ek {
+                EvKind::Insert => {
+                    lines.push(format!("r not in {tid}"));
+                    lines.push(format!("{tid}' = {tid} + r"));
+                    if let Some(f) = frame_other_rows(t, "r") {
+                        lines.push(f);
+                    }
+                }
+                EvKind::Update => {
+                    lines.push(format!("r in {tid}"));
+                    lines.push(format!("{tid}' = {tid}"));
+                    if let Some(f) = frame_other_rows(t, "r") {
+                        lines.push(f);
+                    }
+                }
+                EvKind::Delete => {
+                    lines.push(format!("r in {tid}"));
+                    lines.push(format!("{tid}' = {tid} - r"));
+                    if let Some(f) = frame_other_rows(t, "r") {
+                        lines.push(f);
+                    }
+                    // Foreign-key delete effects on tables referencing `ti`.
+                    for (si, s) in tables.iter().enumerate() {
+                        let mut cascade_preds: Vec<String> = Vec::new();
+                        let mut set_null_cols: Vec<usize> = Vec::new();
+                        for (sci, scol) in s.columns.iter().enumerate() {
+                            if let ResolvedKind::Ref { target_table, .. } = scol.kind
+                                && target_table == ti
+                            {
+                                let act = s
+                                    .single_fk_actions
+                                    .get(&sci)
+                                    .cloned()
+                                    .unwrap_or(FkDeleteAction::Restrict);
+                                match act {
+                                    FkDeleteAction::Restrict => {
+                                        let dom = if si == ti {
+                                            format!("{} - r", s.alloy_name)
+                                        } else {
+                                            s.alloy_name.clone()
+                                        };
+                                        lines.push(format!(
+                                            "no x: {dom} | x.{} = r",
+                                            scol.alloy_name
+                                        ));
+                                    }
+                                    FkDeleteAction::Cascade if si != ti => {
+                                        cascade_preds.push(format!("x.{} = r", scol.alloy_name));
+                                    }
+                                    FkDeleteAction::SetNull if si != ti => {
+                                        set_null_cols.push(sci);
+                                    }
+                                    _ => {
+                                        // Self-referencing CASCADE/SET NULL falls back to table invariant.
+                                    }
+                                }
+                            }
+                        }
+                        for cfk in &s.composite_fks {
+                            if cfk.target_table != ti {
+                                continue;
+                            }
+                            let match_parts: Vec<String> = cfk
+                                .cols
+                                .iter()
+                                .zip(&cfk.target_cols)
+                                .map(|(&sc, &tc)| {
+                                    format!(
+                                        "x.{} = r.{}",
+                                        s.columns[sc].alloy_name, t.columns[tc].alloy_name
+                                    )
+                                })
+                                .collect();
+                            let mexpr = match_parts.join(" and ");
+                            match cfk.on_delete {
+                                FkDeleteAction::Restrict => {
+                                    let dom = if si == ti {
+                                        format!("{} - r", s.alloy_name)
+                                    } else {
+                                        s.alloy_name.clone()
+                                    };
+                                    lines.push(format!("no x: {dom} | {mexpr}"));
+                                }
+                                FkDeleteAction::Cascade if si != ti => {
+                                    cascade_preds.push(mexpr);
+                                }
+                                FkDeleteAction::SetNull if si != ti => {
+                                    for &sc in &cfk.cols {
+                                        if !set_null_cols.contains(&sc) {
+                                            set_null_cols.push(sc);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !cascade_preds.is_empty() {
+                            modified_tables.insert(si);
+                            let del_set = format!(
+                                "{{ x: {} | {} }}",
+                                s.alloy_name,
+                                cascade_preds.join(" or ")
+                            );
+                            lines.push(format!("{}' = {} - {del_set}", s.alloy_name, s.alloy_name));
+                            if let Some(f) = frame_other_rows(s, &del_set) {
+                                lines.push(f);
+                            }
+                        } else if !set_null_cols.is_empty() {
+                            modified_tables.insert(si);
+                            lines.push(format!("{}' = {}", s.alloy_name, s.alloy_name));
+                            for (sci, scol) in s.columns.iter().enumerate() {
+                                let cname = &scol.alloy_name;
+                                if set_null_cols.contains(&sci) {
+                                    lines.push(format!(
+                                        "all x: {} | ((x in {} and x.{cname} = r) implies no (x.{cname})') and ((x not in {} or x.{cname} != r) implies (x.{cname})' = x.{cname})",
+                                        s.row_sig_name, s.alloy_name, s.alloy_name
+                                    ));
+                                } else {
+                                    lines.push(format!(
+                                        "all x: {} | (x.{cname})' = x.{cname}",
+                                        s.row_sig_name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Triggers on `(ti, ek)`.
+            if let Some(trs) = by_table.get(&(ti, ek)) {
+                for &tr in trs {
+                    let fire = match emit_trigger_fire_cond(
+                        tr,
+                        ti,
+                        tables,
+                        table_by_lower,
+                        ordered,
+                        has_old,
+                        has_new,
+                        all_int_lits,
+                    ) {
+                        Ok(f) => f,
+                        Err(reason) => {
+                            table_skipped[ti].push(SqlSkipped {
+                                place: tr.place.clone(),
+                                sql: tr.sql.clone(),
+                                reason,
+                            });
+                            continue;
+                        }
+                    };
+                    match &tr.action {
+                        TriggerAction::Raise => {
+                            let guard = fire.not();
+                            lines.push(guard.render());
+                        }
+                        TriggerAction::Insert {
+                            target_table,
+                            cols,
+                            values,
+                        } => {
+                            let Some(&target_ti) =
+                                table_by_lower.get(&target_table.to_ascii_lowercase())
+                            else {
+                                table_skipped[ti].push(SqlSkipped {
+                                    place: tr.place.clone(),
+                                    sql: tr.sql.clone(),
+                                    reason: format!(
+                                        "trigger INSERT targets unknown table `{target_table}`"
+                                    ),
+                                });
+                                continue;
+                            };
+                            if modified_tables.contains(&target_ti) {
+                                table_skipped[ti].push(SqlSkipped {
+                                    place: tr.place.clone(),
+                                    sql: tr.sql.clone(),
+                                    reason: format!(
+                                        "table `{target_table}` is already modified in this step"
+                                    ),
+                                });
+                                continue;
+                            }
+                            let target = &tables[target_ti];
+                            let target_col_idxs: Result<Vec<usize>, String> = if cols.is_empty() {
+                                Ok((0..target.columns.len()).collect())
+                            } else {
+                                cols.iter()
+                                    .map(|c| {
+                                        target
+                                            .col_by_lower
+                                            .get(&c.to_ascii_lowercase())
+                                            .copied()
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "trigger INSERT names unknown column `{c}` on `{}`",
+                                                    target.sql_name
+                                                )
+                                            })
+                                    })
+                                    .collect()
+                            };
+                            let target_col_idxs = match target_col_idxs {
+                                Ok(v) if v.len() == values.len() => v,
+                                Ok(_) => {
+                                    table_skipped[ti].push(SqlSkipped {
+                                        place: tr.place.clone(),
+                                        sql: tr.sql.clone(),
+                                        reason: "trigger INSERT column count does not match VALUES"
+                                            .to_string(),
+                                    });
+                                    continue;
+                                }
+                                Err(reason) => {
+                                    table_skipped[ti].push(SqlSkipped {
+                                        place: tr.place.clone(),
+                                        sql: tr.sql.clone(),
+                                        reason,
+                                    });
+                                    continue;
+                                }
+                            };
+                            let mut ctx =
+                                trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
+                            let mut assigns = Vec::new();
+                            let mut assigned_set = BTreeSet::new();
+                            let mut fail: Option<String> = None;
+                            for (&tci, val_expr) in target_col_idxs.iter().zip(values) {
+                                match emit_trigger_insert_assignment(
+                                    &mut ctx, target_ti, tci, val_expr, "w",
+                                ) {
+                                    Ok(a) => {
+                                        assigns.push(a);
+                                        assigned_set.insert(tci);
+                                    }
+                                    Err(reason) => {
+                                        fail = Some(reason);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(reason) = fail {
+                                table_skipped[ti].push(SqlSkipped {
+                                    place: tr.place.clone(),
+                                    sql: tr.sql.clone(),
+                                    reason,
+                                });
+                                continue;
+                            }
+                            all_int_lits.extend(ctx.int_lits);
+                            for (tci, tc) in target.columns.iter().enumerate() {
+                                if !assigned_set.contains(&tci) && !tc.not_null {
+                                    assigns.push(format!("no (w.{})'", tc.alloy_name));
+                                }
+                            }
+                            modified_tables.insert(target_ti);
+                            let mut insert_parts = vec![format!(
+                                "{}' = {} + w",
+                                target.alloy_name, target.alloy_name
+                            )];
+                            if let Some(f) = frame_other_rows(target, "w") {
+                                insert_parts.push(f);
+                            }
+                            insert_parts.extend(assigns);
+                            let do_insert = format!(
+                                "(some w: {} - {} | {})",
+                                target.row_sig_name,
+                                target.alloy_name,
+                                insert_parts.join(" and ")
+                            );
+                            if fire == AlloyF::True {
+                                lines.push(do_insert);
+                            } else {
+                                let no_change = frame_table(target);
+                                lines.push(format!(
+                                    "(({}) implies {do_insert}) and (({}) implies ({no_change}))",
+                                    fire.render(),
+                                    fire.not().render()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Frame every table untouched by this step and its triggers.
+            for (ui, u) in tables.iter().enumerate() {
+                if !modified_tables.contains(&ui) {
+                    lines.push(frame_table(u));
+                }
+            }
+
+            preds.push(format!(
+                "pred {pname}[r: {rsig}] {{\n  {}\n}}",
+                lines.join("\n  ")
+            ));
+            trace_arms.push(format!("(some r: {rsig} | {pname}[r])"));
+        }
+    }
+
+    let trace_name = alloc_unique("trace", used_names);
+    preds.push(format!(
+        "fact {trace_name} {{\n  always (\n    {}\n  )\n}}",
+        trace_arms.join("\n    or ")
+    ));
+    preds
 }
 
 fn effective_kind(tables: &[ResolvedTable], kind: &ResolvedKind) -> ResolvedKind {
