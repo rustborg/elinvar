@@ -941,6 +941,10 @@ impl<'m> Command<'m> {
     /// atoms, stated as Alloy's `BoundsComputer.size` states it at `59ba203`
     /// (LOGIC.md 12.9).
     pub fn facts(&self) -> Formula {
+        self.facts_for(None)
+    }
+
+    pub(crate) fn facts_for(&self, bounds: Option<&Bounds>) -> Formula {
         let m = self.model;
         let mut fs = vec![m.all_facts()];
         let mut done: Vec<usize> = Vec::new();
@@ -952,6 +956,16 @@ impl<'m> Command<'m> {
                 continue;
             }
             done.push(i);
+            // An exact bound of size `k` already enforces `exactly k`.
+            if *exact
+                && let Some(b) = bounds
+                && let (Some(lo), Some(hi)) =
+                    (b.lower(&m.sets[i].relation), b.upper(&m.sets[i].relation))
+                && lo == hi
+                && lo.len() == *k
+            {
+                continue;
+            }
             // A bound no smaller than the parent's atoms says nothing.
             let room = self.size_of(m.top(i)).map_or(0, |(n, _)| n);
             if !*exact && *k >= room {
@@ -1123,9 +1137,46 @@ impl<'m> Command<'m> {
         } else {
             u
         };
-        let atoms_of = |i: usize| -> Result<TupleSet, Error> {
+        // Tight lower and upper atom lists per set (LOGIC.md 12.9): static
+        // exact extensions of an unordered top-level set get disjoint exact
+        // atoms, as Alloy's BoundsComputer assigns them.
+        let mut set_lower: Vec<Vec<u64>> = (0..m.sets.len())
+            .map(|i| {
+                if sizes[i].1 {
+                    ranges[i].clone().collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut set_upper: Vec<Vec<u64>> = (0..m.sets.len())
+            .map(|i| ranges[m.top(i)].clone().collect())
+            .collect();
+        for (top, s) in m.sets.iter().enumerate() {
+            if matches!(s.kind, SetKind::Sub { .. }) || m.is_ordered(top) || s.ints {
+                continue;
+            }
+            if let Some((lo, hi)) = self.extends_bounds(top, ranges[top].clone(), sizes[top].1) {
+                for (i, atoms) in lo {
+                    set_lower[i] = atoms;
+                }
+                for (i, atoms) in hi {
+                    set_upper[i] = atoms;
+                }
+            }
+        }
+        for (i, s) in m.sets.iter().enumerate() {
+            if let SetKind::Sub {
+                parent,
+                extends: false,
+            } = s.kind
+            {
+                set_upper[i] = set_upper[parent].clone();
+            }
+        }
+        let make_set = |atoms: &[u64]| -> Result<TupleSet, Error> {
             let mut t = TupleSet::empty(&u, 1)?;
-            for a in ranges[m.top(i)].clone() {
+            for &a in atoms {
                 t.insert_index(a)?;
             }
             Ok(t)
@@ -1133,12 +1184,9 @@ impl<'m> Command<'m> {
         let mut b = Bounds::new(&u);
         let one = |e: Error| vec![e];
         for (i, s) in m.sets.iter().enumerate() {
-            let upper = atoms_of(i).map_err(one)?;
-            if sizes[i].1 {
-                b.bound_exactly(&s.relation, upper).map_err(one)?;
-            } else {
-                b.bound_upper(&s.relation, upper).map_err(one)?;
-            }
+            let lower = make_set(&set_lower[i]).map_err(one)?;
+            let upper = make_set(&set_upper[i]).map_err(one)?;
+            b.bound(&s.relation, lower, upper).map_err(one)?;
         }
         let n = u.size() as u64;
         for r in &m.relations {
@@ -1147,7 +1195,7 @@ impl<'m> Command<'m> {
             for c in &r.columns {
                 let mut atoms: Vec<u64> = Vec::new();
                 for &i in c {
-                    for a in ranges[m.top(i)].clone() {
+                    for &a in &set_upper[i] {
                         if !atoms.contains(&a) {
                             atoms.push(a);
                         }
@@ -1181,13 +1229,134 @@ impl<'m> Command<'m> {
         Ok(b)
     }
 
+    /// Assigns disjoint exact atoms to static `one` and `exactly k`
+    /// extensions of an unordered top-level set `top`, as Alloy's
+    /// `BoundsComputer.computeLowerBound` and `computeUpperBound` do.
+    /// Returns `None` if any set in the extension tree changes over time or
+    /// if the requested exact sizes conflict with the available atoms.
+    #[allow(clippy::type_complexity)]
+    fn extends_bounds(
+        &self,
+        top: usize,
+        range: std::ops::Range<u64>,
+        top_exact: bool,
+    ) -> Option<(Vec<(usize, Vec<u64>)>, Vec<(usize, Vec<u64>)>)> {
+        let m = self.model;
+        let ext_children = |parent: usize| -> Vec<usize> {
+            (0..m.sets.len())
+                .filter(|&j| {
+                    m.sets[j].kind
+                        == SetKind::Sub {
+                            parent,
+                            extends: true,
+                        }
+                })
+                .collect()
+        };
+        // Collect every set in `top`'s extension tree; skip if any changes.
+        let mut tree = vec![top];
+        let mut cursor = 0;
+        while cursor < tree.len() {
+            let cur = tree[cursor];
+            cursor += 1;
+            if m.sets[cur].relation.is_changing() {
+                return None;
+            }
+            tree.extend(ext_children(cur));
+        }
+        let exact_target = |j: usize| -> Option<usize> {
+            if j == top {
+                return None;
+            }
+            if m.sets[j].one {
+                return Some(1);
+            }
+            self.scopes
+                .iter()
+                .rev()
+                .find(|(e, _, _)| m.index_of(e) == Some(j))
+                .and_then(|&(_, k, exact)| exact.then_some(k))
+        };
+        if !tree.iter().any(|&j| exact_target(j).is_some()) {
+            return None;
+        }
+        let mut pool: std::collections::VecDeque<u64> = range.clone().collect();
+        let mut lower: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        fn compute_lower(
+            node: usize,
+            ext_children: &dyn Fn(usize) -> Vec<usize>,
+            exact_target: &dyn Fn(usize) -> Option<usize>,
+            pool: &mut std::collections::VecDeque<u64>,
+            lower: &mut BTreeMap<usize, Vec<u64>>,
+        ) -> Option<Vec<u64>> {
+            let mut atoms = Vec::new();
+            for c in ext_children(node) {
+                atoms.extend(compute_lower(c, ext_children, exact_target, pool, lower)?);
+            }
+            if let Some(k) = exact_target(node) {
+                if k < atoms.len() {
+                    return None;
+                }
+                let need = k - atoms.len();
+                if need > pool.len() {
+                    return None;
+                }
+                for _ in 0..need {
+                    atoms.push(pool.pop_front()?);
+                }
+            }
+            atoms.sort_unstable();
+            lower.insert(node, atoms.clone());
+            Some(atoms)
+        }
+        compute_lower(top, &ext_children, &exact_target, &mut pool, &mut lower)?;
+        if top_exact {
+            lower.insert(top, range.clone().collect());
+        }
+        let mut upper: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        upper.insert(top, range.collect());
+        fn compute_upper(
+            node: usize,
+            ext_children: &dyn Fn(usize) -> Vec<usize>,
+            exact_target: &dyn Fn(usize) -> Option<usize>,
+            lower: &BTreeMap<usize, Vec<u64>>,
+            upper: &mut BTreeMap<usize, Vec<u64>>,
+        ) {
+            let children = ext_children(node);
+            let mut claimed: Vec<u64> = children
+                .iter()
+                .flat_map(|c| lower[c].iter().copied())
+                .collect();
+            claimed.sort_unstable();
+            let free: Vec<u64> = upper[&node]
+                .iter()
+                .copied()
+                .filter(|a| claimed.binary_search(a).is_err())
+                .collect();
+            for c in children {
+                let hi = if exact_target(c).is_some() {
+                    lower[&c].clone()
+                } else {
+                    let mut u = lower[&c].clone();
+                    u.extend(&free);
+                    u.sort_unstable();
+                    u
+                };
+                upper.insert(c, hi);
+                compute_upper(c, ext_children, exact_target, lower, upper);
+            }
+        }
+        compute_upper(top, &ext_children, &exact_target, &lower, &mut upper);
+        Some((lower.into_iter().collect(), upper.into_iter().collect()))
+    }
+
     /// Runs the command.
     ///
     /// Errors: those of [`Command::bounds`], then every error of the
     /// formulas.
     pub fn solve(&self) -> Result<Outcome, Vec<Error>> {
         let bounds = self.bounds()?;
-        let facts = self.facts();
+        let facts = self.facts_for(Some(&bounds));
         let mut out = if self.is_check {
             check(&bounds, &facts, &self.formula, &self.options)?
         } else {

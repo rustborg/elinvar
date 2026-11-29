@@ -39,17 +39,26 @@ impl std::ops::Not for Bool {
     }
 }
 
+/// A gate of the circuit.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Gate {
+    And(Vec<Bool>),
+    Xor(Bool, Bool),
+    Maj(Bool, Bool, Bool),
+}
+
 /// The circuit and the clauses already made from it.
 #[derive(Default)]
 pub struct Circuit {
     primary: u32,
-    /// The inputs of each gate; gate `k` is node `primary + 1 + k`.
-    gates: Vec<Vec<Bool>>,
+    /// Each gate; gate `k` is node `primary + 1 + k`.
+    gates: Vec<Gate>,
     /// Lookup only, never iterated (AGENTS.md law 16).
-    shared: BTreeMap<Vec<Bool>, u32>,
+    shared: BTreeMap<Gate, u32>,
     /// Which of each gate's clauses are in the solver: bit 1 those that
-    /// hold where it occurs positively (the gate implies each input), bit 2
-    /// those for where it occurs negatively (the inputs imply the gate).
+    /// hold where it occurs positively (the gate implies its inputs'
+    /// condition), bit 2 those for where it occurs negatively (the inputs'
+    /// condition implies the gate).
     encoded: Vec<u8>,
     /// Solver variables made so far: one per node from 1.
     solver_vars: u32,
@@ -101,16 +110,81 @@ impl Circuit {
         match xs.len() {
             0 => Bool::TRUE,
             1 => xs[0],
-            _ => {
-                if let Some(&g) = self.shared.get(&xs) {
-                    return Bool(g * 2);
-                }
-                let node = self.primary + 1 + self.gates.len() as u32;
-                self.gates.push(xs.clone());
-                self.encoded.push(0);
-                self.shared.insert(xs, node);
-                Bool(node * 2)
-            }
+            _ => self.intern(Gate::And(xs)),
+        }
+    }
+
+    fn intern(&mut self, gate: Gate) -> Bool {
+        if let Some(&g) = self.shared.get(&gate) {
+            return Bool(g * 2);
+        }
+        let node = self.primary + 1 + self.gates.len() as u32;
+        self.gates.push(gate.clone());
+        self.encoded.push(0);
+        self.shared.insert(gate, node);
+        Bool(node * 2)
+    }
+
+    /// `a xor b`, simplified and shared as one gate (LOGIC.md 16.4).
+    pub fn xor(&mut self, a: Bool, b: Bool) -> Bool {
+        if a == Bool::FALSE {
+            return b;
+        }
+        if b == Bool::FALSE {
+            return a;
+        }
+        if a == Bool::TRUE {
+            return !b;
+        }
+        if b == Bool::TRUE {
+            return !a;
+        }
+        if a == b {
+            return Bool::FALSE;
+        }
+        if a == !b {
+            return Bool::TRUE;
+        }
+        // xor(!x, y) == !xor(x, y): store both inputs positive and sorted.
+        let flip = a.negated() ^ b.negated();
+        let (mut x, mut y) = (Bool(a.node() * 2), Bool(b.node() * 2));
+        if x > y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let g = self.intern(Gate::Xor(x, y));
+        if flip { !g } else { g }
+    }
+
+    /// Majority of three values: true when at least two are true (LOGIC.md 16.4).
+    pub fn maj(&mut self, a: Bool, b: Bool, c: Bool) -> Bool {
+        let mut xs = [a, b, c];
+        xs.sort_unstable();
+        let [x, y, z] = xs;
+        if x == y {
+            return x;
+        }
+        if y == z {
+            return y;
+        }
+        if x == !y {
+            return z;
+        }
+        if y == !z {
+            return x;
+        }
+        if x == Bool::TRUE {
+            return self.or([y, z]);
+        }
+        if x == Bool::FALSE {
+            return self.and([y, z]);
+        }
+        // maj(!x, !y, !z) == !maj(x, y, z): canonicalize the first input positive.
+        if x.negated() {
+            let mut ys = [!x, !y, !z];
+            ys.sort_unstable();
+            !self.intern(Gate::Maj(ys[0], ys[1], ys[2]))
+        } else {
+            self.intern(Gate::Maj(x, y, z))
         }
     }
 
@@ -188,9 +262,28 @@ impl Circuit {
             if need[k] == 0 {
                 continue;
             }
-            for &x in &self.gates[k] {
-                if let Some(j) = gate(x) {
-                    need[j] |= flip(need[k], x);
+            match &self.gates[k] {
+                Gate::And(xs) => {
+                    for &x in xs {
+                        if let Some(j) = gate(x) {
+                            need[j] |= flip(need[k], x);
+                        }
+                    }
+                }
+                Gate::Xor(a, b) => {
+                    // Xor uses both inputs in both polarities regardless of output polarity.
+                    for &x in &[*a, *b] {
+                        if let Some(j) = gate(x) {
+                            need[j] |= POSITIVE | NEGATIVE;
+                        }
+                    }
+                }
+                Gate::Maj(a, b, c) => {
+                    for &x in &[*a, *b, *c] {
+                        if let Some(j) = gate(x) {
+                            need[j] |= flip(need[k], x);
+                        }
+                    }
                 }
             }
         }
@@ -201,15 +294,43 @@ impl Circuit {
             }
             self.encoded[k] |= missing;
             let g_lit = self.lit(Bool((self.primary + 1 + k as u32) * 2));
-            if missing & POSITIVE != 0 {
-                for &x in &self.gates[k] {
-                    solver.add_clause(&[!g_lit, self.lit(x)]);
+            match &self.gates[k] {
+                Gate::And(xs) => {
+                    if missing & POSITIVE != 0 {
+                        for &x in xs {
+                            solver.add_clause(&[!g_lit, self.lit(x)]);
+                        }
+                    }
+                    if missing & NEGATIVE != 0 {
+                        let mut long = vec![g_lit];
+                        long.extend(xs.iter().map(|&x| !self.lit(x)));
+                        solver.add_clause(&long);
+                    }
                 }
-            }
-            if missing & NEGATIVE != 0 {
-                let mut long = vec![g_lit];
-                long.extend(self.gates[k].iter().map(|&x| !self.lit(x)));
-                solver.add_clause(&long);
+                Gate::Xor(a, b) => {
+                    let (la, lb) = (self.lit(*a), self.lit(*b));
+                    if missing & POSITIVE != 0 {
+                        solver.add_clause(&[!g_lit, la, lb]);
+                        solver.add_clause(&[!g_lit, !la, !lb]);
+                    }
+                    if missing & NEGATIVE != 0 {
+                        solver.add_clause(&[g_lit, !la, lb]);
+                        solver.add_clause(&[g_lit, la, !lb]);
+                    }
+                }
+                Gate::Maj(a, b, c) => {
+                    let (la, lb, lc) = (self.lit(*a), self.lit(*b), self.lit(*c));
+                    if missing & POSITIVE != 0 {
+                        solver.add_clause(&[!g_lit, la, lb]);
+                        solver.add_clause(&[!g_lit, la, lc]);
+                        solver.add_clause(&[!g_lit, lb, lc]);
+                    }
+                    if missing & NEGATIVE != 0 {
+                        solver.add_clause(&[g_lit, !la, !lb]);
+                        solver.add_clause(&[g_lit, !la, !lc]);
+                        solver.add_clause(&[g_lit, !lb, !lc]);
+                    }
+                }
             }
         }
     }
@@ -236,8 +357,7 @@ mod tests {
     #[test]
     fn simplifications() {
         let mut c = Circuit::new();
-        let a = c.new_var();
-        let b = c.new_var();
+        let (a, b, d) = (c.new_var(), c.new_var(), c.new_var());
         assert_eq!(c.and([a, Bool::TRUE]), a);
         assert_eq!(c.and([a, Bool::FALSE]), Bool::FALSE);
         assert_eq!(c.and([a, !a]), Bool::FALSE);
@@ -247,6 +367,21 @@ mod tests {
         assert_eq!(c.and([b, a]), g);
         assert_eq!(c.gate_count(), 1);
         assert_eq!(c.or([a, !a]), Bool::TRUE);
+        assert_eq!(c.xor(a, Bool::FALSE), a);
+        assert_eq!(c.xor(a, Bool::TRUE), !a);
+        assert_eq!(c.xor(a, a), Bool::FALSE);
+        assert_eq!(c.xor(a, !a), Bool::TRUE);
+        let x = c.xor(a, b);
+        assert_eq!(c.xor(b, a), x);
+        assert_eq!(c.xor(!a, b), !x);
+        assert_eq!(c.xor(!a, !b), x);
+        assert_eq!(c.maj(a, a, b), a);
+        assert_eq!(c.maj(a, !a, b), b);
+        assert_eq!(c.maj(Bool::FALSE, a, b), g);
+        assert_eq!(c.maj(Bool::TRUE, a, b), c.or([a, b]));
+        let m = c.maj(a, b, d);
+        assert_eq!(c.maj(d, a, b), m);
+        assert_eq!(c.maj(!a, !b, !d), !m);
     }
 
     /// Records the clauses it is given.

@@ -762,27 +762,28 @@ impl<'c> Translator<'c> {
         match v.kind() {
             IntExprKind::Constant(k) => self.constant(*k),
             IntExprKind::Count(e) => {
-                // Each entry is a number of one bit, added in index order.
+                // LOGIC.md 16.4: balanced tree of adders over the entries of
+                // `e` in index order, as Kodkod's BooleanFactory.sum builds it.
                 let t = self.expr(e);
-                let mut acc = self.constant(0);
-                for &entry in t.entries.values() {
-                    let mut one = vec![Bool::FALSE; w];
-                    one[0] = entry;
-                    acc = self.add(&acc, &one, Bool::FALSE);
-                }
-                acc
+                let entries: Vec<Bool> = t.entries.values().copied().collect();
+                let mut sum = self.sum_bits(&entries);
+                sum.resize(w, Bool::FALSE);
+                sum
             }
             IntExprKind::Sum(e) => {
                 let t = self.expr(e);
-                let mut acc = self.constant(0);
-                for (atom, k) in self.ints.clone() {
-                    let entry = t.get(atom);
-                    let c = self.constant(k);
-                    let zero = self.constant(0);
-                    let term = self.ite_bits(entry, &c, &zero);
-                    acc = self.add(&acc, &term, Bool::FALSE);
-                }
-                acc
+                let terms: Vec<Vec<Bool>> = self
+                    .ints
+                    .clone()
+                    .into_iter()
+                    .map(|(atom, k)| {
+                        let entry = t.get(atom);
+                        let c = self.constant(k);
+                        let zero = self.constant(0);
+                        self.ite_bits(entry, &c, &zero)
+                    })
+                    .collect();
+                self.sum_tree(&terms)
             }
             IntExprKind::Binary(op, a, b) => {
                 let (x, y) = (self.int(a), self.int(b));
@@ -813,13 +814,46 @@ impl<'c> Translator<'c> {
                     let n = tr.int(body);
                     terms.push((g, n));
                 });
-                let mut acc = self.constant(0);
-                for (g, n) in terms {
-                    let zero = self.constant(0);
-                    let term = self.ite_bits(g, &n, &zero);
-                    acc = self.add(&acc, &term, Bool::FALSE);
-                }
-                acc
+                let terms: Vec<Vec<Bool>> = terms
+                    .into_iter()
+                    .map(|(g, n)| {
+                        let zero = self.constant(0);
+                        self.ite_bits(g, &n, &zero)
+                    })
+                    .collect();
+                self.sum_tree(&terms)
+            }
+        }
+    }
+
+    /// Balanced binary tree sum of 1-bit values, keeping only as many bits as
+    /// each subtree's maximum count needs, capped at `self.width`.
+    fn sum_bits(&mut self, bits: &[Bool]) -> Vec<Bool> {
+        match bits {
+            [] => vec![Bool::FALSE],
+            [only] => vec![*only],
+            _ => {
+                let mid = bits.len() / 2;
+                let mut left = self.sum_bits(&bits[..mid]);
+                let mut right = self.sum_bits(&bits[mid..]);
+                let need = (bits.len().ilog2() as usize + 1).min(self.width);
+                left.resize(need, Bool::FALSE);
+                right.resize(need, Bool::FALSE);
+                self.add(&left, &right, Bool::FALSE)
+            }
+        }
+    }
+
+    /// Balanced binary tree sum of `self.width`-bit numbers.
+    fn sum_tree(&mut self, terms: &[Vec<Bool>]) -> Vec<Bool> {
+        match terms {
+            [] => self.constant(0),
+            [only] => only.clone(),
+            _ => {
+                let mid = terms.len() / 2;
+                let left = self.sum_tree(&terms[..mid]);
+                let right = self.sum_tree(&terms[mid..]);
+                self.add(&left, &right, Bool::FALSE)
             }
         }
     }
@@ -837,19 +871,14 @@ impl<'c> Translator<'c> {
             .collect()
     }
 
-    /// LOGIC.md 16.4: `(x and not y) or (not x and y)`.
+    /// LOGIC.md 16.4: `x xor y`.
     fn xor(&mut self, x: Bool, y: Bool) -> Bool {
-        let a = self.circuit.and([x, !y]);
-        let b = self.circuit.and([!x, y]);
-        self.circuit.or([a, b])
+        self.circuit.xor(x, y)
     }
 
-    /// LOGIC.md 16.4: `(x and y) or (x and z) or (y and z)`.
+    /// LOGIC.md 16.4: majority of three values.
     fn maj(&mut self, x: Bool, y: Bool, z: Bool) -> Bool {
-        let a = self.circuit.and([x, y]);
-        let b = self.circuit.and([x, z]);
-        let c = self.circuit.and([y, z]);
-        self.circuit.or([a, b, c])
+        self.circuit.maj(x, y, z)
     }
 
     fn ite_bits(&mut self, c: Bool, x: &[Bool], y: &[Bool]) -> Vec<Bool> {
@@ -926,7 +955,7 @@ impl<'c> Translator<'c> {
         let parts: Vec<Bool> = x
             .iter()
             .zip(y)
-            .map(|(&a, &b)| self.circuit.iff(a, b))
+            .map(|(&a, &b)| !self.circuit.xor(a, b))
             .collect();
         self.circuit.and(parts)
     }

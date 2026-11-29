@@ -470,13 +470,17 @@ formula as the user wrote it ([section 12.7](#127-the-referee)).
 ### 12.3 The circuit
 
 A boolean value is the constant true, the constant false, a variable, or a
-gate. A gate is an `and` of two or more distinct values, sorted by number;
-`not` is a sign on a value, and `or` is the `not` of the `and` of the
-`not`s. Building a gate simplifies: an `and` with a false input is false,
-true inputs are dropped, an input together with its `not` gives false, a
-repeated input is kept once, an `and` of one input is that input, and an
-`and` of none is true. An `and` of the same inputs as an existing gate is
-that gate.
+gate. A gate is an `and` of two or more distinct values, sorted by number,
+an `xor` of two distinct positive values, or a `maj` (at least two of three
+values), shared when asked for with the same inputs. `not` is a sign on a
+value, and `or` is the `not` of the `and` of the `not`s. Building a gate
+simplifies: an `and` with a false input is false, true inputs are dropped,
+an input together with its `not` gives false, a repeated input is kept once,
+an `and` of one input is that input, and an `and` of none is true; `xor`
+and `maj` simplify constants, equal inputs, and complementary inputs, and
+canonicalize signs so that `xor(not a, b) = not xor(a, b)` and
+`maj(not a, not b, not c) = not maj(a, b, c)`. An existing gate with the
+same kind and inputs is returned unchanged.
 
 Variables are numbered from 1, relation by relation in bounds order, and
 within a relation by tuple index, one for each tuple in the upper bound and
@@ -509,12 +513,17 @@ value, without being computed again (R8).
 ### 12.4 Clauses
 
 The root value is asserted. Each gate the root reaches has the
-polarities it occurs in: the root occurs positively, and an input of a
-gate occurs as the gate does, or the other way round when it is negated.
-A gate `g = and(x1, ..., xm)` that occurs positively gives the clauses
-`(not g or xi)` for each `i`; one that occurs negatively gives
-`(g or not x1 or ... or not xm)`; one that occurs both ways gives both,
-gates in number order. This is Plaisted and Greenbaum's encoding, as
+polarities it occurs in: the root occurs positively, an input of `and` or
+`maj` occurs as the gate does (or the other way round when negated), and
+the inputs of `xor` occur in both polarities. A gate `g = and(x1, ..., xm)`
+that occurs positively gives the clauses `(not g or xi)` for each `i`, and
+negatively `(g or not x1 or ... or not xm)`. A gate `g = xor(a, b)` gives
+`(not g or a or b)` and `(not g or not a or not b)` positively, and
+`(g or not a or b)` and `(g or a or not b)` negatively. A gate
+`g = maj(a, b, c)` gives `(not g or a or b)`, `(not g or a or c)`, and
+`(not g or b or c)` positively, and `(g or not a or not b)`,
+`(g or not a or not c)`, and `(g or not b or not c)` negatively. Gates are
+encoded in number order. This is Plaisted and Greenbaum's encoding, as
 Kodkod's `Bool2CNFTranslator` makes it at `6e80244`. It has a model
 exactly when the root does, with the same primary variables, and only
 those are read. If the root is a constant, no clause is made: true is
@@ -531,12 +540,11 @@ For each part and each pair of neighbouring atoms `(a, b)` in it, the
 predicate compares two vectors: the primary variables whose tuple the swap
 moves, and the variables of the tuples they are moved to. The primary
 variables are taken relation by relation, in order of arity and then
-name, and within a relation in number order, as Kodkod takes them
-(`SymmetryBreaker.relParts` at `6e80244`). A pair of entries `(y, x)`
-after the pair `(x, y)` is left out: it can only matter once `x` and `y`
-are equal, as Kodkod's `atSameIndex` has it. The predicate asks that the
-first vector be no greater than the second in lexicographic order, false
-before true, comparing at most 20 entries. The predicate is
+bounds declaration order, and within a relation in number order. A pair of
+entries `(y, x)` after the pair `(x, y)` is left out: it can only matter
+once `x` and `y` are equal, as Kodkod's `atSameIndex` has it. The predicate
+asks that the first vector be no greater than the second in lexicographic
+order, false before true, comparing at most 20 entries. The predicate is
 on by default and can be turned off. With it on, instances that differ only
 by a renaming of atoms may be left out; a count of instances is meant with
 it off.
@@ -605,18 +613,22 @@ builder turns them into bounds and facts (R11).
   the order Alloy fixes for `util/ordering` whatever symmetry breaking says
   (DESIGN.md section 7.5).
 - A set that extends another may have a scope too, as in Alloy
-  (`ScopeComputer` and `BoundsComputer` at `59ba203`). It gets no atoms of
-  its own: its command has the fact that it has at most `k` atoms, or
-  exactly `k`, stated as `BoundsComputer.size` states it: `no s or some
-  v1, ..., vk: s | s = v1 + ... + vk`, with the `vi` disjoint for exactly
-  `k`, `lone s` and `one s` for 1, and `no s` for 0. A scope of at least
-  the parent's atoms adds nothing, as Alloy's does not. The atoms of the
-  extensions with an exact scope must fit in their top-level set, which
-  grows to hold them; and an abstract top-level set without a scope of its
-  own, each of whose extensions has a scope or is `one`, holds at most
-  their sum; and of an abstract set with a scope, all of whose extensions
-  but one have a scope or are `one`, the one left has the difference, or 0
-  (`derive_abstract_scope`).
+  (`ScopeComputer` and `BoundsComputer` at `59ba203`). When none of the
+  extensions under an unordered top-level set changes over time and their
+  exact sizes fit in the top-level set, each `one` or `exactly k` extension
+  gets disjoint exact atoms from its top-level set, bottom-up, and sibling
+  non-exact extensions exclude those atoms from their upper bounds, as
+  Alloy's `BoundsComputer` assigns them. Otherwise its command has the fact
+  that it has at most `k` atoms, or exactly `k`, stated as
+  `BoundsComputer.size` states it: `no s or some v1, ..., vk: s | s = v1 + ... + vk`,
+  with the `vi` disjoint for exactly `k`, `lone s` and `one s` for 1, and
+  `no s` for 0. A scope of at least the parent's atoms adds nothing, as
+  Alloy's does not. The atoms of the extensions with an exact scope must
+  fit in their top-level set, which grows to hold them; and an abstract
+  top-level set without a scope of its own, each of whose extensions has a
+  scope or is `one`, holds at most their sum; and of an abstract set with a
+  scope, all of whose extensions but one have a scope or are `one`, the one
+  left has the difference, or 0 (`derive_abstract_scope`).
 - `Int`, the set of integer atoms ([section 16](#16-integers)), is a top-level set that holds,
   in each command, exactly one atom for each integer of the command's
   bitwidth, named by it and from the least: `-8` to `7` at the default
@@ -983,10 +995,9 @@ when no atom has it.
 
 An integer expression becomes `w` boolean values, its bits in two's
 complement, the least significant first ([section 12.3](#123-the-circuit)). Every operation
-keeps only `w` bits, which wraps. Building them uses `xor(x, y)`, which is
-`(x and not y) or (not x and y)`, `ite(c, x, y)`, which is
-`(c and x) or (not c and y)`, and `maj(x, y, z)`, which is
-`(x and y) or (x and z) or (y and z)`, each built in the order written.
+keeps only `w` bits, which wraps. Building them uses the circuit's `xor`
+and `maj` gates ([section 12.3](#123-the-circuit)) and `ite(c, x, y)`, which is
+`(c and x) or (not c and y)`.
 
 - A number's bits are constants.
 - `a + b` adds bit by bit from bit 0 with a carry, first false: bit `i` is
@@ -1003,13 +1014,16 @@ keeps only `w` bits, which wraps. Building them uses `xor(x, y)`, which is
   true. Then `a / b` is `ite(xor(s, t), -q, q)` and `a % b` is
   `ite(s, -r, r)`, both on their `w` low bits; and where every bit of `b`
   is false, `a / b` is -1, 1, or 0 by the sign of `a`, and `a % b` is `a`.
-- `#e` adds up the entries of `e`'s table, in index order, each a number of
-  one bit. `sum e` adds, for each integer atom in index order, `ite` of its
-  entry with its integer and 0. `sum x: e | n` adds `ite` of each
-  binding's guard with `n` under it and 0, over bindings as quantifiers
-  ground them.
+- `#e` sums the entries of `e`'s table, in index order, with a balanced
+  binary tree of adders (as Kodkod's `BooleanFactory.sum` does), each
+  subtree wide enough for its count up to `w` bits, zero-extended to `w`.
+  `sum e` sums, in a balanced binary tree over integer atoms in index
+  order, `ite` of each atom's entry with its integer and 0.
+  `sum x: e | n` sums, in a balanced binary tree over bindings as
+  quantifiers ground them, `ite` of each binding's guard with `n` under it
+  and 0.
 - `F => a else b` is `ite` bit by bit.
-- `a = b` is the `and` of the bits' `iff`s. `a < b` is true where the sign
+- `a = b` is the `and` of `not xor(ai, bi)` over the bits. `a < b` is true where the sign
   bits differ and `a`'s is true, or where they agree and `a` is less as an
   unsigned number, which is decided at the highest bit where they differ.
   `a =< b` is `a < b or a = b`, and `>` and `>=` swap the operands.

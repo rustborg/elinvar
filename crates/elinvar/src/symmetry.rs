@@ -68,7 +68,7 @@ pub fn predicate(
     let mut order: Vec<&Primary> = primaries.iter().collect();
     order.sort_by(|p, q| {
         let (r, s) = (&relations[p.relation], &relations[q.relation]);
-        (r.arity(), r.name()).cmp(&(s.arity(), s.name()))
+        (r.arity(), p.relation).cmp(&(s.arity(), q.relation))
     });
     let mut parts_out = Vec::new();
     for part in partition(bounds) {
@@ -115,9 +115,8 @@ fn lex_leq(c: &mut Circuit, xs: &[Bool], ys: &[Bool]) -> Bool {
     let mut parts = Vec::new();
     let mut equal_so_far = Bool::TRUE;
     for (&x, &y) in xs.iter().zip(ys) {
-        let step = c.implies(x, y);
-        parts.push(c.implies(equal_so_far, step));
-        let same = c.iff(x, y);
+        parts.push(c.or([!equal_so_far, !x, y]));
+        let same = !c.xor(x, y);
         equal_so_far = c.and([equal_so_far, same]);
     }
     c.and(parts)
