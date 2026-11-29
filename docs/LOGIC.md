@@ -267,7 +267,9 @@ Enumeration goes through `j` in increasing order. The caller gives a cap on
 `enumerate.too_large`, so that `j` and the count fit in 64 bits.
 
 The count of a formula under bounds is the number of those instances under
-which the evaluator finds it true.
+which the evaluator finds it true. `elinvar::count_bitsliced` computes the
+same count 4,096 instances at a time, for static first-order formulas, and
+must agree with this one (DESIGN.md section 10).
 
 These counts are known, and are phase 1's test that the evaluator and the
 enumeration are right together. The universe has `n` atoms, and `r` is one
@@ -824,8 +826,8 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `sig A, B {}` | one declaration per name |
 | `var sig` | a changing set |
 | `enum E { a, b }` | an abstract set with a one extension per name |
-| a field `f: m e` | a relation from the signature to `e`; `m` is `one` (the default), `lone`, `some`, or `set`; `e` is a signature |
-| a field `f: A m -> n B` | a relation of the signature, `A`, and `B`, with `n` constraining each pair of the signature and `A`, and `m` each pair of the signature and `B` |
+| a field `f: m e` or `f: e` with arrows | a relation of the signature and the columns of `e`, each the top-level signature its column ranges over; and the fact, for each `this` of the signature, that `this.f` is inside `e`, with `m` (`one` by default for a set, `lone`, `some`, or `set`) and the multiplicities of `e`'s arrows. `e` may name the signature's own fields, read as `this.g`, as in `addr: names -> some Target` |
+| fields of one name in several signatures | each its own relation; `x.f` picks the one whose signature is the type of `x`'s last column, and a use whose type cannot tell is `als.unsupported` |
 | `var` field | a changing relation |
 | `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` or of a signature it extends or is in read as `this.f` |
 | `fact`, `fact name` | a fact |
@@ -837,11 +839,12 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `expect 0`, `expect 1` | the expected answer, kept for the corpus: 1 is a counterexample or an instance |
 | operators | those of sections 3, 4, and 13, written as in Alloy, with `!` for `not`, `&&` and `\|\|`, `=>` and `<=>`, `!=`, `not in` and `!in`, `a[b]` for `b.a`, and `F => G else H` for formulas and expressions |
 | `let x = e \| F`, `let x = e { F }` | `F` with `x` replaced by `e` |
-| an arrow with a multiplicity, `A ->m B` or `A m-> B`, in a declaration or on the right of `in` | the product, and the constraint it puts on the relation `r` declared or tested: `all a: A \| m a.r`, or `all b: B \| m r.b` |
+| an arrow with multiplicities, `A m->n B`, in a field, a declaration, or on the right of `in` | the product, and what it says of the relation `r` it types: each tuple of `A` picks out `n` tuples of `B` in `r`, each tuple of `B` `m` of `A`, and an arrow inside `A` or `B` says the same of the part of `r` each tuple of the other side picks out, as in `(Room -> lone Key) -> Time` |
 | `disj f, g: e` among a signature's fields | for each atom of the signature, `f` and `g` hold no tuple in common |
 | `all disj x, y: e \| F` | `x` and `y` differ |
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
 | `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with one ordering open and no declaration of the name, as `next` |
+| `open util/relation`, `open util/graph[S]`, `open util/boolean`, with or without `as` | their predicates, functions, and signatures, in Elinvar's own statement of them (`crates/elinvar-als/src/modules/`), with Alloy's names and parameters; called as `alias/name` or `name`, a declaration of the model's own winning over a module's of one name and number of parameters |
 | `this/A` | `A` |
 | `@f` in a signature fact | the field `f` itself, not `this.f` |
 | a file without commands | Alloy's default command, `run {}` named `Default` |
@@ -850,9 +853,12 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 ### 15.2 What is not read
 
 Integers and `Int`, `#`, sequences, strings, `open` of any module but
-`util/ordering`, an ordering on a set that is not top-level, a declaration
+`util/ordering`, `util/relation`, `util/graph`, and `util/boolean`, among
+them a model's own modules, an ordering on a set that is not top-level, a declaration
 over sets or relations that skolemization cannot remove (an error of the
-logic, `logic.higher_order`), field overloading (two fields with one name), scopes on sets
+logic, `logic.higher_order`), a field whose columns cannot be told apart by signature (such as one over
+`univ` or a union of signatures), an overloaded field whose meaning the type
+does not settle, scopes on sets
 that are not top-level, `;` between formulas, functions and predicates that
 call themselves, and the unbounded `1..` steps. Each is
 `als.unsupported`, with the construct and the line.

@@ -23,6 +23,9 @@ pub struct Options {
     pub budget: Budget,
     /// The most states a trace may have (LOGIC.md 13.4).
     pub steps: usize,
+    /// The most entries the symmetry predicate compares per pair of atoms
+    /// (LOGIC.md 12.5).
+    pub predicate_length: usize,
 }
 
 /// Alloy's default limit on steps (`ScopeComputer.java`, `maxtrace`).
@@ -37,6 +40,7 @@ impl Default for Options {
             symmetry_breaking: true,
             budget: Budget::conflicts(DEFAULT_CONFLICTS),
             steps: DEFAULT_STEPS,
+            predicate_length: symmetry::PREDICATE_LENGTH,
         }
     }
 }
@@ -46,6 +50,13 @@ impl Options {
     #[must_use]
     pub fn symmetry_breaking(mut self, on: bool) -> Options {
         self.symmetry_breaking = on;
+        self
+    }
+
+    /// The same options with another length of the symmetry predicate.
+    #[must_use]
+    pub fn predicate_length(mut self, length: usize) -> Options {
+        self.predicate_length = length;
         self
     }
 
@@ -175,7 +186,8 @@ impl Search {
             let (mut tr, primaries) = Translator::new(&mut circuit, bounds, shape);
             let mut root = tr.formula(formula);
             if options.symmetry_breaking && root != Bool::FALSE {
-                let sbp = symmetry::predicate(&mut tr, bounds, &primaries);
+                let sbp =
+                    symmetry::predicate(&mut tr, bounds, &primaries, options.predicate_length);
                 root = tr.circuit.and([root, sbp]);
             }
             (root, primaries)

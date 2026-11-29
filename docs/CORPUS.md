@@ -145,10 +145,12 @@ none. It first ran on 2026-11-28, with a JDK unpacked under
 `target/oracle/`, and answered 214 commands. `cargo x corpus` compares
 every command of every model Elinvar reads with those answers
 (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them
-with Alloy's 16 integer atoms in every universe: 77 commands in 39 files,
-all in agreement. The 47 files it does not read use integers, modules other
-than `util/ordering`, fields whose type names another field, or the other
-constructs of LOGIC.md section 15.2.
+with Alloy's 16 integer atoms in every universe, and a budget of 2,000,000
+conflicts per command: 112 commands in 53 files agree, none disagrees, and
+one, the third of `appendixE/p306-hotel`, runs out of its budget (Alloy
+takes 14 s on it). The 33 files it does not read use integers, modules of
+their own, unbounded steps, or the other constructs of LOGIC.md section
+15.2.
 
 The Rust translations of `corpus.rs` also say where their expected answers
 came from, before the oracle ran: the model's own `expect` line, its

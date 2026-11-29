@@ -26,6 +26,26 @@ const SYMBOLS: [&str; 33] = [
 
 const MORE_SYMBOLS: [&str; 6] = ["#", ";", "<", ">", "@", "/"];
 
+/// Arrows with the multiplicities on each side, `set` written as nothing.
+pub const ARROWS: [&str; 16] = [
+    "->",
+    "->one",
+    "->lone",
+    "->some",
+    "one->",
+    "one->one",
+    "one->lone",
+    "one->some",
+    "lone->",
+    "lone->one",
+    "lone->lone",
+    "lone->some",
+    "some->",
+    "some->one",
+    "some->lone",
+    "some->some",
+];
+
 pub struct Lexer<'a> {
     text: &'a [u8],
     at: usize,
@@ -244,6 +264,9 @@ pub struct FileT {
     pub unsupported: Vec<(String, Pos)>,
     /// `open util/ordering[S] as alias`: (alias, S).
     pub orderings: Vec<(String, (String, Pos))>,
+    /// `open util/relation`, `util/graph[S]`, `util/boolean`: the module,
+    /// its arguments, and its alias.
+    pub opens: Vec<(String, Vec<String>, String)>,
 }
 
 pub struct Parser<'f> {
@@ -265,6 +288,15 @@ const TEMPORAL_PREFIX: [&str; 6] = [
 ];
 
 impl<'f> Parser<'f> {
+    /// Tokens with one name renamed: a module's parameter to its argument.
+    pub fn rename(toks: &mut [(Tok, Pos)], from: &str, to: &str) {
+        for (t, _) in toks {
+            if matches!(t, Tok::Name(n) if n == from) {
+                *t = Tok::Name(to.to_string());
+            }
+        }
+    }
+
     pub fn new(file: &'f str, toks: Vec<(Tok, Pos)>) -> Parser<'f> {
         Parser { file, toks, at: 0 }
     }
@@ -415,6 +447,11 @@ impl<'f> Parser<'f> {
                         };
                         if name == "util/ordering" && args.len() == 1 {
                             f.orderings.push((alias, args.remove(0)));
+                        } else if matches!(name.as_str(), "util/relation" | "util/boolean")
+                            || (name == "util/graph" && args.len() == 1)
+                        {
+                            f.opens
+                                .push((name, args.into_iter().map(|(a, _)| a).collect(), alias));
                         } else {
                             f.unsupported.push((format!("`open {name}`"), pos));
                         }
@@ -1047,23 +1084,19 @@ impl<'f> Parser<'f> {
                 self.next();
             }
             let b = self.expr(14)?;
-            let op: &'static str = match (left, right) {
-                (None | Some("set"), None | Some("set")) => "->",
-                (None | Some("set"), Some("one")) => "->one",
-                (None | Some("set"), Some("lone")) => "->lone",
-                (None | Some("set"), Some("some")) => "->some",
-                (Some("one"), None | Some("set")) => "one->",
-                (Some("lone"), None | Some("set")) => "lone->",
-                (Some("some"), None | Some("set")) => "some->",
-                _ => {
-                    return Err(Error::with_fix(
-                        "als.unsupported",
-                        "multiplicities on both sides of an arrow",
-                        "keep one multiplicity, and state the other as a fact",
-                    )
-                    .at(Place::new(self.file, pos.line, pos.column)));
+            // `m->n`, with `set` written as nothing.
+            let side = |m: Option<&'static str>| -> &'static str {
+                match m {
+                    None | Some("set") => "",
+                    Some(x) => x,
                 }
             };
+            let text = format!("{}->{}", side(left), side(right));
+            let op = ARROWS
+                .iter()
+                .copied()
+                .find(|a| *a == text)
+                .expect("every pair of multiplicities has an arrow");
             a = Node {
                 term: Term::Infix(op, Box::new(a), Box::new(b)),
                 pos,

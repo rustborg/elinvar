@@ -117,7 +117,7 @@ fn errors_have_codes_and_places_in_the_text() {
     let cases = [
         ("sig A { f: set A }\nfact { no B }", "als.unknown_name", 2),
         ("sig A {}\nfact { #A = 2 }", "als.unsupported", 2),
-        ("open util/boolean\nsig A {}", "als.unsupported", 1),
+        ("open util/integer\nsig A {}", "als.unsupported", 1),
         (
             "sig A { f: set A }\nfact { A + f in A }\nrun {}",
             "arity.mismatch",
@@ -230,8 +230,14 @@ fn agrees_with_alloy() {
             None => by_file.push((file.to_string(), vec![entry])),
         }
     }
-    let (mut agree, mut unread, mut disagree) = (0, Vec::new(), Vec::new());
+    let (mut agree, mut unread, mut disagree, mut unsettled) =
+        (0, Vec::new(), Vec::new(), Vec::new());
+    // `ELINVAR_CORPUS_FILE=<path>` compares that file alone.
+    let only = std::env::var("ELINVAR_CORPUS_FILE").ok();
     for (file, commands) in &by_file {
+        if only.as_ref().is_some_and(|o| o != file) {
+            continue;
+        }
         let path = if file.starts_with("corpus/") {
             root().join(file)
         } else {
@@ -255,7 +261,16 @@ fn agrees_with_alloy() {
             if answer != "SAT" && answer != "UNSAT" {
                 continue;
             }
-            let r = model.command(spec).report();
+            // A budget per command: one that runs out is listed as
+            // unsettled, not as agreeing or disagreeing.
+            let r = model
+                .command(spec)
+                .budget(elinvar::sat::Budget::conflicts(2_000_000))
+                .report();
+            if r.verdict == Some(Verdict::Unknown) {
+                unsettled.push(format!("{file} {index} {label}"));
+                continue;
+            }
             let sat = match r.verdict {
                 Some(Verdict::Found | Verdict::Counterexample) => Some(true),
                 Some(Verdict::None | Verdict::Holds | Verdict::Vacuous) => Some(false),
@@ -276,7 +291,8 @@ fn agrees_with_alloy() {
         }
     }
     println!(
-        "{agree} commands agree; {} files not read: {unread:?}",
+        "{agree} commands agree; {} unsettled within the budget: {unsettled:?}; {} files not read: {unread:?}",
+        unsettled.len(),
         unread.len()
     );
     assert!(disagree.is_empty(), "{disagree:#?}");

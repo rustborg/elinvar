@@ -158,6 +158,9 @@ pub struct Cdcl {
     clauses: Vec<Clause>,
     learnts: usize,
     max_learnts: f64,
+    /// Buffers reused by clause minimization.
+    stack: Vec<Lit>,
+    to_clear: Vec<Lit>,
     /// For each literal, the clauses watching it: visited when it becomes
     /// false.
     watches: Vec<Vec<Watcher>>,
@@ -192,6 +195,8 @@ impl Cdcl {
             clauses: Vec::new(),
             learnts: 0,
             max_learnts: 0.0,
+            stack: Vec::new(),
+            to_clear: Vec::new(),
             watches: Vec::new(),
             values: Vec::new(),
             level: Vec::new(),
@@ -402,7 +407,9 @@ impl Cdcl {
         for l in &learnt[1..] {
             levels |= self.abstract_level(l.var().0 as usize);
         }
-        let mut to_clear: Vec<Lit> = learnt.clone();
+        let mut to_clear = std::mem::take(&mut self.to_clear);
+        to_clear.clear();
+        to_clear.extend_from_slice(learnt);
         let mut j = 1;
         for i in 1..learnt.len() {
             let l = learnt[i];
@@ -413,13 +420,16 @@ impl Cdcl {
             }
         }
         learnt.truncate(j);
-        for l in to_clear {
+        for l in &to_clear {
             self.seen[l.var().0 as usize] = false;
         }
+        self.to_clear = to_clear;
     }
 
     fn redundant(&mut self, p: Lit, levels: u32, to_clear: &mut Vec<Lit>) -> bool {
-        let mut stack = vec![p];
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        stack.push(p);
         let top = to_clear.len();
         while let Some(q) = stack.pop() {
             let c =
@@ -437,11 +447,13 @@ impl Cdcl {
                             self.seen[t.var().0 as usize] = false;
                         }
                         to_clear.truncate(top);
+                        self.stack = stack;
                         return false;
                     }
                 }
             }
         }
+        self.stack = stack;
         true
     }
 

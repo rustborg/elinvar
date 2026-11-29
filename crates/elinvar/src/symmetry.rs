@@ -4,8 +4,8 @@ use crate::circuit::{Bool, Circuit};
 use crate::translate::{Primary, Translator};
 use elinvar_logic::{Bounds, TupleSet};
 
-/// The predicate compares at most this many entries per pair of atoms, as
-/// Kodkod and Alloy do by default.
+/// The predicate compares at most this many entries per pair of atoms by
+/// default, as Kodkod and Alloy do.
 pub const PREDICATE_LENGTH: usize = 20;
 
 fn swap_index(n: u64, arity: usize, mut i: u64, a: u64, b: u64) -> u64 {
@@ -50,7 +50,12 @@ pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
 }
 
 /// The lex-leader predicate over the primary variables.
-pub fn predicate(tr: &mut Translator<'_>, bounds: &Bounds, primaries: &[Primary]) -> Bool {
+pub fn predicate(
+    tr: &mut Translator<'_>,
+    bounds: &Bounds,
+    primaries: &[Primary],
+    length: usize,
+) -> Bool {
     let n = bounds.universe().size() as u64;
     let relations: Vec<_> = bounds.relations().cloned().collect();
     let mut parts_out = Vec::new();
@@ -60,7 +65,7 @@ pub fn predicate(tr: &mut Translator<'_>, bounds: &Bounds, primaries: &[Primary]
             let mut xs = Vec::new();
             let mut ys = Vec::new();
             for p in primaries {
-                if xs.len() == PREDICATE_LENGTH {
+                if xs.len() == length {
                     break;
                 }
                 let r = &relations[p.relation];

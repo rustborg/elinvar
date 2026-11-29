@@ -112,10 +112,6 @@ impl AlsModel {
     }
 }
 
-/// The one multiplicity a field's arrow may carry, as the operator
-/// (`->lone`, `one->`) and the number of columns to its left.
-type Arrow = Option<(&'static str, usize)>;
-
 /// The functions and predicates of `util/ordering`, with their numbers of
 /// parameters.
 const ORDERING_FNS: [(&str, usize); 14] = [
@@ -144,8 +140,9 @@ enum Val {
 #[derive(Clone, Default)]
 struct Env {
     vars: Vec<(String, Val)>,
-    /// In a signature's fact, the fields read as `this.f`.
-    this_fields: Vec<String>,
+    /// In a signature's fact or field, its fields and its ancestors',
+    /// each read as `this.f`.
+    this_fields: Vec<(String, Expr)>,
 }
 
 struct Reader<'t> {
@@ -154,7 +151,13 @@ struct Reader<'t> {
     /// Open orderings: alias and ordering (LOGIC.md 15.1).
     orderings: Vec<(String, elinvar::Ordering)>,
     sigs: Vec<(String, Expr)>,
-    fields: Vec<(String, Expr)>,
+    /// Fields: name, relation, and the signature that declares it.
+    fields: Vec<(String, Expr, String)>,
+    /// The top-level sets each variable's columns range over, for telling
+    /// overloaded fields apart and for typing fields (LOGIC.md 15.1).
+    var_types: Vec<(Variable, Vec<String>)>,
+    /// Each signature's parent, for its ancestors' fields.
+    parents: Vec<(String, String)>,
     preds: Vec<&'t ParamsT>,
     funs: Vec<&'t ParamsT>,
     asserts: Vec<(&'t str, &'t Node)>,
@@ -184,6 +187,140 @@ pub fn read_with_expression(
     parser.at_end().map_err(|e| vec![e])?;
     read_inner(file, text, Some(&node), ReadOptions::default())
         .map(|(m, t)| (m, t.expect("an expression was given")))
+}
+
+/// The modules Elinvar reads besides `util/ordering` (LOGIC.md 15.1), in
+/// its own words, with their parameter.
+fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match name {
+        "util/relation" => Some((include_str!("modules/relation.als"), None)),
+        "util/graph" => Some((include_str!("modules/graph.als"), Some("node"))),
+        "util/boolean" => Some((include_str!("modules/boolean.als"), None)),
+        _ => None,
+    }
+}
+
+/// Opens the file's modules: their signatures, predicates, and functions
+/// join the file's, each under its own name and `alias/name`, a
+/// declaration of the file winning over a module's of the same name and
+/// number of parameters.
+fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
+    let mut queue: Vec<(String, Vec<String>, String)> = tree.opens.clone();
+    let mut done: Vec<(String, Vec<String>)> = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
+    while let Some((name, args, alias)) = queue.pop() {
+        aliases.push(alias);
+        if done.contains(&(name.clone(), args.clone())) {
+            continue;
+        }
+        done.push((name.clone(), args.clone()));
+        let (text, param) = module_text(&name).expect("the parser opens only modules it knows");
+        let mut toks = crate::parse::Lexer::tokens(&name, text)?;
+        if let (Some(p), Some(a)) = (param, args.first()) {
+            crate::parse::Parser::rename(&mut toks, p, a);
+        }
+        let module = crate::parse::Parser::new(&name, toks).file()?;
+        // util/graph uses util/relation.
+        if name == "util/graph" {
+            queue.push((
+                "util/relation".to_string(),
+                Vec::new(),
+                "relation".to_string(),
+            ));
+        }
+        let count = |p: &ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
+        for (mine, theirs) in [
+            (&mut tree.preds, module.preds),
+            (&mut tree.funs, module.funs),
+        ] {
+            for p in theirs {
+                if !mine
+                    .iter()
+                    .any(|q| q.name == p.name && count(q) == count(&p))
+                {
+                    mine.push(p);
+                }
+            }
+        }
+        let mut sigs = module.sigs;
+        sigs.append(&mut tree.sigs);
+        tree.sigs = sigs;
+    }
+    // `alias/name` for a module's declaration is `name`.
+    fn unqualify(n: &mut Node, aliases: &[String]) {
+        match &mut n.term {
+            Term::Name(name) => {
+                if let Some((a, rest)) = name.split_once('/')
+                    && aliases.iter().any(|x| x == a)
+                {
+                    *name = rest.to_string();
+                }
+            }
+            Term::Prefix(_, a) | Term::Prime(a) => unqualify(a, aliases),
+            Term::Infix(_, a, b) => {
+                unqualify(a, aliases);
+                unqualify(b, aliases);
+            }
+            Term::IfElse(a, b, c) => {
+                unqualify(a, aliases);
+                unqualify(b, aliases);
+                unqualify(c, aliases);
+            }
+            Term::Box(a, args) => {
+                unqualify(a, aliases);
+                for x in args {
+                    unqualify(x, aliases);
+                }
+            }
+            Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+                for d in decls {
+                    unqualify(&mut d.expr, aliases);
+                }
+                unqualify(body, aliases);
+            }
+            Term::Block(items) => {
+                for x in items {
+                    unqualify(x, aliases);
+                }
+            }
+            Term::Let(binds, body) => {
+                for (_, x) in binds {
+                    unqualify(x, aliases);
+                }
+                unqualify(body, aliases);
+            }
+            Term::Number(_) | Term::None | Term::Univ | Term::Iden | Term::Cardinality => {}
+        }
+    }
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    for f in &mut tree.facts {
+        unqualify(f, &aliases);
+    }
+    for p in tree.preds.iter_mut().chain(tree.funs.iter_mut()) {
+        for d in &mut p.params {
+            unqualify(&mut d.expr, &aliases);
+        }
+        unqualify(&mut p.body, &aliases);
+    }
+    for (_, _, a) in &mut tree.asserts {
+        unqualify(a, &aliases);
+    }
+    for s in &mut tree.sigs {
+        for d in &mut s.fields {
+            unqualify(&mut d.expr, &aliases);
+        }
+        if let Some(f) = &mut s.fact {
+            unqualify(f, &aliases);
+        }
+    }
+    for c in &mut tree.commands {
+        if let Err(b) = &mut c.target {
+            unqualify(b, &aliases);
+        }
+    }
+    Ok(())
 }
 
 /// How model text is read.
@@ -224,15 +361,31 @@ fn read_inner(
     options: ReadOptions,
 ) -> Result<(AlsModel, Option<Evaluable>), Vec<Error>> {
     let tokens = crate::parse::Lexer::tokens(file, text).map_err(|e| vec![e])?;
-    let tree = crate::parse::Parser::new(file, tokens)
+    let mut tree = crate::parse::Parser::new(file, tokens)
         .file()
         .map_err(|e| vec![e])?;
+    merge_modules(&mut tree).map_err(|e| vec![e])?;
     let mut r = Reader {
         file,
         m: Model::new(),
         orderings: Vec::new(),
         sigs: Vec::new(),
         fields: Vec::new(),
+        var_types: Vec::new(),
+        parents: tree
+            .sigs
+            .iter()
+            .flat_map(|s| {
+                let parent = s
+                    .extends
+                    .as_ref()
+                    .or(s.inside.as_ref())
+                    .map(|(p, _)| p.clone());
+                s.names
+                    .iter()
+                    .filter_map(move |(n, _)| parent.clone().map(|p| (n.clone(), p)))
+            })
+            .collect(),
         preds: tree.preds.iter().collect(),
         funs: tree.funs.iter().collect(),
         asserts: tree
@@ -456,113 +609,261 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// The columns of a field's type: signature names joined by arrows,
-    /// with at most one multiplicity on an arrow.
-    fn columns(&mut self, n: &Node) -> Option<(Vec<Expr>, Arrow)> {
-        match &n.term {
-            Term::Name(name) => match self.sig(name) {
-                Some(e) => Some((vec![e], None)),
-                None => {
-                    self.err(
-                        "als.unknown_name",
-                        format!("`{name}` is not a signature"),
-                        n.pos,
-                    );
-                    None
-                }
-            },
-            Term::Infix(op, a, b) if op.contains("->") => {
-                let (mut left, la) = self.columns(a)?;
-                let (right, ra) = self.columns(b)?;
-                let here = if *op == "->" {
-                    None
-                } else {
-                    Some((*op, left.len()))
-                };
-                let arrow = match (la, ra, here) {
-                    (x, None, None) => x,
-                    (None, None, h) => h,
-                    _ => {
-                        self.err(
-                            "als.unsupported",
-                            "more than one multiplicity in a field's type".to_string(),
-                            n.pos,
-                        );
+    /// The signature and its ancestors, nearest first.
+    fn lineage(&self, name: &str) -> Vec<String> {
+        let mut out = vec![name.to_string()];
+        while let Some((_, p)) = self
+            .parents
+            .iter()
+            .find(|(c, _)| c == out.last().expect("not empty"))
+        {
+            if out.contains(p) {
+                break;
+            }
+            out.push(p.clone());
+        }
+        out
+    }
+
+    /// The fields read as `this.f` in a signature's fact or field types.
+    fn fields_of(&self, sig: &str) -> Vec<(String, Expr)> {
+        let line = self.lineage(sig);
+        self.fields
+            .iter()
+            .filter(|(_, _, owner)| line.contains(owner))
+            .map(|(n, e, _)| (n.clone(), e.clone()))
+            .collect()
+    }
+
+    /// The name of the top-level set a set of the model is inside.
+    fn top_name(&self, set: &Expr) -> Option<String> {
+        self.m.top_of(set).map(|e| e.to_string())
+    }
+
+    /// The top-level sets an expression's columns range over, by name;
+    /// `None` when they cannot be told, as for `univ` or a union of
+    /// different signatures.
+    fn col_types(&self, e: &Expr) -> Option<Vec<String>> {
+        use elinvar::logic::ExprKind as K;
+        match e.kind() {
+            K::Relation(r) => Some(
+                self.m
+                    .column_tops(r)?
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            K::Variable(v) => self
+                .var_types
+                .iter()
+                .rev()
+                .find(|(w, _)| w == v)
+                .map(|(_, t)| t.clone()),
+            K::Binary(op, a, b) => match op {
+                BinaryOp::Join => {
+                    let (ta, tb) = (self.col_types(a)?, self.col_types(b)?);
+                    if ta.len() + tb.len() < 3 {
                         return None;
                     }
-                };
-                left.extend(right);
-                Some((left, arrow))
+                    Some(ta[..ta.len() - 1].iter().chain(&tb[1..]).cloned().collect())
+                }
+                BinaryOp::Product => {
+                    let mut t = self.col_types(a)?;
+                    t.extend(self.col_types(b)?);
+                    Some(t)
+                }
+                BinaryOp::Union | BinaryOp::Override => {
+                    let (ta, tb) = (self.col_types(a)?, self.col_types(b)?);
+                    (ta == tb).then_some(ta)
+                }
+                BinaryOp::Intersection | BinaryOp::Difference | BinaryOp::RangeRestriction => {
+                    self.col_types(a)
+                }
+                BinaryOp::DomainRestriction => self.col_types(b),
+            },
+            K::Unary(UnaryOp::Transpose, a) => {
+                let mut t = self.col_types(a)?;
+                t.reverse();
+                Some(t)
             }
-            _ => {
-                self.err(
-                    "als.unsupported",
-                    "a field whose type is not a signature or a product of signatures".to_string(),
-                    n.pos,
-                );
-                None
+            K::Unary(_, a) | K::Prime(a) => self.col_types(a),
+            K::IfThenElse(_, a, b) => {
+                let (ta, tb) = (self.col_types(a)?, self.col_types(b)?);
+                (ta == tb).then_some(ta)
             }
+            K::Comprehension(decls, _) => {
+                let mut t = Vec::new();
+                for d in decls {
+                    t.extend(self.col_types(&d.expr)?);
+                }
+                Some(t)
+            }
+            K::None | K::Univ | K::Iden => None,
         }
     }
 
+    fn note_type(&mut self, v: &Variable, range: &Expr) {
+        if let Some(t) = self.col_types(range) {
+            self.var_types.push((v.clone(), t));
+        }
+    }
+
+    /// The unary expressions an arrow type is a product of, in order.
+    fn leaves<'n>(n: &'n Node, out: &mut Vec<&'n Node>) {
+        match &n.term {
+            Term::Infix(op, a, b) if op.contains("->") => {
+                Self::leaves(a, out);
+                Self::leaves(b, out);
+            }
+            _ => out.push(n),
+        }
+    }
+
+    fn has_mult(n: &Node) -> bool {
+        match &n.term {
+            Term::Infix(op, a, b) if op.contains("->") => {
+                *op != "->" || Self::has_mult(a) || Self::has_mult(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// One variable per column of an arrow type's part, each over its
+    /// unary leaf.
+    fn tuple_vars(&mut self, part: &Node, env: &Env) -> Option<(Vec<Decl>, Vec<Expr>)> {
+        let mut leaves = Vec::new();
+        Self::leaves(part, &mut leaves);
+        let mut decls = Vec::new();
+        let mut vars = Vec::new();
+        for (i, leaf) in leaves.into_iter().enumerate() {
+            let e = self.expr(leaf, env)?;
+            if e.arity() != Some(1) {
+                self.err(
+                    "als.unsupported",
+                    "a multiplicity on an arrow between columns that are not sets".to_string(),
+                    leaf.pos,
+                );
+                return None;
+            }
+            let v = Variable::new(format!("c{i}"));
+            decls.push(Decl::new(&v, &e));
+            vars.push(Expr::variable(&v));
+        }
+        Some((decls, vars))
+    }
+
+    /// LOGIC.md 15.1: what the multiplicities of an arrow type `A m->n B`
+    /// say of a relation `r` it types. For each tuple of `A`, `n` tuples of
+    /// `B`; for each tuple of `B`, `m` of `A`; and, nested, the same of the
+    /// part of `r` each tuple of the other side picks out.
+    fn constrain(&mut self, r: &Expr, ty: &Node, env: &Env) -> Option<Vec<Formula>> {
+        let Term::Infix(op, a, b) = &ty.term else {
+            return Some(Vec::new());
+        };
+        let Some((m, n)) = op.split_once("->") else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        if !n.is_empty() || Self::has_mult(b) {
+            let (decls, vars) = self.tuple_vars(a, env)?;
+            let image = vars.iter().fold(r.clone(), |acc, v| v.join(&acc));
+            let mut inner = Vec::new();
+            if !n.is_empty() {
+                inner.push(image.apply_multiplicity(mult(n)));
+            }
+            inner.extend(self.constrain(&image, b, env)?);
+            out.push(Formula::all(decls, &Formula::and_all(inner)));
+        }
+        if !m.is_empty() || Self::has_mult(a) {
+            let (decls, vars) = self.tuple_vars(b, env)?;
+            let image = vars.iter().rev().fold(r.clone(), |acc, v| acc.join(v));
+            let mut inner = Vec::new();
+            if !m.is_empty() {
+                inner.push(image.apply_multiplicity(mult(m)));
+            }
+            inner.extend(self.constrain(&image, a, env)?);
+            out.push(Formula::all(decls, &Formula::and_all(inner)));
+        }
+        Some(out)
+    }
+
+    /// Fields (LOGIC.md 15.1): a relation of the signature and the columns
+    /// of the field's type, which may name other fields, with the facts
+    /// that it is inside the type and keeps its multiplicities.
     fn field_decls(&mut self, sigs: &'t [SigT]) {
         for s in sigs {
             for (sig_name, _) in &s.names {
                 let Some(owner) = self.sig(sig_name) else {
                     continue;
                 };
+                let Some(owner_top) = self.top_name(&owner) else {
+                    continue;
+                };
                 for d in &s.fields {
                     let mut declared_here = Vec::new();
                     for (fname, fpos) in &d.names {
-                        if self.fields.iter().any(|(n, _)| n == fname) {
+                        let this = Variable::new("this");
+                        self.var_types.push((this.clone(), vec![owner_top.clone()]));
+                        let te = Expr::variable(&this);
+                        let env = Env {
+                            vars: vec![("this".to_string(), Val::E(te.clone()))],
+                            this_fields: self.fields_of(sig_name),
+                        };
+                        let Some(ty) = self.expr(&d.expr, &env) else {
+                            continue;
+                        };
+                        let Some(tops) = self.col_types(&ty) else {
                             self.err(
                                 "als.unsupported",
-                                format!("a second field named `{fname}` (field overloading)"),
+                                format!("the columns of the type of `{fname}` cannot be told apart by signature"),
+                                *fpos,
+                            );
+                            continue;
+                        };
+                        let mut cols = vec![owner.clone()];
+                        cols.extend(tops.iter().filter_map(|t| self.sig(t)));
+                        if cols.len() != tops.len() + 1 {
+                            continue;
+                        }
+                        let col_refs: Vec<&Expr> = cols.iter().collect();
+                        // A second field of one name is named after its
+                        // signature too, so relations keep distinct names.
+                        let rel_name = if self.fields.iter().any(|(n, _, _)| n == fname) {
+                            format!("{sig_name}.{fname}")
+                        } else {
+                            fname.clone()
+                        };
+                        let rel = if d.var {
+                            self.m.changing_relation(&rel_name, &col_refs)
+                        } else {
+                            self.m.relation(&rel_name, &col_refs)
+                        };
+                        let tf = te.join(&rel);
+                        let mut facts = vec![tf.is_in(&ty)];
+                        if ty.arity() == Some(1) {
+                            match d.mult {
+                                None | Some("one") => facts.push(tf.one()),
+                                Some("lone") => facts.push(tf.lone()),
+                                Some("some") => facts.push(tf.some()),
+                                _ => {}
+                            }
+                        } else if !matches!(d.mult, None | Some("set")) {
+                            self.err(
+                                "als.unsupported",
+                                "a multiplicity before a field's arrow type".to_string(),
                                 *fpos,
                             );
                             continue;
                         }
-                        let Some((cols, arrow)) = self.columns(&d.expr) else {
+                        let Some(more) = self.constrain(&tf, &d.expr, &env) else {
                             continue;
                         };
-                        let e = if cols.len() == 1 {
-                            let m = match d.mult {
-                                None | Some("one") => Some(Multiplicity::One),
-                                Some("lone") => Some(Multiplicity::Lone),
-                                Some("some") => Some(Multiplicity::Some),
-                                _ => None,
-                            };
-                            match (m, d.var) {
-                                (Some(m), false) => self.m.field_with(fname, &owner, m, &cols[0]),
-                                (Some(m), true) => {
-                                    self.m.changing_field_with(fname, &owner, m, &cols[0])
-                                }
-                                (None, false) => self.m.field(fname, &owner, &cols[0]),
-                                (None, true) => self.m.changing_field(fname, &owner, &cols[0]),
-                            }
-                        } else {
-                            if !matches!(d.mult, None | Some("set")) {
-                                self.err(
-                                    "als.unsupported",
-                                    "a multiplicity before a field's arrow type".to_string(),
-                                    *fpos,
-                                );
-                                continue;
-                            }
-                            let mut all_cols = vec![&owner];
-                            all_cols.extend(cols.iter());
-                            let e = if d.var {
-                                self.m.changing_relation(fname, &all_cols)
-                            } else {
-                                self.m.relation(fname, &all_cols)
-                            };
-                            if let Some((op, at)) = arrow {
-                                self.arrow_fact(&owner, &e, &cols, op, at, d.var, *fpos);
-                            }
-                            e
-                        };
-                        declared_here.push(e.clone());
-                        self.fields.push((fname.clone(), e));
+                        facts.extend(more);
+                        let f =
+                            Formula::all(vec![Decl::new(&this, &owner)], &Formula::and_all(facts));
+                        self.m.fact(if d.var { f.always() } else { f });
+                        declared_here.push(rel.clone());
+                        self.fields.push((fname.clone(), rel, sig_name.clone()));
                     }
                     // `disj f, g: e`: for each atom, the fields are disjoint.
                     if d.disj && declared_here.len() > 1 {
@@ -587,85 +888,55 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// LOGIC.md 15.1: `f: A m -> n B` in signature `S`.
-    #[allow(clippy::too_many_arguments)]
-    fn arrow_fact(
-        &mut self,
-        owner: &Expr,
-        field: &Expr,
-        cols: &[Expr],
-        op: &str,
-        at: usize,
-        var: bool,
-        pos: Pos,
-    ) {
-        if cols.len() != 2 || at != 1 {
-            self.err(
-                "als.unsupported",
-                "a multiplicity on an arrow of more than two columns".to_string(),
-                pos,
-            );
-            return;
+    /// `x.f` for an overloaded field: the one whose first column is the
+    /// last of `x`'s.
+    fn overloaded(&mut self, x: &Expr, f: &str, pos: Pos) -> Option<Expr> {
+        let last = self.col_types(x).and_then(|t| t.last().cloned());
+        let candidates: Vec<Expr> = self
+            .fields
+            .iter()
+            .filter(|(n, _, _)| n == f)
+            .map(|(_, e, _)| e.clone())
+            .collect();
+        let chosen: Vec<&Expr> = candidates
+            .iter()
+            .filter(|e| {
+                self.col_types(e)
+                    .and_then(|t| t.first().cloned())
+                    .is_some_and(|t| Some(&t) == last.as_ref())
+            })
+            .collect();
+        match chosen.as_slice() {
+            [one] => Some(x.join(one)),
+            _ => {
+                self.err(
+                    "als.unsupported",
+                    format!(
+                        "which of the fields named `{f}` is meant cannot be told from the type"
+                    ),
+                    pos,
+                );
+                None
+            }
         }
-        let this = Variable::new("this");
-        let x = Variable::new("a");
-        let (te, xe) = (Expr::variable(&this), Expr::variable(&x));
-        let rel = te.join(field);
-        let (m, over, image) = if let Some(m) = op.strip_prefix("->") {
-            (m, &cols[0], xe.join(&rel))
-        } else {
-            (op.trim_end_matches("->"), &cols[1], rel.join(&xe))
-        };
-        let f = Formula::all(
-            vec![Decl::new(&this, owner), Decl::new(&x, over)],
-            &image.apply_multiplicity(mult(m)),
-        );
-        self.m.fact(if var { f.always() } else { f });
     }
 
     fn sig_facts(&mut self, sigs: &'t [SigT]) {
-        // A signature's fields, and its ancestors': in its fact each is
-        // read as `this.f`, as Alloy reads it.
-        let own_fields = |name: &str| -> Vec<String> {
-            sigs.iter()
-                .filter(|s| s.names.iter().any(|(n, _)| n == name))
-                .flat_map(|s| {
-                    s.fields
-                        .iter()
-                        .flat_map(|d| d.names.iter().map(|(n, _)| n.clone()))
-                })
-                .collect()
-        };
-        let parent_of = |name: &str| -> Option<String> {
-            sigs.iter()
-                .find(|s| s.names.iter().any(|(n, _)| n == name))
-                .and_then(|s| s.extends.as_ref().or(s.inside.as_ref()))
-                .map(|(p, _)| p.clone())
-        };
         for s in sigs {
             let Some(body) = &s.fact else { continue };
-            let Some((first, _)) = s.names.first() else {
-                continue;
-            };
-            let mut field_names = Vec::new();
-            let mut at = Some(first.clone());
-            let mut seen = Vec::new();
-            while let Some(name) = at {
-                if seen.contains(&name) {
-                    break;
-                }
-                field_names.extend(own_fields(&name));
-                at = parent_of(&name);
-                seen.push(name);
-            }
             for (name, _) in &s.names {
                 let Some(owner) = self.sig(name) else {
                     continue;
                 };
                 let this = Variable::new("this");
+                if let Some(t) = self.top_name(&owner) {
+                    self.var_types.push((this.clone(), vec![t]));
+                }
+                // A signature's fields, and its ancestors': in its fact each
+                // is read as `this.f`, as Alloy reads it.
                 let env = Env {
                     vars: vec![("this".to_string(), Val::E(Expr::variable(&this)))],
-                    this_fields: field_names.clone(),
+                    this_fields: self.fields_of(name),
                 };
                 if let Some(f) = self.formula(body, &env) {
                     self.m
@@ -752,9 +1023,8 @@ impl<'t> Reader<'t> {
             for (n, _) in &d.names {
                 let (range, mult) = self.declared(d, &env)?;
                 let v = Self::variable(n, &range, mult);
-                if let Some(c) = self.arrow_constraint(&Expr::variable(&v), &d.expr, &env)? {
-                    typed.push(c);
-                }
+                self.note_type(&v, &range);
+                typed.extend(self.constrain(&Expr::variable(&v), &d.expr, &env)?);
                 decls.push(Decl::with(&v, mult, &range));
                 env.vars.push((n.clone(), Val::E(Expr::variable(&v))));
             }
@@ -971,14 +1241,28 @@ impl<'t> Reader<'t> {
         if let Some(e) = self.sig(name) {
             return Some(Val::E(e));
         }
-        if let Some((_, f)) = self.fields.iter().find(|(n, _)| n == name) {
-            let f = f.clone();
-            if env.this_fields.iter().any(|n| n == name)
-                && let Some((_, Val::E(this))) = env.vars.iter().find(|(n, _)| n == "this")
-            {
-                return Some(Val::E(this.join(&f)));
+        if let Some((_, f)) = env.this_fields.iter().rev().find(|(n, _)| n == name)
+            && let Some((_, Val::E(this))) = env.vars.iter().find(|(n, _)| n == "this")
+        {
+            return Some(Val::E(this.join(f)));
+        }
+        let named: Vec<Expr> = self
+            .fields
+            .iter()
+            .filter(|(n, _, _)| n == name)
+            .map(|(_, e, _)| e.clone())
+            .collect();
+        match named.as_slice() {
+            [] => {}
+            [f] => return Some(Val::E(f.clone())),
+            _ => {
+                self.err(
+                    "als.unsupported",
+                    format!("which of the fields named `{name}` is meant cannot be told here"),
+                    pos,
+                );
+                return None;
             }
-            return Some(Val::E(f));
         }
         if self.callable(name) {
             return self.call(name, Vec::new(), pos);
@@ -1018,60 +1302,6 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// LOGIC.md 15.1: what an arrow with a multiplicity, `A ->m B` or
-    /// `A m-> B`, says of a relation `r` it types: each atom of `A` maps to
-    /// `m` of `B`, or each of `B` is mapped to by `m` of `A`. `None` for an
-    /// arrow without one; an error for one this reader cannot constrain.
-    fn arrow_constraint(&mut self, r: &Expr, ty: &Node, env: &Env) -> Option<Option<Formula>> {
-        fn has_mult(n: &Node) -> bool {
-            match &n.term {
-                Term::Infix(op, a, b) if op.contains("->") => {
-                    *op != "->" || has_mult(a) || has_mult(b)
-                }
-                _ => false,
-            }
-        }
-        let Term::Infix(op, a, b) = &ty.term else {
-            return Some(None);
-        };
-        if !op.contains("->") || !has_mult(ty) {
-            return Some(None);
-        }
-        if has_mult(a) || has_mult(b) || *op == "->" {
-            self.err(
-                "als.unsupported",
-                "a multiplicity on an arrow of more than two columns".to_string(),
-                ty.pos,
-            );
-            return None;
-        }
-        let left = self.expr(a, env)?;
-        let right = self.expr(b, env)?;
-        if left.arity() != Some(1) || right.arity() != Some(1) {
-            self.err(
-                "als.unsupported",
-                "a multiplicity on an arrow of more than two columns".to_string(),
-                ty.pos,
-            );
-            return None;
-        }
-        let x = Variable::new("a");
-        let xe = Expr::variable(&x);
-        let f = if let Some(m) = op.strip_prefix("->") {
-            Formula::all(
-                vec![Decl::new(&x, &left)],
-                &xe.join(r).apply_multiplicity(mult(m)),
-            )
-        } else {
-            let m = op.trim_end_matches("->");
-            Formula::all(
-                vec![Decl::new(&x, &right)],
-                &r.join(&xe).apply_multiplicity(mult(m)),
-            )
-        };
-        Some(Some(f))
-    }
-
     fn decls(&mut self, decls: &[DeclT], env: &mut Env) -> Option<(Vec<Decl>, Vec<Formula>)> {
         let mut out = Vec::new();
         let mut distinct = Vec::new();
@@ -1080,9 +1310,8 @@ impl<'t> Reader<'t> {
             let mut these = Vec::new();
             for (n, _) in &d.names {
                 let v = Self::variable(n, &range, mult);
-                if let Some(c) = self.arrow_constraint(&Expr::variable(&v), &d.expr, env)? {
-                    distinct.push(c);
-                }
+                self.note_type(&v, &range);
+                distinct.extend(self.constrain(&Expr::variable(&v), &d.expr, env)?);
                 out.push(Decl::with(&v, mult, &range));
                 let e = Expr::variable(&v);
                 these.push(e.clone());
@@ -1145,6 +1374,17 @@ impl<'t> Reader<'t> {
                 }
             },
             Term::Infix(op, a, b) => match *op {
+                "." if matches!(&b.term, Term::Name(f)
+                    if self.fields.iter().filter(|(n, _, _)| n == f).count() > 1
+                        && !env.vars.iter().any(|(n, _)| n == f)
+                        && !env.this_fields.iter().any(|(n, _)| n == f)) =>
+                {
+                    let Term::Name(f) = &b.term else {
+                        unreachable!("matched above")
+                    };
+                    let x = self.expr(a, env)?;
+                    Val::E(self.overloaded(&x, f, b.pos)?)
+                }
                 "." => {
                     // `a.p` calls `p` with `a` when `p` has parameters; a
                     // function without parameters is joined, as a relation.
@@ -1175,8 +1415,8 @@ impl<'t> Reader<'t> {
                     let y = self.expr(b, env)?;
                     // `r in A -> lone B` also says what the arrow's
                     // multiplicity says of `r`.
-                    let typed = if matches!(*op, "in" | "!in") {
-                        self.arrow_constraint(&x, b, env)?
+                    let typed = if matches!(*op, "in" | "!in") && Self::has_mult(b) {
+                        Some(Formula::and_all(self.constrain(&x, b, env)?))
                     } else {
                         None
                     };

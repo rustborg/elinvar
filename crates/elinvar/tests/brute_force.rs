@@ -309,3 +309,101 @@ fn random_formulas_agree_with_brute_force() {
     // The generator must give both kinds, or the comparison proves little.
     assert!(sat >= 100 && unsat >= 40, "{sat} satisfiable, {unsat} not");
 }
+
+/// The bit-sliced counter (DESIGN.md section 10) against the plain one:
+/// the same count on the known counts of LOGIC.md section 8, at four atoms,
+/// and on every random problem.
+#[test]
+fn bitsliced_counts_agree_with_the_plain_counter() {
+    use elinvar::count_bitsliced;
+    let u = Universe::new(["A", "B", "C", "D"]).unwrap();
+    let r = Relation::binary("r");
+    let mut b = Bounds::new(&u);
+    b.bound_upper(&r, u.all(2).unwrap()).unwrap();
+    let re = Expr::relation(&r);
+    let x = Variable::new("x");
+    let xe = Expr::variable(&x);
+    let function = Formula::all(vec![Decl::new(&x, &Expr::univ())], &xe.join(&re).one());
+    let known: Vec<(Formula, u64)> = vec![
+        (Formula::truth(), 65536),
+        (Expr::iden().is_in(&re), 4096),
+        (re.transpose().is_in(&re), 1024),
+        (function, 256),
+        (re.join(&re).is_in(&re), 3994),
+        (re.closure().intersection(&Expr::iden()).no(), 543),
+    ];
+    let (mut plain_ms, mut sliced_ms) = (0u128, 0u128);
+    for (f, want) in known {
+        let t = std::time::Instant::now();
+        assert_eq!(brute_count(&b, &f, 20).unwrap(), want, "{f}");
+        plain_ms += t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        assert_eq!(count_bitsliced(&b, &f, 20).unwrap(), want, "{f}");
+        sliced_ms += t.elapsed().as_millis();
+    }
+    println!("known counts at four atoms: plain {plain_ms} ms, bit-sliced {sliced_ms} ms");
+    for seed in 0..400u64 {
+        let (b, f) = problem(seed);
+        assert_eq!(
+            count_bitsliced(&b, &f, 20).unwrap(),
+            brute_count(&b, &f, 20).unwrap(),
+            "seed {seed}: {f}"
+        );
+    }
+}
+
+/// R18 at five atoms, 2^25 instances of one binary relation, which only
+/// the bit-sliced counter enumerates in reasonable time: the solver, with
+/// symmetry breaking off, and brute force agree with the known counts.
+#[test]
+fn five_atoms_against_known_counts() {
+    use elinvar::count_bitsliced;
+    let u = Universe::new(["A", "B", "C", "D", "E"]).unwrap();
+    let r = Relation::binary("r");
+    let mut b = Bounds::new(&u);
+    b.bound_upper(&r, u.all(2).unwrap()).unwrap();
+    let re = Expr::relation(&r);
+    let x = Variable::new("x");
+    let y = Variable::new("y");
+    let (xe, ye) = (Expr::variable(&x), Expr::variable(&y));
+    let univ = Expr::univ();
+    let function = Formula::all(vec![Decl::new(&x, &univ)], &xe.join(&re).one());
+    let injective = Formula::all(vec![Decl::new(&x, &univ)], &re.join(&xe).one());
+    let reflexive = Expr::iden().is_in(&re);
+    let symmetric = re.transpose().is_in(&re);
+    let transitive = re.join(&re).is_in(&re);
+    let antisymmetric = Formula::all(
+        vec![Decl::new(&x, &univ), Decl::new(&y, &univ)],
+        &xe.product(&ye)
+            .is_in(&re)
+            .and(&ye.product(&xe).is_in(&re))
+            .implies(&xe.equals(&ye)),
+    );
+    let cases: Vec<(&str, Formula, u64)> = vec![
+        ("functions, 5^5", function.clone(), 3125),
+        ("bijections, 5!", function.and(&injective), 120),
+        (
+            "equivalences, Bell number B5 (A000110)",
+            Formula::and_all([reflexive.clone(), symmetric, transitive.clone()]),
+            52,
+        ),
+        (
+            "partial orders (A001035)",
+            Formula::and_all([reflexive, antisymmetric, transitive]),
+            4231,
+        ),
+    ];
+    let off = Options::default().symmetry_breaking(false);
+    for (name, f, want) in cases {
+        assert_eq!(
+            count_bitsliced(&b, &f, 25).unwrap(),
+            want,
+            "brute force: {name}"
+        );
+        assert_eq!(
+            count(&b, &f, &off, 10_000).unwrap(),
+            Some(want),
+            "solver: {name}"
+        );
+    }
+}

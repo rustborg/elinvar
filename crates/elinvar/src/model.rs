@@ -361,6 +361,34 @@ impl Model {
             .collect()
     }
 
+    /// The top-level sets a relation's columns range over: a set's own top-
+    /// level set, a relation's columns' (LOGIC.md 12.9). `None` for a
+    /// relation that is not this model's.
+    pub fn column_tops(&self, r: &Relation) -> Option<Vec<Expr>> {
+        let top = |i: usize| Expr::relation(&self.sets[self.top(i)].relation);
+        if let Some(i) = self.sets.iter().position(|s| &s.relation == r) {
+            return Some(vec![top(i)]);
+        }
+        if let Some(d) = self.relations.iter().find(|d| &d.relation == r) {
+            return Some(d.columns.iter().map(|&c| top(c)).collect());
+        }
+        self.orderings.iter().find_map(|(i, f, n)| {
+            if f == r {
+                Some(vec![top(*i)])
+            } else if n == r {
+                Some(vec![top(*i), top(*i)])
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The top-level set a set of this model is inside.
+    pub fn top_of(&self, set: &Expr) -> Option<Expr> {
+        let i = self.index_of(set)?;
+        Some(Expr::relation(&self.sets[self.top(i)].relation))
+    }
+
     /// An ordering of a top-level set (LOGIC.md 12.9): its scope becomes
     /// exact, and `first` and `next` follow its atoms in order.
     ///

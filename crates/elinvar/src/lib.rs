@@ -5,6 +5,7 @@
 //! boolean circuit and a SAT solver. Every instance is refereed by the
 //! evaluator of `elinvar-logic` before it is returned (AGENTS.md law 13).
 
+mod bitslice;
 mod circuit;
 mod model;
 pub mod prelude;
@@ -15,6 +16,7 @@ mod solve;
 mod symmetry;
 mod translate;
 
+pub use bitslice::count_bitsliced;
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};
 pub use report::{

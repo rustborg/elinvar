@@ -855,7 +855,12 @@ needs Alloy only when its answers are regenerated.
   instances the solver enumerates with symmetry breaking off equals the set
   brute force finds, and with it on, both agree on whether any exists.
   Formulas come from the spec tests and from a seeded generator of random
-  formulas, so a failure is reproduced from its seed.
+  formulas, so a failure is reproduced from its seed. A second, bit-sliced
+  counter in `elinvar` (`count_bitsliced`) evaluates 4,096 instances at
+  once with SIMD bit operations (`macerator`), which takes the comparison
+  to five atoms, 2^25 instances of a relation, against known counts. It
+  must agree with the plain counter of `elinvar-logic`, which stays the
+  definition and the referee.
 - Planted holes (R17). Models with a known hole; reporting no
   counterexample is a failure ([CORPUS.md section 5](CORPUS.md#5-planted-holes)). Every wrong "no
   counterexample" ever found becomes one.
@@ -945,6 +950,10 @@ Decided on 2026-11-28, by the user:
   the `elinvar` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
 - Elinvar aims to be the best version of Alloy, not a copy: matching
   Alloy's verdicts matters, matching its internals does not.
+- SIMD, through `macerator`, for brute-force enumeration: a bit-sliced
+  counter in `elinvar` (section 10). The solver's hot path, unit
+  propagation, walks pointers and gains nothing from SIMD, so it does not
+  use it.
 
 Assumed on 2026-11-28 while the user's answers are pending, each the
 recommended option of a question put to them; each is easy to reverse:

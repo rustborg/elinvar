@@ -3,6 +3,10 @@ all-features = true
 
 [advisories]
 version = 2
+# paste, a build-time macro crate that macerator uses, is unmaintained: its
+# author archived it, and no vulnerability is reported. Allowed until
+# macerator moves off it.
+ignore = [{ id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable; used at build time by macerator" }]
 
 [licenses]
 version = 2
