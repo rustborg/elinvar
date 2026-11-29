@@ -167,10 +167,11 @@ Public paths and source layout:
 ### 5.3 Dependencies
 
 - `elinvar-logic` depends on `serde` and on no other Elinvar crate.
-- `elinvar` depends on `elinvar-logic`, `serde`, and `macerator` (pinned
-  exactly, pre-1.0, behind one internal module `bitslice`). The default
-  solver (`Cdcl`) is written inside `elinvar` with no external solver
-  dependency.
+- `elinvar` depends on `elinvar-logic` and `serde`. Its bit-sliced SIMD
+  brute-force counter (`bitslice.rs`) uses `macerator` (pinned exactly,
+  pre-1.0) behind the optional `bitslice` feature, enabled for workspace
+  tests and off by default for downstream dependents. The default solver
+  (`Cdcl`) is written inside `elinvar` with no external solver dependency.
 - `elinvar-als` depends on `elinvar`. `elinvar-cli` depends on both.
 - The libraries do no I/O. Only `elinvar-cli` reads files and stdin, and
   nothing touches the network.

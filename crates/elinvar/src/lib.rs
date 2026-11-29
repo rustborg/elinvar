@@ -23,6 +23,7 @@
 //! assert_eq!(report.verdict, Some(Verdict::Holds));
 //! ```
 
+#[cfg(feature = "bitslice")]
 mod bitslice;
 mod circuit;
 mod model;
@@ -34,6 +35,7 @@ mod solve;
 mod symmetry;
 mod translate;
 
+#[cfg(feature = "bitslice")]
 pub use bitslice::count_bitsliced;
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};

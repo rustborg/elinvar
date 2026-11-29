@@ -7,6 +7,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["alloy", "parser", "model-checking", "formal-methods", "verification"]
+categories = ["development-tools::testing", "parsing"]
 
 [dependencies]
 elinvar = { path = "../elinvar", version = "0.1.0" }

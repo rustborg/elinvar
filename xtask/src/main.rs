@@ -207,6 +207,7 @@ fn doc(root: &Path) -> Outcome {
             .args([
                 "doc",
                 "--workspace",
+                "--all-features",
                 "--no-deps",
                 "--document-private-items",
                 "--locked",

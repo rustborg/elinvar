@@ -12,6 +12,7 @@ create-missing = false
 
 [output.html]
 git-repository-url = "https://github.com/antimora/elinvar"
+additional-js = ["fix-root-links.js"]
 
 [output.html.playground]
 runnable = false
@@ -21,8 +22,11 @@ enable = true
 level = 0
 
 # The specifications link to documents beside docs/, outside the book.
+# fix-root-links.js rewrites ../NAME.html links relative to path_to_root so
+# redirects keep working when hosted under a subpath such as GitHub Pages.
 [output.html.redirect]
 "/AGENTS.html" = "https://github.com/antimora/elinvar/blob/main/AGENTS.md"
 "/REQUIREMENTS.html" = "https://github.com/antimora/elinvar/blob/main/REQUIREMENTS.md"
 "/README.html" = "https://github.com/antimora/elinvar/blob/main/README.md"
 "/NOTICES.html" = "https://github.com/antimora/elinvar/blob/main/NOTICES.md"
+"/FOCUS.html" = "https://github.com/antimora/elinvar/blob/main/FOCUS.md"

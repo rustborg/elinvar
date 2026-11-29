@@ -7,6 +7,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["alloy", "relational-logic", "formal-methods", "model-checking", "verification"]
+categories = ["development-tools::testing", "mathematics", "science"]
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
