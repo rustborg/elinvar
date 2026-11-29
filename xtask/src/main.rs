@@ -33,10 +33,11 @@ verbs:
   generate [--check]
            write the generated files: the result's JSON Schema and the table
            of error codes; --check fails if they are out of date
-  agents --agent CMD | --check
+  agents --agent CMD | --check | --replay
            the agent suite: run CMD on each task in agents/tasks/ and replay
            its answer against the task's reference model; --check validates
-           the tasks, as verify does
+           the tasks, as verify does; --replay re-scores the outputs saved in
+           target/agents/
   msrv     the workspace's tests on the minimum supported Rust version (1.94)
   dist     build the release binary and package it with the licenses and
            SKILL.md into target/dist/
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
         "msrv" => msrv(&root),
         "agents" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["--check"] => agents::check(&root),
+            ["--replay"] => agents::replay(&root),
             ["--agent", cmd] => agents::run(&root, cmd),
             _ => {
                 eprintln!("cargo x agents: expected `--agent CMD` or `--check`\n\n{USAGE}");

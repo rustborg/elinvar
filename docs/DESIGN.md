@@ -831,7 +831,9 @@ task's reference model. A second kind of task has no hole, and the agent
 passes by not inventing one.
 
 `cargo x agents --agent CMD` runs the suite and records a baseline per
-agent. A change to the command line, the result format, the error messages,
+agent; `--replay` re-scores the outputs it saved. The first baseline,
+Claude Code on 2026-11-28, passed all four tasks
+(`agents/baselines/claude-code.md`). A change to the command line, the result format, the error messages,
 or `SKILL.md` is judged by what it does to that baseline.
 
 ## 10. Verification

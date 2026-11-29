@@ -18,8 +18,6 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 - CI has never run: GitHub refuses the jobs for a billing reason. `cargo x verify` has
   passed on macOS only, so Linux, Windows, and the golden first instances on three
   platforms are unchecked.
-- No agent baseline is recorded: `cargo x agents --agent CMD` needs an agent to run
-  (DESIGN.md section 9.8).
 - `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
   unmodified; the other models that open it use constructs not yet read
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
@@ -41,6 +39,8 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 
 ## Done lately
 
+- 2026-11-28: the first agent baseline, Claude Code, 4 of 4 tasks
+  ([agents/baselines/claude-code.md](agents/baselines/claude-code.md)). The minimum supported Rust version is 1.94.
 - 2026-11-28: model text reads fields typed by other fields, overloaded fields, arrow
   multiplicities on any arrow, and util/relation, util/graph, and util/boolean; 112
   commands agree with Alloy. A bit-sliced brute-force counter with SIMD (`macerator`)

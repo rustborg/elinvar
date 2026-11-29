@@ -56,6 +56,42 @@ fn tasks(root: &Path) -> Result<Vec<Task>, String> {
         .collect()
 }
 
+/// The agent's answer: the last JSON object in its output with a
+/// `verdict`, wherever it ends, so a code fence or a line after it does not
+/// hide it.
+fn answer_of(out: &str) -> Value {
+    let mut last = Value::Null;
+    for (i, _) in out.match_indices('{') {
+        let mut values = serde_json::Deserializer::from_str(&out[i..]).into_iter::<Value>();
+        if let Some(Ok(v)) = values.next()
+            && v.get("verdict").is_some()
+        {
+            last = v;
+        }
+    }
+    last
+}
+
+/// Scores the outputs a run saved in `target/agents/`, without running the
+/// agent again.
+pub fn replay(root: &Path) -> Outcome {
+    let all = tasks(root)?;
+    let mut passed = 0;
+    for t in &all {
+        let path = root.join(format!("target/agents/{}.out", t.name));
+        let out = std::fs::read_to_string(&path)
+            .map_err(|e| format!("agents: {}: {e}", path.display()))?;
+        let ok = passes(root, t, &answer_of(&out)).unwrap_or(false);
+        passed += usize::from(ok);
+        println!("  {} {}", if ok { "pass" } else { "fail" }, t.name);
+    }
+    println!(
+        "{passed} of {} tasks passed, from the saved outputs",
+        all.len()
+    );
+    Ok(())
+}
+
 /// Whether an answer passes a task.
 fn passes(root: &Path, task: &Task, answer: &Value) -> Result<bool, String> {
     if !task.hole {
@@ -137,12 +173,7 @@ pub fn run(root: &Path, cmd: &str) -> Outcome {
             .wait_with_output()
             .map_err(|e| format!("agents: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // The last JSON object the agent printed is its answer.
-        let answer = stdout
-            .match_indices('{')
-            .filter_map(|(i, _)| serde_json::from_str::<Value>(stdout[i..].trim()).ok())
-            .next()
-            .unwrap_or(Value::Null);
+        let answer = answer_of(&stdout);
         let dir = root.join("target/agents");
         std::fs::create_dir_all(&dir).map_err(|e| format!("agents: {e}"))?;
         std::fs::write(dir.join(format!("{}.out", t.name)), stdout.as_bytes())
@@ -167,4 +198,15 @@ pub fn run(root: &Path, cmd: &str) -> Outcome {
     )
     .map_err(|e| format!("agents: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_answer_is_found_in_a_code_fence() {
+        let out = "Here it is:\n```json\n{\"verdict\": \"holds\", \"x\": {\"y\": 1}}\n```\nDone.";
+        assert_eq!(super::answer_of(out)["verdict"], "holds");
+        let none = "no json here {not json";
+        assert!(super::answer_of(none).is_null());
+    }
 }
