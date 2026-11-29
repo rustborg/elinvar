@@ -1754,30 +1754,184 @@ impl<'t> Reader<'t> {
             }
         }
 
-        let mut arms: Vec<StepArm<'t>> = Vec::new();
-        for (_, f) in &tree.facts {
+        let mut arms: Vec<(Option<String>, StepArm<'t>)> = Vec::new();
+        for (idx, (fname, f)) in tree.facts.iter().enumerate() {
+            let label = match fname {
+                Some(n) => format!("fact {n}"),
+                None => format!("fact {}", idx + 1),
+            };
             let mut visited = BTreeSet::new();
-            collect_always_steps(f, &tree.preds, &mut visited, &mut arms);
+            let mut fact_arms = Vec::new();
+            collect_always_steps(f, &tree.preds, &mut visited, &mut fact_arms);
+            for a in fact_arms {
+                arms.push((Some(label.clone()), a));
+            }
         }
         for (_, _, a) in &tree.asserts {
             let mut visited = BTreeSet::new();
-            collect_always_steps(a, &tree.preds, &mut visited, &mut arms);
+            let mut assert_arms = Vec::new();
+            collect_always_steps(a, &tree.preds, &mut visited, &mut assert_arms);
+            for arm in assert_arms {
+                arms.push((None, arm));
+            }
+        }
+
+        fn flatten_term_conjuncts<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+            match &node.term {
+                Term::Block(items) => {
+                    for it in items {
+                        flatten_term_conjuncts(it, out);
+                    }
+                }
+                Term::Infix("&&", a, b) => {
+                    flatten_term_conjuncts(a, out);
+                    flatten_term_conjuncts(b, out);
+                }
+                _ => out.push(node),
+            }
+        }
+
+        fn node_has_prime<'a>(
+            node: &'a Node,
+            preds: &'a [ParamsT],
+            visited: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            match &node.term {
+                Term::Prime(_) => true,
+                Term::Name(n) => {
+                    if visited.insert(n.as_str())
+                        && let Some(p) = preds.iter().find(|p| p.name == *n && p.params.is_empty())
+                    {
+                        return node_has_prime(&p.body, preds, visited);
+                    }
+                    false
+                }
+                Term::Prefix(_, a) => node_has_prime(a, preds, visited),
+                Term::Infix(_, a, b) => {
+                    node_has_prime(a, preds, visited) || node_has_prime(b, preds, visited)
+                }
+                Term::IfElse(c, t, e) => {
+                    node_has_prime(c, preds, visited)
+                        || node_has_prime(t, preds, visited)
+                        || node_has_prime(e, preds, visited)
+                }
+                Term::Box(f, args) => {
+                    let callee_primed = if let Term::Name(n) = &f.term
+                        && visited.insert(n.as_str())
+                        && let Some(p) = preds.iter().find(|p| p.name == *n)
+                    {
+                        node_has_prime(&p.body, preds, visited)
+                    } else {
+                        node_has_prime(f, preds, visited)
+                    };
+                    callee_primed || args.iter().any(|a| node_has_prime(a, preds, visited))
+                }
+                Term::Block(items) => items.iter().any(|i| node_has_prime(i, preds, visited)),
+                Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+                    decls
+                        .iter()
+                        .any(|d| node_has_prime(&d.expr, preds, visited))
+                        || node_has_prime(body, preds, visited)
+                }
+                Term::Let(binds, body) => {
+                    binds.iter().any(|(_, e)| node_has_prime(e, preds, visited))
+                        || node_has_prime(body, preds, visited)
+                }
+                Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+            }
+        }
+
+        fn render_node_text(node: &Node) -> String {
+            match &node.term {
+                Term::Name(n) => n.clone(),
+                Term::Number(n) => n.to_string(),
+                Term::None => "none".to_string(),
+                Term::Univ => "univ".to_string(),
+                Term::Iden => "iden".to_string(),
+                Term::Prime(a) => format!("{}'", render_node_text(a)),
+                Term::Prefix("!", inner) => {
+                    if let Term::Infix("in", a, b) = &inner.term {
+                        format!("{} not in {}", render_node_text(a), render_node_text(b))
+                    } else {
+                        format!("not {}", render_node_text(inner))
+                    }
+                }
+                Term::Prefix(op, a) => {
+                    let inner = render_node_text(a);
+                    if matches!(*op, "~" | "^" | "*" | "#" | "-") {
+                        format!("{op}{inner}")
+                    } else {
+                        format!("{op} {inner}")
+                    }
+                }
+                Term::Infix(".", a, b) => {
+                    format!("{}.{}", render_node_text(a), render_node_text(b))
+                }
+                Term::Infix(op, a, b) => {
+                    let sym = match *op {
+                        "&&" => "and",
+                        "||" => "or",
+                        "=>" => "implies",
+                        "<=>" => "iff",
+                        other => other,
+                    };
+                    format!("{} {sym} {}", render_node_text(a), render_node_text(b))
+                }
+                Term::Box(f, args) => {
+                    let args_s: Vec<String> = args.iter().map(render_node_text).collect();
+                    format!("{}[{}]", render_node_text(f), args_s.join(", "))
+                }
+                Term::Block(items) => {
+                    let parts: Vec<String> = items.iter().map(render_node_text).collect();
+                    parts.join(" and ")
+                }
+                Term::Quant(q, decls, body) => {
+                    let ds: Vec<String> = decls
+                        .iter()
+                        .map(|d| {
+                            let ns: Vec<&str> = d.names.iter().map(|(n, _)| n.as_str()).collect();
+                            format!("{}: {}", ns.join(", "), render_node_text(&d.expr))
+                        })
+                        .collect();
+                    format!("{q} {} | {}", ds.join(", "), render_node_text(body))
+                }
+                Term::Comprehension(decls, body) => {
+                    let ds: Vec<String> = decls
+                        .iter()
+                        .map(|d| {
+                            let ns: Vec<&str> = d.names.iter().map(|(n, _)| n.as_str()).collect();
+                            format!("{}: {}", ns.join(", "), render_node_text(&d.expr))
+                        })
+                        .collect();
+                    format!("{{ {} | {} }}", ds.join(", "), render_node_text(body))
+                }
+                Term::IfElse(c, t, e) => format!(
+                    "{} => {} else {}",
+                    render_node_text(c),
+                    render_node_text(t),
+                    render_node_text(e)
+                ),
+                Term::Let(binds, body) => {
+                    let bs: Vec<String> = binds
+                        .iter()
+                        .map(|(n, e)| format!("{n} = {}", render_node_text(e)))
+                        .collect();
+                    format!("let {} | {}", bs.join(", "), render_node_text(body))
+                }
+            }
         }
 
         let mut step_pred_names: BTreeSet<&str> = BTreeSet::new();
         let mut registered: BTreeSet<String> = BTreeSet::new();
-        for arm in &arms {
+        let mut registered_specs: BTreeSet<(String, String)> = BTreeSet::new();
+        for (fact_name, arm) in &arms {
             if !self.preds.iter().any(|p| p.name == arm.pred_name) {
                 continue;
             }
             step_pred_names.insert(arm.pred_name);
-            if arm.pred_name.eq_ignore_ascii_case("nothing")
-                || arm.pred_name.eq_ignore_ascii_case("stutter")
-                || registered.contains(arm.pred_name)
-            {
-                continue;
-            }
-            // W1: register step predicate as a label without polluting errors/literals/warnings.
+            let is_stutter = arm.pred_name.eq_ignore_ascii_case("nothing")
+                || arm.pred_name.eq_ignore_ascii_case("stutter");
+            // W1/N11/N14: evaluate arm without polluting errors/literals/warnings.
             let saved_err = self.errors.len();
             let saved_lits = self.int_literals.len();
             let saved_vt = self.var_types.len();
@@ -1819,12 +1973,94 @@ impl<'t> Reader<'t> {
                     }
                 }
                 if ok
-                    && let Some(Val::F(formula)) = self.call(arm.pred_name, arg_vals, arm.pos)
+                    && let Some(Val::F(formula)) =
+                        self.call(arm.pred_name, arg_vals.clone(), arm.pos)
                     && self.errors.len() == saved_err
                 {
-                    self.m
-                        .register_step_label(arm.pred_name, vars, ranges, formula);
-                    registered.insert(arm.pred_name.to_string());
+                    if is_stutter {
+                        if let Some(fnm) = fact_name {
+                            self.m.register_transition_extra(fnm, formula);
+                        }
+                    } else {
+                        if !registered.contains(arm.pred_name) {
+                            self.m.register_step_label(
+                                arm.pred_name,
+                                vars.clone(),
+                                ranges.clone(),
+                                formula.clone(),
+                            );
+                            registered.insert(arm.pred_name.to_string());
+                        }
+                        // N14/N11: decompose step predicate body into guards + effect.
+                        if let Some(fnm) = fact_name
+                            && registered_specs.insert((fnm.clone(), arm.pred_name.to_string()))
+                            && let Some(pred_def) =
+                                tree.preds.iter().find(|p| p.name == arm.pred_name)
+                        {
+                            let mut penv = Env::default();
+                            let mut pi = 0usize;
+                            let mut bind_ok = true;
+                            for d in &pred_def.params {
+                                for (pname, _) in &d.names {
+                                    if let Some(av) = arg_vals.get(pi) {
+                                        penv.vars.push((pname.clone(), av.clone()));
+                                        pi += 1;
+                                    } else {
+                                        bind_ok = false;
+                                    }
+                                }
+                            }
+                            if bind_ok && pi == arg_vals.len() {
+                                let mut raw_conj = Vec::new();
+                                flatten_term_conjuncts(&pred_def.body, &mut raw_conj);
+                                let mut guards = Vec::new();
+                                let mut effects = Vec::new();
+                                for c in raw_conj {
+                                    let Some(cf) = self.formula(c, &penv) else {
+                                        bind_ok = false;
+                                        break;
+                                    };
+                                    let is_trigger_call = match &c.term {
+                                        Term::Box(f, _) => matches!(
+                                            &f.term,
+                                            Term::Name(cname)
+                                                if !cname.starts_with("same_")
+                                                    && tree.preds.iter().any(|tp| tp.name == *cname)
+                                        ),
+                                        _ => false,
+                                    };
+                                    let mut vis = BTreeSet::new();
+                                    let has_p = node_has_prime(c, &tree.preds, &mut vis);
+                                    if is_trigger_call {
+                                        let label = match &c.term {
+                                            Term::Box(f, _) => render_node_text(f),
+                                            _ => render_node_text(c),
+                                        };
+                                        guards.push(elinvar::StepGuard::new(label, cf));
+                                    } else if !has_p {
+                                        guards
+                                            .push(elinvar::StepGuard::new(render_node_text(c), cf));
+                                    } else {
+                                        effects.push(cf);
+                                    }
+                                }
+                                if bind_ok && self.errors.len() == saved_err {
+                                    self.m.register_step_spec(elinvar::StepSpec::new(
+                                        arm.pred_name,
+                                        vars,
+                                        ranges,
+                                        guards,
+                                        Formula::and_all(effects),
+                                        fnm.clone(),
+                                    ));
+                                } else {
+                                    self.m.register_transition_extra(fnm, formula);
+                                }
+                            } else {
+                                self.m.register_transition_extra(fnm, formula);
+                            }
+                        }
+                    }
                 }
             }
             self.errors.truncate(saved_err);

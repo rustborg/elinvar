@@ -5570,7 +5570,15 @@ fn emit_temporal_steps(
                     match &tr.action {
                         TriggerAction::Raise => {
                             let guard = fire.not();
-                            lines.push(guard.render());
+                            // N14/N11: emit each refusing trigger as its own named
+                            // predicate so cores and generated tests report the
+                            // trigger's name.
+                            let gname = alloc_unique(&tr.name, used_names);
+                            preds.push(format!(
+                                "pred {gname}[r: {rsig}] {{\n  {}\n}}",
+                                guard.render()
+                            ));
+                            lines.push(format!("{gname}[r]"));
                         }
                         TriggerAction::Insert {
                             target_table,

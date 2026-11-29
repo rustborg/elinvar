@@ -43,6 +43,16 @@ pub const MODEL_CODES: &[Code] = &[
         "two models being compared with `diff` do not declare the same signatures and fields with the same arities and mutability",
         "compare models that share the same signatures, fields, arities, and `var` declarations",
     ),
+    Code::new(
+        "model.trivial_holds",
+        "a `check` assertion holds from the bounds alone without using any rule of the model",
+        "check whether the promise is a tautology or restates a definition rather than testing a rule",
+    ),
+    Code::new(
+        "model.vacuous_premise",
+        "an implication promise's premise is never satisfied in any allowed case within the scope",
+        "increase the scope or steps, or inspect why the premise can never happen",
+    ),
 ];
 
 pub(crate) fn model_error(code: &'static str, message: String) -> Error {
@@ -164,6 +174,103 @@ impl Step {
     }
 }
 
+/// One guard condition inside a step predicate (N11, N14).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct StepGuard {
+    /// Source-level condition label (or trigger name for SQL imports).
+    pub label: String,
+    /// Guard formula over the step's parameters.
+    pub formula: Formula,
+}
+
+impl StepGuard {
+    /// Creates a guard with its display label and formula.
+    #[must_use]
+    pub fn new(label: impl Into<String>, formula: Formula) -> StepGuard {
+        StepGuard {
+            label: label.into(),
+            formula,
+        }
+    }
+}
+
+/// Structured decomposition of one step arm in a transition fact (N11, N14, W14).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct StepSpec {
+    /// Step predicate name (for example `release` or `insert_orders`).
+    pub name: String,
+    /// Quantified parameter variables (`some r: T_row | ...`).
+    pub vars: Vec<Variable>,
+    /// Parameter domains matching `vars`.
+    pub ranges: Vec<Expr>,
+    /// Individual guard conjuncts.
+    pub guards: Vec<StepGuard>,
+    /// Remaining effect and frame conjuncts.
+    pub effect: Formula,
+    /// Label of the transition fact this step belongs to (for example `fact Steps`).
+    pub fact_name: String,
+}
+
+impl StepSpec {
+    /// Builds a structured step specification.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        vars: Vec<Variable>,
+        ranges: Vec<Expr>,
+        guards: Vec<StepGuard>,
+        effect: Formula,
+        fact_name: impl Into<String>,
+    ) -> StepSpec {
+        StepSpec {
+            name: name.into(),
+            vars,
+            ranges,
+            guards,
+            effect,
+            fact_name: fact_name.into(),
+        }
+    }
+
+    /// Quantifies `body` existentially over this step's parameters (`some v: r | body`).
+    #[must_use]
+    pub fn quantify(&self, body: Formula) -> Formula {
+        if self.vars.is_empty() {
+            body
+        } else {
+            let decls: Vec<Decl> = self
+                .vars
+                .iter()
+                .zip(&self.ranges)
+                .map(|(v, r)| Decl::new(v, r))
+                .collect();
+            Formula::some(decls, &body)
+        }
+    }
+
+    /// Rebuilds the step arm with only the guards marked active.
+    #[must_use]
+    pub fn with_active_guards(&self, active: &[bool]) -> Formula {
+        let mut parts = Vec::with_capacity(self.guards.len() + 1);
+        for (g, &keep) in self.guards.iter().zip(active) {
+            if keep {
+                parts.push(g.formula.clone());
+            }
+        }
+        parts.push(self.effect.clone());
+        self.quantify(Formula::and_all(parts))
+    }
+
+    /// Full step arm (`some v: r | all_guards and effect`).
+    #[must_use]
+    pub fn full_arm(&self) -> Formula {
+        let active = vec![true; self.guards.len()];
+        self.with_active_guards(&active)
+    }
+}
+
 /// A model: sets, relations, actions, and facts.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -175,6 +282,12 @@ pub struct Model {
     /// example from Alloy text's `always (a[...] or b[...] or nothing)`),
     /// without adding any transition fact.
     step_labels: Vec<Action>,
+    /// Structured step decompositions for fine-grained cores (N14), model-based
+    /// test generation (N11), and model diagrams (W14).
+    step_specs: Vec<StepSpec>,
+    /// Unmodified/stutter arms per transition fact name (such as `nothing`),
+    /// preserved when rebuilding a transition fact during guard refinement.
+    transition_extras: BTreeMap<String, Vec<Formula>>,
     /// Orderings: the set, and its `first` and `next` (LOGIC.md 12.9).
     orderings: Vec<(usize, Relation, Relation)>,
     errors: Vec<Error>,
@@ -852,6 +965,75 @@ impl Model {
             ranges,
             formula,
         });
+    }
+
+    /// Registers a structured step decomposition (guards + effect) for
+    /// per-guard unsat cores (N14), test generation (N11), and model diagrams (W14).
+    pub fn register_step_spec(&mut self, spec: StepSpec) {
+        self.step_specs.push(spec);
+    }
+
+    /// Records a non-decomposed arm (such as `nothing`) of transition fact
+    /// `fact_name`, so rebuilding the transition fact during guard refinement
+    /// preserves it.
+    pub fn register_transition_extra(&mut self, fact_name: impl Into<String>, arm: Formula) {
+        self.transition_extras
+            .entry(fact_name.into())
+            .or_default()
+            .push(arm);
+    }
+
+    /// The structured step specifications registered on this model (N11, N14, W14).
+    #[must_use]
+    pub fn step_specs(&self) -> &[StepSpec] {
+        &self.step_specs
+    }
+
+    /// The sets declared on this model (name, parent name if any, changing).
+    #[must_use]
+    pub fn set_summaries(&self) -> Vec<(String, Option<String>, bool)> {
+        self.sets
+            .iter()
+            .filter(|s| !s.ints)
+            .map(|s| {
+                let parent = match s.kind {
+                    SetKind::Sub { parent, .. } => {
+                        Some(self.sets[parent].relation.name().to_string())
+                    }
+                    _ => None,
+                };
+                (
+                    s.relation.name().to_string(),
+                    parent,
+                    s.relation.is_changing(),
+                )
+            })
+            .collect()
+    }
+
+    /// The fields/relations declared on this model (name, column set names, changing).
+    #[must_use]
+    pub fn relation_summaries(&self) -> Vec<(String, Vec<String>, bool)> {
+        self.relations
+            .iter()
+            .map(|r| {
+                let cols = r
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        c.iter()
+                            .map(|&i| self.sets[i].relation.name())
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    })
+                    .collect();
+                (
+                    r.relation.name().to_string(),
+                    cols,
+                    r.relation.is_changing(),
+                )
+            })
+            .collect()
     }
 
     /// The top-level set a set's atoms come from.
@@ -1821,7 +2003,210 @@ impl<'m> Command<'m> {
         rules.extend(self.extra_facts.iter().cloned());
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
-        explain_core(&bounds, &rules, &self.formula, &opts)
+        let Some(mut core) = explain_core(&bounds, &rules, &self.formula, &opts)? else {
+            return Ok(None);
+        };
+        // N14: refine any transition fact in `core.used` down to individual
+        // step guards so the user sees `step: `guard`` instead of `fact Steps`.
+        self.refine_guard_core(&bounds, &rules, &opts, &mut core);
+        Ok(Some(core))
+    }
+
+    fn refine_guard_core(
+        &self,
+        bounds: &Bounds,
+        rules: &[(String, Formula)],
+        opts: &Options,
+        core: &mut HoldsCore,
+    ) {
+        if self.model.step_specs.is_empty() {
+            return;
+        }
+        // Group step specs by their transition fact name.
+        let mut by_fact: BTreeMap<String, Vec<&StepSpec>> = BTreeMap::new();
+        for s in &self.model.step_specs {
+            by_fact.entry(s.fact_name.clone()).or_default().push(s);
+        }
+        for (fact_name, specs) in by_fact {
+            if !core.used.contains(&fact_name) {
+                continue;
+            }
+            if specs.iter().all(|s| s.guards.is_empty()) {
+                continue;
+            }
+            let other_used: Vec<Formula> = rules
+                .iter()
+                .filter(|(n, _)| n != &fact_name && core.used.contains(n))
+                .map(|(_, f)| f.clone())
+                .collect();
+            let extras = self
+                .model
+                .transition_extras
+                .get(&fact_name)
+                .cloned()
+                .unwrap_or_default();
+
+            let rebuild = |active: &[Vec<bool>]| -> Formula {
+                let mut arms = extras.clone();
+                for (spec, flags) in specs.iter().zip(active) {
+                    arms.push(spec.with_active_guards(flags));
+                }
+                Formula::or_all(arms).always()
+            };
+
+            let mut active: Vec<Vec<bool>> =
+                specs.iter().map(|s| vec![true; s.guards.len()]).collect();
+
+            // Verify our reconstructed transition fact matches the UNSAT core
+            // before deleting guards (so extra unparsed arms never mislead).
+            let mut base_parts = other_used.clone();
+            base_parts.push(rebuild(&active));
+            base_parts.push(self.formula.not());
+            let mut check_opts = *opts;
+            check_opts.symmetry_breaking = false;
+            let Ok(base_out) = run_with_solver(
+                bounds,
+                &Formula::and_all(base_parts),
+                &check_opts,
+                crate::sat::Cdcl::new,
+            ) else {
+                continue;
+            };
+            if base_out.verdict != crate::solve::Verdict::None {
+                continue;
+            }
+
+            let mut needed_guards = Vec::new();
+            let mut unused_guards = Vec::new();
+            for (si, spec) in specs.iter().enumerate() {
+                for (gi, guard) in spec.guards.iter().enumerate() {
+                    active[si][gi] = false;
+                    let mut trial_parts = other_used.clone();
+                    trial_parts.push(rebuild(&active));
+                    trial_parts.push(self.formula.not());
+                    let still_unsat = run_with_solver(
+                        bounds,
+                        &Formula::and_all(trial_parts),
+                        &check_opts,
+                        crate::sat::Cdcl::new,
+                    )
+                    .is_ok_and(|o| o.verdict == crate::solve::Verdict::None);
+                    let label = format!("{}: `{}`", spec.name, guard.label);
+                    if still_unsat {
+                        unused_guards.push(label);
+                    } else {
+                        active[si][gi] = true;
+                        needed_guards.push(label);
+                    }
+                }
+            }
+            if !needed_guards.is_empty()
+                && let Some(pos) = core.used.iter().position(|n| n == &fact_name)
+            {
+                core.used.remove(pos);
+                for (offset, g) in needed_guards.into_iter().enumerate() {
+                    core.used.insert(pos + offset, g);
+                }
+            }
+            for g in unused_guards {
+                if !core.unused.contains(&g) {
+                    core.unused.push(g);
+                }
+            }
+        }
+    }
+
+    /// N13: checks whether a `holds` or `proved` check held without using any
+    /// rule of the model (`model.trivial_holds`) or because its implication
+    /// premise can never be satisfied (`model.vacuous_premise`).
+    pub(crate) fn holds_warnings<S, F>(&self, make_solver: &mut F) -> Vec<Error>
+    where
+        S: crate::sat::Solver + 'static,
+        F: FnMut() -> S,
+    {
+        if !self.is_check {
+            return Vec::new();
+        }
+        let Ok(bounds) = self.bounds() else {
+            return Vec::new();
+        };
+        let facts = self.facts_for(Some(&bounds));
+        let mut out = Vec::new();
+        let cap = |b: crate::sat::Budget| -> crate::sat::Budget {
+            let max_c = 50_000u64;
+            let c = b.conflicts.map_or(max_c, |v| v.min(max_c));
+            crate::sat::Budget {
+                conflicts: Some(c),
+                time: b.time,
+            }
+        };
+
+        // 1. Rule-free holds: `!assertion` is UNSAT under bounds alone (no facts).
+        let mut triv_opts = self.effective_options(&Formula::truth());
+        triv_opts.budget = cap(triv_opts.budget);
+        if let Ok(res) =
+            run_with_solver(&bounds, &self.formula.not(), &triv_opts, &mut *make_solver)
+            && res.verdict == crate::solve::Verdict::None
+        {
+            out.push(
+                model_error(
+                    "model.trivial_holds",
+                    format!(
+                        "assertion `{}` holds from bounds alone without using any rule of the model",
+                        self.name
+                    ),
+                )
+                .at(self.formula.place().clone()),
+            );
+        }
+
+        // 2. Vacuous premise: for `A implies B` (under optional `always` / `all`),
+        //    check whether `A` can ever hold in any allowed case.
+        if let Some(witness) = premise_witness(&self.formula) {
+            let mut prem_opts = self.effective_options(&facts);
+            prem_opts.budget = cap(prem_opts.budget);
+            if let Ok(res) =
+                run_with_solver(&bounds, &facts.and(&witness), &prem_opts, &mut *make_solver)
+                && res.verdict == crate::solve::Verdict::None
+            {
+                out.push(
+                    model_error(
+                        "model.vacuous_premise",
+                        format!(
+                            "the premise of `{}` is never satisfied in any allowed case within the scope",
+                            self.name
+                        ),
+                    )
+                    .at(self.formula.place().clone()),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Extracts a formula that witnesses the premise of an implication promise
+/// being satisfied at least once (N13).
+fn premise_witness(f: &Formula) -> Option<Formula> {
+    use elinvar_logic::{FormulaKind, Quantifier, TemporalOp};
+    match f.kind() {
+        FormulaKind::Implies(a, b) => {
+            if let Some(inner) = premise_witness(b) {
+                Some(a.and(&inner))
+            } else {
+                Some(a.clone())
+            }
+        }
+        FormulaKind::Quantified(Quantifier::All, decls, body) => {
+            let inner = premise_witness(body)?;
+            Some(Formula::some(decls.clone(), &inner))
+        }
+        FormulaKind::Temporal(TemporalOp::Always, inner) => {
+            let w = premise_witness(inner)?;
+            Some(w.eventually())
+        }
+        FormulaKind::And(fs) if fs.len() == 1 => premise_witness(&fs[0]),
+        _ => None,
     }
 }
 

@@ -46,6 +46,8 @@ fix, and its place (AGENTS.md law 21).
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | name a relation declared with `changing_field`, `changing_relation`, or `changing_subset` |
 | `model.changing_after_action` | a changing relation is declared after an action, so that action's frame misses it | declare every changing relation before the first action |
 | `model.diff_mismatch` | two models being compared with `diff` do not declare the same signatures and fields with the same arities and mutability | compare models that share the same signatures, fields, arities, and `var` declarations |
+| `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | check whether the promise is a tautology or restates a definition rather than testing a rule |
+| `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | increase the scope or steps, or inspect why the premise can never happen |
 | `als.syntax` | text that is not Alloy, or not this subset's grammar | write the model in the subset of Alloy 6 that LOGIC.md section 15 lists |
 | `als.unknown_name` | a name that is no signature, field, predicate, function, parameter, or variable in scope | declare the name, or fix its spelling |
 | `als.unsupported` | a construct outside the subset of LOGIC.md section 15.2 | rewrite the model without it; LOGIC.md section 15.2 lists what is not read |

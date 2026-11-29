@@ -547,6 +547,11 @@ impl Command<'_> {
                 report.note = out.note.clone();
                 report.stats = out.stats;
                 report.instance = out.instance.clone();
+                if self.is_check && matches!(out.verdict, Verdict::Holds | Verdict::Proved) {
+                    report
+                        .warnings
+                        .extend(self.holds_warnings(&mut make_solver));
+                }
                 if let Some(trace) = &out.trace {
                     if self.is_check {
                         let (at, witness) = broken_at_with_witness(&self.formula, trace);

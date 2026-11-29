@@ -646,6 +646,8 @@ builder turns them into bounds and facts (R11).
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | the action, the expression |
 | `model.changing_after_action` | a changing relation is declared after an action, whose frame then misses it | the relation |
 | `model.diff_mismatch` | two models compared with `diff` do not declare the same signatures and fields with the same arities and mutability | the mismatched relation |
+| `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | the check |
+| `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | the check |
 
 ## 13. Time
 

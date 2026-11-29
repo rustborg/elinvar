@@ -173,7 +173,7 @@ fn solve_with_modules(
     // Each command is solved on its own thread; its report depends on it
     // alone, and the reports come back in the file's order (AGENTS.md law 16).
     use rayon::prelude::*;
-    let reports = chosen
+    let reports: Vec<Report> = chosen
         .into_par_iter()
         .map(|spec| {
             let mut cmd = model.command(spec);
@@ -198,7 +198,30 @@ fn solve_with_modules(
             }
         })
         .collect();
-    from_reports(reports, over.brief)
+    let mut out = from_reports(reports.clone(), over.brief);
+    // N14: across multiple explained checks, report rules/guards needed by no promise.
+    if over.explain && check && reports.len() >= 2 {
+        let cores: Vec<_> = reports.iter().filter_map(|r| r.core.as_ref()).collect();
+        if cores.len() >= 2 {
+            let never_used: Vec<&str> = cores[0]
+                .unused
+                .iter()
+                .map(String::as_str)
+                .filter(|rule| {
+                    cores[1..]
+                        .iter()
+                        .all(|c| c.unused.iter().any(|u| u == rule))
+                })
+                .collect();
+            if !never_used.is_empty() {
+                out.text.push_str(&format!(
+                    "\nunused by any check: {}\n",
+                    never_used.join(", ")
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn eval_error(message: String) -> Output {

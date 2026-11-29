@@ -949,3 +949,129 @@ K2: check NeverC for 4 by induction 2
     assert_eq!(rk2.verdict, Some(Verdict::Proved), "{}", rk2.story);
     assert!(rk2.story.contains("2-induction"), "{}", rk2.story);
 }
+
+#[test]
+fn n13_holds_warnings_and_n14_fine_guard_cores() {
+    // N13.1: rule-free holds emits `model.trivial_holds` unconditionally (without --explain).
+    let triv = r#"
+sig A { f: lone A }
+check Taut { all a: A | a in A } for 3
+"#;
+    let m = elinvar_als::read("triv.als", triv).unwrap();
+    let rt = m.command(m.find("Taut").unwrap()).report();
+    assert_eq!(rt.verdict, Some(Verdict::Holds), "{}", rt.story);
+    assert!(
+        rt.warnings.iter().any(|w| w.code == "model.trivial_holds"),
+        "expected model.trivial_holds warning: {:?}",
+        rt.warnings
+    );
+
+    // N13.3: vacuous premise emits `model.vacuous_premise` when the premise can never hold.
+    let vac_prem = r#"
+sig Item {}
+var sig Locked in Item {}
+fact NeverLocked { always no Locked }
+assert LockedImpliesAll { always (all x: Item | x in Locked implies x not in Item) }
+check LockedImpliesAll for 3 but 3 steps
+"#;
+    let m = elinvar_als::read("vac.als", vac_prem).unwrap();
+    let rv = m.command(m.find("LockedImpliesAll").unwrap()).report();
+    assert_eq!(rv.verdict, Some(Verdict::Holds), "{}", rv.story);
+    assert!(
+        rv.warnings
+            .iter()
+            .any(|w| w.code == "model.vacuous_premise"),
+        "expected model.vacuous_premise warning: {:?}",
+        rv.warnings
+    );
+
+    // N14: per-step / per-guard unsat core identifies only the guard that holds the promise.
+    let guard_als = r#"
+enum Role { School, Family }
+sig Account { role: one Role }
+var sig Released in Account {}
+
+pred release[a: Account] {
+    a.role != School
+    a not in Released
+    Released' = Released + a
+}
+pred noop { Released' = Released }
+
+fact Init { no Released }
+fact Steps { always (noop or (some a: Account | release[a])) }
+
+assert NoSchoolReleased { always (all a: Released | a.role != School) }
+check NoSchoolReleased for 2 but 3 steps
+"#;
+    let m = elinvar_als::read("n14.als", guard_als).unwrap();
+    let r = m
+        .command(m.find("NoSchoolReleased").unwrap())
+        .report_explained();
+    assert_eq!(r.verdict, Some(Verdict::Holds), "{}", r.story);
+    let core = r.core.as_ref().expect("expected unsat core");
+    assert!(
+        core.used
+            .iter()
+            .any(|u| u.starts_with("release:") && u.contains("a.role != School")),
+        "expected guard `release: a.role != School` in core.used: {:?}",
+        core.used
+    );
+    assert!(
+        core.unused
+            .iter()
+            .any(|u| u.starts_with("release:") && u.contains("not in Released")),
+        "expected redundant guard in core.unused: {:?}",
+        core.unused
+    );
+
+    // N14 on SQL temporal import: core names the SQL triggers themselves!
+    let sql = r#"
+CREATE TABLE items (
+    id INT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('free', 'paid')),
+    closed INT NOT NULL CHECK (closed IN (0, 1))
+);
+CREATE TRIGGER tr_no_insert_closed_paid BEFORE INSERT ON items
+WHEN NEW.kind = 'paid' AND NEW.closed = 1
+BEGIN
+    SELECT RAISE(ABORT, 'paid must start open');
+END;
+CREATE TRIGGER tr_no_close_paid BEFORE UPDATE ON items
+WHEN NEW.kind = 'paid' AND NEW.closed = 1
+BEGIN
+    SELECT RAISE(ABORT, 'paid cannot close');
+END;
+"#;
+    let imp = elinvar_als::import_sql_with(
+        "n14.sql",
+        sql,
+        &elinvar_als::SqlImportOptions::new().temporal(true),
+    )
+    .unwrap();
+    let mut full = imp.model.clone();
+    full.push_str(
+        "\nfact StartEmpty { no items }\n\
+         assert PaidStaysOpen { always (all x: items | x.kind = items_kind_paid implies int[x.closed] = 0) }\n\
+         check PaidStaysOpen for 2 but 3 steps\n",
+    );
+    let m_sql = elinvar_als::read("n14_sql.als", &full).unwrap();
+    let rs = m_sql
+        .command(m_sql.find("PaidStaysOpen").unwrap())
+        .report_explained();
+    assert_eq!(rs.verdict, Some(Verdict::Holds), "{}", rs.story);
+    let score = rs.core.as_ref().expect("expected SQL trigger core");
+    assert!(
+        score
+            .used
+            .iter()
+            .any(|u| u.contains("tr_no_insert_closed_paid")),
+        "expected SQL trigger name in core.used: {:?}",
+        score.used
+    );
+    assert!(
+        score.used.iter().any(|u| u.contains("tr_no_close_paid")),
+        "expected SQL trigger name in core.used: {:?}",
+        score.used
+    );
+}
