@@ -41,6 +41,8 @@ pub fn check(root: &Path) -> Result<(), usize> {
             };
             let error = if !dest.exists() {
                 Some("no such file")
+            } else if !path.is_empty() && !exact_case_exists(dir, Path::new(path)) {
+                Some("file casing does not match on disk")
             } else if anchor.is_empty() {
                 None
             } else {
@@ -62,6 +64,35 @@ pub fn check(root: &Path) -> Result<(), usize> {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Checks each component of `rel` under `dir` against the actual directory
+/// entries on disk, so case-insensitive filesystems (macOS, Windows) still
+/// catch casing mistakes that fail on Linux.
+fn exact_case_exists(dir: &Path, rel: &Path) -> bool {
+    use std::path::Component;
+    let mut cur = canonical(dir);
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return false;
+                }
+            }
+            Component::Normal(name) => {
+                let Ok(entries) = fs::read_dir(&cur) else {
+                    return false;
+                };
+                if !entries.flatten().any(|e| e.file_name() == name) {
+                    return false;
+                }
+                cur.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 /// Markdown files under `dir`, skipping build output and hidden directories.
@@ -177,5 +208,20 @@ mod tests {
             links(text),
             [(1, "x.md#b".to_string()), (5, "w.md".to_string())]
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_filename_casing() {
+        let dir =
+            std::env::temp_dir().join(format!("elinvar-anchors-case-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        fs::write(dir.join("Target.md"), "# Heading\n").expect("write target");
+        fs::write(dir.join("ok.md"), "[good](Target.md#heading)\n").expect("write ok");
+        assert_eq!(check(&dir), Ok(()));
+
+        fs::write(dir.join("bad.md"), "[wrong](target.md#heading)\n").expect("write bad");
+        assert_eq!(check(&dir), Err(1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
