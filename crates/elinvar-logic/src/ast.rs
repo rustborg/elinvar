@@ -195,22 +195,71 @@ impl TemporalBinaryOp {
     }
 }
 
-/// A declaration `x: e`, with `e` of arity 1 (LOGIC.md section 5).
+/// How many tuples a declared variable holds (LOGIC.md section 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeclMult {
+    /// Exactly one: an atom, for a variable of arity 1.
+    One,
+    /// At most one tuple.
+    Lone,
+    /// At least one tuple.
+    Some,
+    /// Any number of tuples.
+    Set,
+}
+
+impl DeclMult {
+    /// How it is written.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            DeclMult::One => "one",
+            DeclMult::Lone => "lone",
+            DeclMult::Some => "some",
+            DeclMult::Set => "set",
+        }
+    }
+
+    /// Whether a set of `n` tuples is allowed.
+    pub fn allows(self, n: usize) -> bool {
+        match self {
+            DeclMult::One => n == 1,
+            DeclMult::Lone => n <= 1,
+            DeclMult::Some => n >= 1,
+            DeclMult::Set => true,
+        }
+    }
+}
+
+/// A declaration `x: e` of one atom, or `x: m e` over sets or relations
+/// (LOGIC.md section 5).
 #[derive(Clone, Debug)]
 pub struct Decl {
     /// The variable it introduces.
     pub var: Variable,
     /// What the variable ranges over.
     pub expr: Expr,
+    /// How many tuples it holds.
+    pub mult: DeclMult,
 }
 
 impl Decl {
-    /// `var: expr`.
+    /// `var: expr`, for one atom.
     pub fn new(var: &Variable, expr: &Expr) -> Decl {
+        Decl::with(var, DeclMult::One, expr)
+    }
+
+    /// `var: mult expr`.
+    pub fn with(var: &Variable, mult: DeclMult, expr: &Expr) -> Decl {
         Decl {
             var: var.clone(),
             expr: expr.clone(),
+            mult,
         }
+    }
+
+    /// Whether it declares one atom, not a set or a relation.
+    pub fn is_first_order(&self) -> bool {
+        self.mult == DeclMult::One && self.var.arity() == 1
     }
 }
 
@@ -308,9 +357,11 @@ fn formula_node(kind: FormulaKind, well_formed: bool, errors: Vec<Error>, place:
     }))
 }
 
-/// Checks a list of declarations: one or more, each over a set. Returns
-/// whether all parts are well formed, and the errors of this node.
-fn check_decls(decls: &[Decl], place: &Place) -> (bool, Vec<Error>) {
+/// Checks a list of declarations: one or more, an atom's over a set, and a
+/// set's or relation's over an expression of its arity; in a comprehension,
+/// atoms only. Returns whether all parts are well formed, and the errors of
+/// this node.
+fn check_decls(decls: &[Decl], place: &Place, comprehension: bool) -> (bool, Vec<Error>) {
     let mut errors = Vec::new();
     let mut parts_ok = true;
     if decls.is_empty() {
@@ -320,16 +371,43 @@ fn check_decls(decls: &[Decl], place: &Place) -> (bool, Vec<Error>) {
         );
     }
     for d in decls {
-        match d.expr.arity() {
-            None => parts_ok = false,
-            Some(1) => {}
-            Some(k) => errors.push(
+        let Some(k) = d.expr.arity() else {
+            parts_ok = false;
+            continue;
+        };
+        if d.is_first_order() {
+            if k != 1 {
+                errors.push(
+                    Error::new(
+                        "arity.not_a_set",
+                        format!("`{}` is declared over an expression of arity {k}", d.var),
+                    )
+                    .at(place.clone()),
+                );
+            }
+        } else if comprehension {
+            errors.push(
                 Error::new(
-                    "arity.not_a_set",
-                    format!("`{}` is declared over an expression of arity {k}", d.var),
+                    "logic.higher_order",
+                    format!(
+                        "`{}` is declared over sets or relations in a comprehension",
+                        d.var
+                    ),
                 )
                 .at(place.clone()),
-            ),
+            );
+        } else if k != d.var.arity() {
+            errors.push(
+                Error::new(
+                    "arity.mismatch",
+                    format!(
+                        "`{}` of arity {} is declared over an expression of arity {k}",
+                        d.var,
+                        d.var.arity()
+                    ),
+                )
+                .at(place.clone()),
+            );
         }
     }
     (parts_ok && errors.is_empty(), errors)
@@ -354,14 +432,20 @@ impl Expr {
         )
     }
 
-    /// The variable as an expression, of arity 1.
+    /// The variable as an expression, of its arity.
     #[track_caller]
     pub fn variable(v: &Variable) -> Expr {
+        let place = Place::caller();
+        if v.arity() == 0 {
+            let e = Error::new("arity.zero", format!("the variable `{v}` has arity 0"))
+                .at(place.clone());
+            return expr_node(ExprKind::Variable(v.clone()), None, vec![e], place);
+        }
         expr_node(
             ExprKind::Variable(v.clone()),
-            Some(1),
+            Some(v.arity()),
             Vec::new(),
-            Place::caller(),
+            place,
         )
     }
 
@@ -600,7 +684,7 @@ impl Expr {
     #[track_caller]
     pub fn comprehension(decls: Vec<Decl>, formula: &Formula) -> Expr {
         let place = Place::caller();
-        let (ok, errors) = check_decls(&decls, &place);
+        let (ok, errors) = check_decls(&decls, &place, true);
         let arity = (ok && formula.is_well_formed()).then_some(decls.len());
         expr_node(
             ExprKind::Comprehension(decls, formula.clone()),
@@ -840,7 +924,7 @@ impl Formula {
     #[track_caller]
     pub fn quantified(q: Quantifier, decls: Vec<Decl>, body: &Formula) -> Formula {
         let place = Place::caller();
-        let (ok, errors) = check_decls(&decls, &place);
+        let (ok, errors) = check_decls(&decls, &place, false);
         formula_node(
             FormulaKind::Quantified(q, decls, body.clone()),
             ok && body.is_well_formed(),
@@ -1060,7 +1144,11 @@ fn write_decls(f: &mut fmt::Formatter<'_>, decls: &[Decl]) -> fmt::Result {
         if i > 0 {
             write!(f, ", ")?;
         }
-        write!(f, "{}: {}", d.var, d.expr)?;
+        if d.is_first_order() {
+            write!(f, "{}: {}", d.var, d.expr)?;
+        } else {
+            write!(f, "{}: {} {}", d.var, d.mult.keyword(), d.expr)?;
+        }
     }
     Ok(())
 }

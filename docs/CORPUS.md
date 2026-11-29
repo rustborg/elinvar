@@ -144,10 +144,11 @@ one command at a time, and writes each command's answer to
 none. It first ran on 2026-11-28, with a JDK unpacked under
 `target/oracle/`, and answered 214 commands. `cargo x corpus` compares
 every command of every model Elinvar reads with those answers
-(`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`): 64 commands, all
-in agreement. The 53 files it does not read use integers, modules other
-than `util/ordering`, declarations over relations, or the other constructs
-of LOGIC.md section 15.2.
+(`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them
+with Alloy's 16 integer atoms in every universe: 77 commands in 39 files,
+all in agreement. The 47 files it does not read use integers, modules other
+than `util/ordering`, fields whose type names another field, or the other
+constructs of LOGIC.md section 15.2.
 
 The Rust translations of `corpus.rs` also say where their expected answers
 came from, before the oracle ran: the model's own `expect` line, its
@@ -275,12 +276,20 @@ expectation". The file's own `check DijkstraPreventsDeadlocks ... expect
 0` implies the same, and lock ordering rules a deadlock out by hand: a
 process waits only for a mutex above every one it holds.
 
-The oracle also found a bug in Elinvar, now fixed: in a signature's fact,
-a field of an ancestor signature was read as the whole relation, not as
-`this.f`. On `examples/systems/file_system.als` that made `check$1` hold
-where Alloy finds a counterexample. The test
-`inherited_fields_in_signature_facts` failed before the fix (AGENTS.md
-law 28).
+The oracle also found bugs in Elinvar's reading of model text, now fixed,
+each a constraint the text says and the reader dropped:
+
+- In a signature's fact, a field of an ancestor signature was read as the
+  whole relation, not as `this.f`. On `examples/systems/file_system.als`
+  that made `check$1` hold where Alloy finds a counterexample: a wrong
+  "holds". The test `inherited_fields_in_signature_facts` failed before
+  the fix (AGENTS.md law 28).
+- An arrow's multiplicity in a quantifier's declaration (`some tree: Node
+  lone -> Node`) and `disj` among a signature's fields were read as nothing.
+  On `examples/case_studies/firewire.als` that gave instances and
+  counterexamples Alloy does not have. A counterexample from a model with
+  a dropped constraint is a real counterexample to the weaker model, which
+  is why the referee could not catch it; the oracle could.
 
 The other models that open `util/ordering` still do not read: `hotel1` to
 `hotel4` and the appendix E hotels declare a field whose type names another

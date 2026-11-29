@@ -2,8 +2,8 @@
 
 use crate::parse::{CommandT, DeclT, FileT, Node, ParamsT, Pos, SigT, Term};
 use elinvar::logic::{
-    BinaryOp, Decl, Error, Expr, Formula, Multiplicity, Place, Quantifier, TemporalBinaryOp,
-    TemporalOp, UnaryOp, Variable,
+    BinaryOp, Decl, DeclMult, Error, Expr, Formula, Multiplicity, Place, Quantifier,
+    TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
 };
 use elinvar::{Command, Model};
 
@@ -182,20 +182,46 @@ pub fn read_with_expression(
     let mut parser = crate::parse::Parser::new("expression", tokens);
     let node = parser.expr(0).map_err(|e| vec![e])?;
     parser.at_end().map_err(|e| vec![e])?;
-    read_inner(file, text, Some(&node)).map(|(m, t)| (m, t.expect("an expression was given")))
+    read_inner(file, text, Some(&node), ReadOptions::default())
+        .map(|(m, t)| (m, t.expect("an expression was given")))
+}
+
+/// How model text is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadOptions {
+    /// Put Alloy's 16 integer atoms, a set `Int` of exactly 16 atoms, in
+    /// every command's universe, so `univ`, `iden`, and `*` range over what
+    /// they range over in Alloy (LOGIC.md 10 and 15.1). Off by default.
+    pub alloy_int_atoms: bool,
+}
+
+impl ReadOptions {
+    /// With or without Alloy's integer atoms.
+    #[must_use]
+    pub fn alloy_int_atoms(mut self, on: bool) -> ReadOptions {
+        self.alloy_int_atoms = on;
+        self
+    }
 }
 
 /// Reads model text.
 ///
 /// Errors: every error of LOGIC.md 15.3 the text has, together.
 pub fn read(file: &str, text: &str) -> Result<AlsModel, Vec<Error>> {
-    read_inner(file, text, None).map(|(m, _)| m)
+    read_with(file, text, ReadOptions::default())
+}
+
+/// Reads model text with options.
+pub fn read_with(file: &str, text: &str, options: ReadOptions) -> Result<AlsModel, Vec<Error>> {
+    read_inner(file, text, None, options).map(|(m, _)| m)
 }
 
 fn read_inner(
     file: &str,
     text: &str,
     expression: Option<&Node>,
+    options: ReadOptions,
 ) -> Result<(AlsModel, Option<Evaluable>), Vec<Error>> {
     let tokens = crate::parse::Lexer::tokens(file, text).map_err(|e| vec![e])?;
     let tree = crate::parse::Parser::new(file, tokens)
@@ -227,6 +253,10 @@ fn read_inner(
     }
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
+    if options.alloy_int_atoms {
+        // Alloy's default bitwidth of 4 gives 16 integers (ScopeComputer.java).
+        r.m.fixed_set("Int", 16);
+    }
     for (alias, (elem, pos)) in &tree.orderings {
         match r.sig(elem) {
             Some(set) => {
@@ -482,6 +512,7 @@ impl<'t> Reader<'t> {
                     continue;
                 };
                 for d in &s.fields {
+                    let mut declared_here = Vec::new();
                     for (fname, fpos) in &d.names {
                         if self.fields.iter().any(|(n, _)| n == fname) {
                             self.err(
@@ -530,7 +561,26 @@ impl<'t> Reader<'t> {
                             }
                             e
                         };
+                        declared_here.push(e.clone());
                         self.fields.push((fname.clone(), e));
+                    }
+                    // `disj f, g: e`: for each atom, the fields are disjoint.
+                    if d.disj && declared_here.len() > 1 {
+                        let this = Variable::new("this");
+                        let te = Expr::variable(&this);
+                        let mut parts = Vec::new();
+                        for i in 0..declared_here.len() {
+                            for j in i + 1..declared_here.len() {
+                                parts.push(
+                                    te.join(&declared_here[i])
+                                        .intersection(&te.join(&declared_here[j]))
+                                        .no(),
+                                );
+                            }
+                        }
+                        let f =
+                            Formula::all(vec![Decl::new(&this, &owner)], &Formula::and_all(parts));
+                        self.m.fact(if d.var { f.always() } else { f });
                     }
                 }
             }
@@ -697,15 +747,21 @@ impl<'t> Reader<'t> {
         };
         let mut env = Env::default();
         let mut decls = Vec::new();
+        let mut typed = Vec::new();
         for d in &p.params {
             for (n, _) in &d.names {
-                let v = Variable::new(n);
-                let range = self.first_order(d, &env)?;
-                decls.push(Decl::new(&v, &range));
+                let (range, mult) = self.declared(d, &env)?;
+                let v = Self::variable(n, &range, mult);
+                if let Some(c) = self.arrow_constraint(&Expr::variable(&v), &d.expr, &env)? {
+                    typed.push(c);
+                }
+                decls.push(Decl::with(&v, mult, &range));
                 env.vars.push((n.clone(), Val::E(Expr::variable(&v))));
             }
         }
         let body = self.formula(&p.body, &env)?;
+        typed.push(body);
+        let body = Formula::and_all(typed);
         Some(if decls.is_empty() {
             body
         } else {
@@ -935,30 +991,99 @@ impl<'t> Reader<'t> {
         None
     }
 
-    /// The range of a declaration of single atoms, or `als.unsupported` for
-    /// one over sets or relations (LOGIC.md 15.2).
-    fn first_order(&mut self, d: &DeclT, env: &Env) -> Option<Expr> {
+    /// The range and multiplicity of a declaration (LOGIC.md 5): `x: e` is
+    /// one atom when `e` has arity 1 and `set` otherwise, as in Alloy.
+    fn declared(&mut self, d: &DeclT, env: &Env) -> Option<(Expr, DeclMult)> {
         let range = self.expr(&d.expr, env)?;
-        if matches!(d.mult, Some("set" | "lone" | "some")) || range.arity().is_some_and(|k| k > 1) {
+        let unary = range.arity() == Some(1);
+        let mult = match d.mult {
+            None if unary => DeclMult::One,
+            None => DeclMult::Set,
+            Some("one") => DeclMult::One,
+            Some("lone") => DeclMult::Lone,
+            Some("some") => DeclMult::Some,
+            Some(_) => DeclMult::Set,
+        };
+        Some((range, mult))
+    }
+
+    /// A variable for a declaration: of arity 1 for an atom, else of the
+    /// range's arity.
+    fn variable(name: &str, range: &Expr, mult: DeclMult) -> Variable {
+        let k = range.arity().unwrap_or(1);
+        if mult == DeclMult::One && k == 1 {
+            Variable::new(name)
+        } else {
+            Variable::with_arity(name, k)
+        }
+    }
+
+    /// LOGIC.md 15.1: what an arrow with a multiplicity, `A ->m B` or
+    /// `A m-> B`, says of a relation `r` it types: each atom of `A` maps to
+    /// `m` of `B`, or each of `B` is mapped to by `m` of `A`. `None` for an
+    /// arrow without one; an error for one this reader cannot constrain.
+    fn arrow_constraint(&mut self, r: &Expr, ty: &Node, env: &Env) -> Option<Option<Formula>> {
+        fn has_mult(n: &Node) -> bool {
+            match &n.term {
+                Term::Infix(op, a, b) if op.contains("->") => {
+                    *op != "->" || has_mult(a) || has_mult(b)
+                }
+                _ => false,
+            }
+        }
+        let Term::Infix(op, a, b) = &ty.term else {
+            return Some(None);
+        };
+        if !op.contains("->") || !has_mult(ty) {
+            return Some(None);
+        }
+        if has_mult(a) || has_mult(b) || *op == "->" {
             self.err(
                 "als.unsupported",
-                "a declaration over sets or relations (higher-order)".to_string(),
-                d.expr.pos,
+                "a multiplicity on an arrow of more than two columns".to_string(),
+                ty.pos,
             );
             return None;
         }
-        Some(range)
+        let left = self.expr(a, env)?;
+        let right = self.expr(b, env)?;
+        if left.arity() != Some(1) || right.arity() != Some(1) {
+            self.err(
+                "als.unsupported",
+                "a multiplicity on an arrow of more than two columns".to_string(),
+                ty.pos,
+            );
+            return None;
+        }
+        let x = Variable::new("a");
+        let xe = Expr::variable(&x);
+        let f = if let Some(m) = op.strip_prefix("->") {
+            Formula::all(
+                vec![Decl::new(&x, &left)],
+                &xe.join(r).apply_multiplicity(mult(m)),
+            )
+        } else {
+            let m = op.trim_end_matches("->");
+            Formula::all(
+                vec![Decl::new(&x, &right)],
+                &r.join(&xe).apply_multiplicity(mult(m)),
+            )
+        };
+        Some(Some(f))
     }
 
     fn decls(&mut self, decls: &[DeclT], env: &mut Env) -> Option<(Vec<Decl>, Vec<Formula>)> {
         let mut out = Vec::new();
         let mut distinct = Vec::new();
         for d in decls {
-            let range = self.first_order(d, env)?;
+            let (range, mult) = self.declared(d, env)?;
             let mut these = Vec::new();
             for (n, _) in &d.names {
-                let v = Variable::new(n);
-                out.push(Decl::new(&v, &range));
+                let v = Self::variable(n, &range, mult);
+                if let Some(c) = self.arrow_constraint(&Expr::variable(&v), &d.expr, env)? {
+                    distinct.push(c);
+                }
+                out.push(Decl::with(&v, mult, &range));
                 let e = Expr::variable(&v);
                 these.push(e.clone());
                 env.vars.push((n.clone(), Val::E(e)));
@@ -1048,10 +1173,19 @@ impl<'t> Reader<'t> {
                 "in" | "=" | "!=" | "!in" => {
                     let x = self.expr(a, env)?;
                     let y = self.expr(b, env)?;
-                    Val::F(match *op {
-                        "in" => x.is_in(&y),
-                        "=" => x.equals(&y),
-                        "!=" => x.equals(&y).not(),
+                    // `r in A -> lone B` also says what the arrow's
+                    // multiplicity says of `r`.
+                    let typed = if matches!(*op, "in" | "!in") {
+                        self.arrow_constraint(&x, b, env)?
+                    } else {
+                        None
+                    };
+                    Val::F(match (*op, typed) {
+                        ("in", Some(c)) => x.is_in(&y).and(&c),
+                        ("!in", Some(c)) => x.is_in(&y).and(&c).not(),
+                        ("in", None) => x.is_in(&y),
+                        ("=", _) => x.equals(&y),
+                        ("!=", _) => x.equals(&y).not(),
                         _ => x.is_in(&y).not(),
                     })
                 }
@@ -1158,6 +1292,7 @@ impl<'t> Reader<'t> {
                 };
                 Val::E(Expr::comprehension(ds, &f))
             }
+            Term::Block(items) if items.len() == 1 => return self.val(&items[0], env),
             Term::Block(items) => {
                 let mut fs = Vec::new();
                 for i in items {

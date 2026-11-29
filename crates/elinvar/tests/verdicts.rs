@@ -157,3 +157,34 @@ fn the_same_problem_gives_the_same_instance() {
     let jc = serde_json::to_string(&c.instance).unwrap();
     assert_eq!(ja, jc);
 }
+
+#[test]
+fn declarations_over_relations_are_skolemized() {
+    use elinvar::logic::DeclMult;
+    // check: all r: Person -> Person | r.r in r. Not every relation is
+    // transitive, and the counterexample names the relation `$r`.
+    let (b, person, knows) = people(3);
+    let rules = knows.is_in(&person.product(&person));
+    let r = Variable::with_arity("r", 2);
+    let re = Expr::variable(&r);
+    let transitive = Formula::all(
+        vec![Decl::with(&r, DeclMult::Set, &person.product(&person))],
+        &re.join(&re).is_in(&re),
+    );
+    let out = check(&b, &rules, &transitive, &Options::default()).unwrap();
+    assert_eq!(out.verdict, Verdict::Counterexample);
+    let witness = tuples_named(out.instance.as_ref().unwrap(), "$r").unwrap();
+    assert!(!witness.is_empty());
+
+    // Under a universal, it cannot become a relation.
+    let x = Variable::new("x");
+    let nested = Formula::all(
+        vec![Decl::new(&x, &person)],
+        &Formula::some(
+            vec![Decl::with(&r, DeclMult::Set, &person.product(&person))],
+            &Expr::variable(&x).join(&re).some(),
+        ),
+    );
+    let errors = run(&b, &nested, &Options::default()).unwrap_err();
+    assert_eq!(errors[0].code, "logic.higher_order");
+}

@@ -71,3 +71,43 @@ fn trace_errors() {
         "trace.relations"
     );
 }
+
+/// LOGIC.md section 5: declarations over sets and relations.
+#[test]
+fn declarations_over_sets() {
+    use elinvar_logic::{Decl, DeclMult, Variable, evaluate};
+    let u = Universe::new(["A", "B"]).unwrap();
+    let s = Relation::unary("s");
+    let mut i = Instance::new(&u);
+    i.set(&s, u.tuple_set(1, &[&["A"]]).unwrap()).unwrap();
+    let se = Expr::relation(&s);
+    let x = Variable::with_arity("x", 1);
+    let xe = Expr::variable(&x);
+    let univ = Expr::univ();
+    // some x: set univ | no x, and every subset of univ is inside it.
+    let some_empty = Formula::some(vec![Decl::with(&x, DeclMult::Set, &univ)], &xe.no());
+    assert_eq!(evaluate(&i, &some_empty), Ok(true));
+    let all_inside = Formula::all(vec![Decl::with(&x, DeclMult::Set, &univ)], &xe.is_in(&univ));
+    assert_eq!(evaluate(&i, &all_inside), Ok(true));
+    // one x: some univ | x = s: exactly one nonempty subset is {A}.
+    let one = Formula::one(vec![Decl::with(&x, DeclMult::Some, &univ)], &xe.equals(&se));
+    assert_eq!(evaluate(&i, &one), Ok(true));
+    // lone x: some univ | x in s: of the nonempty subsets, only {A}.
+    let lone = Formula::lone(vec![Decl::with(&x, DeclMult::Some, &univ)], &xe.is_in(&se));
+    assert_eq!(evaluate(&i, &lone), Ok(true));
+    // A relation variable: all r: univ -> univ | r.r in univ -> univ.
+    let r = Variable::with_arity("r", 2);
+    let re = Expr::variable(&r);
+    let rel = Formula::all(
+        vec![Decl::with(&r, DeclMult::Set, &univ.product(&univ))],
+        &re.join(&re).is_in(&univ.product(&univ)),
+    );
+    assert_eq!(evaluate(&i, &rel), Ok(true));
+    // Over a comprehension's declarations, atoms only.
+    let bad = Expr::comprehension(
+        vec![Decl::with(&x, DeclMult::Set, &univ)],
+        &Formula::truth(),
+    );
+    let errors = elinvar_logic::evaluate_expr(&i, &bad).unwrap_err();
+    assert_eq!(errors[0].code, "logic.higher_order");
+}

@@ -574,7 +574,15 @@ impl<'f> Parser<'f> {
             }
         }
         self.expect_sym(":")?;
-        self.eat_word("disj");
+        if self.is_word("disj") {
+            let pos = self.pos();
+            return Err(Error::with_fix(
+                "als.unsupported",
+                "`disj` after the colon of a declaration",
+                "write `disj` before the names, as in `all disj x, y: e`",
+            )
+            .at(Place::new(self.file, pos.line, pos.column)));
+        }
         let mult = ["one", "lone", "some", "set"]
             .into_iter()
             .find(|m| self.is_word(m));

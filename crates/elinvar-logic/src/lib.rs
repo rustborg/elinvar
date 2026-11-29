@@ -31,7 +31,7 @@ mod trace;
 mod universe;
 
 pub use ast::{
-    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
+    BinaryOp, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
     TemporalBinaryOp, TemporalOp, UnaryOp,
 };
 pub use bounds::{Bounds, Instance};

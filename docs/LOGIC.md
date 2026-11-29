@@ -170,8 +170,15 @@ There is no shadowing: a variable is not declared where it is already bound
 - A declaration's own expression is outside its variable's scope, so
   `all x: {x: s | F} | G` is fine.
 
-A declaration over sets or relations, such as `r: univ -> univ` or
-`s: set t`, is not in this phase ([section 11](#11-not-yet-specified)).
+A declaration over sets or relations is written `x: m e`, with `m` one of
+`set`, `some`, `lone`, or `one`, and `x` of the arity of `e`. Its bindings
+are the tuple sets inside what `e` denotes with as many tuples as `m`
+allows: any number, at least one, at most one, or exactly one. `x: e` with
+`e` of arity 1 and no `m` is the declaration of one atom above, and with
+`e` of greater arity it is `x: set e`. The evaluator enumerates these
+bindings as it does any others; when `e` denotes more than 63 tuples it
+cannot, and says so (`enumerate.too_large`). A comprehension declares
+atoms only (`logic.higher_order`).
 
 ## 6. Errors
 
@@ -216,6 +223,7 @@ is evaluated holds for an expression that is evaluated.
 | `logic.free_variable` | a formula with a free variable is evaluated, run, or checked | the variable |
 | `logic.no_declarations` | a quantifier or a comprehension with an empty list of declarations | |
 | `logic.rebound_variable` | a formula is evaluated, run, or checked, and declares a variable where it is already bound ([section 5](#5-declarations-and-variables)) | the variable |
+| `logic.higher_order` | a declaration over sets or relations in a comprehension, or, when a formula is run or checked, in a quantifier that skolemization cannot remove ([section 12.2](#122-skolemization)) | the variable |
 | `logic.unbound_relation` | a formula is run or checked and uses a relation the bounds lack | the relation |
 | `instance.missing_relation` | a formula is evaluated and uses a relation the instance lacks | the relation |
 | `enumerate.too_large` | brute-force enumeration over more free tuples than its cap | the count, the cap |
@@ -394,12 +402,6 @@ Where Elinvar's logic differs from upstream, or depends on a fact about it
 Each item is written here, with its tests, before its code (AGENTS.md
 law 1). The design for each is in DESIGN.md.
 
-Phase 2, after [section 12](#12-finding):
-
-- Declarations over sets and relations (`all r: univ -> univ | F`), and the
-  skolemization that removes a `some` over them. Until then a declaration
-  is over atoms only, as [section 5](#5-declarations-and-variables) says.
-
 Phase 3 is specified in [section 13](#13-time).
 
 Phase 4 is specified in [section 14](#14-answers).
@@ -429,14 +431,16 @@ A problem is bounds and a formula with no free variables, checked as
 
 ### 12.2 Skolemization
 
-A quantifier is skolemized when it is an existential reached from the root
-through `and`, `not`, and the left side of a negated `implies` only, with
+A conjunction or disjunction of one formula is that formula. A quantifier
+is skolemized when it is an existential reached from the root through
+`and`, `not`, and the left side of a negated `implies` only, with
 no universal quantifier above it: a `some` with an even number of `not`
 above it, or an `all` with an odd number. `no`, `one`, and `lone` are never
 skolemized.
 
-Each declaration `x: e` of a skolemized quantifier becomes a fresh unary
-relation `$x` (`$x_2`, `$x_3`, and so on when the name is taken), in declaration order, bounded above by the upper
+Each declaration `x: m e` of a skolemized quantifier becomes a fresh
+relation `$x` of `x`'s arity (`$x_2`, `$x_3`, and so on when the name is
+taken), in declaration order, bounded above by the upper
 approximation of `e` and below by nothing. The upper approximation of an
 expression is what it denotes when every relation holds its upper bound and
 a skolem relation stands for an earlier declaration, except that `a - b`
@@ -444,8 +448,12 @@ is taken as `a`, `a ++ b` as `a + b`, a comprehension as the product of its
 declarations' approximations, and `F => a else b` as `a + b`. Every operator
 then only grows with its operands, so no instance within the bounds gives
 `e` an atom outside it. The quantifier is
-replaced by `one $x and $x in e and B`, where `e` and the body `B` have the
-earlier declarations' variables replaced by their relations. The skolem
+replaced by `m $x and $x in e and B`, where `m` is the declaration's
+multiplicity, `one` for an atom and nothing for `set`, and `e` and the body
+`B` have the earlier declarations' variables replaced by their relations.
+A declaration over sets or relations that skolemization does not remove is
+an error (`logic.higher_order`): the solver grounds quantifiers over atoms
+only. The skolem
 relations are added to the bounds after the user's, and are part of the
 instance the solver returns. The referee drops them and evaluates the
 formula as the user wrote it ([section 12.7](#127-the-referee)).
@@ -524,7 +532,12 @@ Every instance the solver returns is checked before it is given out
 (AGENTS.md law 13): the user's relations are given their tuple sets from
 the solver, the bounds must admit that instance, and the evaluator must
 find the problem's formula, as the user wrote it, true. A failure is a bug
-in Elinvar and panics with a message naming the check.
+in Elinvar and panics with a message naming the check. When the formula as
+written cannot be evaluated because a declaration over sets or relations
+ranges over more than 63 tuples (`enumerate.too_large`), the referee
+evaluates the skolemized formula instead: its witnesses are relations of
+the instance, so it is still checked against what the instance holds, but
+by a formula the engine wrote.
 
 ### 12.8 The solver
 
@@ -824,18 +837,22 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `expect 0`, `expect 1` | the expected answer, kept for the corpus: 1 is a counterexample or an instance |
 | operators | those of sections 3, 4, and 13, written as in Alloy, with `!` for `not`, `&&` and `\|\|`, `=>` and `<=>`, `!=`, `not in` and `!in`, `a[b]` for `b.a`, and `F => G else H` for formulas and expressions |
 | `let x = e \| F`, `let x = e { F }` | `F` with `x` replaced by `e` |
+| an arrow with a multiplicity, `A ->m B` or `A m-> B`, in a declaration or on the right of `in` | the product, and the constraint it puts on the relation `r` declared or tested: `all a: A \| m a.r`, or `all b: B \| m r.b` |
+| `disj f, g: e` among a signature's fields | for each atom of the signature, `f` and `g` hold no tuple in common |
 | `all disj x, y: e \| F` | `x` and `y` differ |
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
 | `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with one ordering open and no declaration of the name, as `next` |
 | `this/A` | `A` |
 | `@f` in a signature fact | the field `f` itself, not `this.f` |
 | a file without commands | Alloy's default command, `run {}` named `Default` |
+| (an option, off by default) | a set `Int` of exactly 16 atoms in every command, the integers Alloy puts in every universe ([section 10](#10-compatibility-with-alloy-and-kodkod)), so that `univ`, `iden`, and `*` range over what they do in Alloy; the comparison with Alloy reads models so |
 
 ### 15.2 What is not read
 
 Integers and `Int`, `#`, sequences, strings, `open` of any module but
-`util/ordering`, an ordering on a set that is not top-level, field
-overloading (two fields with one name), scopes on sets
+`util/ordering`, an ordering on a set that is not top-level, a declaration
+over sets or relations that skolemization cannot remove (an error of the
+logic, `logic.higher_order`), field overloading (two fields with one name), scopes on sets
 that are not top-level, `;` between formulas, functions and predicates that
 call themselves, and the unbounded `1..` steps. Each is
 `als.unsupported`, with the construct and the line.

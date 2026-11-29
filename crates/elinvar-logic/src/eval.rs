@@ -25,7 +25,7 @@ pub fn evaluate(instance: &Instance, formula: &Formula) -> Result<bool, Vec<Erro
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(evaluate_checked(instance, formula))
+    evaluate_checked(instance, formula).map_err(|e| vec![e])
 }
 
 /// The truth value of a formula with no free variables on a trace: whether
@@ -35,12 +35,8 @@ pub fn evaluate_trace(trace: &Trace, formula: &Formula) -> Result<bool, Vec<Erro
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(evaluate_trace_checked(
-        trace.fixed(),
-        trace.states(),
-        trace.loop_to(),
-        formula,
-    ))
+    evaluate_trace_checked(trace.fixed(), trace.states(), trace.loop_to(), formula)
+        .map_err(|e| vec![e])
 }
 
 /// The tuple set an expression with no free variables denotes in an
@@ -50,18 +46,22 @@ pub fn evaluate_expr(instance: &Instance, expr: &Expr) -> Result<TupleSet, Vec<E
     if !errors.is_empty() {
         return Err(errors);
     }
-    let set = Evaluator::new(instance, &[], 0, 0).expr(expr);
-    Ok(TupleSet::from_indices(
+    let mut ev = Evaluator::new(instance, &[], 0, 0);
+    let set = ev.expr(expr);
+    ev.done(TupleSet::from_indices(
         instance.universe(),
         set.arity,
         set.indices,
     ))
+    .map_err(|e| vec![e])
 }
 
 /// Evaluates a formula already checked against an instance with the same
 /// relations.
-pub(crate) fn evaluate_checked(instance: &Instance, formula: &Formula) -> bool {
-    Evaluator::new(instance, &[], 0, formula.past_depth()).formula(formula)
+pub(crate) fn evaluate_checked(instance: &Instance, formula: &Formula) -> Result<bool, Error> {
+    let mut ev = Evaluator::new(instance, &[], 0, formula.past_depth());
+    let v = ev.formula(formula);
+    ev.done(v)
 }
 
 /// Whether a formula holds on a trace at position `position`, with each
@@ -92,9 +92,10 @@ pub fn evaluate_trace_at(
     ev.pos = p;
     ev.env = bindings
         .iter()
-        .map(|(v, a)| (v.clone(), *a as u64))
+        .map(|(v, a)| (v.clone(), BTreeSet::from([*a as u64])))
         .collect();
-    Ok(ev.formula(formula))
+    let v = ev.formula(formula);
+    ev.done(v).map_err(|e| vec![e])
 }
 
 /// The tuple set an expression with no free variables denotes on a trace
@@ -115,11 +116,12 @@ pub fn evaluate_trace_expr_at(
     }
     ev.pos = p;
     let set = ev.expr(expr);
-    Ok(TupleSet::from_indices(
+    ev.done(TupleSet::from_indices(
         trace.universe(),
         set.arity,
         set.indices,
     ))
+    .map_err(|e| vec![e])
 }
 
 /// Evaluates a formula already checked against a trace with the same
@@ -129,8 +131,10 @@ pub(crate) fn evaluate_trace_checked(
     states: &[Instance],
     loop_to: usize,
     formula: &Formula,
-) -> bool {
-    Evaluator::new(fixed, states, loop_to, formula.past_depth()).formula(formula)
+) -> Result<bool, Error> {
+    let mut ev = Evaluator::new(fixed, states, loop_to, formula.past_depth());
+    let v = ev.formula(formula);
+    ev.done(v)
 }
 
 struct Set {
@@ -150,7 +154,10 @@ struct Evaluator<'a> {
     positions: usize,
     pos: usize,
     n: u64,
-    env: Vec<(Variable, u64)>,
+    /// Each bound variable's value: one atom, or a set of tuples.
+    env: Vec<(Variable, BTreeSet<u64>)>,
+    /// A declaration over sets whose range was too large to enumerate.
+    too_large: Option<Error>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -172,6 +179,16 @@ impl<'a> Evaluator<'a> {
             pos: 0,
             n: fixed.universe().size() as u64,
             env: Vec::new(),
+            too_large: None,
+        }
+    }
+
+    /// The value, or the error that stopped the evaluation from being
+    /// complete.
+    fn done<T>(&mut self, value: T) -> Result<T, Error> {
+        match self.too_large.take() {
+            Some(e) => Err(e),
+            None => Ok(value),
         }
     }
 
@@ -234,16 +251,13 @@ impl<'a> Evaluator<'a> {
                 .expect("missing relations are rejected before evaluation")
                 .indices
                 .clone(),
-            ExprKind::Variable(v) => {
-                let atom = self
-                    .env
-                    .iter()
-                    .rev()
-                    .find(|(w, _)| w == v)
-                    .map(|(_, a)| *a)
-                    .expect("free variables are rejected before evaluation");
-                BTreeSet::from([atom])
-            }
+            ExprKind::Variable(v) => self
+                .env
+                .iter()
+                .rev()
+                .find(|(w, _)| w == v)
+                .map(|(_, a)| a.clone())
+                .expect("free variables are rejected before evaluation"),
             ExprKind::None => BTreeSet::new(),
             ExprKind::Univ => (0..n).collect(),
             ExprKind::Iden => (0..n).map(|a| a * n + a).collect(),
@@ -386,10 +400,46 @@ impl<'a> Evaluator<'a> {
             visit(self, chosen);
             return;
         }
-        let range = self.expr(&decls[k].expr);
-        for atom in range.indices {
-            self.env.push((decls[k].var.clone(), atom));
-            chosen.push(atom);
+        let d = &decls[k];
+        let range = self.expr(&d.expr);
+        if d.is_first_order() {
+            for atom in range.indices {
+                self.env.push((d.var.clone(), BTreeSet::from([atom])));
+                chosen.push(atom);
+                self.bindings(decls, chosen, visit);
+                chosen.pop();
+                self.env.pop();
+            }
+            return;
+        }
+        // LOGIC.md 5: over sets or relations, every subset of the range
+        // with as many tuples as the multiplicity allows, by bit pattern.
+        let items: Vec<u64> = range.indices.into_iter().collect();
+        if items.len() > 63 {
+            if self.too_large.is_none() {
+                self.too_large = Some(Error::new(
+                    "enumerate.too_large",
+                    format!(
+                        "`{}` ranges over the subsets of {} tuples, more than 63",
+                        d.var,
+                        items.len()
+                    ),
+                ));
+            }
+            return;
+        }
+        for mask in 0..(1u64 << items.len()) {
+            if !d.mult.allows(mask.count_ones() as usize) {
+                continue;
+            }
+            let value: BTreeSet<u64> = items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (mask >> i) & 1 == 1)
+                .map(|(_, &t)| t)
+                .collect();
+            self.env.push((d.var.clone(), value));
+            chosen.push(mask);
             self.bindings(decls, chosen, visit);
             chosen.pop();
             self.env.pop();

@@ -253,6 +253,11 @@ pub const CODES: &[Code] = &[
         "declare a new variable instead of reusing one that is in scope",
     ),
     code(
+        "logic.higher_order",
+        "a declaration over sets or relations where only atoms are declared: in a comprehension, or in a quantifier skolemization cannot remove",
+        "declare atoms there, or move the quantifier over sets to the outside of the formula, where it becomes a relation",
+    ),
+    code(
         "logic.unbound_relation",
         "a formula is run or checked and uses a relation the bounds lack",
         "give the relation bounds",

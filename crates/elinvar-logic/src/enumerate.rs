@@ -94,7 +94,7 @@ pub fn count(bounds: &Bounds, formula: &Formula, cap: usize) -> Result<u64, Vec<
     let all = instances(bounds, cap).map_err(|e| vec![e])?;
     let mut n = 0;
     for instance in all {
-        if evaluate_checked(&instance, formula) {
+        if evaluate_checked(&instance, formula).map_err(|e| vec![e])? {
             n += 1;
         }
     }
@@ -184,8 +184,13 @@ pub fn count_traces(
         return Err(errors);
     }
     let all = traces(bounds, length, loop_to, cap).map_err(|e| vec![e])?;
-    Ok(all
-        .iter()
-        .filter(|t| evaluate_trace_checked(t.fixed(), t.states(), t.loop_to(), formula))
-        .count() as u64)
+    let mut n = 0;
+    for t in &all {
+        if evaluate_trace_checked(t.fixed(), t.states(), t.loop_to(), formula)
+            .map_err(|e| vec![e])?
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
 }

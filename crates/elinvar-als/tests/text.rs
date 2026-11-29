@@ -241,7 +241,9 @@ fn agrees_with_alloy() {
             }
         };
         let text = std::fs::read_to_string(&path).unwrap();
-        let Ok(model) = elinvar_als::read(file, &text) else {
+        // Alloy's 16 integer atoms are in every universe (LOGIC.md 10).
+        let options = elinvar_als::ReadOptions::default().alloy_int_atoms(true);
+        let Ok(model) = elinvar_als::read_with(file, &text, options) else {
             unread.push(file.clone());
             continue;
         };

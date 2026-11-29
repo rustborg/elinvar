@@ -23,8 +23,8 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 - `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
   unmodified; the other models that open it use constructs not yet read
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
-- 53 of Alloy's 86 corpus files are not read: integers, other modules, declarations over
-  relations, fields whose type names another field ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
+- 47 of the 86 corpus files are not read: integers, other modules, fields whose type names
+  another field, field overloading ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
 - Three corpus commands are slow, the scope-10 counting problem above all
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)); stronger symmetry breaking is the remedy.
 
@@ -41,8 +41,10 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 ## Done lately
 
 - 2026-11-28: `cargo x oracle` written and run: Alloy 6.2.0 answered 214 commands, and the
-  64 that Elinvar reads all agree. It settled `dijkstra` (Alloy agrees with Elinvar; the
-  file's `expect` line is wrong) and found a wrong "holds" in Elinvar, now fixed.
+  77 that Elinvar reads all agree. It settled `dijkstra` (Alloy agrees with Elinvar; the
+  file's `expect` line is wrong) and found three constraints the reader dropped, a wrong
+  "holds" among them, now fixed. Declarations over sets and relations are read and
+  skolemized.
 - 2026-11-28: phase 5. `elinvar-als` reads the subset of Alloy 6 in LOGIC.md section 15;
   eight of Alloy's models and the three planted holes run unmodified and agree. The
   `elinvar` binary has `check`, `run`, `eval`, `explain`, and `serve --mcp`; `SKILL.md`

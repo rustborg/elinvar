@@ -115,6 +115,23 @@ impl Variable {
         }))
     }
 
+    /// A variable over sets or relations of the given arity, for a
+    /// declaration `x: set e` (LOGIC.md section 5).
+    #[track_caller]
+    pub fn with_arity(name: impl Into<String>, arity: usize) -> Variable {
+        Variable(Arc::new(Declared {
+            name: name.into(),
+            arity,
+            changing: false,
+            place: Place::caller(),
+        }))
+    }
+
+    /// The arity: 1 for a variable over atoms.
+    pub fn arity(&self) -> usize {
+        self.0.arity
+    }
+
     /// The name, for people.
     pub fn name(&self) -> &str {
         &self.0.name

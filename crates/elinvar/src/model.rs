@@ -56,6 +56,8 @@ struct SetDecl {
     is_abstract: bool,
     /// A subset declared to hold exactly one atom.
     one: bool,
+    /// A top-level set of exactly this many atoms whatever the scope.
+    fixed: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +207,7 @@ impl Model {
             kind,
             is_abstract,
             one: false,
+            fixed: None,
         });
         e
     }
@@ -225,6 +228,17 @@ impl Model {
     /// atoms are fixed by the scope as any top-level set's are.
     pub fn changing_set(&mut self, name: &str) -> Expr {
         self.add_set_changing(name, SetKind::Top, false, true)
+    }
+
+    /// A top-level set of exactly `k` atoms in every command, whatever its
+    /// scope says: the 16 integer atoms Alloy puts in every universe, for
+    /// a comparison with Alloy (LOGIC.md 15.1).
+    pub fn fixed_set(&mut self, name: &str, k: usize) -> Expr {
+        let e = self.add_set(name, SetKind::Top, false);
+        if let Some(s) = self.sets.last_mut() {
+            s.fixed = Some(k);
+        }
+        e
     }
 
     /// A top-level set that is the union of the sets that extend it.
@@ -696,6 +710,9 @@ impl<'m> Command<'m> {
             })
             .collect();
         let all_one = !children.is_empty() && children.iter().all(|c| c.one);
+        if let Some(k) = s.fixed {
+            return Some((k, true));
+        }
         let (k, exact) = match (&s.kind, own, self.default_scope) {
             (SetKind::One, _, _) => (1, true),
             (SetKind::Sub { .. }, _, _) => return None,

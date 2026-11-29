@@ -31,6 +31,7 @@ fix, and its place (AGENTS.md law 21).
 | `logic.free_variable` | a formula with a free variable is evaluated, run, or checked | use the variable only inside the quantifier or comprehension that declares it |
 | `logic.no_declarations` | a quantifier or a comprehension with no declarations | declare at least one variable |
 | `logic.rebound_variable` | a variable is declared where it is already bound | declare a new variable instead of reusing one that is in scope |
+| `logic.higher_order` | a declaration over sets or relations where only atoms are declared: in a comprehension, or in a quantifier skolemization cannot remove | declare atoms there, or move the quantifier over sets to the outside of the formula, where it becomes a relation |
 | `logic.unbound_relation` | a formula is run or checked and uses a relation the bounds lack | give the relation bounds |
 | `instance.missing_relation` | a formula is evaluated and uses a relation the instance lacks | give the relation a tuple set in the instance |
 | `trace.no_states` | a trace with no states | give the trace at least one state |

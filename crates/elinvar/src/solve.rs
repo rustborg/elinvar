@@ -7,8 +7,8 @@ use crate::skolem::skolemize;
 use crate::symmetry;
 use crate::translate::{Primary, Shape, Translator};
 use elinvar_logic::{
-    Against, Bounds, Error, Formula, Instance, Relation, Trace, TupleSet, check_formula, evaluate,
-    evaluate_trace,
+    Against, Bounds, Error, ExprKind, Formula, FormulaKind, Instance, Relation, Trace, TupleSet,
+    check_formula, evaluate, evaluate_trace,
 };
 use serde::Serialize;
 use std::fmt;
@@ -313,7 +313,12 @@ impl Finder {
             return Err(errors);
         }
         let sk = skolemize(formula, bounds);
-
+        // LOGIC.md 12.2: what skolemization leaves over sets or relations
+        // cannot be grounded.
+        let remaining = higher_order(&sk.formula);
+        if !remaining.is_empty() {
+            return Err(remaining);
+        }
         let temporal = bounds.relations().any(Relation::is_changing);
         let depth = formula.past_depth();
         let shapes: Vec<Shape> = if temporal {
@@ -388,45 +393,132 @@ impl Finder {
     }
 
     fn referee(&self, instance: &Instance) {
-        referee_instance(&self.user_bounds, &self.formula, instance);
+        referee_instance(&self.user_bounds, &self.formula, &self.skolemized, instance);
     }
 
     fn referee_trace(&self, trace: &Trace) {
-        referee_trace(&self.user_bounds, &self.formula, trace);
+        referee_trace(&self.user_bounds, &self.formula, &self.skolemized, trace);
     }
+}
+
+/// Every quantifier over sets or relations left in a formula
+/// (`logic.higher_order`), once per variable.
+fn higher_order(f: &Formula) -> Vec<Error> {
+    fn expr(e: &elinvar_logic::Expr, out: &mut Vec<Error>) {
+        match e.kind() {
+            ExprKind::Binary(_, a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            ExprKind::Unary(_, a) | ExprKind::Prime(a) => expr(a, out),
+            ExprKind::Comprehension(decls, body) => {
+                for d in decls {
+                    expr(&d.expr, out);
+                }
+                formula(body, out);
+            }
+            ExprKind::IfThenElse(c, a, b) => {
+                formula(c, out);
+                expr(a, out);
+                expr(b, out);
+            }
+            ExprKind::Relation(_)
+            | ExprKind::Variable(_)
+            | ExprKind::None
+            | ExprKind::Univ
+            | ExprKind::Iden => {}
+        }
+    }
+    fn formula(f: &Formula, out: &mut Vec<Error>) {
+        match f.kind() {
+            FormulaKind::Constant(_) => {}
+            FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            FormulaKind::Multiplicity(_, a) => expr(a, out),
+            FormulaKind::Not(g) | FormulaKind::Temporal(_, g) => formula(g, out),
+            FormulaKind::And(fs) | FormulaKind::Or(fs) => {
+                for g in fs {
+                    formula(g, out);
+                }
+            }
+            FormulaKind::Implies(a, b)
+            | FormulaKind::Iff(a, b)
+            | FormulaKind::TemporalBinary(_, a, b) => {
+                formula(a, out);
+                formula(b, out);
+            }
+            FormulaKind::Quantified(_, decls, body) => {
+                for d in decls {
+                    expr(&d.expr, out);
+                    if !d.is_first_order() {
+                        let e = Error::new(
+                            "logic.higher_order",
+                            format!(
+                                "`{}` ranges over sets or relations under a quantifier that \
+                                 skolemization cannot remove",
+                                d.var
+                            ),
+                        )
+                        .at(f.place().clone());
+                        if !out.contains(&e) {
+                            out.push(e);
+                        }
+                    }
+                }
+                formula(body, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    formula(f, &mut out);
+    out
 }
 
 /// LOGIC.md 12.7: within the bounds, and the formula as the user wrote it
 /// is true. A failure is a bug in Elinvar (AGENTS.md law 13).
-fn referee_instance(bounds: &Bounds, formula: &Formula, instance: &Instance) {
+fn referee_instance(bounds: &Bounds, formula: &Formula, skolemized: &Formula, instance: &Instance) {
     assert!(
         bounds.admits(instance),
         "Elinvar bug: the solver returned an instance outside the bounds \
          (the referee's check of LOGIC.md 12.7). Please report it with the model."
     );
-    match evaluate(instance, formula) {
-        Ok(true) => {}
-        other => panic!(
+    let verdict = match evaluate(instance, formula) {
+        // LOGIC.md 12.7: too large to enumerate as written; the witnesses
+        // the instance names decide it.
+        Err(e) if e.iter().all(|e| e.code == "enumerate.too_large") => {
+            evaluate(instance, skolemized)
+        }
+        other => other,
+    };
+    if verdict != Ok(true) {
+        panic!(
             "Elinvar bug: the solver returned an instance under which the formula \
-             is {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
+             is {verdict:?}, not true (the referee's check of LOGIC.md 12.7). Please \
              report it with the model."
-        ),
+        );
     }
 }
 
-fn referee_trace(bounds: &Bounds, formula: &Formula, trace: &Trace) {
+fn referee_trace(bounds: &Bounds, formula: &Formula, skolemized: &Formula, trace: &Trace) {
     assert!(
         trace.within(bounds),
         "Elinvar bug: the solver returned a trace outside the bounds \
          (the referee's check of LOGIC.md 12.7). Please report it with the model."
     );
-    match evaluate_trace(trace, formula) {
-        Ok(true) => {}
-        other => panic!(
+    let verdict = match evaluate_trace(trace, formula) {
+        Err(e) if e.iter().all(|e| e.code == "enumerate.too_large") => {
+            evaluate_trace(trace, skolemized)
+        }
+        other => other,
+    };
+    if verdict != Ok(true) {
+        panic!(
             "Elinvar bug: the solver returned a trace on which the formula is \
-             {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
+             {verdict:?}, not true (the referee's check of LOGIC.md 12.7). Please \
              report it with the model."
-        ),
+        );
     }
 }
 
@@ -454,10 +546,10 @@ pub(crate) fn shrink_tuples(
         if temporal {
             let trace = Trace::new(fixed, states, loop_to)
                 .expect("a shape has states and a loop target among them");
-            referee_trace(bounds, formula, &trace);
+            referee_trace(bounds, formula, &sk.formula, &trace);
             Next::Trace(trace)
         } else {
-            referee_instance(bounds, formula, &fixed);
+            referee_instance(bounds, formula, &sk.formula, &fixed);
             Next::Instance(fixed)
         }
     };

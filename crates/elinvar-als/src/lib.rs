@@ -15,4 +15,6 @@
 mod parse;
 mod read;
 
-pub use read::{ALS_CODES, AlsModel, CommandSpec, Evaluable, read, read_with_expression};
+pub use read::{
+    ALS_CODES, AlsModel, CommandSpec, Evaluable, ReadOptions, read, read_with, read_with_expression,
+};

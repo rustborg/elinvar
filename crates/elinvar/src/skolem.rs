@@ -2,8 +2,8 @@
 //! above it becomes a relation, so its witness has a name in the instance.
 
 use elinvar_logic::{
-    BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, Instance, Quantifier, Relation,
-    TupleSet, Variable, evaluate_expr,
+    BinaryOp, Bounds, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, Instance, Quantifier,
+    Relation, TupleSet, Variable, evaluate_expr,
 };
 use std::collections::BTreeMap;
 
@@ -43,6 +43,10 @@ impl Skolemizer {
     fn formula(&mut self, f: &Formula, negated: bool) -> Formula {
         match f.kind() {
             FormulaKind::Not(g) => self.formula(g, !negated).not(),
+            // A conjunction or disjunction of one formula is that formula.
+            FormulaKind::And(fs) | FormulaKind::Or(fs) if fs.len() == 1 => {
+                self.formula(&fs[0], negated)
+            }
             FormulaKind::And(fs) if !negated => Formula::and_all(
                 fs.iter()
                     .map(|g| self.formula(g, false))
@@ -66,7 +70,13 @@ impl Skolemizer {
                     let e = substitute_expr(&d.expr, &map, &mut BTreeMap::new());
                     let sk = self.fresh(&d.var, &e);
                     let ske = Expr::relation(&sk);
-                    constraints.push(ske.one());
+                    // LOGIC.md 12.2: `m $x and $x in e`, nothing for `set`.
+                    match d.mult {
+                        DeclMult::One => constraints.push(ske.one()),
+                        DeclMult::Lone => constraints.push(ske.lone()),
+                        DeclMult::Some => constraints.push(ske.some()),
+                        DeclMult::Set => {}
+                    }
                     constraints.push(ske.is_in(&e));
                     map.push((d.var.clone(), ske));
                 }
@@ -99,13 +109,13 @@ impl Skolemizer {
         let approx = approximate(e, &mut Vec::new());
         let upper: TupleSet = evaluate_expr(&self.upper, &approx)
             .expect("the approximation of a checked expression is well formed");
-        let r = Relation::unary(name);
+        let r = Relation::new(name, var.arity());
         self.bounds
             .bound_upper(&r, upper.clone())
-            .expect("a skolem relation has a fresh name and a unary upper bound");
+            .expect("a skolem relation has a fresh name and an upper bound of its arity");
         self.upper
             .set(&r, upper)
-            .expect("a skolem relation has a fresh name and a unary upper bound");
+            .expect("a skolem relation has a fresh name and an upper bound of its arity");
         r
     }
 }
@@ -190,7 +200,7 @@ pub fn substitute_expr(e: &Expr, map: &[(Variable, Expr)], memo: &mut Memo<Expr>
 fn substitute_decls(decls: &[Decl], map: &[(Variable, Expr)], memo: &mut Memo<Expr>) -> Vec<Decl> {
     decls
         .iter()
-        .map(|d| Decl::new(&d.var, &substitute_expr(&d.expr, map, memo)))
+        .map(|d| Decl::with(&d.var, d.mult, &substitute_expr(&d.expr, map, memo)))
         .collect()
 }
 
