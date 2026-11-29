@@ -434,11 +434,36 @@ fn higher_order(f: &Formula) -> Vec<Error> {
                 expr(a, out);
                 expr(b, out);
             }
+            ExprKind::IntToSet(v) => int(v, out),
             ExprKind::Relation(_)
             | ExprKind::Variable(_)
             | ExprKind::None
             | ExprKind::Univ
             | ExprKind::Iden => {}
+        }
+    }
+    fn int(v: &elinvar_logic::IntExpr, out: &mut Vec<Error>) {
+        use elinvar_logic::IntExprKind as K;
+        match v.kind() {
+            K::Constant(_) => {}
+            K::Count(e) | K::Sum(e) => expr(e, out),
+            K::Binary(_, a, b) => {
+                int(a, out);
+                int(b, out);
+            }
+            K::Negate(a) => int(a, out),
+            K::IfThenElse(c, a, b) => {
+                formula(c, out);
+                int(a, out);
+                int(b, out);
+            }
+            // A sum's declarations are of atoms, checked when it is built.
+            K::SumOver(decls, body) => {
+                for d in decls {
+                    expr(&d.expr, out);
+                }
+                int(body, out);
+            }
         }
     }
     fn formula(f: &Formula, out: &mut Vec<Error>) {
@@ -480,6 +505,10 @@ fn higher_order(f: &Formula) -> Vec<Error> {
                     }
                 }
                 formula(body, out);
+            }
+            FormulaKind::IntCompare(_, a, b) => {
+                int(a, out);
+                int(b, out);
             }
         }
     }

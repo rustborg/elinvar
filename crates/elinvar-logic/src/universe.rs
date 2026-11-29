@@ -7,11 +7,25 @@ use std::fmt;
 use std::sync::Arc;
 
 /// A list of named atoms. An atom is its position in the list, from 0.
+/// It also has a bitwidth, and some of its atoms may stand for integers
+/// (LOGIC.md 16.1).
 ///
 /// Two universes are the same when they have the same names in the same
-/// order (LOGIC.md section 1).
+/// order, the same bitwidth, and the same integer atoms (LOGIC.md section 1).
 #[derive(Clone)]
-pub struct Universe(Arc<Vec<String>>);
+pub struct Universe(Arc<Atoms>);
+
+#[derive(PartialEq, Eq)]
+struct Atoms {
+    names: Vec<String>,
+    bitwidth: u32,
+    /// Each atom's integer, if it has one.
+    ints: Vec<Option<i64>>,
+}
+
+/// The bitwidth of a universe made from atom names alone, Kodkod's default
+/// (LOGIC.md 16.1).
+pub const DEFAULT_BITWIDTH: u32 = 4;
 
 impl PartialEq for Universe {
     fn eq(&self, other: &Universe) -> bool {
@@ -23,13 +37,13 @@ impl Eq for Universe {}
 
 impl fmt::Debug for Universe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
+        f.debug_list().entries(self.0.names.iter()).finish()
     }
 }
 
 impl Serialize for Universe {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(s)
+        self.0.names.serialize(s)
     }
 }
 
@@ -69,27 +83,113 @@ impl Universe {
                 ));
             }
         }
-        Ok(Universe(Arc::new(atoms)))
+        let ints = vec![None; atoms.len()];
+        Ok(Universe(Arc::new(Atoms {
+            names: atoms,
+            bitwidth: DEFAULT_BITWIDTH,
+            ints,
+        })))
+    }
+
+    /// The same atoms with bitwidth `bitwidth`, each atom named in `ints`
+    /// standing for its integer (LOGIC.md 16.1).
+    ///
+    /// Errors: `universe.bitwidth`, `universe.int`, `universe.unknown_atom`.
+    pub fn with_ints(&self, bitwidth: u32, ints: &[(&str, i64)]) -> Result<Universe, Error> {
+        if !(1..=32).contains(&bitwidth) {
+            return Err(Error::new(
+                "universe.bitwidth",
+                format!("a bitwidth of {bitwidth}, outside 1 to 32"),
+            ));
+        }
+        let (lo, hi) = (-(1i64 << (bitwidth - 1)), (1i64 << (bitwidth - 1)) - 1);
+        let mut out = vec![None; self.size()];
+        let mut seen = BTreeSet::new();
+        for &(name, value) in ints {
+            let Some(atom) = self.index_of(name) else {
+                return Err(Error::new(
+                    "universe.unknown_atom",
+                    format!("no atom named `{name}` in the universe"),
+                ));
+            };
+            if !(lo..=hi).contains(&value) {
+                return Err(Error::new(
+                    "universe.int",
+                    format!(
+                        "the integer {value} of `{name}` is outside {lo} to {hi}, at bitwidth {bitwidth}"
+                    ),
+                ));
+            }
+            if out[atom].is_some() {
+                return Err(Error::new(
+                    "universe.int",
+                    format!("the atom `{name}` is given two integers"),
+                ));
+            }
+            if !seen.insert(value) {
+                return Err(Error::new(
+                    "universe.int",
+                    format!("the integer {value} is given to two atoms"),
+                ));
+            }
+            out[atom] = Some(value);
+        }
+        Ok(Universe(Arc::new(Atoms {
+            names: self.0.names.clone(),
+            bitwidth,
+            ints: out,
+        })))
+    }
+
+    /// The bitwidth (LOGIC.md 16.1).
+    pub fn bitwidth(&self) -> u32 {
+        self.0.bitwidth
+    }
+
+    /// The integer the atom at `index` stands for, if it is an integer atom.
+    pub fn int_of(&self, index: usize) -> Option<i64> {
+        self.0.ints.get(index).copied().flatten()
+    }
+
+    /// The integer atom of `value`, if there is one.
+    pub fn atom_of_int(&self, value: i64) -> Option<usize> {
+        self.0.ints.iter().position(|&i| i == Some(value))
+    }
+
+    /// The integer atoms with their integers, in index order.
+    pub fn int_atoms(&self) -> impl Iterator<Item = (usize, i64)> + '_ {
+        self.0
+            .ints
+            .iter()
+            .enumerate()
+            .filter_map(|(a, i)| i.map(|v| (a, v)))
+    }
+
+    /// `value` wrapped at the bitwidth: its low bits in two's complement,
+    /// read back as a signed number (LOGIC.md 16.1).
+    pub fn wrap(&self, value: i64) -> i64 {
+        let shift = 64 - self.0.bitwidth;
+        value.wrapping_shl(shift).wrapping_shr(shift)
     }
 
     /// The number of atoms.
     pub fn size(&self) -> usize {
-        self.0.len()
+        self.0.names.len()
     }
 
     /// The name of the atom at `index`, if there is one.
     pub fn atom(&self, index: usize) -> Option<&str> {
-        self.0.get(index).map(String::as_str)
+        self.0.names.get(index).map(String::as_str)
     }
 
     /// The position of the atom named `name`.
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.0.iter().position(|a| a == name)
+        self.0.names.iter().position(|a| a == name)
     }
 
     /// The atom names, in order.
     pub fn atoms(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.0.names.iter().map(String::as_str)
     }
 
     /// A tuple of the named atoms.
@@ -167,7 +267,7 @@ impl Tuple {
     pub fn names(&self) -> Vec<&str> {
         self.atoms
             .iter()
-            .map(|&a| self.universe.0[a].as_str())
+            .map(|&a| self.universe.0.names[a].as_str())
             .collect()
     }
 }

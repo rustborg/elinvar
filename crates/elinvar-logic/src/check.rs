@@ -3,7 +3,7 @@
 //! are missing, and capacity. Every error is found, whatever a computation
 //! would reach.
 
-use crate::ast::{Decl, Expr, ExprKind, Formula, FormulaKind};
+use crate::ast::{Decl, Expr, ExprKind, Formula, FormulaKind, IntExpr, IntExprKind};
 use crate::bounds::{Bounds, Instance};
 use crate::error::Error;
 use crate::relation::{Relation, Variable};
@@ -74,6 +74,14 @@ pub fn check_formula_bound(f: &Formula, against: Against<'_>, bound: &[Variable]
 pub fn check_expr(e: &Expr, against: Against<'_>) -> Vec<Error> {
     let mut c = Checker::new(against);
     c.expr(e);
+    c.errors
+}
+
+/// Every error in an integer expression, in the order a walk from the root
+/// meets them.
+pub fn check_int(n: &IntExpr, against: Against<'_>) -> Vec<Error> {
+    let mut c = Checker::new(against);
+    c.int(n);
     c.errors
 }
 
@@ -196,6 +204,30 @@ impl<'a> Checker<'a> {
                 self.expr(a);
                 self.expr(b);
             }
+            ExprKind::IntToSet(n) => self.int(n),
+        }
+    }
+
+    fn int(&mut self, n: &IntExpr) {
+        self.own(n.node_id(), n.own_errors());
+        match n.kind() {
+            IntExprKind::Constant(_) => {}
+            IntExprKind::Count(e) | IntExprKind::Sum(e) => self.expr(e),
+            IntExprKind::Binary(_, a, b) => {
+                self.int(a);
+                self.int(b);
+            }
+            IntExprKind::Negate(a) => self.int(a),
+            IntExprKind::IfThenElse(c, a, b) => {
+                self.formula(c);
+                self.int(a);
+                self.int(b);
+            }
+            IntExprKind::SumOver(decls, body) => {
+                let k = self.decls(decls, n.place());
+                self.int(body);
+                self.pop(k);
+            }
         }
     }
 
@@ -225,6 +257,10 @@ impl<'a> Checker<'a> {
                 let n = self.decls(decls, f.place());
                 self.formula(body);
                 self.pop(n);
+            }
+            FormulaKind::IntCompare(_, a, b) => {
+                self.int(a);
+                self.int(b);
             }
         }
     }

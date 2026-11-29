@@ -202,6 +202,8 @@ is evaluated holds for an expression that is evaluated.
 | `universe.empty` | a universe with no atoms | |
 | `universe.duplicate_atom` | two atoms with one name | the name |
 | `universe.unknown_atom` | a tuple names an atom the universe lacks | the name |
+| `universe.bitwidth` | a bitwidth outside 1 to 32 ([section 16.1](#161-bitwidth-and-integer-atoms)) | the bitwidth |
+| `universe.int` | an integer atom's integer outside the bitwidth's range, two integers for one atom, or two atoms for one integer ([section 16.1](#161-bitwidth-and-integer-atoms)) | the atom, the integer, the range |
 | `universe.capacity` | `n^k` is more than `2^64 - 1`, for a tuple set of arity `k` when it is built, or for an expression of arity `k` when its formula is evaluated, run, or checked | `n`, `k` |
 | `tuples.arity` | a tuple set is given a tuple of another arity | both arities |
 | `tuples.index` | a tuple set is given an index of no tuple of its arity, `n^k` or more | the index, `n^k` |
@@ -394,7 +396,8 @@ Where Elinvar's logic differs from upstream, or depends on a fact about it
 | override | a tuple of the left operand is kept when the right has none in the same row, a row being the tuples that share a first atom (`kodkod/engine/bool/BooleanMatrix.java`, `override`) | the same ([section 3](#3-expressions)) |
 | quantifiers | Kodkod has `all` and `some` (`kodkod/ast/operator/Quantifier.java`). Alloy rewrites the others: `no` as `all` of the negated body; `one` and `lone` as the multiplicity of a comprehension when every declaration ranges over a set, and otherwise through `all` over two copies of the declarations (`TranslateAlloyToKodkod.java`, `visit_qt`) | all five are core, counting bindings as [section 5](#5-declarations-and-variables) says, which is what both of Alloy's forms count. The rewriting still matters to instance counts, through skolemization ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
 | multiplicity of an expression | `no`, `lone`, `one`, `some` (`kodkod/ast/operator/Multiplicity.java`) | the same four |
-| integer atoms | Alloy gives every command an integer bitwidth of 4 unless told otherwise, and so 16 integer atoms in the universe, whether or not the model uses integers (`ScopeComputer.java`: `shouldUseInts = true`, then `bitwidth = 4` and `1 << bitwidth` atoms) | no integers (REQUIREMENTS.md section 6). `univ`, `iden`, and `*` therefore range over fewer atoms than Alloy's. A corpus model whose answer depends on that is translated with 16 extra plain atoms ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
+| integer atoms | Alloy gives every command an integer bitwidth of 4 unless told otherwise, and so 16 integer atoms in the universe, whether or not the model uses integers (`ScopeComputer.java`: `shouldUseInts = true`, then `bitwidth = 4` and `1 << bitwidth` atoms) | integers as [section 16](#16-integers) has them, with integer atoms only where a model asks for them. `univ`, `iden`, and `*` therefore range over fewer atoms than Alloy's in a model without integers. A corpus model whose answer depends on that is read with Alloy's integer atoms ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
+| integer arithmetic | wraps around at the bitwidth unless the `noOverflow` option is on, which is off by default (`A4Options.noOverflow`); Kodkod's integers are two's complement circuits (`kodkod/engine/bool/TwosComplementInt.java`) | wraps around always ([section 16](#16-integers)); there is no option that rules out overflow |
 | empty universe | Kodkod rejects one (`kodkod/instance/Universe.java`, both constructors) | rejected (`universe.empty`) |
 | the same variable in two quantifiers | from memory, unchecked: Kodkod allows one `Variable` in quantifiers that do not enclose each other | allowed; rebinding where it is already bound is an error ([section 5](#5-declarations-and-variables)) |
 | instances told apart | enumeration rules out the last instance with a clause over every primary variable, and skolem relations have primary variables (`ExtendedSolver.java`, `nextNonTrivialSolution`; `Skolemizer.java` adds each skolem relation to the bounds) | the same ([DESIGN.md section 7.7](DESIGN.md#77-more-instances)), so two instances that differ only in a witness count as two on both sides |
@@ -409,6 +412,8 @@ Phase 3 is specified in [section 13](#13-time).
 Phase 4 is specified in [section 14](#14-answers).
 
 Phase 5 is specified in [section 15](#15-model-text).
+
+Integers are specified in [section 16](#16-integers).
 
 ## 12. Finding
 
@@ -517,8 +522,9 @@ satisfied by every assignment of the primary variables, false by none.
 
 ### 12.5 Symmetry breaking
 
-Atoms `a` and `b` are interchangeable when swapping them maps every lower
-and upper bound to itself. This is an equivalence relation; its classes,
+Atoms `a` and `b` are interchangeable when neither is an integer atom
+([section 16.4](#164-integers-in-the-circuit)) and swapping them maps every lower and upper bound
+to itself. This is an equivalence relation; its classes,
 each listed in atom order, are the parts of the universe.
 
 For each part and each pair of neighbouring atoms `(a, b)` in it, the
@@ -897,3 +903,93 @@ that call themselves. Each is
 Every error's place is the file, line, and column in the model text. The
 errors of the logic, such as `arity.mismatch`, carry the place of the text
 that built the node.
+
+## 16. Integers
+
+Integers are bounded and wrap around, as Alloy's are (REQUIREMENTS.md
+section 6 no longer leaves them out: decided with the user on 2026-11-28,
+[DESIGN.md section 13](DESIGN.md#13-decisions-and-open-questions)).
+
+### 16.1 Bitwidth and integer atoms
+
+A universe has a bitwidth `w`, from 1 to 32, and gives some of its atoms an
+integer each. A universe made from atom names alone has bitwidth 4, as
+Kodkod's default is, and no integer atoms. The integers of bitwidth `w` are
+those from `-2^(w-1)` to `2^(w-1) - 1`. Each integer atom's integer is one
+of them, and no two integer atoms have the same integer. A bitwidth outside
+1 to 32 is an error (`universe.bitwidth`), and so is an integer atom whose
+integer is out of range, a second atom for one integer, or a second integer
+for one atom (`universe.int`).
+
+To wrap a number is to keep the `w` low bits of its two's complement and
+read them back as a signed number: 8 wraps to -8 at bitwidth 4, and -9 to 7.
+Every integer expression denotes a wrapped number.
+
+### 16.2 Integer expressions
+
+| Expression | Denotes |
+|---|---|
+| `k`, a number | `k` wrapped |
+| `#e` | the number of tuples of `e`, wrapped: at bitwidth 4, `#e` of 8 tuples is -8 |
+| `sum e`, `e` a set | the sum of the integers of `e`'s integer atoms, wrapped; its other atoms add nothing |
+| `a + b`, `a - b`, `a * b` | the sum, difference, and product, wrapped |
+| `a / b`, `a % b`, `b` not 0 | the quotient rounded toward zero, and the remainder `a - (a / b) * b`, which has the sign of `a`, both wrapped: `-7 / 2` is -3 and `-7 % 2` is -1, and `-8 / -1` is -8 at bitwidth 4 |
+| `a / 0`, `a % 0` | `a / 0` is -1 when `a` is positive, 1 when it is negative, and 0 when it is 0; `a % 0` is `a`. This is what Kodkod's division circuit gives (`TwosComplementInt.nonRestoringDivision` at `6e80244`), worked out bit by bit at bitwidths 3, 4, and 5 for every pair, which also agree with the row above when `b` is not 0 |
+| `-a` | `0 - a`, wrapped |
+| `F => a else b` | `a` where `F` is true, `b` where it is false |
+| `sum x1: e1, ..., xm: em \| n` | the sum of `n` over the bindings of the declarations, each of one atom (section 5), wrapped; 0 when there are none |
+
+A sum is wrapped once, at the end, which is the same as wrapping each
+addition. `sum e` of an expression whose arity is not 1 is ill-formed
+(`arity.not_a_set`), and so is a declaration of `sum x: ...` over sets or
+relations (`logic.higher_order`).
+
+### 16.3 Comparisons and the set of an integer
+
+`a = b`, `a < b`, `a =< b`, `a > b`, and `a >= b` compare the values of two
+integer expressions as signed numbers. `Int[n]` is an expression of arity
+1: the integer atom whose integer is the value of `n`, or the empty set
+when no atom has it.
+
+### 16.4 Integers in the circuit
+
+An integer expression becomes `w` boolean values, its bits in two's
+complement, the least significant first ([section 12.3](#123-the-circuit)). Every operation
+keeps only `w` bits, which wraps. Building them uses `xor(x, y)`, which is
+`(x and not y) or (not x and y)`, `ite(c, x, y)`, which is
+`(c and x) or (not c and y)`, and `maj(x, y, z)`, which is
+`(x and y) or (x and z) or (y and z)`, each built in the order written.
+
+- A number's bits are constants.
+- `a + b` adds bit by bit from bit 0 with a carry, first false: bit `i` is
+  `xor(xor(ai, bi), ci)` and the next carry `maj(ai, bi, ci)`. `a - b` is
+  the same with `not bi` and a first carry of true. `-a` is `0 - a`.
+- `a * b` starts from 0 and, for each bit `i` of `b` from 0, adds the
+  number whose bit `j` is `bi and a(j-i)` for `j >= i` and false below.
+- `a / b` and `a % b` divide the magnitudes. With `s` the sign bit of `a`,
+  `t` that of `b`, `|a|` is `ite(s, -a, a)` on `w + 1` bits, so that
+  `2^(w-1)` fits, and the same for `|b|`. Long division from the top bit
+  of `|a|` down gives the magnitudes `q` and `r`: the remainder so far,
+  shifted left with the next bit of `|a|` in, is compared with `|b|`,
+  and where it is not less, `|b|` is subtracted and the quotient bit is
+  true. Then `a / b` is `ite(xor(s, t), -q, q)` and `a % b` is
+  `ite(s, -r, r)`, both on their `w` low bits; and where every bit of `b`
+  is false, `a / b` is -1, 1, or 0 by the sign of `a`, and `a % b` is `a`.
+- `#e` adds up the entries of `e`'s table, in index order, each a number of
+  one bit. `sum e` adds, for each integer atom in index order, `ite` of its
+  entry with its integer and 0. `sum x: e | n` adds `ite` of each
+  binding's guard with `n` under it and 0, over bindings as quantifiers
+  ground them.
+- `F => a else b` is `ite` bit by bit.
+- `a = b` is the `and` of the bits' `iff`s. `a < b` is true where the sign
+  bits differ and `a`'s is true, or where they agree and `a` is less as an
+  unsigned number, which is decided at the highest bit where they differ.
+  `a =< b` is `a < b or a = b`, and `>` and `>=` swap the operands.
+- `Int[n]`'s entry for an integer atom is whether `n` equals its integer;
+  for every other atom, false.
+
+Integer atoms are told apart by their integers, so no two of them are
+interchangeable in symmetry breaking ([section 12.5](#125-symmetry-breaking)), and none of them is
+interchangeable with an atom that is not an integer. The upper
+approximation of `Int[n]` in skolemization is `univ`, which holds every
+integer atom: no relation holds just them.

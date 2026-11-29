@@ -911,7 +911,7 @@ impl<'t> Reader<'t> {
                 }
                 Some(t)
             }
-            K::None | K::Univ | K::Iden => None,
+            K::None | K::Univ | K::Iden | K::IntToSet(_) => None,
         }
     }
 

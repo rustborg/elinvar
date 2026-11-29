@@ -286,6 +286,8 @@ pub enum ExprKind {
     IfThenElse(Formula, Expr, Expr),
     /// `e'`: the value in the next state (LOGIC.md 13.2).
     Prime(Expr),
+    /// `Int[n]`: the integer atom of `n`'s value (LOGIC.md 16.3).
+    IntToSet(IntExpr),
 }
 
 pub(crate) struct ExprNode {
@@ -326,6 +328,296 @@ pub enum FormulaKind {
     Temporal(TemporalOp, Formula),
     /// `F until G`, and the other binary temporal operators.
     TemporalBinary(TemporalBinaryOp, Formula, Formula),
+    /// `a < b`, and the other comparisons of integers (LOGIC.md 16.3).
+    IntCompare(IntComparison, IntExpr, IntExpr),
+}
+
+/// An operator on two integers (LOGIC.md 16.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntOp {
+    /// `a + b`
+    Plus,
+    /// `a - b`
+    Minus,
+    /// `a * b`
+    Times,
+    /// `a / b`, rounded toward zero
+    Divide,
+    /// `a % b`, with the sign of `a`
+    Remainder,
+}
+
+impl IntOp {
+    /// How it is written.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            IntOp::Plus => "+",
+            IntOp::Minus => "-",
+            IntOp::Times => "*",
+            IntOp::Divide => "/",
+            IntOp::Remainder => "%",
+        }
+    }
+}
+
+/// A comparison of two integers (LOGIC.md 16.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntComparison {
+    /// `a = b`
+    Equal,
+    /// `a < b`
+    Less,
+    /// `a =< b`
+    LessOrEqual,
+    /// `a > b`
+    Greater,
+    /// `a >= b`
+    GreaterOrEqual,
+}
+
+impl IntComparison {
+    /// How it is written.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            IntComparison::Equal => "=",
+            IntComparison::Less => "<",
+            IntComparison::LessOrEqual => "=<",
+            IntComparison::Greater => ">",
+            IntComparison::GreaterOrEqual => ">=",
+        }
+    }
+
+    /// Whether it holds of two values.
+    pub fn holds(self, a: i64, b: i64) -> bool {
+        match self {
+            IntComparison::Equal => a == b,
+            IntComparison::Less => a < b,
+            IntComparison::LessOrEqual => a <= b,
+            IntComparison::Greater => a > b,
+            IntComparison::GreaterOrEqual => a >= b,
+        }
+    }
+}
+
+/// What an integer expression is made of (LOGIC.md 16.2).
+#[derive(Clone, Debug)]
+pub enum IntExprKind {
+    /// A number.
+    Constant(i64),
+    /// `#e`
+    Count(Expr),
+    /// `sum e`: the integers of a set's integer atoms, added.
+    Sum(Expr),
+    /// `a op b`
+    Binary(IntOp, IntExpr, IntExpr),
+    /// `-a`
+    Negate(IntExpr),
+    /// `F => a else b`
+    IfThenElse(Formula, IntExpr, IntExpr),
+    /// `sum x1: e1, ..., xm: em | n`
+    SumOver(Vec<Decl>, IntExpr),
+}
+
+pub(crate) struct IntNode {
+    pub(crate) kind: IntExprKind,
+    pub(crate) well_formed: bool,
+    pub(crate) errors: Vec<Error>,
+    pub(crate) place: Place,
+}
+
+/// An integer expression: an immutable value, cheap to clone and share.
+#[derive(Clone)]
+pub struct IntExpr(pub(crate) Arc<IntNode>);
+
+fn int_node(kind: IntExprKind, well_formed: bool, errors: Vec<Error>, place: Place) -> IntExpr {
+    IntExpr(Arc::new(IntNode {
+        kind,
+        well_formed,
+        errors,
+        place,
+    }))
+}
+
+impl IntExpr {
+    /// The number `k`.
+    #[track_caller]
+    pub fn constant(k: i64) -> IntExpr {
+        int_node(IntExprKind::Constant(k), true, Vec::new(), Place::caller())
+    }
+
+    /// Whether this integer expression and all its parts are well formed.
+    pub fn is_well_formed(&self) -> bool {
+        self.0.well_formed
+    }
+
+    /// What it is made of.
+    pub fn kind(&self) -> &IntExprKind {
+        &self.0.kind
+    }
+
+    /// Where it was built.
+    pub fn place(&self) -> &Place {
+        &self.0.place
+    }
+
+    /// The errors recorded when this node was built, not its parts'.
+    pub fn own_errors(&self) -> &[Error] {
+        &self.0.errors
+    }
+
+    /// The same node, at another place, as [`Expr::placed`].
+    pub fn placed(&self, place: Place) -> IntExpr {
+        let errors = self
+            .0
+            .errors
+            .iter()
+            .map(|e| e.clone().at(place.clone()))
+            .collect();
+        int_node(self.0.kind.clone(), self.0.well_formed, errors, place)
+    }
+
+    pub(crate) fn node_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[track_caller]
+    fn binary(&self, op: IntOp, other: &IntExpr) -> IntExpr {
+        int_node(
+            IntExprKind::Binary(op, self.clone(), other.clone()),
+            self.is_well_formed() && other.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `self op other`, for any operator.
+    #[track_caller]
+    pub fn apply(&self, op: IntOp, other: &IntExpr) -> IntExpr {
+        self.binary(op, other)
+    }
+
+    /// `self + other`
+    #[track_caller]
+    pub fn plus(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::Plus, other)
+    }
+
+    /// `self - other`
+    #[track_caller]
+    pub fn minus(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::Minus, other)
+    }
+
+    /// `self * other`
+    #[track_caller]
+    pub fn times(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::Times, other)
+    }
+
+    /// `self / other`
+    #[track_caller]
+    pub fn divide(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::Divide, other)
+    }
+
+    /// `self % other`
+    #[track_caller]
+    pub fn remainder(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::Remainder, other)
+    }
+
+    /// `-self`
+    #[track_caller]
+    pub fn negate(&self) -> IntExpr {
+        int_node(
+            IntExprKind::Negate(self.clone()),
+            self.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `condition => then else otherwise`
+    #[track_caller]
+    pub fn if_then_else(condition: &Formula, then: &IntExpr, otherwise: &IntExpr) -> IntExpr {
+        int_node(
+            IntExprKind::IfThenElse(condition.clone(), then.clone(), otherwise.clone()),
+            condition.is_well_formed() && then.is_well_formed() && otherwise.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `sum x1: e1, ..., xm: em | body`, over atoms.
+    #[track_caller]
+    pub fn sum_over(decls: Vec<Decl>, body: &IntExpr) -> IntExpr {
+        let place = Place::caller();
+        let (ok, errors) = check_decls(&decls, &place, Some("a sum"));
+        int_node(
+            IntExprKind::SumOver(decls, body.clone()),
+            ok && body.is_well_formed(),
+            errors,
+            place,
+        )
+    }
+
+    #[track_caller]
+    fn compare(&self, op: IntComparison, other: &IntExpr) -> Formula {
+        formula_node(
+            FormulaKind::IntCompare(op, self.clone(), other.clone()),
+            self.is_well_formed() && other.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `self op other`, for any comparison.
+    #[track_caller]
+    pub fn compare_with(&self, op: IntComparison, other: &IntExpr) -> Formula {
+        self.compare(op, other)
+    }
+
+    /// `self = other`
+    #[track_caller]
+    pub fn equals(&self, other: &IntExpr) -> Formula {
+        self.compare(IntComparison::Equal, other)
+    }
+
+    /// `self < other`
+    #[track_caller]
+    pub fn lt(&self, other: &IntExpr) -> Formula {
+        self.compare(IntComparison::Less, other)
+    }
+
+    /// `self =< other`
+    #[track_caller]
+    pub fn lte(&self, other: &IntExpr) -> Formula {
+        self.compare(IntComparison::LessOrEqual, other)
+    }
+
+    /// `self > other`
+    #[track_caller]
+    pub fn gt(&self, other: &IntExpr) -> Formula {
+        self.compare(IntComparison::Greater, other)
+    }
+
+    /// `self >= other`
+    #[track_caller]
+    pub fn gte(&self, other: &IntExpr) -> Formula {
+        self.compare(IntComparison::GreaterOrEqual, other)
+    }
+
+    /// `Int[self]`, the set of the integer atom of its value.
+    #[track_caller]
+    pub fn to_set(&self) -> Expr {
+        let arity = self.is_well_formed().then_some(1);
+        expr_node(
+            ExprKind::IntToSet(self.clone()),
+            arity,
+            Vec::new(),
+            Place::caller(),
+        )
+    }
 }
 
 pub(crate) struct FormulaNode {
@@ -358,10 +650,10 @@ fn formula_node(kind: FormulaKind, well_formed: bool, errors: Vec<Error>, place:
 }
 
 /// Checks a list of declarations: one or more, an atom's over a set, and a
-/// set's or relation's over an expression of its arity; in a comprehension,
-/// atoms only. Returns whether all parts are well formed, and the errors of
-/// this node.
-fn check_decls(decls: &[Decl], place: &Place, comprehension: bool) -> (bool, Vec<Error>) {
+/// set's or relation's over an expression of its arity; in a comprehension
+/// or a sum, named by `atoms_only`, atoms only. Returns whether all parts
+/// are well formed, and the errors of this node.
+fn check_decls(decls: &[Decl], place: &Place, atoms_only: Option<&str>) -> (bool, Vec<Error>) {
     let mut errors = Vec::new();
     let mut parts_ok = true;
     if decls.is_empty() {
@@ -385,14 +677,11 @@ fn check_decls(decls: &[Decl], place: &Place, comprehension: bool) -> (bool, Vec
                     .at(place.clone()),
                 );
             }
-        } else if comprehension {
+        } else if let Some(within) = atoms_only {
             errors.push(
                 Error::new(
                     "logic.higher_order",
-                    format!(
-                        "`{}` is declared over sets or relations in a comprehension",
-                        d.var
-                    ),
+                    format!("`{}` is declared over sets or relations in {within}", d.var),
                 )
                 .at(place.clone()),
             );
@@ -684,7 +973,7 @@ impl Expr {
     #[track_caller]
     pub fn comprehension(decls: Vec<Decl>, formula: &Formula) -> Expr {
         let place = Place::caller();
-        let (ok, errors) = check_decls(&decls, &place, true);
+        let (ok, errors) = check_decls(&decls, &place, Some("a comprehension"));
         let arity = (ok && formula.is_well_formed()).then_some(decls.len());
         expr_node(
             ExprKind::Comprehension(decls, formula.clone()),
@@ -754,6 +1043,37 @@ impl Expr {
             Vec::new(),
             Place::caller(),
         )
+    }
+
+    /// `#self`, the number of its tuples (LOGIC.md 16.2).
+    #[track_caller]
+    pub fn count(&self) -> IntExpr {
+        int_node(
+            IntExprKind::Count(self.clone()),
+            self.arity().is_some(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `sum self`, the integers of a set's integer atoms, added
+    /// (LOGIC.md 16.2).
+    #[track_caller]
+    pub fn sum(&self) -> IntExpr {
+        let place = Place::caller();
+        let kind = IntExprKind::Sum(self.clone());
+        match self.arity() {
+            None => int_node(kind, false, Vec::new(), place),
+            Some(1) => int_node(kind, true, Vec::new(), place),
+            Some(k) => {
+                let e = Error::new(
+                    "arity.not_a_set",
+                    format!("`sum` of an expression of arity {k}"),
+                )
+                .at(place.clone());
+                int_node(kind, false, vec![e], place)
+            }
+        }
     }
 
     /// `some self`
@@ -924,7 +1244,7 @@ impl Formula {
     #[track_caller]
     pub fn quantified(q: Quantifier, decls: Vec<Decl>, body: &Formula) -> Formula {
         let place = Place::caller();
-        let (ok, errors) = check_decls(&decls, &place, false);
+        let (ok, errors) = check_decls(&decls, &place, None);
         formula_node(
             FormulaKind::Quantified(q, decls, body.clone()),
             ok && body.is_well_formed(),
@@ -1068,6 +1388,7 @@ fn past_depth_expr(e: &Expr) -> usize {
         ExprKind::IfThenElse(c, a, b) => past_depth_formula(c)
             .max(past_depth_expr(a))
             .max(past_depth_expr(b)),
+        ExprKind::IntToSet(n) => past_depth_int(n),
         ExprKind::Relation(_)
         | ExprKind::Variable(_)
         | ExprKind::None
@@ -1098,6 +1419,38 @@ fn past_depth_formula(f: &Formula) -> usize {
         FormulaKind::TemporalBinary(op, a, b) => {
             past_depth_formula(a).max(past_depth_formula(b)) + usize::from(op.is_past())
         }
+        FormulaKind::IntCompare(_, a, b) => past_depth_int(a).max(past_depth_int(b)),
+    }
+}
+
+fn past_depth_int(n: &IntExpr) -> usize {
+    match n.kind() {
+        IntExprKind::Constant(_) => 0,
+        IntExprKind::Count(e) | IntExprKind::Sum(e) => past_depth_expr(e),
+        IntExprKind::Binary(_, a, b) => past_depth_int(a).max(past_depth_int(b)),
+        IntExprKind::Negate(a) => past_depth_int(a),
+        IntExprKind::IfThenElse(c, a, b) => past_depth_formula(c)
+            .max(past_depth_int(a))
+            .max(past_depth_int(b)),
+        IntExprKind::SumOver(decls, body) => decls
+            .iter()
+            .map(|d| past_depth_expr(&d.expr))
+            .fold(past_depth_int(body), usize::max),
+    }
+}
+
+fn temporal_int(n: &IntExpr) -> bool {
+    match n.kind() {
+        IntExprKind::Constant(_) => false,
+        IntExprKind::Count(e) | IntExprKind::Sum(e) => temporal_expr(e),
+        IntExprKind::Binary(_, a, b) => temporal_int(a) || temporal_int(b),
+        IntExprKind::Negate(a) => temporal_int(a),
+        IntExprKind::IfThenElse(c, a, b) => {
+            temporal_formula(c) || temporal_int(a) || temporal_int(b)
+        }
+        IntExprKind::SumOver(decls, body) => {
+            decls.iter().any(|d| temporal_expr(&d.expr)) || temporal_int(body)
+        }
     }
 }
 
@@ -1112,6 +1465,7 @@ fn temporal_expr(e: &Expr) -> bool {
         ExprKind::IfThenElse(c, a, b) => {
             temporal_formula(c) || temporal_expr(a) || temporal_expr(b)
         }
+        ExprKind::IntToSet(n) => temporal_int(n),
         ExprKind::Relation(_)
         | ExprKind::Variable(_)
         | ExprKind::None
@@ -1136,6 +1490,7 @@ fn temporal_formula(f: &Formula) -> bool {
             decls.iter().any(|d| temporal_expr(&d.expr)) || temporal_formula(body)
         }
         FormulaKind::Temporal(..) | FormulaKind::TemporalBinary(..) => true,
+        FormulaKind::IntCompare(_, a, b) => temporal_int(a) || temporal_int(b),
     }
 }
 
@@ -1172,6 +1527,7 @@ impl fmt::Display for Expr {
             }
             ExprKind::IfThenElse(c, a, b) => write!(f, "({c} => {a} else {b})"),
             ExprKind::Prime(a) => write!(f, "{a}'"),
+            ExprKind::IntToSet(n) => write!(f, "Int[{n}]"),
         }
     }
 }
@@ -1217,7 +1573,32 @@ impl fmt::Display for Formula {
             }
             FormulaKind::Temporal(op, g) => write!(f, "({} {g})", op.keyword()),
             FormulaKind::TemporalBinary(op, a, b) => write!(f, "({a} {} {b})", op.keyword()),
+            FormulaKind::IntCompare(op, a, b) => write!(f, "{a} {} {b}", op.symbol()),
         }
+    }
+}
+
+impl fmt::Display for IntExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind() {
+            IntExprKind::Constant(k) => write!(f, "{k}"),
+            IntExprKind::Count(e) => write!(f, "#{e}"),
+            IntExprKind::Sum(e) => write!(f, "(sum {e})"),
+            IntExprKind::Binary(op, a, b) => write!(f, "({a} {} {b})", op.symbol()),
+            IntExprKind::Negate(a) => write!(f, "-{a}"),
+            IntExprKind::IfThenElse(c, a, b) => write!(f, "({c} => {a} else {b})"),
+            IntExprKind::SumOver(decls, body) => {
+                write!(f, "(sum ")?;
+                write_decls(f, decls)?;
+                write!(f, " | {body})")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for IntExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
     }
 }
 

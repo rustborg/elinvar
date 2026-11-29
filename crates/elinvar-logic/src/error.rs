@@ -143,6 +143,16 @@ pub const CODES: &[Code] = &[
         "give every atom of a universe its own name",
     ),
     code(
+        "universe.bitwidth",
+        "a bitwidth outside 1 to 32 (LOGIC.md 16.1)",
+        "give a bitwidth from 1 to 32",
+    ),
+    code(
+        "universe.int",
+        "an integer atom whose integer is outside the bitwidth's range, or two integers for one atom, or two atoms for one integer (LOGIC.md 16.1)",
+        "give each integer atom one integer, within the bitwidth's range, and each integer at most one atom",
+    ),
+    code(
         "universe.unknown_atom",
         "a tuple names an atom the universe lacks",
         "name only atoms of the universe, or add the atom to it",

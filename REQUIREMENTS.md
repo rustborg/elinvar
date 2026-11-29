@@ -145,7 +145,6 @@ Added 2026-11-28.
 
 ## 6. Out of scope for now
 
-- Integers and arithmetic. Alloy's are bounded and wrap around; many models avoid them.
 - The visualizer and themes.
 - Unbounded checking of temporal properties.
 - Higher-order quantification beyond what skolemization removes.

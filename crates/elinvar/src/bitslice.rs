@@ -124,7 +124,7 @@ fn supported(f: &Formula) -> bool {
             ExprKind::Unary(_, a) => expr(a),
             ExprKind::Comprehension(decls, body) => decls_ok(decls) && formula(body),
             ExprKind::IfThenElse(c, a, b) => formula(c) && expr(a) && expr(b),
-            ExprKind::Prime(_) => false,
+            ExprKind::Prime(_) | ExprKind::IntToSet(_) => false,
             ExprKind::Relation(r) => !r.is_changing(),
             ExprKind::Variable(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => true,
         }
@@ -141,7 +141,9 @@ fn supported(f: &Formula) -> bool {
             FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().all(formula),
             FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => formula(a) && formula(b),
             FormulaKind::Quantified(_, decls, body) => decls_ok(decls) && formula(body),
-            FormulaKind::Temporal(..) | FormulaKind::TemporalBinary(..) => false,
+            FormulaKind::Temporal(..)
+            | FormulaKind::TemporalBinary(..)
+            | FormulaKind::IntCompare(..) => false,
         }
     }
     formula(f)
@@ -237,7 +239,9 @@ impl Block<'_> {
                     put(&mut out, i, v);
                 }
             }
-            ExprKind::Prime(_) => unreachable!("not supported, so not counted here"),
+            ExprKind::Prime(_) | ExprKind::IntToSet(_) => {
+                unreachable!("not supported, so not counted here")
+            }
         }
         out
     }
@@ -440,7 +444,9 @@ impl Block<'_> {
                     }
                 }
             }
-            FormulaKind::Temporal(..) | FormulaKind::TemporalBinary(..) => {
+            FormulaKind::Temporal(..)
+            | FormulaKind::TemporalBinary(..)
+            | FormulaKind::IntCompare(..) => {
                 unreachable!("not supported, so not counted here")
             }
         }

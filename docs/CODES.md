@@ -9,6 +9,8 @@ fix, and its place (AGENTS.md law 21).
 |---|---|---|
 | `universe.empty` | a universe with no atoms | give the universe at least one atom |
 | `universe.duplicate_atom` | two atoms with one name | give every atom of a universe its own name |
+| `universe.bitwidth` | a bitwidth outside 1 to 32 (LOGIC.md 16.1) | give a bitwidth from 1 to 32 |
+| `universe.int` | an integer atom whose integer is outside the bitwidth's range, or two integers for one atom, or two atoms for one integer (LOGIC.md 16.1) | give each integer atom one integer, within the bitwidth's range, and each integer at most one atom |
 | `universe.unknown_atom` | a tuple names an atom the universe lacks | name only atoms of the universe, or add the atom to it |
 | `universe.capacity` | the number of tuples of an arity, n^k, is more than 2^64 - 1 | use fewer atoms, or relations and expressions of smaller arity |
 | `tuples.arity` | a tuple set is given a tuple of another arity | give a tuple set only tuples of its own arity |

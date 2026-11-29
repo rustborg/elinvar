@@ -31,16 +31,17 @@ mod trace;
 mod universe;
 
 pub use ast::{
-    BinaryOp, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
-    TemporalBinaryOp, TemporalOp, UnaryOp,
+    BinaryOp, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, IntComparison, IntExpr,
+    IntExprKind, IntOp, Multiplicity, Quantifier, TemporalBinaryOp, TemporalOp, UnaryOp,
 };
 pub use bounds::{Bounds, Instance};
-pub use check::{Against, check_expr, check_formula, check_formula_bound};
+pub use check::{Against, check_expr, check_formula, check_formula_bound, check_int};
 pub use enumerate::{Instances, count, count_traces, instances, traces};
 pub use error::{CODES, Code, Error, Place, explain};
 pub use eval::{
-    evaluate, evaluate_expr, evaluate_trace, evaluate_trace_at, evaluate_trace_expr_at,
+    evaluate, evaluate_expr, evaluate_int, evaluate_trace, evaluate_trace_at,
+    evaluate_trace_expr_at, evaluate_trace_int_at,
 };
 pub use relation::{Relation, Variable};
 pub use trace::Trace;
-pub use universe::{Tuple, TupleSet, Universe};
+pub use universe::{DEFAULT_BITWIDTH, Tuple, TupleSet, Universe};

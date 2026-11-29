@@ -711,8 +711,8 @@ repetition is what R22's helper removes in the Rust form, and a matching
 form for text is an extension to consider once the subset works
 ([section 13](#13-decisions-and-open-questions)).
 
-What the subset leaves out at first: integers and arithmetic, sequences,
-and strings (REQUIREMENTS.md section 6). A model that uses one of them gets
+What the subset leaves out at first: sequences and strings. Integers came
+later ([LOGIC.md section 16](LOGIC.md#16-integers)). A model that uses one of them gets
 an error with a code that names the construct and the line, never a wrong
 answer. Reading text needs what the core does not have: name resolution,
 Alloy's types, signature hierarchies turned into bounds, and scopes. That
@@ -952,6 +952,10 @@ Decided on 2026-11-28, by the user:
   the `elinvar` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
 - Elinvar aims to be the best version of Alloy, not a copy: matching
   Alloy's verdicts matters, matching its internals does not.
+- Integers are in scope: bounded and wrapping, as Alloy's are
+  ([LOGIC.md section 16](LOGIC.md#16-integers)). REQUIREMENTS.md section 6 left them out; the
+  user chose to add them on 2026-11-28, with 17 of Alloy's example files
+  unread for want of them.
 - The minimum supported Rust version is 1.94 (AGENTS.md law 9), the
   version `macerator` needs; `cargo x msrv` runs the tests on it. Set with
   the user on 2026-11-28; the crates are not published yet.

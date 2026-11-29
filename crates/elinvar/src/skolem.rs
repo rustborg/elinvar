@@ -2,8 +2,8 @@
 //! above it becomes a relation, so its witness has a name in the instance.
 
 use elinvar_logic::{
-    BinaryOp, Bounds, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, Instance, Quantifier,
-    Relation, TupleSet, Variable, evaluate_expr,
+    BinaryOp, Bounds, Decl, DeclMult, Expr, ExprKind, Formula, FormulaKind, Instance, IntExpr,
+    IntExprKind, Quantifier, Relation, TupleSet, Variable, evaluate_expr,
 };
 use std::collections::BTreeMap;
 
@@ -163,6 +163,9 @@ fn approximate(e: &Expr, vars: &mut Vec<(Variable, Expr)>) -> Expr {
         // Every relation holds its upper bound in every state, so the next
         // state's value is approximated as the current one's.
         ExprKind::Prime(a) => approximate(a, vars),
+        // LOGIC.md 16.4: no relation holds just the integer atoms; `univ`
+        // holds them all.
+        ExprKind::IntToSet(_) => Expr::univ(),
         ExprKind::Relation(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => e.clone(),
     }
 }
@@ -199,10 +202,35 @@ pub fn substitute_expr(e: &Expr, map: &[(Variable, Expr)], memo: &mut Memo<Expr>
             &substitute_expr(b, map, memo),
         ),
         ExprKind::Prime(a) => substitute_expr(a, map, memo).prime(),
+        ExprKind::IntToSet(v) => substitute_int(v, map).to_set(),
         ExprKind::Relation(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => e.clone(),
     };
     memo.insert(id, out.clone());
     out
+}
+
+/// Replaces variables by expressions in an integer expression.
+pub fn substitute_int(v: &IntExpr, map: &[(Variable, Expr)]) -> IntExpr {
+    if map.is_empty() {
+        return v.clone();
+    }
+    let mut em = BTreeMap::new();
+    match v.kind() {
+        IntExprKind::Constant(_) => v.clone(),
+        IntExprKind::Count(e) => substitute_expr(e, map, &mut em).count(),
+        IntExprKind::Sum(e) => substitute_expr(e, map, &mut em).sum(),
+        IntExprKind::Binary(op, a, b) => substitute_int(a, map).apply(*op, &substitute_int(b, map)),
+        IntExprKind::Negate(a) => substitute_int(a, map).negate(),
+        IntExprKind::IfThenElse(c, a, b) => IntExpr::if_then_else(
+            &substitute_formula(c, map, &mut BTreeMap::new()),
+            &substitute_int(a, map),
+            &substitute_int(b, map),
+        ),
+        IntExprKind::SumOver(decls, body) => IntExpr::sum_over(
+            substitute_decls(decls, map, &mut em),
+            &substitute_int(body, map),
+        ),
+    }
 }
 
 fn substitute_decls(decls: &[Decl], map: &[(Variable, Expr)], memo: &mut Memo<Expr>) -> Vec<Decl> {
@@ -259,6 +287,9 @@ pub fn substitute_formula(
         FormulaKind::Temporal(op, g) => substitute_formula(g, map, memo).temporal(*op),
         FormulaKind::TemporalBinary(op, a, b) => {
             substitute_formula(a, map, memo).temporal_binary(*op, &substitute_formula(b, map, memo))
+        }
+        FormulaKind::IntCompare(op, a, b) => {
+            substitute_int(a, map).compare_with(*op, &substitute_int(b, map))
         }
         FormulaKind::Constant(_) => f.clone(),
     };

@@ -7,8 +7,9 @@
 
 use crate::circuit::{Bool, Circuit};
 use elinvar_logic::{
-    BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
-    Relation, TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
+    BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, IntComparison, IntExpr,
+    IntExprKind, IntOp, Multiplicity, Quantifier, Relation, TemporalBinaryOp, TemporalOp, UnaryOp,
+    Variable,
 };
 use std::collections::BTreeMap;
 
@@ -102,6 +103,11 @@ pub struct Translator<'c> {
     free_vars: BTreeMap<usize, Vec<Variable>>,
     expr_cache: BTreeMap<(usize, usize, Vec<u64>), Table>,
     formula_cache: BTreeMap<(usize, usize, Vec<u64>), Bool>,
+    int_cache: BTreeMap<(usize, usize, Vec<u64>), Vec<Bool>>,
+    /// The bitwidth, and the integer atoms with their integers, in index
+    /// order (LOGIC.md 16.1).
+    width: usize,
+    ints: Vec<(u64, i64)>,
 }
 
 /// One primary variable: its relation's position in the bounds, the state
@@ -165,6 +171,13 @@ impl<'c> Translator<'c> {
                 free_vars: BTreeMap::new(),
                 expr_cache: BTreeMap::new(),
                 formula_cache: BTreeMap::new(),
+                int_cache: BTreeMap::new(),
+                width: bounds.universe().bitwidth() as usize,
+                ints: bounds
+                    .universe()
+                    .int_atoms()
+                    .map(|(a, v)| (a as u64, v))
+                    .collect(),
             },
             primaries,
         )
@@ -227,7 +240,36 @@ impl<'c> Translator<'c> {
                 add_all(&mut out, self.expr_free(a));
                 add_all(&mut out, self.expr_free(b));
             }
+            ExprKind::IntToSet(v) => add_all(&mut out, self.int_free(v)),
             _ => {}
+        }
+        self.free_vars.insert(id, out.clone());
+        out
+    }
+
+    fn int_free(&mut self, v: &IntExpr) -> Vec<Variable> {
+        let id = node_id_int(v);
+        if let Some(fv) = self.free_vars.get(&id) {
+            return fv.clone();
+        }
+        let mut out = Vec::new();
+        match v.kind() {
+            IntExprKind::Constant(_) => {}
+            IntExprKind::Count(e) | IntExprKind::Sum(e) => add_all(&mut out, self.expr_free(e)),
+            IntExprKind::Binary(_, a, b) => {
+                add_all(&mut out, self.int_free(a));
+                add_all(&mut out, self.int_free(b));
+            }
+            IntExprKind::Negate(a) => add_all(&mut out, self.int_free(a)),
+            IntExprKind::IfThenElse(c, a, b) => {
+                add_all(&mut out, self.formula_free(c));
+                add_all(&mut out, self.int_free(a));
+                add_all(&mut out, self.int_free(b));
+            }
+            IntExprKind::SumOver(decls, body) => {
+                let inner = self.int_free(body);
+                add_all(&mut out, self.decls_free(decls, inner));
+            }
         }
         self.free_vars.insert(id, out.clone());
         out
@@ -281,6 +323,10 @@ impl<'c> Translator<'c> {
             FormulaKind::Quantified(_, decls, body) => {
                 let inner = self.formula_free(body);
                 add_all(&mut out, self.decls_free(decls, inner));
+            }
+            FormulaKind::IntCompare(_, a, b) => {
+                add_all(&mut out, self.int_free(a));
+                add_all(&mut out, self.int_free(b));
             }
             FormulaKind::Constant(_) => {}
         }
@@ -381,6 +427,16 @@ impl<'c> Translator<'c> {
             ExprKind::Prime(a) => {
                 let next = self.shape.next(self.pos);
                 return self.at(next, |tr| tr.expr(a));
+            }
+            ExprKind::IntToSet(v) => {
+                // LOGIC.md 16.4: an integer atom's entry is whether the
+                // value is its integer.
+                let bits = self.int(v);
+                for (atom, k) in self.ints.clone() {
+                    let c = self.constant(k);
+                    let eq = self.int_equal(&bits, &c);
+                    out.insert(atom, eq);
+                }
             }
             ExprKind::IfThenElse(c, a, b) => {
                 let cv = self.formula(c);
@@ -669,7 +725,260 @@ impl<'c> Translator<'c> {
             }
             FormulaKind::Temporal(op, g) => self.temporal(*op, g),
             FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(*op, a, b),
+            FormulaKind::IntCompare(op, a, b) => {
+                let (x, y) = (self.int(a), self.int(b));
+                match op {
+                    IntComparison::Equal => self.int_equal(&x, &y),
+                    IntComparison::Less => self.int_less(&x, &y),
+                    IntComparison::Greater => self.int_less(&y, &x),
+                    IntComparison::LessOrEqual => {
+                        let (lt, eq) = (self.int_less(&x, &y), self.int_equal(&x, &y));
+                        self.circuit.or([lt, eq])
+                    }
+                    IntComparison::GreaterOrEqual => {
+                        let (lt, eq) = (self.int_less(&y, &x), self.int_equal(&x, &y));
+                        self.circuit.or([lt, eq])
+                    }
+                }
+            }
         }
+    }
+
+    /// The bits of an integer expression, least significant first, `width`
+    /// of them (LOGIC.md 16.4).
+    pub fn int(&mut self, v: &IntExpr) -> Vec<Bool> {
+        let fv = self.int_free(v);
+        let key = (node_id_int(v), self.pos, self.key(&fv));
+        if let Some(bits) = self.int_cache.get(&key) {
+            return bits.clone();
+        }
+        let bits = self.int_uncached(v);
+        self.int_cache.insert(key, bits.clone());
+        bits
+    }
+
+    fn int_uncached(&mut self, v: &IntExpr) -> Vec<Bool> {
+        let w = self.width;
+        match v.kind() {
+            IntExprKind::Constant(k) => self.constant(*k),
+            IntExprKind::Count(e) => {
+                // Each entry is a number of one bit, added in index order.
+                let t = self.expr(e);
+                let mut acc = self.constant(0);
+                for &entry in t.entries.values() {
+                    let mut one = vec![Bool::FALSE; w];
+                    one[0] = entry;
+                    acc = self.add(&acc, &one, Bool::FALSE);
+                }
+                acc
+            }
+            IntExprKind::Sum(e) => {
+                let t = self.expr(e);
+                let mut acc = self.constant(0);
+                for (atom, k) in self.ints.clone() {
+                    let entry = t.get(atom);
+                    let c = self.constant(k);
+                    let zero = self.constant(0);
+                    let term = self.ite_bits(entry, &c, &zero);
+                    acc = self.add(&acc, &term, Bool::FALSE);
+                }
+                acc
+            }
+            IntExprKind::Binary(op, a, b) => {
+                let (x, y) = (self.int(a), self.int(b));
+                match op {
+                    IntOp::Plus => self.add(&x, &y, Bool::FALSE),
+                    IntOp::Minus => self.subtract(&x, &y),
+                    IntOp::Times => self.multiply(&x, &y),
+                    IntOp::Divide => self.divide(&x, &y).0,
+                    IntOp::Remainder => self.divide(&x, &y).1,
+                }
+            }
+            IntExprKind::Negate(a) => {
+                let x = self.int(a);
+                let zero = self.constant(0);
+                self.subtract(&zero, &x)
+            }
+            IntExprKind::IfThenElse(c, a, b) => {
+                let cv = self.formula(c);
+                let (x, y) = (self.int(a), self.int(b));
+                self.ite_bits(cv, &x, &y)
+            }
+            IntExprKind::SumOver(decls, body) => {
+                let mut terms: Vec<(Bool, Vec<Bool>)> = Vec::new();
+                let mut chosen = Vec::new();
+                let mut guards = Vec::new();
+                self.bindings(decls, &mut chosen, &mut guards, &mut |tr, _, guards| {
+                    let g = tr.circuit.and(guards.iter().copied());
+                    let n = tr.int(body);
+                    terms.push((g, n));
+                });
+                let mut acc = self.constant(0);
+                for (g, n) in terms {
+                    let zero = self.constant(0);
+                    let term = self.ite_bits(g, &n, &zero);
+                    acc = self.add(&acc, &term, Bool::FALSE);
+                }
+                acc
+            }
+        }
+    }
+
+    /// The bits of `k` wrapped at the width: constants.
+    fn constant(&self, k: i64) -> Vec<Bool> {
+        (0..self.width)
+            .map(|i| {
+                if (k >> i.min(63)) & 1 == 1 {
+                    Bool::TRUE
+                } else {
+                    Bool::FALSE
+                }
+            })
+            .collect()
+    }
+
+    /// LOGIC.md 16.4: `(x and not y) or (not x and y)`.
+    fn xor(&mut self, x: Bool, y: Bool) -> Bool {
+        let a = self.circuit.and([x, !y]);
+        let b = self.circuit.and([!x, y]);
+        self.circuit.or([a, b])
+    }
+
+    /// LOGIC.md 16.4: `(x and y) or (x and z) or (y and z)`.
+    fn maj(&mut self, x: Bool, y: Bool, z: Bool) -> Bool {
+        let a = self.circuit.and([x, y]);
+        let b = self.circuit.and([x, z]);
+        let c = self.circuit.and([y, z]);
+        self.circuit.or([a, b, c])
+    }
+
+    fn ite_bits(&mut self, c: Bool, x: &[Bool], y: &[Bool]) -> Vec<Bool> {
+        x.iter()
+            .zip(y)
+            .map(|(&a, &b)| self.circuit.ite(c, a, b))
+            .collect()
+    }
+
+    /// `x + y + carry`, on as many bits as `x` has, from bit 0.
+    fn add(&mut self, x: &[Bool], y: &[Bool], carry: Bool) -> Vec<Bool> {
+        let mut c = carry;
+        let mut out = Vec::with_capacity(x.len());
+        for (&a, &b) in x.iter().zip(y) {
+            let ab = self.xor(a, b);
+            out.push(self.xor(ab, c));
+            c = self.maj(a, b, c);
+        }
+        out
+    }
+
+    /// `x - y`: `x + not y + 1`.
+    fn subtract(&mut self, x: &[Bool], y: &[Bool]) -> Vec<Bool> {
+        let not_y: Vec<Bool> = y.iter().map(|&b| !b).collect();
+        self.add(x, &not_y, Bool::TRUE)
+    }
+
+    /// LOGIC.md 16.4: for each bit `i` of `y`, add `x` shifted by `i` where
+    /// that bit is true.
+    fn multiply(&mut self, x: &[Bool], y: &[Bool]) -> Vec<Bool> {
+        let w = x.len();
+        let mut acc = vec![Bool::FALSE; w];
+        for (i, &bit) in y.iter().enumerate() {
+            let shifted: Vec<Bool> = (0..w)
+                .map(|j| {
+                    if j >= i {
+                        self.circuit.and([bit, x[j - i]])
+                    } else {
+                        Bool::FALSE
+                    }
+                })
+                .collect();
+            acc = self.add(&acc, &shifted, Bool::FALSE);
+        }
+        acc
+    }
+
+    /// Whether `x < y` as unsigned numbers of the same width: decided at the
+    /// highest bit where they differ, so built from bit 0 up, each bit
+    /// overriding the ones below it.
+    fn unsigned_less(&mut self, x: &[Bool], y: &[Bool]) -> Bool {
+        let mut lt = Bool::FALSE;
+        for (&a, &b) in x.iter().zip(y) {
+            let here = self.circuit.and([!a, b]);
+            let same = self.circuit.iff(a, b);
+            let below = self.circuit.and([same, lt]);
+            lt = self.circuit.or([here, below]);
+        }
+        lt
+    }
+
+    /// LOGIC.md 16.4: signed `x < y`.
+    fn int_less(&mut self, x: &[Bool], y: &[Bool]) -> Bool {
+        let w = x.len();
+        let (sx, sy) = (x[w - 1], y[w - 1]);
+        let neg_pos = self.circuit.and([sx, !sy]);
+        let same = self.circuit.iff(sx, sy);
+        let ult = self.unsigned_less(x, y);
+        let both = self.circuit.and([same, ult]);
+        self.circuit.or([neg_pos, both])
+    }
+
+    fn int_equal(&mut self, x: &[Bool], y: &[Bool]) -> Bool {
+        let parts: Vec<Bool> = x
+            .iter()
+            .zip(y)
+            .map(|(&a, &b)| self.circuit.iff(a, b))
+            .collect();
+        self.circuit.and(parts)
+    }
+
+    /// LOGIC.md 16.2 and 16.4: the quotient rounded toward zero and the
+    /// remainder with the sign of `x`, by long division of the magnitudes on
+    /// one bit more than the width; by 0, minus the sign of `x`, and `x`.
+    fn divide(&mut self, x: &[Bool], y: &[Bool]) -> (Vec<Bool>, Vec<Bool>) {
+        let w = x.len();
+        let (s, t) = (x[w - 1], y[w - 1]);
+        // Sign-extended to w + 1 bits, then the magnitude.
+        let wide = |v: &[Bool]| {
+            let mut e = v.to_vec();
+            e.push(v[w - 1]);
+            e
+        };
+        let (xw, yw) = (wide(x), wide(y));
+        let zero_wide = vec![Bool::FALSE; w + 1];
+        let neg_x = self.subtract(&zero_wide, &xw);
+        let neg_y = self.subtract(&zero_wide, &yw);
+        let mag_x = self.ite_bits(s, &neg_x, &xw);
+        let mag_y = self.ite_bits(t, &neg_y, &yw);
+        // Long division from the top bit of |x| down.
+        let mut r = vec![Bool::FALSE; w + 1];
+        let mut q = vec![Bool::FALSE; w + 1];
+        for i in (0..=w).rev() {
+            let mut shifted = Vec::with_capacity(w + 1);
+            shifted.push(mag_x[i]);
+            shifted.extend_from_slice(&r[..w]);
+            let less = self.unsigned_less(&shifted, &mag_y);
+            let reduced = self.subtract(&shifted, &mag_y);
+            r = self.ite_bits(!less, &reduced, &shifted);
+            q[i] = !less;
+        }
+        let q_low = &q[..w];
+        let r_low = &r[..w];
+        let zero = self.constant(0);
+        let neg_q = self.subtract(&zero, q_low);
+        let neg_r = self.subtract(&zero, r_low);
+        let opposite = self.xor(s, t);
+        let quotient = self.ite_bits(opposite, &neg_q, q_low);
+        let remainder = self.ite_bits(s, &neg_r, r_low);
+        // By 0: -1 for a positive x, 1 for a negative one, 0 for 0.
+        let y_zero = !self.circuit.or(y.iter().copied());
+        let x_zero = !self.circuit.or(x.iter().copied());
+        let (one, minus_one) = (self.constant(1), self.constant(-1));
+        let not_neg = self.ite_bits(x_zero, &zero, &minus_one);
+        let by_zero = self.ite_bits(s, &one, &not_neg);
+        (
+            self.ite_bits(y_zero, &by_zero, &quotient),
+            self.ite_bits(y_zero, x, &remainder),
+        )
     }
 
     fn values_at(&mut self, positions: &[usize], f: &Formula) -> Vec<Bool> {
@@ -780,4 +1089,8 @@ fn node_id_expr(e: &Expr) -> usize {
 
 fn node_id_formula(f: &Formula) -> usize {
     (f.kind() as *const FormulaKind) as usize
+}
+
+fn node_id_int(v: &IntExpr) -> usize {
+    (v.kind() as *const IntExprKind) as usize
 }

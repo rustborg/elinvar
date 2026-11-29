@@ -5,11 +5,11 @@
 //! sorted sets of tuple indices. No caching, no shortcut, no optimization.
 
 use crate::ast::{
-    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
-    TemporalBinaryOp, TemporalOp, UnaryOp,
+    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, IntExpr, IntExprKind, IntOp,
+    Multiplicity, Quantifier, TemporalBinaryOp, TemporalOp, UnaryOp,
 };
 use crate::bounds::Instance;
-use crate::check::{Against, check_expr, check_formula};
+use crate::check::{Against, check_expr, check_formula, check_int};
 use crate::error::Error;
 use crate::relation::Variable;
 use crate::trace::Trace;
@@ -54,6 +54,39 @@ pub fn evaluate_expr(instance: &Instance, expr: &Expr) -> Result<TupleSet, Vec<E
         set.indices,
     ))
     .map_err(|e| vec![e])
+}
+
+/// The value of an integer expression with no free variables in an
+/// instance (LOGIC.md 16.2).
+pub fn evaluate_int(instance: &Instance, n: &IntExpr) -> Result<i64, Vec<Error>> {
+    let errors = check_int(n, Against::Instance(instance));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut ev = Evaluator::new(instance, &[], 0, 0);
+    let v = ev.int(n);
+    ev.done(v).map_err(|e| vec![e])
+}
+
+/// The value of an integer expression with no free variables on a trace at
+/// position `position` (for `elinvar eval`).
+pub fn evaluate_trace_int_at(
+    trace: &Trace,
+    n: &IntExpr,
+    position: usize,
+) -> Result<i64, Vec<Error>> {
+    let errors = check_int(n, Against::Trace(trace));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), 0);
+    let mut p = position;
+    while p >= ev.positions {
+        p -= ev.period;
+    }
+    ev.pos = p;
+    let v = ev.int(n);
+    ev.done(v).map_err(|e| vec![e])
 }
 
 /// Evaluates a formula already checked against an instance with the same
@@ -300,8 +333,64 @@ impl<'a> Evaluator<'a> {
                 let next = self.next(self.pos);
                 self.at(next, |ev| ev.expr(a)).indices
             }
+            ExprKind::IntToSet(v) => {
+                // LOGIC.md 16.3: the integer atom of the value, if any.
+                let value = self.int(v);
+                self.fixed
+                    .universe()
+                    .atom_of_int(value)
+                    .map(|a| a as u64)
+                    .into_iter()
+                    .collect()
+            }
         };
         Set { arity, indices }
+    }
+
+    /// The value of an integer expression, wrapped (LOGIC.md 16.2).
+    fn int(&mut self, v: &IntExpr) -> i64 {
+        let u = self.fixed.universe().clone();
+        let value = match v.kind() {
+            IntExprKind::Constant(k) => *k,
+            IntExprKind::Count(e) => self.expr(e).indices.len() as i64,
+            IntExprKind::Sum(e) => self
+                .expr(e)
+                .indices
+                .iter()
+                .filter_map(|&a| u.int_of(a as usize))
+                .fold(0i64, i64::wrapping_add),
+            IntExprKind::Binary(op, a, b) => {
+                let (x, y) = (self.int(a), self.int(b));
+                match op {
+                    IntOp::Plus => x.wrapping_add(y),
+                    IntOp::Minus => x.wrapping_sub(y),
+                    IntOp::Times => x.wrapping_mul(y),
+                    // LOGIC.md 16.2: toward zero; by 0, minus the sign of x.
+                    IntOp::Divide if y == 0 => -x.signum(),
+                    IntOp::Divide => x.wrapping_div(y),
+                    // By 0, x itself; otherwise with the sign of x.
+                    IntOp::Remainder if y == 0 => x,
+                    IntOp::Remainder => x.wrapping_rem(y),
+                }
+            }
+            IntExprKind::Negate(a) => self.int(a).wrapping_neg(),
+            IntExprKind::IfThenElse(c, a, b) => {
+                if self.formula(c) {
+                    self.int(a)
+                } else {
+                    self.int(b)
+                }
+            }
+            IntExprKind::SumOver(decls, body) => {
+                let mut total = 0i64;
+                let mut chosen = Vec::new();
+                self.bindings(decls, &mut chosen, &mut |ev, _| {
+                    total = total.wrapping_add(ev.int(body));
+                });
+                total
+            }
+        };
+        u.wrap(value)
     }
 
     fn binary(&self, op: BinaryOp, a: &Set, b: &Set) -> BTreeSet<u64> {
@@ -494,6 +583,10 @@ impl<'a> Evaluator<'a> {
             }
             FormulaKind::Temporal(op, g) => self.temporal(*op, g),
             FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(*op, a, b),
+            FormulaKind::IntCompare(op, a, b) => {
+                let (x, y) = (self.int(a), self.int(b));
+                op.holds(x, y)
+            }
         }
     }
 

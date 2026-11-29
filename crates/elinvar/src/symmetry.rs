@@ -33,11 +33,16 @@ fn preserved(set: &TupleSet, n: u64, a: u64, b: u64) -> bool {
 /// The parts of the universe: atoms that no bound tells apart, each part in
 /// atom order, parts in the order of their first atom.
 pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
-    let n = bounds.universe().size() as u64;
+    let u = bounds.universe();
+    let n = u.size() as u64;
+    // LOGIC.md 16.4: an integer atom is told apart by its integer.
+    let plain = |a: u64| u.int_of(a as usize).is_none();
     let swappable = |a: u64, b: u64| {
-        bounds
-            .entries()
-            .all(|(_, lower, upper)| preserved(lower, n, a, b) && preserved(upper, n, a, b))
+        plain(a)
+            && plain(b)
+            && bounds
+                .entries()
+                .all(|(_, lower, upper)| preserved(lower, n, a, b) && preserved(upper, n, a, b))
     };
     let mut parts: Vec<Vec<u64>> = Vec::new();
     for a in 0..n {
