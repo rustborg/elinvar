@@ -1,0 +1,272 @@
+{
+  "elinvar": 1,
+  "command": "check",
+  "name": "NotesNeedAccess",
+  "verdict": "counterexample",
+  "scope": {
+    "Person": 3,
+    "Item": 3,
+    "steps": 6
+  },
+  "shrunk_to": {
+    "Person": 2,
+    "Item": 1
+  },
+  "fully_shrunk": true,
+  "instance": null,
+  "trace": {
+    "fixed": {
+      "atoms": [
+        "Person0",
+        "Person1",
+        "Item0"
+      ],
+      "relations": [
+        {
+          "name": "Person",
+          "arity": 1,
+          "tuples": [
+            [
+              "Person0"
+            ],
+            [
+              "Person1"
+            ]
+          ]
+        },
+        {
+          "name": "Item",
+          "arity": 1,
+          "tuples": [
+            [
+              "Item0"
+            ]
+          ]
+        },
+        {
+          "name": "owner",
+          "arity": 2,
+          "tuples": [
+            [
+              "Item0",
+              "Person1"
+            ]
+          ]
+        }
+      ]
+    },
+    "states": [
+      {
+        "atoms": [
+          "Person0",
+          "Person1",
+          "Item0"
+        ],
+        "relations": [
+          {
+            "name": "follows",
+            "arity": 2,
+            "tuples": [
+              [
+                "Person0",
+                "Person1"
+              ]
+            ]
+          },
+          {
+            "name": "shared",
+            "arity": 2,
+            "tuples": []
+          },
+          {
+            "name": "notes",
+            "arity": 2,
+            "tuples": []
+          }
+        ]
+      },
+      {
+        "atoms": [
+          "Person0",
+          "Person1",
+          "Item0"
+        ],
+        "relations": [
+          {
+            "name": "follows",
+            "arity": 2,
+            "tuples": [
+              [
+                "Person0",
+                "Person1"
+              ]
+            ]
+          },
+          {
+            "name": "shared",
+            "arity": 2,
+            "tuples": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ]
+          },
+          {
+            "name": "notes",
+            "arity": 2,
+            "tuples": []
+          }
+        ]
+      },
+      {
+        "atoms": [
+          "Person0",
+          "Person1",
+          "Item0"
+        ],
+        "relations": [
+          {
+            "name": "follows",
+            "arity": 2,
+            "tuples": []
+          },
+          {
+            "name": "shared",
+            "arity": 2,
+            "tuples": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ]
+          },
+          {
+            "name": "notes",
+            "arity": 2,
+            "tuples": []
+          }
+        ]
+      },
+      {
+        "atoms": [
+          "Person0",
+          "Person1",
+          "Item0"
+        ],
+        "relations": [
+          {
+            "name": "follows",
+            "arity": 2,
+            "tuples": []
+          },
+          {
+            "name": "shared",
+            "arity": 2,
+            "tuples": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ]
+          },
+          {
+            "name": "notes",
+            "arity": 2,
+            "tuples": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ]
+          }
+        ]
+      }
+    ],
+    "loop_to": 3,
+    "steps": [
+      {
+        "step": 0,
+        "to": 1,
+        "action": "share",
+        "args": [
+          "Item0",
+          "Person0"
+        ],
+        "changes": [
+          {
+            "relation": "shared",
+            "gained": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ],
+            "lost": []
+          }
+        ]
+      },
+      {
+        "step": 1,
+        "to": 2,
+        "action": "unfollow",
+        "args": [
+          "Person0",
+          "Person1"
+        ],
+        "changes": [
+          {
+            "relation": "follows",
+            "gained": [],
+            "lost": [
+              [
+                "Person0",
+                "Person1"
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "step": 2,
+        "to": 3,
+        "action": "note",
+        "args": [
+          "Item0",
+          "Person0"
+        ],
+        "changes": [
+          {
+            "relation": "notes",
+            "gained": [
+              [
+                "Item0",
+                "Person0"
+              ]
+            ],
+            "lost": []
+          }
+        ]
+      },
+      {
+        "step": 3,
+        "to": 3,
+        "action": "note",
+        "args": [
+          "Item0",
+          "Person0"
+        ],
+        "changes": []
+      }
+    ]
+  },
+  "broken_at": 2,
+  "note": null,
+  "errors": [],
+  "stats": {
+    "primary_variables": 37,
+    "gates": 387,
+    "conflicts": 565
+  },
+  "story": "check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1\n  start\n    Person = {Person0, Person1}\n    Item = {Item0}\n    owner = {Item0 -> Person1}\n    follows = {Person0 -> Person1}\n  step 1  share(Item0, Person0)  shared gains {Item0 -> Person0}\n  step 2  unfollow(Person0, Person1)  follows loses {Person0 -> Person1}\n  step 3  note(Item0, Person0)  notes gains {Item0 -> Person0}\n  step 4  note(Item0, Person0), back to state 3\n  broken at state 2, as step 3 begins\n  searched every case up to Person: 3, Item: 3, steps: 6.\n"
+}

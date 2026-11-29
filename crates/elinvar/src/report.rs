@@ -1,0 +1,609 @@
+//! Results as data, stories, shrinking, and `assert_holds` (LOGIC.md
+//! section 14, R24 to R26, R31).
+
+use crate::model::Command;
+use crate::sat::Budget;
+use crate::solve::{Next, Outcome, Stats, StepLabel, Verdict, shrink_tuples};
+use elinvar_logic::{
+    Error, Formula, FormulaKind, Instance, TemporalOp, Trace, TupleSet, evaluate_trace_at,
+};
+use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
+use std::fmt::Write as _;
+
+/// The version of the result's JSON schema (LOGIC.md 14.1).
+pub const RESULT_VERSION: u32 = 1;
+
+/// The JSON Schema of the result, version 1 (LOGIC.md 14.1).
+/// `cargo x generate` writes it to `docs/schema/result-v1.json`.
+pub const RESULT_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/result-v1.json",
+  "title": "Elinvar result, version 1",
+  "description": "The result of a run or check command (LOGIC.md section 14.1).",
+  "type": "object",
+  "required": ["elinvar", "command", "name", "verdict", "scope", "shrunk_to", "fully_shrunk",
+               "instance", "trace", "broken_at", "note", "errors", "stats", "story"],
+  "additionalProperties": false,
+  "properties": {
+    "elinvar": { "const": 1 },
+    "command": { "enum": ["run", "check"] },
+    "name": { "type": "string" },
+    "verdict": {
+      "description": "null when there are errors",
+      "enum": ["found", "none", "counterexample", "holds", "vacuous", "unknown", null]
+    },
+    "scope": { "$ref": "#/$defs/sizes" },
+    "shrunk_to": { "oneOf": [{ "$ref": "#/$defs/sizes" }, { "type": "null" }] },
+    "fully_shrunk": { "type": "boolean" },
+    "instance": { "oneOf": [{ "$ref": "#/$defs/instance" }, { "type": "null" }] },
+    "trace": { "oneOf": [{ "$ref": "#/$defs/trace" }, { "type": "null" }] },
+    "broken_at": { "type": ["integer", "null"], "minimum": 0 },
+    "note": { "type": ["string", "null"] },
+    "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
+    "stats": {
+      "type": "object",
+      "required": ["primary_variables", "gates", "conflicts"],
+      "additionalProperties": false,
+      "properties": {
+        "primary_variables": { "type": "integer", "minimum": 0 },
+        "gates": { "type": "integer", "minimum": 0 },
+        "conflicts": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "story": { "type": "string" }
+  },
+  "$defs": {
+    "sizes": {
+      "description": "atoms per top-level set, in declaration order, and steps for a model with changing relations",
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "tuples": {
+      "type": "array",
+      "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+    },
+    "instance": {
+      "type": "object",
+      "required": ["atoms", "relations"],
+      "additionalProperties": false,
+      "properties": {
+        "atoms": { "type": "array", "items": { "type": "string" } },
+        "relations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "arity", "tuples"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "arity": { "type": "integer", "minimum": 1 },
+              "tuples": { "$ref": "#/$defs/tuples" }
+            }
+          }
+        }
+      }
+    },
+    "trace": {
+      "type": "object",
+      "required": ["fixed", "states", "loop_to", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "fixed": { "$ref": "#/$defs/instance" },
+        "states": { "type": "array", "items": { "$ref": "#/$defs/instance" }, "minItems": 1 },
+        "loop_to": { "type": "integer", "minimum": 0 },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["step", "to", "action", "args", "changes"],
+            "additionalProperties": false,
+            "properties": {
+              "step": { "type": "integer", "minimum": 0 },
+              "to": { "type": "integer", "minimum": 0 },
+              "action": { "type": ["string", "null"] },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "changes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["relation", "gained", "lost"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "relation": { "type": "string" },
+                    "gained": { "$ref": "#/$defs/tuples" },
+                    "lost": { "$ref": "#/$defs/tuples" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["file", "line", "column"],
+              "additionalProperties": false,
+              "properties": {
+                "file": { "type": "string" },
+                "line": { "type": "integer", "minimum": 1 },
+                "column": { "type": "integer", "minimum": 1 }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}
+"##;
+
+/// The default budget of shrinking, in conflicts over all its solves
+/// (LOGIC.md 14.3).
+pub const SHRINK_CONFLICTS: u64 = 1_000_000;
+
+/// Sizes by name, in declaration order, written as a JSON object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sizes(pub Vec<(String, usize)>);
+
+impl Serialize for Sizes {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// What a changing relation gains and loses in one step.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+pub struct Change {
+    /// The relation.
+    pub relation: String,
+    /// The tuples it gains.
+    pub gained: TupleSet,
+    /// The tuples it loses.
+    pub lost: TupleSet,
+}
+
+/// One step of a trace: out of state `step`, to the next state or, for the
+/// last, back to the loop target.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+pub struct StepReport {
+    /// The state the step leaves.
+    pub step: usize,
+    /// The state it reaches.
+    pub to: usize,
+    /// The action, or `None` when nothing changed.
+    pub action: Option<String>,
+    /// The action's arguments.
+    pub args: Vec<String>,
+    /// What each changing relation gains and loses.
+    pub changes: Vec<Change>,
+}
+
+/// A trace as the result gives it.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+pub struct TraceReport {
+    /// The fixed relations.
+    pub fixed: Instance,
+    /// The states.
+    pub states: Vec<Instance>,
+    /// The state the last one loops back to.
+    pub loop_to: usize,
+    /// One per state.
+    pub steps: Vec<StepReport>,
+}
+
+/// The result of a command (LOGIC.md 14.1).
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+#[must_use]
+pub struct Report {
+    /// The schema version.
+    pub elinvar: u32,
+    /// `run` or `check`.
+    pub command: &'static str,
+    /// The command's name.
+    pub name: String,
+    /// The verdict; `None` when there are errors.
+    pub verdict: Option<Verdict>,
+    /// The scope searched.
+    pub scope: Sizes,
+    /// For a counterexample, the scope it was shrunk to.
+    pub shrunk_to: Option<Sizes>,
+    /// Whether shrinking finished within its budget.
+    pub fully_shrunk: bool,
+    /// The instance, without changing relations.
+    pub instance: Option<Instance>,
+    /// The trace, with changing relations.
+    pub trace: Option<TraceReport>,
+    /// For a counterexample to `always P`, the first state where `P` fails.
+    pub broken_at: Option<usize>,
+    /// For `unknown`, which budget ran out and what is known.
+    pub note: Option<String>,
+    /// Every error.
+    pub errors: Vec<Error>,
+    /// Statistics.
+    pub stats: Stats,
+    /// The text, made from the fields above.
+    pub story: String,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.story)
+    }
+}
+
+fn difference(a: &TupleSet, b: &TupleSet) -> TupleSet {
+    let mut out = TupleSet::empty(a.universe(), a.arity())
+        .expect("a tuple set's own arity and universe are valid");
+    for i in a.indices().filter(|&i| !b.contains_index(i)) {
+        out.insert_index(i)
+            .expect("an index of a tuple set is an index of its arity");
+    }
+    out
+}
+
+fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
+    let states = trace.states();
+    let steps = (0..states.len())
+        .map(|k| {
+            let to = if k + 1 < states.len() {
+                k + 1
+            } else {
+                trace.loop_to()
+            };
+            let changes = states[k]
+                .entries()
+                .filter_map(|(r, now)| {
+                    let next = states[to].get(r)?;
+                    let gained = difference(next, now);
+                    let lost = difference(now, next);
+                    (!gained.is_empty() || !lost.is_empty()).then(|| Change {
+                        relation: r.name().to_string(),
+                        gained,
+                        lost,
+                    })
+                })
+                .collect();
+            let label = labels.get(k);
+            StepReport {
+                step: k,
+                to,
+                action: label.and_then(|l| l.action.clone()),
+                args: label.map(|l| l.args.clone()).unwrap_or_default(),
+                changes,
+            }
+        })
+        .collect();
+    TraceReport {
+        fixed: trace.fixed().clone(),
+        states: states.to_vec(),
+        loop_to: trace.loop_to(),
+        steps,
+    }
+}
+
+/// LOGIC.md 14.1: the first state where `P` fails, for `always P`.
+fn broken_at(assertion: &Formula, trace: &Trace) -> Option<usize> {
+    let FormulaKind::Temporal(TemporalOp::Always, p) = assertion.kind() else {
+        return None;
+    };
+    (0..trace.states().len()).find(|&k| evaluate_trace_at(trace, p, k, &[]) == Ok(false))
+}
+
+impl Command<'_> {
+    fn scope_sizes(&self) -> Sizes {
+        let mut sizes: Vec<(String, usize)> = self
+            .top_sizes()
+            .into_iter()
+            .map(|(_, name, k, _)| (name, k))
+            .collect();
+        if self.model.has_changing() {
+            sizes.push(("steps".to_string(), self.options.steps));
+        }
+        Sizes(sizes)
+    }
+
+    /// Runs the command and returns its result, errors included as data.
+    pub fn report(&self) -> Report {
+        let mut report = Report {
+            elinvar: RESULT_VERSION,
+            command: if self.is_check { "check" } else { "run" },
+            name: self.name.clone(),
+            verdict: None,
+            scope: self.scope_sizes(),
+            shrunk_to: None,
+            fully_shrunk: true,
+            instance: None,
+            trace: None,
+            broken_at: None,
+            note: None,
+            errors: Vec::new(),
+            stats: Stats::default(),
+            story: String::new(),
+        };
+        match self.solve() {
+            Err(errors) => report.errors = errors,
+            Ok(out) => {
+                let out = if out.verdict == Verdict::Counterexample {
+                    let (out, shrunk_to, fully) = self.shrink(out);
+                    report.shrunk_to = Some(shrunk_to);
+                    report.fully_shrunk = fully;
+                    out
+                } else {
+                    out
+                };
+                report.verdict = Some(out.verdict);
+                report.note = out.note.clone();
+                report.stats = out.stats;
+                report.instance = out.instance.clone();
+                if let Some(trace) = &out.trace {
+                    if self.is_check {
+                        report.broken_at = broken_at(&self.formula, trace);
+                    }
+                    report.trace = Some(trace_report(trace, &out.labels));
+                }
+            }
+        }
+        report.story = story(&report);
+        report
+    }
+
+    /// LOGIC.md 14.3: fewer atoms, then fewer tuples.
+    fn shrink(&self, found: Outcome) -> (Outcome, Sizes, bool) {
+        let mut best = found;
+        let mut cmd = self.clone();
+        let mut spent = 0u64;
+        let mut fully = true;
+        let left = |spent: u64| Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
+        let sets = cmd.top_sizes();
+        'sets: for (set, _, start, exact) in sets {
+            if exact {
+                continue;
+            }
+            let mut k = start;
+            while k > 0 {
+                let mut trial = cmd.with_scope(&set, k - 1);
+                trial.options = trial.options.budget(left(spent));
+                match trial.solve() {
+                    Ok(out) => {
+                        spent += out.stats.conflicts;
+                        match out.verdict {
+                            Verdict::Counterexample => {
+                                best = out;
+                                cmd = trial;
+                                k -= 1;
+                            }
+                            Verdict::Unknown => {
+                                fully = false;
+                                break 'sets;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Err(_) => break,
+                }
+                if spent >= SHRINK_CONFLICTS {
+                    fully = false;
+                    break 'sets;
+                }
+            }
+        }
+        if fully && let Ok(bounds) = cmd.bounds() {
+            let negated = self.model.all_facts().and(&self.formula.not());
+            let (states, loop_to) = best
+                .trace
+                .as_ref()
+                .map_or((1, 0), |t| (t.states().len(), t.loop_to()));
+            let budget = SHRINK_CONFLICTS.saturating_sub(spent);
+            if let Some((next, used, finished)) =
+                shrink_tuples(&bounds, &negated, states, loop_to, budget)
+            {
+                spent += used;
+                fully = finished;
+                match next {
+                    Next::Instance(i) => best.instance = Some(i),
+                    Next::Trace(t) => {
+                        best.labels = self.model.labels(&t);
+                        best.trace = Some(t);
+                    }
+                    Next::Done | Next::Unknown => {}
+                }
+            }
+        }
+        best.stats.conflicts += spent;
+        let sizes = Sizes(
+            cmd.top_sizes()
+                .into_iter()
+                .map(|(_, name, k, _)| (name, k))
+                .collect(),
+        );
+        (best, sizes, fully)
+    }
+
+    /// Runs the check and returns if it holds; otherwise panics with the
+    /// story as the message (LOGIC.md 14.4, R26).
+    #[track_caller]
+    pub fn assert_holds(&self) {
+        let report = self.report();
+        if report.verdict != Some(Verdict::Holds) {
+            panic!("{}", report.story);
+        }
+    }
+}
+
+fn tuples_text(t: &TupleSet) -> String {
+    let parts: Vec<String> = t.iter().map(|x| x.names().join(" -> ")).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn instance_lines(out: &mut String, instance: &Instance, indent: &str) {
+    for (r, t) in instance.entries() {
+        if let Some(name) = r.name().strip_prefix('$') {
+            let atoms: Vec<String> = t.iter().map(|x| x.names().join(" -> ")).collect();
+            let _ = writeln!(out, "{indent}witness {name} = {}", atoms.join(", "));
+        } else {
+            let _ = writeln!(out, "{indent}{} = {}", r.name(), tuples_text(t));
+        }
+    }
+}
+
+fn sizes_text(sizes: &Sizes) -> String {
+    sizes
+        .0
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// LOGIC.md 14.2: the text of a result, made from its data.
+pub fn story(r: &Report) -> String {
+    let mut out = String::new();
+    let title = if r.name.is_empty() {
+        r.command.to_string()
+    } else {
+        format!("{} {}", r.command, r.name)
+    };
+    if !r.errors.is_empty() {
+        let _ = writeln!(out, "{title}: ERRORS");
+        for e in &r.errors {
+            let place = e
+                .place
+                .as_ref()
+                .map(|p| format!("{p}: "))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {place}error[{}]: {}", e.code, e.message);
+            let _ = writeln!(out, "    fix: {}", e.fix);
+        }
+        return out;
+    }
+    let searched = format!("searched every case up to {}", sizes_text(&r.scope));
+    match r.verdict {
+        Some(Verdict::Holds) => {
+            let _ = writeln!(out, "{title}: holds");
+            let _ = writeln!(out, "  {searched}; a larger case might still break it.");
+        }
+        Some(Verdict::Vacuous) => {
+            let _ = writeln!(out, "{title}: VACUOUS");
+            let _ = writeln!(
+                out,
+                "  the rules allow no case at all up to {}, so nothing can break the promise.",
+                sizes_text(&r.scope)
+            );
+        }
+        Some(Verdict::None) => {
+            let _ = writeln!(out, "{title}: no instance");
+            let _ = writeln!(out, "  {searched}.");
+        }
+        Some(Verdict::Unknown) | None => {
+            let _ = writeln!(out, "{title}: UNKNOWN");
+            if let Some(n) = &r.note {
+                let _ = writeln!(out, "  {n}");
+            }
+        }
+        Some(Verdict::Found) | Some(Verdict::Counterexample) => {
+            let word = if r.verdict == Some(Verdict::Found) {
+                "found"
+            } else {
+                "COUNTEREXAMPLE"
+            };
+            let size = r.shrunk_to.as_ref().unwrap_or(&r.scope);
+            match &r.trace {
+                None => {
+                    let _ = writeln!(out, "{title}: {word} with {}", sizes_text(size));
+                    if let Some(i) = &r.instance {
+                        instance_lines(&mut out, i, "  ");
+                    }
+                }
+                Some(t) => {
+                    let _ = writeln!(
+                        out,
+                        "{title}: {word} in {} states, with {}",
+                        t.states.len(),
+                        sizes_text(size)
+                    );
+                    let _ = writeln!(out, "  start");
+                    instance_lines(&mut out, &t.fixed, "    ");
+                    if let Some(s0) = t.states.first() {
+                        for (r, ts) in s0.entries().filter(|(_, ts)| !ts.is_empty()) {
+                            let _ = writeln!(out, "    {} = {}", r.name(), tuples_text(ts));
+                        }
+                    }
+                    for s in &t.steps {
+                        let action = match &s.action {
+                            Some(a) => format!("{a}({})", s.args.join(", ")),
+                            None => "nothing".to_string(),
+                        };
+                        let changes: Vec<String> = s
+                            .changes
+                            .iter()
+                            .map(|c| {
+                                let mut parts = Vec::new();
+                                if !c.gained.is_empty() {
+                                    parts.push(format!(
+                                        "{} gains {}",
+                                        c.relation,
+                                        tuples_text(&c.gained)
+                                    ));
+                                }
+                                if !c.lost.is_empty() {
+                                    parts.push(format!(
+                                        "{} loses {}",
+                                        c.relation,
+                                        tuples_text(&c.lost)
+                                    ));
+                                }
+                                parts.join(", ")
+                            })
+                            .collect();
+                        let loops = if s.to <= s.step {
+                            format!(", back to state {}", s.to)
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  step {}  {action}{}{loops}",
+                            s.step + 1,
+                            if changes.is_empty() {
+                                String::new()
+                            } else {
+                                format!("  {}", changes.join("; "))
+                            }
+                        );
+                    }
+                    if let Some(k) = r.broken_at {
+                        let _ = writeln!(out, "  broken at state {k}, as step {} begins", k + 1);
+                    }
+                }
+            }
+            if r.verdict == Some(Verdict::Counterexample) {
+                let _ = writeln!(out, "  {searched}.");
+                if !r.fully_shrunk {
+                    let _ = writeln!(out, "  (not fully shrunk: shrinking ran out of its budget)");
+                }
+            }
+        }
+    }
+    out
+}

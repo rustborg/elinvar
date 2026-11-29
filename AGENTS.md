@@ -189,8 +189,8 @@ Agents are Elinvar's first users ([DESIGN.md section 9.1](docs/DESIGN.md#91-what
     | `cargo x corpus` | every corpus command and planted hole in a release build, slow ones included, compared with its expected answer, with each command's time ([CORPUS.md](docs/CORPUS.md)) | 2 |
     | `cargo x oracle` | run the pinned Alloy release on the corpus's `.als` files and rewrite the expected answers. Needs Java; CI does not run it. Not written yet: it fails with a message saying so ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)) | 2 |
     | `cargo x bench corpus` | run times of the corpus beside Alloy's, compared with the local baseline that `--save` stores (R29) | 2 |
-    | `cargo x bless <format>` | rewrite one format's golden files after an intended change; `instances` is the first instances of DESIGN.md section 7.8 | 2 |
-    | `cargo x generate` | regenerate generated files: the JSON Schemas and the table of error codes | 4 |
+    | `cargo x bless <format>` | rewrite one format's golden files after an intended change; `instances` is the first instances of DESIGN.md section 7.8, `results` the README example's result | 2 |
+    | `cargo x generate` | regenerate generated files: the result's JSON Schema and the table of error codes in `docs/CODES.md`; `--check` fails if they are out of date, as `verify` does | 4 |
     | `cargo x agents --agent CMD` | the agent suite ([DESIGN.md section 9.8](docs/DESIGN.md#98-measuring-it)); `--check` validates its tasks, as `verify` does | 5 |
     | `cargo x dist` | build the release binary and package it with the licenses and `SKILL.md` into `target/dist/` | 5 |
 

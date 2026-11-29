@@ -229,6 +229,22 @@ impl Search {
         }
     }
 
+    /// A model under assumptions, without ruling it out afterwards.
+    fn solve_assuming(
+        &mut self,
+        assumptions: &[Lit],
+        budget: &Budget,
+    ) -> Result<Option<(Instance, Vec<Instance>)>, ()> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        match self.solver.solve(assumptions, budget) {
+            Solved::Unsat => Ok(None),
+            Solved::Unknown => Err(()),
+            Solved::Sat => Ok(Some(self.read())),
+        }
+    }
+
     fn read(&self) -> (Instance, Vec<Instance>) {
         let universe = self.bounds.universe();
         let mut fixed = Instance::new(universe);
@@ -371,39 +387,136 @@ impl Finder {
         }
     }
 
-    /// LOGIC.md 12.7: within the bounds, and the formula as the user wrote
-    /// it is true. A failure is a bug in Elinvar (AGENTS.md law 13).
     fn referee(&self, instance: &Instance) {
-        assert!(
-            self.user_bounds.admits(instance),
-            "Elinvar bug: the solver returned an instance outside the bounds \
-             (the referee's check of LOGIC.md 12.7). Please report it with the model."
-        );
-        match evaluate(instance, &self.formula) {
-            Ok(true) => {}
-            other => panic!(
-                "Elinvar bug: the solver returned an instance under which the formula \
-                 is {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
-                 report it with the model."
-            ),
-        }
+        referee_instance(&self.user_bounds, &self.formula, instance);
     }
 
     fn referee_trace(&self, trace: &Trace) {
-        assert!(
-            trace.within(&self.user_bounds),
-            "Elinvar bug: the solver returned a trace outside the bounds \
-             (the referee's check of LOGIC.md 12.7). Please report it with the model."
-        );
-        match evaluate_trace(trace, &self.formula) {
-            Ok(true) => {}
-            other => panic!(
-                "Elinvar bug: the solver returned a trace on which the formula is \
-                 {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
-                 report it with the model."
-            ),
+        referee_trace(&self.user_bounds, &self.formula, trace);
+    }
+}
+
+/// LOGIC.md 12.7: within the bounds, and the formula as the user wrote it
+/// is true. A failure is a bug in Elinvar (AGENTS.md law 13).
+fn referee_instance(bounds: &Bounds, formula: &Formula, instance: &Instance) {
+    assert!(
+        bounds.admits(instance),
+        "Elinvar bug: the solver returned an instance outside the bounds \
+         (the referee's check of LOGIC.md 12.7). Please report it with the model."
+    );
+    match evaluate(instance, formula) {
+        Ok(true) => {}
+        other => panic!(
+            "Elinvar bug: the solver returned an instance under which the formula \
+             is {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
+             report it with the model."
+        ),
+    }
+}
+
+fn referee_trace(bounds: &Bounds, formula: &Formula, trace: &Trace) {
+    assert!(
+        trace.within(bounds),
+        "Elinvar bug: the solver returned a trace outside the bounds \
+         (the referee's check of LOGIC.md 12.7). Please report it with the model."
+    );
+    match evaluate_trace(trace, formula) {
+        Ok(true) => {}
+        other => panic!(
+            "Elinvar bug: the solver returned a trace on which the formula is \
+             {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
+             report it with the model."
+        ),
+    }
+}
+
+/// LOGIC.md 14.3, step 3: fewer tuples. Returns the smallest instance or
+/// trace found, the conflicts spent, and whether shrinking finished within
+/// `budget`. `None` if there is no instance of that shape at all.
+pub(crate) fn shrink_tuples(
+    bounds: &Bounds,
+    formula: &Formula,
+    states: usize,
+    loop_to: usize,
+    budget: u64,
+) -> Option<(Next, u64, bool)> {
+    let sk = skolemize(formula, bounds);
+    let temporal = bounds.relations().any(Relation::is_changing);
+    let depth = formula.past_depth();
+    let shape = if temporal {
+        Shape::new(states, loop_to, depth)
+    } else {
+        Shape::single(depth)
+    };
+    let off = Options::default().symmetry_breaking(false);
+    let mut search = Search::new(&sk.bounds, &sk.formula, shape, &off);
+    let wrap = |(fixed, states): (Instance, Vec<Instance>)| {
+        if temporal {
+            let trace = Trace::new(fixed, states, loop_to)
+                .expect("a shape has states and a loop target among them");
+            referee_trace(bounds, formula, &trace);
+            Next::Trace(trace)
+        } else {
+            referee_instance(bounds, formula, &fixed);
+            Next::Instance(fixed)
+        }
+    };
+    let spent = |s: &Search| s.solver.total_conflicts;
+    let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
+    let first = search.solve_assuming(&[], &left(&search));
+    let mut current = match first {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(()) => return None,
+    };
+    let mut forced: Vec<Lit> = Vec::new();
+    let mut finished = true;
+    for k in 0..search.primaries.len() {
+        let p = search.primaries[k];
+        let currently_true = {
+            let table_owner = if temporal
+                && sk
+                    .bounds
+                    .entries()
+                    .nth(p.relation)
+                    .is_some_and(|(r, _, _)| r.is_changing())
+            {
+                &current.1[p.state]
+            } else {
+                &current.0
+            };
+            let r = sk
+                .bounds
+                .relations()
+                .nth(p.relation)
+                .expect("a primary variable's relation is in the bounds");
+            table_owner
+                .get(r)
+                .is_some_and(|t| t.contains_index(p.tuple))
+        };
+        if !currently_true {
+            continue;
+        }
+        let mut assumptions = forced.clone();
+        assumptions.push(!search.circuit.lit(p.value));
+        if spent(&search) >= budget {
+            finished = false;
+            break;
+        }
+        match search.solve_assuming(&assumptions, &left(&search)) {
+            Ok(Some(found)) => {
+                current = found;
+                forced = assumptions;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                finished = false;
+                break;
+            }
         }
     }
+    let used = spent(&search);
+    Some((wrap(current), used, finished))
 }
 
 fn unknown_note(budget: &Budget, known: &str) -> String {

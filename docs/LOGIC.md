@@ -13,7 +13,7 @@ Contents: 1 Universe, atoms, tuples · 2 Relations, bounds, instances ·
 3 Expressions · 4 Formulas · 5 Declarations and variables · 6 Errors ·
 7 The evaluator · 8 Counting by brute force · 9 Worked examples ·
 10 Compatibility with Alloy and Kodkod · 11 Not yet specified ·
-12 Finding · 13 Time
+12 Finding · 13 Time · 14 Answers
 
 ## 1. Universe, atoms, tuples
 
@@ -402,10 +402,7 @@ Phase 2, after [section 12](#12-finding):
 
 Phase 3 is specified in [section 13](#13-time).
 
-Phase 4 ([DESIGN.md section 9](DESIGN.md#9-front-doors)):
-
-- Shrinking: the order of candidates, and its budget.
-- The result format and its schema; the story rendering.
+Phase 4 is specified in [section 14](#14-answers).
 
 Phase 5:
 
@@ -572,6 +569,8 @@ builder turns them into bounds and facts (R11).
 |---|---|---|
 | `model.no_scope` | a command leaves a top-level set without a scope | the set |
 | `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |
+| `model.not_changing` | an action's effect names something that is not a changing relation of the model | the action, the expression |
+| `model.changing_after_action` | a changing relation is declared after an action, whose frame then misses it | the relation |
 
 ## 13. Time
 
@@ -707,3 +706,82 @@ positions show `{}`, `{A}`, `{}`, `{A}`, `{}`, and so on.
 | `some s triggered no s` | true |
 | `s' = s` | false |
 | `always not (s' = s)` | true |
+
+## 14. Answers
+
+Phase 4 ([DESIGN.md section 9](DESIGN.md#9-front-doors), R23 to R26, R30 to R33): what a command
+returns, as data and as text.
+
+### 14.1 The result
+
+A command of the model builder returns a result. Its JSON form is version
+1 of the schema in `docs/schema/result-v1.json`, which `cargo x generate`
+writes and `cargo x verify` checks is current. Its fields:
+
+| Field | Holds |
+|---|---|
+| `elinvar` | the schema version, 1 |
+| `command` | `run` or `check` |
+| `name` | the command's name |
+| `verdict` | `found`, `none`, `counterexample`, `holds`, `vacuous`, or `unknown` |
+| `scope` | for each top-level set, the most atoms searched; and `steps`, the most states, for a model with changing relations |
+| `shrunk_to` | for a counterexample, the scope it was shrunk to ([section 14.3](#143-shrinking)) |
+| `fully_shrunk` | whether shrinking finished within its budget |
+| `instance` | the instance, without changing relations |
+| `trace` | the trace: `fixed`, `states`, `loop_to`, and `steps`, one per state: the action and its arguments, and for each changing relation the tuples it gains and loses |
+| `broken_at` | for a counterexample to `always P`, the first state where `P` fails |
+| `note` | for `unknown`, which budget ran out and what is known |
+| `errors` | every error, each with `code`, `message`, `fix`, and `place` |
+| `stats` | primary variables, gates, and conflicts |
+| `story` | the text of [section 14.2](#142-stories) |
+
+A field with nothing to hold is `null`, or an empty list. Atoms, relations,
+and tuples are named, never numbered.
+
+### 14.2 Stories
+
+The text of a result is made from the data, never the other way round. Its
+first line is the command, the verdict, and the size: for example `check
+NoCycle: COUNTEREXAMPLE with Employee: 2`. Then:
+
+- An instance: each relation the user declared with its tuples, sets as
+  `{A, B}` and tuples as `A -> B`, in declaration order; then each witness
+  of a skolemized quantifier as `witness p = Person0`.
+- A trace: `start`, with the fixed relations and the changing relations of
+  state 0 that hold tuples; then one line per step, `step k + 1` for the
+  step out of state `k` (DESIGN.md section 9.5 numbers them so), with its
+  action and arguments, the tuples each changing relation gains and loses,
+  and for the last, the state it loops back to.
+- `broken at state k, as step k + 1 begins` when the result has
+  `broken_at`.
+- For `holds`, `vacuous`, and `none`, the scope searched, and for
+  `vacuous`, that the rules allow no case in it.
+- For `unknown`, the note.
+- For errors, one line per error: place, code, message, and fix.
+
+### 14.3 Shrinking
+
+A counterexample from the model builder is shrunk before it is returned
+(R25). Smaller means fewer states, then fewer atoms, then fewer tuples.
+
+1. States: the search already returns a shortest trace (section 13.4).
+2. Atoms: for each top-level set in declaration order whose scope is not
+   exact and not `one`, the check is run again with that set's scope one
+   less, while a counterexample exists, down to 0.
+3. Tuples: at the scope found, without symmetry breaking, and for the
+   number of states and loop target of the counterexample, the solver's
+   first counterexample becomes the current one. Then each primary
+   variable true in the current counterexample, in number order, is asked
+   to be false, together with every one asked before and kept; when the
+   solver finds a counterexample so, it becomes the current one and the
+   variable stays false.
+
+Each step's counterexample is refereed. Shrinking has its own budget, of
+conflicts over all its solves, 1,000,000 by default; when it runs out, the
+smallest counterexample so far is returned and `fully_shrunk` is false.
+
+### 14.4 In tests
+
+`assert_holds` runs a check and returns if the verdict is `holds`.
+Otherwise it panics, and the panic's message is the story: a
+counterexample, `vacuous`, `unknown`, or the errors (R26).

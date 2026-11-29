@@ -301,6 +301,10 @@ impl Model {
         self.add_relation_changing(name, &[domain, range], Some(multiplicity), true)
     }
 
+    pub(crate) fn has_changing(&self) -> bool {
+        !self.changing_relations().is_empty()
+    }
+
     fn changing_relations(&self) -> Vec<Relation> {
         let sets = self.sets.iter().map(|s| &s.relation);
         let rels = self.relations.iter().map(|r| &r.relation);
@@ -462,7 +466,7 @@ impl Model {
     }
 
     /// The facts the declarations imply, then the model's own.
-    fn all_facts(&self) -> Formula {
+    pub(crate) fn all_facts(&self) -> Formula {
         let mut fs = Vec::new();
         for (i, s) in self.sets.iter().enumerate() {
             let e = Expr::relation(&s.relation);
@@ -558,12 +562,13 @@ impl Model {
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct Command<'m> {
-    model: &'m Model,
-    formula: Formula,
-    is_check: bool,
+    pub(crate) model: &'m Model,
+    pub(crate) formula: Formula,
+    pub(crate) is_check: bool,
+    pub(crate) name: String,
     default_scope: Option<usize>,
     scopes: Vec<(Expr, usize, bool)>,
-    options: Options,
+    pub(crate) options: Options,
 }
 
 impl<'m> Command<'m> {
@@ -572,10 +577,53 @@ impl<'m> Command<'m> {
             model,
             formula,
             is_check,
+            name: String::new(),
             default_scope: None,
             scopes: Vec::new(),
             options: Options::default(),
         }
+    }
+
+    /// The command's name, used in its result and story.
+    pub fn named(mut self, name: &str) -> Command<'m> {
+        self.name = name.to_string();
+        self
+    }
+
+    /// The top-level sets with the scope this command gives them: the set,
+    /// its name, the most atoms, and whether that number is exact (as it
+    /// is for a `one` set). A set without a scope is left out.
+    pub(crate) fn top_sizes(&self) -> Vec<(Expr, String, usize, bool)> {
+        let m = self.model;
+        m.sets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let own = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .find(|(e, _, _)| m.index_of(e) == Some(i));
+                let (k, exact) = match (&s.kind, own, self.default_scope) {
+                    (SetKind::One, _, _) => (1, true),
+                    (SetKind::Sub { .. }, _, _) => return None,
+                    (SetKind::Top, Some((_, k, exact)), _) => (*k, *exact),
+                    (SetKind::Top, None, Some(k)) => (k, false),
+                    (SetKind::Top, None, None) => return None,
+                };
+                Some((
+                    Expr::relation(&s.relation),
+                    s.relation.name().to_string(),
+                    k,
+                    exact,
+                ))
+            })
+            .collect()
+    }
+
+    /// The same command with set `set` given at most `k` atoms.
+    pub(crate) fn with_scope(&self, set: &Expr, k: usize) -> Command<'m> {
+        self.clone().scope_of(set, k)
     }
 
     /// At most `k` atoms in every top-level set without its own scope.
@@ -723,7 +771,7 @@ impl<'m> Command<'m> {
 impl Model {
     /// LOGIC.md 13.5: each step of the trace, labelled with the first
     /// action and arguments that happen at it.
-    fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
+    pub(crate) fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
         let n = trace.universe().size();
         (0..trace.states().len())
             .map(|k| {

@@ -1,6 +1,6 @@
 # Elinvar: design
 
-Status: draft 1, 2026-11-28. Phases 1 to 3 are built.
+Status: draft 1, 2026-11-28. Phases 1 to 4 are built.
 Companions: [REQUIREMENTS.md](../REQUIREMENTS.md) (what Elinvar must do; `R` numbers refer to it),
 [LOGIC.md](LOGIC.md) (the relational logic and its meaning),
 [CORPUS.md](CORPUS.md) (the models checked against Alloy),
@@ -565,47 +565,49 @@ what broke, change the design, check again. From that:
 ### 9.2 The Rust library
 
 The second door is a model written in Rust, beside the code it describes,
-checked in `cargo test` (R23, R26). This is a sketch of the README's
-example. Names and shapes are settled in phase 4, and nothing here is
-implemented:
+checked in `cargo test` (R23, R26). The README's example, as it is in
+`crates/elinvar/tests/readme.rs`, where a test keeps it under fifty lines:
 
 ```rust
 use elinvar::prelude::*;
 
-#[test]
-fn notes_need_access() {
+fn notes_need_access() -> (Model, Formula) {
     let mut m = Model::new();
     let person = m.set("Person");
     let item = m.set("Item");
-    let owner = m.function("owner", &item, &person);        // fixed
-    let follows = m.changing("follows", &person, &person);  // follower -> reader
-    let shared = m.changing("shared", &item, &person);
-    let notes = m.changing("notes", &item, &person);
+    let owner = m.field_with("owner", &item, Multiplicity::One, &person);
+    let follows = m.changing_field("follows", &person, &person); // follower -> reader
+    let shared = m.changing_field("shared", &item, &person);
+    let notes = m.changing_field("notes", &item, &person);
 
     // Who can open an item: its owner, and those it is shared with who
     // still follow the owner.
-    let can_open = &owner + (&shared & owner.join(follows.transpose()));
+    let can_open = owner.union(&shared.intersection(&owner.join(&follows.transpose())));
 
-    m.start(shared.no() & notes.no());
+    m.fact(shared.no().and(&notes.no()));
     m.action("share", [&item, &person], |step, [i, p]| {
-        step.when(i.join(&owner).is_in(p.join(&follows)));
-        step.add(&shared, i.product(p));
+        step.when(i.join(&owner).is_in(&p.join(&follows)));
+        step.add(&shared, i.product(&p));
     });
     m.action("unfollow", [&person, &person], |step, [p, q]| {
-        step.when(q.is_in(p.join(&follows)));
-        step.remove(&follows, p.product(q));
+        step.when(q.is_in(&p.join(&follows)));
+        step.remove(&follows, p.product(&q));
     });
     let note = m.action("note", [&item, &person], |step, [i, p]| {
-        step.when(p.is_in(i.join(&shared)));                 // forgot the follow
-        step.add(&notes, i.product(p));
+        step.when(p.is_in(&i.join(&shared))); // forgot the follow
+        step.add(&notes, i.product(&p));
     });
 
-    m.check("notes need access", always(all([&item, &person], |[i, p]| {
-        note.happens([i, p]).implies(p.is_in(i.join(&can_open)))
-    })))
-    .scope(3)
-    .steps(6)
-    .assert_holds();
+    let promise = always(all([&item, &person], |[i, p]| {
+        note.happens(&[&i, &p]).implies(&p.is_in(&i.join(&can_open)))
+    }));
+    (m, promise)
+}
+
+#[test]
+fn notes_need_access_holds() {
+    let (m, promise) = notes_need_access();
+    m.check(&promise).named("NotesNeedAccess").scope(3).steps(6).assert_holds();
 }
 ```
 
@@ -726,8 +728,10 @@ model that mentions those needs the same atoms present, as plain atoms
 ### 9.5 Results as data
 
 One result type serves every door. Its JSON form has a schema and a version
-(AGENTS.md law 19), generated from the Rust types by `cargo x generate` and
-pinned by golden files. A sketch of a failed check:
+(AGENTS.md law 19): `docs/schema/result-v1.json`, written by `cargo x
+generate` and checked by `cargo x verify`, with the README example's result
+pinned by a golden file. LOGIC.md section 14 specifies it; what follows was
+the first sketch, kept as the record of the intent:
 
 ```json
 {

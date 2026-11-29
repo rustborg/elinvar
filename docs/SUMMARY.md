@@ -16,3 +16,4 @@
 - [Design](DESIGN.md)
 - [The logic](LOGIC.md)
 - [The corpus](CORPUS.md)
+- [Error codes](CODES.md)

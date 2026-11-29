@@ -9,8 +9,9 @@ Updated 2026-11-28.
 
 ## Now
 
-Phase 4, answers: results as data with schemas, error codes with fixes, stories,
-shrinking (R23 to R26, R30 to R33).
+Phase 5, the agent door: `elinvar-als` reads a documented subset of Alloy 6, `elinvar-cli`
+gives the `elinvar` binary with `check`, `run`, `eval`, and `explain`, `serve --mcp`,
+`SKILL.md`, and the agent suite (R34, R35). LOGIC.md is extended first.
 
 Carried over from phase 0: CI has not yet run `cargo x verify` on the three platforms.
 `verify` has passed on macOS only (decided 2026-11-28 to go ahead meanwhile), and the first
@@ -25,7 +26,8 @@ Owed from phase 3: the temporal models `leader` and `leader_events`, which open
 
 ## Next, in order
 
-1. Phase 5, the agent door: Alloy text, the command line, MCP.
+1. After phase 5: the owed items above, and stronger symmetry breaking for the slow corpus
+   commands.
 
 ## Not now
 
@@ -35,6 +37,10 @@ Owed from phase 3: the temporal models `leader` and `leader_events`, which open
 
 ## Done lately
 
+- 2026-11-28: phase 4. Results as data with a JSON Schema and generated code table,
+  stories, shrinking to fewer atoms and tuples, `assert_holds`, and a prelude. The README
+  example is 32 lines of Rust, and its failure is the story of share, unfollow, note, with
+  2 people and 1 item.
 - 2026-11-28: phase 3. Changing relations, the ten temporal operators and the prime,
   traces as lassos, the evaluator on traces, finding the shortest trace, actions with
   frames, and labelled steps. The solver agrees with brute force on 300 random temporal

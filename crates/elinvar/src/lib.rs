@@ -7,6 +7,8 @@
 
 mod circuit;
 mod model;
+pub mod prelude;
+mod report;
 pub mod sat;
 mod skolem;
 mod solve;
@@ -15,6 +17,21 @@ mod translate;
 
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Step};
+pub use report::{
+    Change, RESULT_SCHEMA, RESULT_VERSION, Report, SHRINK_CONFLICTS, Sizes, StepReport,
+    TraceReport, story,
+};
+
+/// The explanation of an error code, from the logic's codes or the
+/// engine's (AGENTS.md law 21).
+pub fn explain(code: &str) -> Option<&'static logic::Code> {
+    logic::explain(code).or_else(|| MODEL_CODES.iter().find(|c| c.code == code))
+}
+
+/// Every error code, the logic's then the engine's.
+pub fn codes() -> impl Iterator<Item = &'static logic::Code> {
+    logic::CODES.iter().chain(MODEL_CODES)
+}
 pub use solve::{
     Finder, Next, Options, Outcome, Stats, StepLabel, Verdict, check, count, run, tuples_named,
 };
