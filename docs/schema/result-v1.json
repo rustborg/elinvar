@@ -33,6 +33,16 @@
         "conflicts": { "type": "integer", "minimum": 0 }
       }
     },
+    "core": {
+      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples",
+      "type": "object",
+      "required": ["used", "unused"],
+      "additionalProperties": false,
+      "properties": {
+        "used": { "type": "array", "items": { "type": "string" } },
+        "unused": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "story": { "type": "string" }
   },
   "$defs": {

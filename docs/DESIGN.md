@@ -339,6 +339,8 @@ pub trait Solver {
     fn value(&self, var: Var) -> bool;
     /// Total conflicts spent by this solver, for statistics (defaults to `0`).
     fn conflicts(&self) -> u64 { 0 }
+    /// After `Solved::Unsat`, a subset of the assumptions that derived UNSAT.
+    fn unsat_core(&self) -> Vec<Lit> { Vec::new() }
 }
 ```
 

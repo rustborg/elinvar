@@ -14,7 +14,8 @@ fn model_props() -> Value {
         "command": { "type": "string", "description": "the command to run, by name; all of this kind when absent" },
         "scope": { "type": "integer", "minimum": 0, "description": "the scope of every top-level signature the command does not name" },
         "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
-        "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" }
+        "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
+        "explain": { "type": "boolean", "description": "on holds or vacuous checks, extract the minimal unsat core of rules that established the verdict" }
     })
 }
 
@@ -65,6 +66,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         scope: args["scope"].as_u64().map(|n| n as usize),
         steps: args["steps"].as_u64().map(|n| n as usize),
         budget: args["budget"].as_u64(),
+        explain: args["explain"].as_bool().unwrap_or(false),
     };
     match name {
         "check" | "run" => {

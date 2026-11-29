@@ -816,6 +816,7 @@ writes and `cargo x verify` checks is current. Its fields:
 | `note` | for `unknown`, which budget ran out and what is known |
 | `errors` | every error, each with `code`, `message`, `fix`, and `place` |
 | `stats` | primary variables, gates, and conflicts |
+| `core` | optional; present when `--explain` / `report_explained` is used on a `holds` or `vacuous` check: `{ used, unused }`, the minimal subset of named rules that suffices to rule out counterexamples |
 | `story` | the text of [section 14.2](#142-stories) |
 
 A field with nothing to hold is `null`, or an empty list. Atoms, relations,

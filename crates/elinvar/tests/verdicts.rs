@@ -409,3 +409,80 @@ fn pluggable_solver_runs_checks_and_counts() {
     );
     assert!(report.story.contains("COUNTEREXAMPLE"));
 }
+
+/// REQUIREMENTS.md section 8: unsat-core explanations identify the minimal set
+/// of named rules that establish a `holds` or `vacuous` verdict, leaving
+/// unrelated rules in `unused`.
+#[test]
+fn unsat_core_explains_holds_and_vacuous() {
+    use elinvar::{Model, explain_core};
+
+    let mut m = Model::new();
+    let person = m.set("Person");
+    let knows = m.field("knows", &person, &person);
+    let likes = m.field("likes", &person, &person);
+
+    let irreflexive = knows.intersection(&Expr::iden()).no();
+    let symmetric = knows.equals(&knows.transpose());
+    let unrelated = likes.intersection(&Expr::iden()).no();
+
+    m.fact_named("Irreflexive", irreflexive.clone());
+    m.fact_named("Symmetric", symmetric);
+    m.fact_named("Unrelated", unrelated);
+
+    // Asserting `no (knows & iden)` needs only `Irreflexive` (not `Symmetric`
+    // or `Unrelated`).
+    let report = m
+        .check(&irreflexive)
+        .named("NoSelfKnows")
+        .scope(3)
+        .report_explained();
+    assert_eq!(report.verdict, Some(Verdict::Holds));
+    let core = report.core.as_ref().expect("explained holds has core");
+    assert_eq!(core.used, vec!["Irreflexive".to_string()]);
+    assert!(core.unused.contains(&"Symmetric".to_string()));
+    assert!(core.unused.contains(&"Unrelated".to_string()));
+    assert!(report.story.contains("used rules: Irreflexive"));
+
+    // Lower-level `explain_core` directly on Bounds: verify minimality.
+    let (b, p, k) = people(3);
+    let r_sub = k.is_in(&p.product(&p));
+    let r_irref = k.intersection(&Expr::iden()).no();
+    let r_sym = k.equals(&k.transpose());
+    let rules = vec![
+        ("typed".to_string(), r_sub),
+        ("irref".to_string(), r_irref.clone()),
+        ("sym".to_string(), r_sym),
+    ];
+    let core = explain_core(&b, &rules, &r_irref, &Options::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.used, vec!["irref".to_string()]);
+    assert_eq!(core.unused, vec!["typed".to_string(), "sym".to_string()]);
+
+    // Vacuous model: conflicting rules appear in `used`.
+    let mut vac = Model::new();
+    let s = vac.set("S");
+    vac.fact_named("NonEmpty", s.some());
+    vac.fact_named("Empty", s.no());
+    vac.fact_named("Extra", s.is_in(&s));
+    let vac_report = vac
+        .check(&s.one())
+        .named("VacuousCheck")
+        .scope(2)
+        .report_explained();
+    assert_eq!(vac_report.verdict, Some(Verdict::Vacuous));
+    let vac_core = vac_report
+        .core
+        .as_ref()
+        .expect("explained vacuous has core");
+    assert_eq!(
+        vac_core.used,
+        vec!["NonEmpty".to_string(), "Empty".to_string()]
+    );
+    assert!(
+        vac_report
+            .story
+            .contains("conflicting rules: NonEmpty, Empty")
+    );
+}

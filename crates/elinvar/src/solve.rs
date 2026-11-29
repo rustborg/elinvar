@@ -997,6 +997,140 @@ where
     Ok(Some(n))
 }
 
+/// Which named rules were used to establish a `holds` or `vacuous` verdict
+/// (REQUIREMENTS.md section 8). Dropping every rule in `unused` leaves the
+/// check unsatisfiable; dropping any rule in `used` can break it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct HoldsCore {
+    /// Rules in the minimal unsatisfiable core, in declaration order.
+    pub used: Vec<String>,
+    /// Rules not needed for this check within the scope, in declaration order.
+    pub unused: Vec<String>,
+}
+
+/// Extracts a minimal subset of `rules` that suffices to rule out any
+/// counterexample to `assertion` within `bounds` (REQUIREMENTS.md section 8).
+///
+/// Returns `Ok(None)` if a counterexample exists or the budget runs out.
+/// Symmetry breaking is disabled during core extraction so the core reflects
+/// only the named rules.
+pub fn explain_core(
+    bounds: &Bounds,
+    rules: &[(String, Formula)],
+    assertion: &Formula,
+    options: &Options,
+) -> Result<Option<HoldsCore>, Vec<Error>> {
+    let mut errors = check_formula(assertion, Against::Bounds(bounds));
+    for (_, f) in rules {
+        for e in check_formula(f, Against::Bounds(bounds)) {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let sk_assert = skolemize(&assertion.not(), bounds);
+    let mut ho = higher_order(&sk_assert.formula);
+    let mut sk_rules = Vec::with_capacity(rules.len());
+    let mut cur_bounds = sk_assert.bounds;
+    for (_, f) in rules {
+        let sk_r = skolemize(f, &cur_bounds);
+        for e in higher_order(&sk_r.formula) {
+            if !ho.contains(&e) {
+                ho.push(e);
+            }
+        }
+        cur_bounds = sk_r.bounds;
+        sk_rules.push(sk_r.formula);
+    }
+    if !ho.is_empty() {
+        return Err(ho);
+    }
+    let temporal = cur_bounds.relations().any(Relation::is_changing);
+    let mut depth = sk_assert.formula.past_depth();
+    for f in &sk_rules {
+        depth = depth.max(f.past_depth());
+    }
+    let lengths: Vec<usize> = if temporal {
+        (1..=options.steps.max(1)).collect()
+    } else {
+        vec![1]
+    };
+    let mut used_mask = vec![false; rules.len()];
+    for l in lengths {
+        let shape = if temporal {
+            Shape::variable_loop(l, depth)
+        } else {
+            Shape::single(depth)
+        };
+        let mut circuit = Circuit::new();
+        let mut solver = Cdcl::new();
+        let (root, rule_bools) = {
+            let (mut tr, _, loop_vars) = Translator::new(&mut circuit, &cur_bounds, shape);
+            let mut root = tr.formula(&sk_assert.formula);
+            if !loop_vars.is_empty() && root != Bool::FALSE {
+                let lc = tr.loop_constraint();
+                root = tr.circuit.and([root, lc]);
+            }
+            let rbs: Vec<Bool> = sk_rules.iter().map(|f| tr.formula(f)).collect();
+            (root, rbs)
+        };
+        if !circuit.assert(&mut solver, root) {
+            // `!assertion` is already identically false for this length; no rule needed.
+            continue;
+        }
+        let mut lits = Vec::with_capacity(rule_bools.len());
+        for rb in rule_bools {
+            let act = Lit::positive(solver.new_var());
+            circuit.assert_if(&mut solver, act, rb);
+            lits.push(act);
+        }
+        match solver.solve(&lits, &options.budget) {
+            Solved::Sat | Solved::Unknown => return Ok(None),
+            Solved::Unsat => {}
+        }
+        let initial_core = solver.unsat_core();
+        let mut core: Vec<usize> = (0..lits.len())
+            .filter(|&i| initial_core.contains(&lits[i]))
+            .collect();
+        // Deterministic deletion-based minimization over the extracted core.
+        let mut i = core.len();
+        while i > 0 {
+            i -= 1;
+            let without: Vec<Lit> = core
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &idx)| lits[idx])
+                .collect();
+            if solver.solve(&without, &options.budget) == Solved::Unsat {
+                let refined = solver.unsat_core();
+                core.retain(|&idx| refined.contains(&lits[idx]));
+                i = i.min(core.len());
+            }
+        }
+        for idx in core {
+            used_mask[idx] = true;
+        }
+    }
+    let mut used = Vec::new();
+    let mut unused = Vec::new();
+    for (i, (name, _)) in rules.iter().enumerate() {
+        if used_mask[i] {
+            if !used.contains(name) {
+                used.push(name.clone());
+            }
+        } else if !used.contains(name) && !unused.contains(name) {
+            unused.push(name.clone());
+        }
+    }
+    unused.retain(|n| !used.contains(n));
+    Ok(Some(HoldsCore { used, unused }))
+}
+
 /// The tuple set of a relation by name in an instance, for tests and
 /// renderings.
 pub fn tuples_named<'a>(instance: &'a Instance, name: &str) -> Option<&'a TupleSet> {

@@ -23,6 +23,7 @@ pub struct Overrides {
     pub scope: Option<usize>,
     pub steps: Option<usize>,
     pub budget: Option<u64>,
+    pub explain: bool,
 }
 
 fn status_of(r: &Report) -> u8 {
@@ -106,7 +107,11 @@ pub fn solve(
             if let Some(b) = over.budget {
                 cmd = cmd.budget(Budget::conflicts(b));
             }
-            cmd.report()
+            if over.explain && check {
+                cmd.report_explained()
+            } else {
+                cmd.report()
+            }
         })
         .collect();
     from_reports(reports)

@@ -3,7 +3,7 @@
 
 use crate::model::Command;
 use crate::sat::{Budget, Cdcl, Solver};
-use crate::solve::{Next, Outcome, Stats, StepLabel, Verdict, shrink_tuples};
+use crate::solve::{HoldsCore, Next, Outcome, Stats, StepLabel, Verdict, shrink_tuples};
 use elinvar_logic::{
     Error, Formula, FormulaKind, Instance, TemporalOp, Trace, TupleSet, evaluate_trace_at,
 };
@@ -49,6 +49,16 @@ pub const RESULT_SCHEMA: &str = r##"{
         "primary_variables": { "type": "integer", "minimum": 0 },
         "gates": { "type": "integer", "minimum": 0 },
         "conflicts": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "core": {
+      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples",
+      "type": "object",
+      "required": ["used", "unused"],
+      "additionalProperties": false,
+      "properties": {
+        "used": { "type": "array", "items": { "type": "string" } },
+        "unused": { "type": "array", "items": { "type": "string" } }
       }
     },
     "story": { "type": "string" }
@@ -251,6 +261,10 @@ pub struct Report {
     pub errors: Vec<Error>,
     /// Statistics.
     pub stats: Stats,
+    /// When requested on a `holds` or `vacuous` check, which named rules
+    /// formed the minimal unsatisfiable core (REQUIREMENTS.md section 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core: Option<HoldsCore>,
     /// The text, made from the fields above.
     pub story: String,
 }
@@ -346,6 +360,7 @@ impl Report {
             note: None,
             errors,
             stats: Stats::default(),
+            core: None,
             story: String::new(),
         };
         report.story = story(&report);
@@ -394,6 +409,7 @@ impl Command<'_> {
             note: None,
             errors: Vec::new(),
             stats: Stats::default(),
+            core: None,
             story: String::new(),
         };
         match self.solve_with(&mut make_solver) {
@@ -420,6 +436,20 @@ impl Command<'_> {
             }
         }
         report.story = story(&report);
+        report
+    }
+
+    /// Runs the command and, when a `check` concludes `holds` or `vacuous`,
+    /// also extracts the minimal unsatisfiable core of named rules that
+    /// established it (REQUIREMENTS.md section 8).
+    pub fn report_explained(&self) -> Report {
+        let mut report = self.report();
+        if matches!(report.verdict, Some(Verdict::Holds | Verdict::Vacuous))
+            && let Ok(core) = self.explain_holds()
+        {
+            report.core = core;
+            report.story = story(&report);
+        }
         report
     }
 
@@ -566,6 +596,17 @@ pub fn story(r: &Report) -> String {
         Some(Verdict::Holds) => {
             let _ = writeln!(out, "{title}: holds");
             let _ = writeln!(out, "  {searched}; a larger case might still break it.");
+            if let Some(core) = &r.core {
+                let used = if core.used.is_empty() {
+                    "(none: assertion holds from bounds alone)".to_string()
+                } else {
+                    core.used.join(", ")
+                };
+                let _ = writeln!(out, "  used rules: {used}");
+                if !core.unused.is_empty() {
+                    let _ = writeln!(out, "  unused rules: {}", core.unused.join(", "));
+                }
+            }
         }
         Some(Verdict::Vacuous) => {
             let _ = writeln!(out, "{title}: VACUOUS");
@@ -574,6 +615,11 @@ pub fn story(r: &Report) -> String {
                 "  the rules allow no case at all up to {}, so nothing can break the promise.",
                 sizes_text(&r.scope)
             );
+            if let Some(core) = &r.core
+                && !core.used.is_empty()
+            {
+                let _ = writeln!(out, "  conflicting rules: {}", core.used.join(", "));
+            }
         }
         Some(Verdict::None) => {
             let _ = writeln!(out, "{title}: no instance");

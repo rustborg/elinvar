@@ -28,7 +28,8 @@ exit status: 0 every promise holds, or the instance was found; 1 a counterexampl
 found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or the
 arguments have errors.";
 
-const CHECK_HELP: &str = "elinvar check FILE [NAME] [--json] [--scope N] [--steps N] [--budget N]
+const CHECK_HELP: &str =
+    "elinvar check FILE [NAME] [--json] [--explain] [--scope N] [--steps N] [--budget N]
 
 Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
 section 15, or only the one named NAME (its label, or the assertion it checks).
@@ -44,6 +45,8 @@ Each result says one of:
 flags:
   --json        print the result as JSON (schema: `elinvar explain schema:result`);
                 one result is an object, several are an array
+  --explain     on holds or vacuous checks, extract the minimal unsat core of rules
+                that established the verdict
   --scope N     the scope of every top-level signature the command does not name
   --steps N     at most N states in a trace
   --budget N    at most N solver conflicts per solve (default 10000000)
@@ -109,6 +112,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         };
         match x.as_str() {
             "--json" => a.json = true,
+            "--explain" => a.over.explain = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--scope" => a.over.scope = Some(number("--scope")?),

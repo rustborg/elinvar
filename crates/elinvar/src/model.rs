@@ -2,7 +2,9 @@
 //! subsets, relations and fields, facts, and commands.
 
 use crate::skolem::substitute_formula;
-use crate::solve::{Options, Outcome, StepLabel, check_with_solver, run_with_solver};
+use crate::solve::{
+    HoldsCore, Options, Outcome, StepLabel, check_with_solver, explain_core, run_with_solver,
+};
 use elinvar_logic::{
     Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Relation, Trace, TupleSet,
     Universe, Variable, evaluate_trace_at,
@@ -158,7 +160,7 @@ impl Step {
 pub struct Model {
     sets: Vec<SetDecl>,
     relations: Vec<RelationDecl>,
-    facts: Vec<Formula>,
+    facts: Vec<(String, Formula)>,
     actions: Vec<Action>,
     /// Orderings: the set, and its `first` and `next` (LOGIC.md 12.9).
     orderings: Vec<(usize, Relation, Relation)>,
@@ -632,7 +634,14 @@ impl Model {
 
     /// A fact: true in every instance.
     pub fn fact(&mut self, f: Formula) {
-        self.facts.push(f);
+        let name = format!("fact {}", self.facts.len() + 1);
+        self.facts.push((name, f));
+    }
+
+    /// A named fact: true in every instance, identified by `name` in
+    /// unsat-core explanations ([`Command::explain_holds`]).
+    pub fn fact_named(&mut self, name: impl Into<String>, f: Formula) {
+        self.facts.push((name.into(), f));
     }
 
     /// The union of the top-level sets (LOGIC.md 12.9).
@@ -750,8 +759,112 @@ impl Model {
             ));
             fs.push(Formula::or_all(steps).always());
         }
-        fs.extend(self.facts.iter().cloned());
+        fs.extend(self.facts.iter().map(|(_, f)| f.clone()));
         Formula::and_all(fs)
+    }
+
+    /// Every fact of the model paired with a human-readable rule label, for
+    /// unsat-core explanations.
+    pub(crate) fn named_facts(&self) -> Vec<(String, Formula)> {
+        let mut out = Vec::new();
+        for (i, s) in self.sets.iter().enumerate() {
+            let e = Expr::relation(&s.relation);
+            let mut parts = Vec::new();
+            if let SetKind::Sub { parent, .. } = s.kind {
+                let inside = e.is_in(&Expr::relation(&self.sets[parent].relation));
+                parts.push(if s.relation.is_changing() {
+                    inside.always()
+                } else {
+                    inside
+                });
+            }
+            let extensions: Vec<Expr> = self
+                .sets
+                .iter()
+                .filter(|t| {
+                    t.kind
+                        == SetKind::Sub {
+                            parent: i,
+                            extends: true,
+                        }
+                })
+                .map(|t| Expr::relation(&t.relation))
+                .collect();
+            for a in 0..extensions.len() {
+                for b in a + 1..extensions.len() {
+                    parts.push(extensions[a].intersection(&extensions[b]).no());
+                }
+            }
+            if s.is_abstract && !extensions.is_empty() {
+                let union = extensions[1..]
+                    .iter()
+                    .fold(extensions[0].clone(), |acc, x| acc.union(x));
+                parts.push(e.equals(&union));
+            }
+            if !parts.is_empty() {
+                out.push((
+                    format!("sig {}", s.relation.name()),
+                    Formula::and_all(parts),
+                ));
+            }
+        }
+        for r in &self.relations {
+            let e = Expr::relation(&r.relation);
+            let cols: Vec<Expr> = r
+                .columns
+                .iter()
+                .map(|c| {
+                    let sets: Vec<Expr> = c
+                        .iter()
+                        .map(|&i| Expr::relation(&self.sets[i].relation))
+                        .collect();
+                    sets[1..]
+                        .iter()
+                        .fold(sets[0].clone(), |acc, x| acc.union(x))
+                })
+                .collect();
+            let product = cols[1..]
+                .iter()
+                .fold(cols[0].clone(), |acc, c| acc.product(c));
+            let mut typing = vec![e.is_in(&product)];
+            if let Some(m) = r.multiplicity {
+                let x = Variable::new("x");
+                typing.push(Formula::all(
+                    vec![Decl::new(&x, &cols[0])],
+                    &Expr::variable(&x).join(&e).apply_multiplicity(m),
+                ));
+            }
+            let parts: Vec<Formula> = typing
+                .into_iter()
+                .map(|t| {
+                    if r.relation.is_changing() {
+                        t.always()
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            out.push((
+                format!("field {}", r.relation.name()),
+                Formula::and_all(parts),
+            ));
+        }
+        if !self.actions.is_empty() {
+            let mut steps: Vec<Formula> =
+                self.actions.iter().map(Action::happens_somehow).collect();
+            steps.push(Formula::and_all(
+                self.changing_relations()
+                    .iter()
+                    .map(|r| {
+                        let e = Expr::relation(r);
+                        e.prime().equals(&e)
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            out.push(("actions".to_string(), Formula::or_all(steps).always()));
+        }
+        out.extend(self.facts.iter().cloned());
+        out
     }
 
     /// The top-level set a set's atoms come from.
@@ -1385,6 +1498,49 @@ impl<'m> Command<'m> {
             out.labels = self.model.labels(trace);
         }
         Ok(out)
+    }
+
+    /// Explains why a `check` command holds (or is vacuous) within its scope
+    /// by extracting a minimal unsatisfiable core of the model's named rules
+    /// (REQUIREMENTS.md section 8). Returns `Ok(None)` if a counterexample
+    /// exists, if this is a `run` command, or if the budget runs out.
+    pub fn explain_holds(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
+        if !self.is_check {
+            return Ok(None);
+        }
+        let bounds = self.bounds()?;
+        let mut rules = self.model.named_facts();
+        // Include any scope-size facts not already enforced by exact bounds.
+        let m = self.model;
+        let mut done: Vec<usize> = Vec::new();
+        let mut scopes: Vec<(Expr, usize, bool)> = self.scopes.clone();
+        scopes.extend(self.derived_scopes());
+        for (e, k, exact) in scopes.iter().rev() {
+            let Some(i) = m.index_of(e) else { continue };
+            if done.contains(&i) || !matches!(m.sets[i].kind, SetKind::Sub { extends: true, .. }) {
+                continue;
+            }
+            done.push(i);
+            if *exact
+                && let (Some(lo), Some(hi)) = (
+                    bounds.lower(&m.sets[i].relation),
+                    bounds.upper(&m.sets[i].relation),
+                )
+                && lo == hi
+                && lo.len() == *k
+            {
+                continue;
+            }
+            let room = self.size_of(m.top(i)).map_or(0, |(n, _)| n);
+            if !*exact && *k >= room {
+                continue;
+            }
+            rules.push((
+                format!("scope {}", m.sets[i].relation.name()),
+                size_fact(e, *k, *exact),
+            ));
+        }
+        explain_core(&bounds, &rules, &self.formula, &self.options)
     }
 }
 

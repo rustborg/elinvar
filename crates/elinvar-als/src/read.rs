@@ -372,7 +372,7 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
     if aliases.is_empty() {
         return Ok(());
     }
-    for f in &mut tree.facts {
+    for (_, f) in &mut tree.facts {
         unqualify(f, &aliases);
     }
     for p in tree.preds.iter_mut().chain(tree.funs.iter_mut()) {
@@ -683,9 +683,13 @@ fn read_inner(
         }
     }
     r.field_decls(&tree.sigs);
-    for f in &tree.facts {
+    for (idx, (name, f)) in tree.facts.iter().enumerate() {
         if let Some(f) = r.formula(f, &Env::default()) {
-            r.m.fact(f);
+            let label = match name {
+                Some(n) => format!("fact {n}"),
+                None => format!("fact {}", idx + 1),
+            };
+            r.m.fact_named(label, f);
         }
     }
     r.sig_facts(&tree.sigs);
@@ -1377,8 +1381,10 @@ impl<'t> Reader<'t> {
                     this_fields: self.fields_of(name),
                 };
                 if let Some(f) = self.formula(body, &env) {
-                    self.m
-                        .fact(Formula::all(vec![Decl::new(&this, &owner)], &f));
+                    self.m.fact_named(
+                        format!("sig {name} fact"),
+                        Formula::all(vec![Decl::new(&this, &owner)], &f),
+                    );
                 }
             }
         }

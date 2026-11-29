@@ -132,6 +132,13 @@ pub trait Solver {
     fn conflicts(&self) -> u64 {
         0
     }
+    /// After `Solved::Unsat`, a subset of the assumptions passed to `solve`
+    /// whose conjunction with the clauses is unsatisfiable. Returns an empty
+    /// vector when the clauses alone are unsatisfiable or when a solver does
+    /// not extract cores.
+    fn unsat_core(&self) -> Vec<Lit> {
+        Vec::new()
+    }
 }
 
 const TRUE: u8 = 1;
@@ -202,6 +209,8 @@ pub struct Cdcl {
     lbd_mark: Vec<u32>,
     lbd_stamp: u32,
     model: Vec<bool>,
+    /// Subset of the last solve's assumptions that derived `Unsat`.
+    conflict: Vec<Lit>,
     restarts: u32,
     /// Conflicts over the solver's life, for statistics.
     pub total_conflicts: u64,
@@ -239,6 +248,7 @@ impl Cdcl {
             lbd_mark: Vec::new(),
             lbd_stamp: 0,
             model: Vec::new(),
+            conflict: Vec::new(),
             restarts: 0,
             total_conflicts: 0,
         }
@@ -612,6 +622,56 @@ impl Cdcl {
         count
     }
 
+    /// Traces a falsified assumption `a` (where `!a` is currently true on the
+    /// trail) back through the implication graph to the subset of `assumptions`
+    /// that implied `!a`.
+    fn analyze_final(&mut self, a: Lit, assumptions: &[Lit]) {
+        self.conflict.clear();
+        let mut core = vec![a];
+        if self.decision_level() == 0 {
+            self.conflict = core;
+            return;
+        }
+        let p = !a;
+        let pv = p.var().0 as usize;
+        if self.level[pv] > 0 {
+            self.seen[pv] = true;
+            let mut marked = vec![pv];
+            let stop = self.trail_lim[0];
+            for i in (stop..self.trail.len()).rev() {
+                let lit = self.trail[i];
+                let x = lit.var().0 as usize;
+                if !self.seen[x] {
+                    continue;
+                }
+                match self.reason[x] {
+                    None => core.push(lit),
+                    Some(cref) => {
+                        let start = cref + HEADER;
+                        let end = start + self.clause_len(cref);
+                        for j in start..end {
+                            let q = self.arena[j];
+                            let qv = q.var().0 as usize;
+                            if qv != x && self.level[qv] > 0 && !self.seen[qv] {
+                                self.seen[qv] = true;
+                                marked.push(qv);
+                            }
+                        }
+                    }
+                }
+            }
+            for v in marked {
+                self.seen[v] = false;
+            }
+        }
+        // Keep assumption order and drop duplicates.
+        for &assump in assumptions {
+            if core.contains(&assump) && !self.conflict.contains(&assump) {
+                self.conflict.push(assump);
+            }
+        }
+    }
+
     fn search(
         &mut self,
         limit: u64,
@@ -628,6 +688,7 @@ impl Cdcl {
                 self.total_conflicts += 1;
                 if self.decision_level() == 0 {
                     self.ok = false;
+                    self.conflict.clear();
                     return Search::Unsat;
                 }
                 let (learnt, back) = self.analyze(confl);
@@ -658,7 +719,10 @@ impl Cdcl {
                     let a = assumptions[self.decision_level()];
                     match self.lit_value(a) {
                         TRUE => self.trail_lim.push(self.trail.len()),
-                        FALSE => return Search::Unsat,
+                        FALSE => {
+                            self.analyze_final(a, assumptions);
+                            return Search::Unsat;
+                        }
                         _ => {
                             next = Some(a);
                             break;
@@ -746,6 +810,7 @@ impl Solver for Cdcl {
 
     fn solve(&mut self, assumptions: &[Lit], budget: &Budget) -> Solved {
         self.model.clear();
+        self.conflict.clear();
         if !self.ok {
             return Solved::Unsat;
         }
@@ -783,6 +848,10 @@ impl Solver for Cdcl {
 
     fn conflicts(&self) -> u64 {
         self.total_conflicts
+    }
+
+    fn unsat_core(&self) -> Vec<Lit> {
+        self.conflict.clone()
     }
 }
 
@@ -973,5 +1042,35 @@ mod tests {
             s.add_clause(&block);
         }
         assert_eq!(found, brute);
+    }
+
+    #[test]
+    fn unsat_core_extracts_conflicting_assumptions() {
+        let mut s = Cdcl::new();
+        let v = lits(&mut s, 5);
+        // v0 -> v1, v1 -> !v2; v3 and v4 are unrelated.
+        s.add_clause(&[Lit::negative(v[0]), Lit::positive(v[1])]);
+        s.add_clause(&[Lit::negative(v[1]), Lit::negative(v[2])]);
+        let assumptions = [
+            Lit::positive(v[3]),
+            Lit::positive(v[0]),
+            Lit::positive(v[4]),
+            Lit::positive(v[2]),
+        ];
+        assert_eq!(s.solve(&assumptions, &Budget::unlimited()), Solved::Unsat);
+        let core = s.unsat_core();
+        assert_eq!(core, vec![Lit::positive(v[0]), Lit::positive(v[2])]);
+        // Confirm the extracted core alone is unsatisfiable.
+        assert_eq!(s.solve(&core, &Budget::unlimited()), Solved::Unsat);
+
+        // Directly contradictory assumptions.
+        let dup = [
+            Lit::positive(v[3]),
+            Lit::positive(v[4]),
+            Lit::negative(v[4]),
+        ];
+        assert_eq!(s.solve(&dup, &Budget::unlimited()), Solved::Unsat);
+        let core = s.unsat_core();
+        assert_eq!(core, vec![Lit::positive(v[4]), Lit::negative(v[4])]);
     }
 }

@@ -343,6 +343,21 @@ impl Circuit {
         }
         true
     }
+
+    /// Encodes `b` and asserts `guard => b`, for assumption-based core
+    /// extraction.
+    pub fn assert_if(&mut self, solver: &mut dyn Solver, guard: Lit, b: Bool) {
+        if b == Bool::TRUE {
+            return;
+        }
+        if b == Bool::FALSE {
+            solver.add_clause(&[!guard]);
+            return;
+        }
+        self.encode(solver, b);
+        let l = self.lit(b);
+        solver.add_clause(&[!guard, l]);
+    }
 }
 
 #[cfg(test)]

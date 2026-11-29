@@ -257,7 +257,7 @@ pub struct CommandT {
 #[derive(Clone, Debug, Default)]
 pub struct FileT {
     pub sigs: Vec<SigT>,
-    pub facts: Vec<Node>,
+    pub facts: Vec<(Option<String>, Node)>,
     pub preds: Vec<ParamsT>,
     pub funs: Vec<ParamsT>,
     pub asserts: Vec<(String, Pos, Node)>,
@@ -514,10 +514,12 @@ impl<'f> Parser<'f> {
                     }
                     "fact" => {
                         self.next();
-                        if !self.is_sym("{") {
-                            self.name()?;
-                        }
-                        f.facts.push(self.block()?);
+                        let name = if !self.is_sym("{") {
+                            Some(self.name()?.0)
+                        } else {
+                            None
+                        };
+                        f.facts.push((name, self.block()?));
                     }
                     "assert" => {
                         self.next();
