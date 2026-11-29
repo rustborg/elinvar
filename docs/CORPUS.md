@@ -137,20 +137,31 @@ either way, and is decided when phase 5 specifies the subset
 
 ## 4. Expected answers
 
-Until `cargo x oracle` runs, each expected answer says where it comes
-from: the model's own `expect` line, the comment its authors wrote beside
-the command, or reasoning written beside it in `corpus.rs`. The oracle is
-not written yet: no machine Elinvar was built on had Java, and a verb never
-run against Alloy would only look finished.
+`cargo x oracle` runs Alloy 6.2.0 (its release jar, checked against a
+pinned SHA-256) on every model of `extra/models/` and every planted hole,
+one command at a time, and writes each command's answer to
+`corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
+none. It first ran on 2026-11-28, with a JDK unpacked under
+`target/oracle/`, and answered 214 commands. `cargo x corpus` compares
+every command of every model Elinvar reads with those answers
+(`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`): 64 commands, all
+in agreement. The 53 files it does not read use integers, modules other
+than `util/ordering`, declarations over relations, or the other constructs
+of LOGIC.md section 15.2.
 
-`cargo x oracle`, once written, runs the pinned Alloy release on each `.als`
-file and writes, per command:
+The Rust translations of `corpus.rs` also say where their expected answers
+came from, before the oracle ran: the model's own `expect` line, its
+authors' comment, or reasoning written beside it. Every one agrees with the
+oracle.
 
-- the verdict: an instance exists, or none does;
+What the oracle does not write yet:
+
 - with symmetry breaking off, the number of instances, when enumeration
-  ends within a cap (provisionally 10,000). Above the cap the count is left
-  out and only the verdict is compared;
-- Alloy's run time, for `cargo x bench corpus` (R29).
+  ends within a cap. Alloy's `exec` writes each solution as a file, which
+  makes large counts slow to gather; counts are compared with brute force
+  instead (DESIGN.md section 10);
+- Alloy's run time for `cargo x bench corpus` (R29): `expected.txt` records
+  it, with the JVM's start, and the bench does not read it yet.
 
 A sketch of the file:
 
@@ -258,17 +269,18 @@ section 15.1), in `crates/elinvar-als/tests/text.rs`:
 | `examples/temporal/leader_events` | 4 | reasoning in `text.rs` | yes |
 
 `dijkstra`'s `run ShowDijkstra for 5 State, 2 Process, 2 Mutex expect 1`
-is where Elinvar disagrees: it finds no instance. The file's own `check
-DijkstraPreventsDeadlocks for 5 State, 5 Process, 4 Mutex expect 0` asserts
-`GrabOrRelease => !Deadlock`, and `ShowDijkstra` is `GrabOrRelease and
-Deadlock and some waits`. An instance at 2 mutexes and 2 processes would
-stay one with two unused mutexes added, the frames per mutex holding for
-them trivially, and so would be a counterexample to the check; the two
-`expect` lines cannot both be right. By hand, lock ordering rules a
-deadlock out: a process waits only for a mutex above every one it holds,
-so a cycle of waiting processes would climb the order for ever. Elinvar's
-`none` agrees with that and with the check. Whether Alloy really finds an
-instance is for `cargo x oracle` to settle.
+is wrong in the file itself. Elinvar finds no instance, and so does Alloy
+6.2.0, which reports that the command "was not satisfied against
+expectation". The file's own `check DijkstraPreventsDeadlocks ... expect
+0` implies the same, and lock ordering rules a deadlock out by hand: a
+process waits only for a mutex above every one it holds.
+
+The oracle also found a bug in Elinvar, now fixed: in a signature's fact,
+a field of an ancestor signature was read as the whole relation, not as
+`this.f`. On `examples/systems/file_system.als` that made `check$1` hold
+where Alloy finds a counterexample. The test
+`inherited_fields_in_signature_facts` failed before the fix (AGENTS.md
+law 28).
 
 The other models that open `util/ordering` still do not read: `hotel1` to
 `hotel4` and the appendix E hotels declare a field whose type names another

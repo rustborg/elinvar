@@ -3,6 +3,7 @@
 mod agents;
 mod anchors;
 mod fetch;
+mod oracle;
 
 use std::env;
 use std::ffi::OsString;
@@ -27,7 +28,8 @@ verbs:
   bench corpus [--save]
            the corpus's times beside the local baseline; --save stores them
            as the baseline in target/bench/
-  oracle   run Alloy on the corpus to record expected answers (needs Java)
+  oracle   run Alloy 6.2.0 on every corpus model and write corpus/expected.txt
+           (needs Java: $JAVA, a JDK in target/oracle/jdk, or java on PATH)
   generate [--check]
            write the generated files: the result's JSON Schema and the table
            of error codes; --check fails if they are out of date
@@ -93,7 +95,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        "oracle" => oracle(),
+        "oracle" => oracle::oracle(&root),
         "bench" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["corpus"] => bench(&root, false),
             ["corpus", "--save"] => bench(&root, true),
@@ -338,21 +340,6 @@ fn bench(root: &Path, save: bool) -> Outcome {
         println!("saved the baseline in {}", path.display());
     }
     Ok(())
-}
-
-/// CORPUS.md section 4: the one verb that runs Java. It is not written yet:
-/// no machine it was developed on had Java, and a verb that was never run
-/// against Alloy would only look finished (DESIGN.md section 13).
-fn oracle() -> Outcome {
-    let java = Command::new("java").arg("-version").output();
-    if java.is_err() {
-        eprintln!("oracle: Java is not installed, and the oracle needs it to run Alloy 6.2.0");
-    }
-    eprintln!(
-        "oracle: not written yet. Expected corpus answers come from the models' own `expect` \
-         lines and comments, and from reasoning written beside each (crates/elinvar/tests/corpus.rs)"
-    );
-    Err("oracle".to_string())
 }
 
 /// AGENTS.md law 30: golden files change only through this verb.

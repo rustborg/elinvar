@@ -247,7 +247,19 @@ fn read_inner(
         }
     }
     r.sig_facts(&tree.sigs);
-    let commands = r.commands(&tree.commands);
+    let mut commands = r.commands(&tree.commands);
+    // A file without commands has Alloy's default, `run {}`, named Default.
+    if tree.commands.is_empty() {
+        commands.push(CommandSpec {
+            name: "Default".to_string(),
+            check: false,
+            formula: Formula::truth(),
+            default_scope: 3,
+            scopes: Vec::new(),
+            steps: None,
+            expect: None,
+        });
+    }
     let term = expression.and_then(|n| match r.val(n, &Env::default())? {
         Val::E(e) => Some(Evaluable::Expr(e)),
         Val::F(f) => Some(Evaluable::Formula(f)),
@@ -562,13 +574,40 @@ impl<'t> Reader<'t> {
     }
 
     fn sig_facts(&mut self, sigs: &'t [SigT]) {
+        // A signature's fields, and its ancestors': in its fact each is
+        // read as `this.f`, as Alloy reads it.
+        let own_fields = |name: &str| -> Vec<String> {
+            sigs.iter()
+                .filter(|s| s.names.iter().any(|(n, _)| n == name))
+                .flat_map(|s| {
+                    s.fields
+                        .iter()
+                        .flat_map(|d| d.names.iter().map(|(n, _)| n.clone()))
+                })
+                .collect()
+        };
+        let parent_of = |name: &str| -> Option<String> {
+            sigs.iter()
+                .find(|s| s.names.iter().any(|(n, _)| n == name))
+                .and_then(|s| s.extends.as_ref().or(s.inside.as_ref()))
+                .map(|(p, _)| p.clone())
+        };
         for s in sigs {
             let Some(body) = &s.fact else { continue };
-            let field_names: Vec<String> = s
-                .fields
-                .iter()
-                .flat_map(|d| d.names.iter().map(|(n, _)| n.clone()))
-                .collect();
+            let Some((first, _)) = s.names.first() else {
+                continue;
+            };
+            let mut field_names = Vec::new();
+            let mut at = Some(first.clone());
+            let mut seen = Vec::new();
+            while let Some(name) = at {
+                if seen.contains(&name) {
+                    break;
+                }
+                field_names.extend(own_fields(&name));
+                at = parent_of(&name);
+                seen.push(name);
+            }
             for (name, _) in &s.names {
                 let Some(owner) = self.sig(name) else {
                     continue;
@@ -661,7 +700,7 @@ impl<'t> Reader<'t> {
         for d in &p.params {
             for (n, _) in &d.names {
                 let v = Variable::new(n);
-                let range = self.expr(&d.expr, &env)?;
+                let range = self.first_order(d, &env)?;
                 decls.push(Decl::new(&v, &range));
                 env.vars.push((n.clone(), Val::E(Expr::variable(&v))));
             }
@@ -863,6 +902,13 @@ impl<'t> Reader<'t> {
     }
 
     fn name(&mut self, name: &str, pos: Pos, env: &Env) -> Option<Val> {
+        if let Some(raw) = name.strip_prefix('@') {
+            let plain = Env {
+                vars: env.vars.clone(),
+                this_fields: Vec::new(),
+            };
+            return self.name(raw, pos, &plain);
+        }
         if let Some((_, v)) = env.vars.iter().rev().find(|(n, _)| n == name) {
             return Some(v.clone());
         }
@@ -889,19 +935,26 @@ impl<'t> Reader<'t> {
         None
     }
 
+    /// The range of a declaration of single atoms, or `als.unsupported` for
+    /// one over sets or relations (LOGIC.md 15.2).
+    fn first_order(&mut self, d: &DeclT, env: &Env) -> Option<Expr> {
+        let range = self.expr(&d.expr, env)?;
+        if matches!(d.mult, Some("set" | "lone" | "some")) || range.arity().is_some_and(|k| k > 1) {
+            self.err(
+                "als.unsupported",
+                "a declaration over sets or relations (higher-order)".to_string(),
+                d.expr.pos,
+            );
+            return None;
+        }
+        Some(range)
+    }
+
     fn decls(&mut self, decls: &[DeclT], env: &mut Env) -> Option<(Vec<Decl>, Vec<Formula>)> {
         let mut out = Vec::new();
         let mut distinct = Vec::new();
         for d in decls {
-            if matches!(d.mult, Some("set" | "lone" | "some")) {
-                self.err(
-                    "als.unsupported",
-                    "a declaration over sets or relations (higher-order)".to_string(),
-                    d.expr.pos,
-                );
-                return None;
-            }
-            let range = self.expr(&d.expr, env)?;
+            let range = self.first_order(d, env)?;
             let mut these = Vec::new();
             for (n, _) in &d.names {
                 let v = Variable::new(n);

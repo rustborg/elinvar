@@ -951,9 +951,11 @@ recommended option of a question put to them; each is easy to reverse:
 
 - Counts are compared with Alloy only for commands where no skolem witness
   arises; for the rest, verdicts only. Settles open item 9 for now.
-- Without Java on the development machine, expected corpus answers come
-  from brute-force enumeration and from reasoning recorded beside them,
-  each marked as not from Alloy, until `cargo x oracle` runs.
+- Without Java on the development machine, expected corpus answers came
+  from the models' own `expect` lines, comments, and reasoning, until
+  `cargo x oracle` ran. It ran on 2026-11-28 with a JDK unpacked under
+  `target/oracle/`, which changes nothing outside the repository; its
+  answers are in `corpus/expected.txt`.
 - Alloy's example models are not copied into the repository: its LICENSE
   at 6.2.0 is unclear (AGENTS.md law 39). Rust translations cite the
   upstream file at the pinned commit.

@@ -204,3 +204,93 @@ fn leader_models() {
         assert_eq!(&got, want, "{rel}");
     }
 }
+
+/// CORPUS.md section 4 (R16): every command of every model Elinvar reads,
+/// against Alloy 6.2.0's answer in `corpus/expected.txt`. Alloy's SAT is
+/// `found` or `counterexample`; its UNSAT is `none`, `holds`, or `vacuous`.
+/// Models Elinvar does not read are listed, not failed: each is an error
+/// with its line. Slow; `cargo x corpus` runs it.
+#[test]
+#[ignore = "slow: every readable corpus model; run by `cargo x corpus`"]
+fn agrees_with_alloy() {
+    let expected = std::fs::read_to_string(root().join("corpus/expected.txt")).unwrap();
+    // Per file: each command's index, label, and Alloy's answer.
+    type Answers = Vec<(usize, String, String)>;
+    let mut by_file: Vec<(String, Answers)> = Vec::new();
+    for line in expected.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let (file, index, label, answer) = (f[0], f[1], f[2], f[3]);
+        let entry = (
+            index.parse().unwrap_or(0),
+            label.to_string(),
+            answer.to_string(),
+        );
+        match by_file.iter_mut().find(|(n, _)| n == file) {
+            Some((_, v)) => v.push(entry),
+            None => by_file.push((file.to_string(), vec![entry])),
+        }
+    }
+    let (mut agree, mut unread, mut disagree) = (0, Vec::new(), Vec::new());
+    for (file, commands) in &by_file {
+        let path = if file.starts_with("corpus/") {
+            root().join(file)
+        } else {
+            match upstream(file) {
+                Some(p) => p,
+                None => continue,
+            }
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let Ok(model) = elinvar_als::read(file, &text) else {
+            unread.push(file.clone());
+            continue;
+        };
+        for (index, label, answer) in commands {
+            let Some(spec) = model.commands.get(*index) else {
+                disagree.push(format!("{file} {index} {label}: no such command"));
+                continue;
+            };
+            if answer != "SAT" && answer != "UNSAT" {
+                continue;
+            }
+            let r = model.command(spec).report();
+            let sat = match r.verdict {
+                Some(Verdict::Found | Verdict::Counterexample) => Some(true),
+                Some(Verdict::None | Verdict::Holds | Verdict::Vacuous) => Some(false),
+                _ => None,
+            };
+            println!(
+                "{file} {index} {label}: Alloy {answer}, Elinvar {:?}",
+                r.verdict
+            );
+            if sat == Some(answer == "SAT") {
+                agree += 1;
+            } else {
+                disagree.push(format!(
+                    "{file} {index} {label}: Alloy {answer}, Elinvar {:?}",
+                    r.verdict
+                ));
+            }
+        }
+    }
+    println!(
+        "{agree} commands agree; {} files not read: {unread:?}",
+        unread.len()
+    );
+    assert!(disagree.is_empty(), "{disagree:#?}");
+}
+
+/// A wrong "holds" found by the oracle on examples/systems/file_system.als
+/// (AGENTS.md law 28): in a signature's fact, a field of an ancestor is
+/// `this.f` too. Read as the whole relation, `no parent` in `Root`'s fact
+/// said no directory has a parent, and hid the counterexample.
+#[test]
+fn inherited_fields_in_signature_facts() {
+    let text = "abstract sig Node { parent: lone Node }
+                one sig Root extends Node {} { no parent }
+                sig Leaf extends Node {}
+                check { no parent } for 3";
+    let model = elinvar_als::read("t.als", text).unwrap();
+    let r = model.command(&model.commands[0]).report();
+    assert_eq!(r.verdict, Some(Verdict::Counterexample), "{}", r.story);
+}

@@ -1153,8 +1153,10 @@ impl<'f> Parser<'f> {
                 }
             }
             Tok::Sym("@") => {
+                // `@f`: the field itself, not `this.f`, in a signature fact.
                 self.next();
-                return self.atom();
+                let (n, _) = self.name()?;
+                Term::Name(format!("@{n}"))
             }
             Tok::Number(n) => {
                 self.next();

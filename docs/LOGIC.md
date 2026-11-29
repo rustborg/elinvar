@@ -814,7 +814,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | a field `f: m e` | a relation from the signature to `e`; `m` is `one` (the default), `lone`, `some`, or `set`; `e` is a signature |
 | a field `f: A m -> n B` | a relation of the signature, `A`, and `B`, with `n` constraining each pair of the signature and `A`, and `m` each pair of the signature and `B` |
 | `var` field | a changing relation |
-| `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` read as `this.f` |
+| `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` or of a signature it extends or is in read as `this.f` |
 | `fact`, `fact name` | a fact |
 | `pred`, `fun`, with parameters | inlined at each use: `p[a, b]`, `a.p[b]`, and `p` with no parameters |
 | `assert name { F }` | an assertion for `check` |
@@ -828,6 +828,8 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
 | `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with one ordering open and no declaration of the name, as `next` |
 | `this/A` | `A` |
+| `@f` in a signature fact | the field `f` itself, not `this.f` |
+| a file without commands | Alloy's default command, `run {}` named `Default` |
 
 ### 15.2 What is not read
 

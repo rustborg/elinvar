@@ -18,14 +18,13 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 - CI has never run: GitHub refuses the jobs for a billing reason. `cargo x verify` has
   passed on macOS only, so Linux, Windows, and the golden first instances on three
   platforms are unchecked.
-- `cargo x oracle` is not written: no Java here. Expected corpus answers come from the
-  models' `expect` lines, their comments, and reasoning ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
 - No agent baseline is recorded: `cargo x agents --agent CMD` needs an agent to run
   (DESIGN.md section 9.8).
 - `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
   unmodified; the other models that open it use constructs not yet read
-  ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)). `dijkstra`'s `ShowDijkstra` disagrees with its `expect`
-  line, which contradicts the file's own check; the oracle would settle it.
+  ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
+- 53 of Alloy's 86 corpus files are not read: integers, other modules, declarations over
+  relations, fields whose type names another field ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
 - Three corpus commands are slow, the scope-10 counting problem above all
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)); stronger symmetry breaking is the remedy.
 
@@ -41,6 +40,9 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 
 ## Done lately
 
+- 2026-11-28: `cargo x oracle` written and run: Alloy 6.2.0 answered 214 commands, and the
+  64 that Elinvar reads all agree. It settled `dijkstra` (Alloy agrees with Elinvar; the
+  file's `expect` line is wrong) and found a wrong "holds" in Elinvar, now fixed.
 - 2026-11-28: phase 5. `elinvar-als` reads the subset of Alloy 6 in LOGIC.md section 15;
   eight of Alloy's models and the three planted holes run unmodified and agree. The
   `elinvar` binary has `check`, `run`, `eval`, `explain`, and `serve --mcp`; `SKILL.md`
