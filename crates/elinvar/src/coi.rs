@@ -331,7 +331,7 @@ where
                 }
             }
         }
-        Verdict::Found | Verdict::None => Ok(None),
+        Verdict::Found | Verdict::None | Verdict::Proved => Ok(None),
     }
 }
 

@@ -13,7 +13,7 @@
     "name": { "type": "string" },
     "verdict": {
       "description": "null when there are errors",
-      "enum": ["found", "none", "counterexample", "holds", "vacuous", "unknown", null]
+      "enum": ["found", "none", "counterexample", "holds", "proved", "vacuous", "unknown", null]
     },
     "scope": { "$ref": "#/$defs/sizes" },
     "shrunk_to": { "oneOf": [{ "$ref": "#/$defs/sizes" }, { "type": "null" }] },

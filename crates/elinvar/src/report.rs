@@ -33,7 +33,7 @@ pub const RESULT_SCHEMA: &str = r##"{
     "name": { "type": "string" },
     "verdict": {
       "description": "null when there are errors",
-      "enum": ["found", "none", "counterexample", "holds", "vacuous", "unknown", null]
+      "enum": ["found", "none", "counterexample", "holds", "proved", "vacuous", "unknown", null]
     },
     "scope": { "$ref": "#/$defs/sizes" },
     "shrunk_to": { "oneOf": [{ "$ref": "#/$defs/sizes" }, { "type": "null" }] },
@@ -457,7 +457,7 @@ fn check_expect_met(expect: Option<u64>, verdict: Option<Verdict>) -> Option<boo
     match v {
         Verdict::Unknown => None,
         Verdict::Found | Verdict::Counterexample => Some(e >= 1),
-        Verdict::Holds | Verdict::Vacuous | Verdict::None => Some(e == 0),
+        Verdict::Holds | Verdict::Proved | Verdict::Vacuous | Verdict::None => Some(e == 0),
     }
 }
 
@@ -568,7 +568,7 @@ impl Command<'_> {
         let mut report = self.report();
         let explained = match report.verdict {
             Some(Verdict::Vacuous) => self.explain_vacuous().ok().flatten(),
-            Some(Verdict::Holds) => self.explain_assertion().ok().flatten(),
+            Some(Verdict::Holds | Verdict::Proved) => self.explain_assertion().ok().flatten(),
             _ => None,
         };
         if let Some(core) = explained {
@@ -670,7 +670,7 @@ impl Command<'_> {
     #[track_caller]
     pub fn assert_holds(&self) {
         let report = self.report();
-        if report.verdict != Some(Verdict::Holds) {
+        if !matches!(report.verdict, Some(Verdict::Holds | Verdict::Proved)) {
             panic!("{}", report.story);
         }
     }
@@ -846,6 +846,36 @@ fn format_story(r: &Report, brief: bool) -> String {
         Some(Verdict::Holds) => {
             let _ = writeln!(out, "{title}: holds{expect_tag}");
             let _ = writeln!(out, "  {searched}; a larger case might still break it.");
+            if let Some(n) = &r.note {
+                let _ = writeln!(out, "  note: {n}");
+            }
+            if let Some(core) = &r.core {
+                let used = if core.used.is_empty() {
+                    "(none: assertion holds from bounds alone)".to_string()
+                } else {
+                    core.used.join(", ")
+                };
+                let _ = writeln!(out, "  used rules: {used}");
+                if !core.unused.is_empty() {
+                    let _ = writeln!(out, "  unused rules: {}", core.unused.join(", "));
+                }
+            }
+        }
+        Some(Verdict::Proved) => {
+            let _ = writeln!(out, "{title}: PROVED{expect_tag}");
+            let scope_only: Vec<(String, usize)> = r
+                .scope
+                .0
+                .iter()
+                .filter(|(k, _)| k != "steps")
+                .cloned()
+                .collect();
+            let scope_text = sizes_text(&Sizes(scope_only));
+            let reason = r
+                .note
+                .as_deref()
+                .unwrap_or("proved for any number of steps by induction");
+            let _ = writeln!(out, "  {reason}, for all cases up to {scope_text}.");
             if let Some(core) = &r.core {
                 let used = if core.used.is_empty() {
                     "(none: assertion holds from bounds alone)".to_string()

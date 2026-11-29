@@ -89,6 +89,9 @@ pub enum Verdict {
     /// `check`: no counterexample within the bounds, and the rules allow
     /// at least one case.
     Holds,
+    /// `check`: proved for any number of steps within the scope by k-induction
+    /// (N9), and the initial state is non-vacuous.
+    Proved,
     /// `check`: no counterexample within the bounds, because the rules
     /// allow no case within them.
     Vacuous,
@@ -103,6 +106,7 @@ impl fmt::Display for Verdict {
             Verdict::None => "none",
             Verdict::Counterexample => "counterexample",
             Verdict::Holds => "holds",
+            Verdict::Proved => "proved",
             Verdict::Vacuous => "vacuous",
             Verdict::Unknown => "unknown",
         };
@@ -970,6 +974,63 @@ where
         ),
     };
     Ok(Outcome::without(verdict, note, stats))
+}
+
+/// Solves `formula` on a single fixed-length path of `states` states (with a
+/// self-loop on state `states - 1`, never read when `formula` has only bounded
+/// `after` operators). Used by k-induction (N9) for exact base and step checks.
+pub(crate) fn solve_fixed_states<S, F>(
+    bounds: &Bounds,
+    formula: &Formula,
+    states: usize,
+    options: &Options,
+    mut make_solver: F,
+) -> Result<(Next, Stats), Vec<Error>>
+where
+    S: Solver + 'static,
+    F: FnMut() -> S,
+{
+    let errors = check_formula(formula, Against::Bounds(bounds));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let sk = skolemize(formula, bounds);
+    let errors = higher_order(&sk.formula);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let temporal = bounds.relations().any(Relation::is_changing) || formula.is_temporal();
+    let depth = 0;
+    let loop_to = states.saturating_sub(1);
+    let shape = if temporal {
+        Shape::new(states.max(1), loop_to, depth)
+    } else {
+        Shape::single(depth)
+    };
+    let solver = Box::new(make_solver()) as Box<dyn Solver>;
+    let mut search = Search::new(&sk.bounds, &sk.formula, shape, options, solver);
+    let stats = |s: &Search| Stats {
+        primary_variables: s.primaries.len() as u32,
+        gates: s.circuit.gate_count(),
+        conflicts: s.solver.conflicts(),
+    };
+    match search.solve_assuming(&[], &options.budget) {
+        Ok(Some((fixed, st))) => {
+            let st_out = stats(&search);
+            let next = if temporal {
+                let trace = Trace::new(fixed, st, loop_to)
+                    .expect("a shape has states and a loop target among them");
+                referee_trace(bounds, formula, &sk.formula, &trace);
+                Next::Trace(trace)
+            } else {
+                referee_instance(bounds, formula, &sk.formula, &fixed);
+                Next::Instance(fixed)
+            };
+            Ok((next, st_out))
+        }
+        Ok(None) => Ok((Next::Done, stats(&search))),
+        Err(()) => Ok((Next::Unknown, stats(&search))),
+    }
 }
 
 /// The number of instances, or traces, of `formula` within `bounds`, by

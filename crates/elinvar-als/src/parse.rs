@@ -250,6 +250,10 @@ pub struct CommandT {
     pub target: Result<(String, Pos), Node>,
     pub scope: ScopeT,
     pub expect: Option<u64>,
+    /// Optional k-induction depth (`by induction [k]`, N9).
+    pub inductive: Option<usize>,
+    /// Helper invariants named after `using Q1, Q2` (N9).
+    pub using: Vec<(String, Pos)>,
     pub pos: Pos,
 }
 
@@ -771,8 +775,11 @@ impl<'f> Parser<'f> {
                 // `for 3 A` and `for 1..5 steps` start with an item; `for 3`,
                 // `for 3 but ...`, and `for 3 expect 1` with a default. A name
                 // followed by `:` labels the next command.
+                let is_by_induction = matches!(self.peek_at(1), Tok::Name(x) if x == "by")
+                    && matches!(self.peek_at(2), Tok::Name(y) if y == "induction");
                 let item = matches!(self.peek_at(1), Tok::Sym(".."))
-                    || (matches!(self.peek_at(1), Tok::Name(x) if !is_keyword(x))
+                    || (!is_by_induction
+                        && matches!(self.peek_at(1), Tok::Name(x) if !is_keyword(x))
                         && !matches!(self.peek_at(2), Tok::Sym(":")));
                 if !item {
                     self.next();
@@ -793,12 +800,44 @@ impl<'f> Parser<'f> {
                 ));
             }
         }
+        // Optional `by induction [k] [using Q1, Q2]` and `expect N` in either order (N9, W16).
         let mut expect = None;
-        if self.eat_word("expect") {
-            match self.next() {
-                Tok::Number(n) => expect = Some(n),
-                _ => return self.error("a number after `expect`"),
+        let mut inductive = None;
+        let mut using = Vec::new();
+        loop {
+            if expect.is_none() && self.eat_word("expect") {
+                match self.next() {
+                    Tok::Number(n) => expect = Some(n),
+                    _ => return self.error("a number after `expect`"),
+                }
+                continue;
             }
+            if check
+                && inductive.is_none()
+                && self.is_word("by")
+                && matches!(self.peek_at(1), Tok::Name(w) if w == "induction")
+            {
+                self.next();
+                self.next();
+                let k = match self.peek().clone() {
+                    Tok::Number(n) if n >= 1 => {
+                        self.next();
+                        n as usize
+                    }
+                    _ => 1,
+                };
+                inductive = Some(k);
+                if self.eat_word("using") {
+                    loop {
+                        using.push(self.name()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            break;
         }
         Ok(CommandT {
             label,
@@ -806,6 +845,8 @@ impl<'f> Parser<'f> {
             target,
             scope,
             expect,
+            inductive,
+            using,
             pos,
         })
     }

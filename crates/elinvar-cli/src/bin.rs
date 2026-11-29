@@ -35,7 +35,7 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--scope N] [--steps N] [--budget N]
+    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--induction [K]] [--scope N] [--steps N] [--budget N]
 
 Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
 section 15, or only the one named NAME (its label, or the assertion it checks).
@@ -43,22 +43,25 @@ section 15, or only the one named NAME (its label, or the assertion it checks).
 Each result says one of:
   holds           no counterexample up to the scope searched; a larger case might
                   still break the promise
+  proved          proved for any number of steps within the scope by k-induction
   counterexample  a case that breaks it, shrunk to the fewest atoms and tuples
   vacuous         the rules allow no case at all, so nothing can break the promise:
                   the rules are wrong, not the promise right
   unknown         the budget ran out first; the note says what is known
 
 flags:
-  --json        print the result as JSON (schema: `elinvar explain schema:result`);
-                one result is an object, several are an array
-  --explain     on holds or vacuous checks, extract the minimal unsat core of rules
-                that established the verdict
-  --brief       omit empty relations and ordering helpers from text output
-  --scope N     the scope of every top-level signature the command does not name
-  --steps N     at most N states in a trace
-  --budget N    at most N solver conflicts per solve (default 10000000)
+  --json          print the result as JSON (schema: `elinvar explain schema:result`);
+                  one result is an object, several are an array
+  --explain       on holds, proved, or vacuous checks, extract the minimal unsat core
+                  of rules that established the verdict
+  --brief         omit empty relations and ordering helpers from text output
+  --induction [K] prove `always P` for any number of steps by k-induction (default K=1);
+                  falls back to bounded traces if the inductive step does not close
+  --scope N       the scope of every top-level signature the command does not name
+  --steps N       at most N states in a trace
+  --budget N      at most N solver conflicts per solve (default 10000000)
 
-exit status: 0 all hold (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
+exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
     "elinvar run FILE [NAME] [--json] [--brief] [--scope N] [--steps N] [--budget N]
@@ -185,7 +188,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         format: elinvar::DiagramFormat::Dot,
         format_set: false,
     };
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(x) = it.next() {
         let mut number = |flag: &str| -> Result<usize, String> {
             it.next()
@@ -239,6 +242,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--scope" => a.over.scope = Some(number("--scope")?),
             "--steps" => a.over.steps = Some(number("--steps")?),
             "--budget" => a.over.budget = Some(number("--budget")? as u64),
+            "--induction" => {
+                let k = if let Some(next) = it.peek()
+                    && let Ok(n) = next.parse::<usize>()
+                    && n >= 1
+                {
+                    let _ = it.next();
+                    n
+                } else {
+                    1
+                };
+                a.over.inductive = Some(k);
+            }
             "--state" => a.state = Some(number("--state")?),
             f if f.starts_with('-') && f.len() > 1 => return Err(format!("unknown flag `{f}`")),
             _ => a.positional.push(x.clone()),
@@ -253,6 +268,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.over.explain && verb != "check" {
         return Err(format!(
             "`--explain` is only valid for `check`, not `{verb}`"
+        ));
+    }
+    if a.over.inductive.is_some() && verb != "check" {
+        return Err(format!(
+            "`--induction` is only valid for `check`, not `{verb}`"
         ));
     }
     if a.over.brief && !matches!(verb, "check" | "run") {

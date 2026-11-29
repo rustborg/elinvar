@@ -884,6 +884,10 @@ pub struct Command<'m> {
     pub(crate) warnings: Vec<Error>,
     /// Optional `expect 0` / `expect 1` annotation from model text (W16).
     pub(crate) expect: Option<u64>,
+    /// Optional k-induction depth (`Some(k)` for `by induction [k]`, N9).
+    pub(crate) inductive: Option<usize>,
+    /// Optional helper invariants assumed and proved jointly (`using Q`, N9).
+    pub(crate) using_invariants: Vec<Formula>,
     /// Facts specific to this command (such as `seq/Int` bounds).
     extra_facts: Vec<(String, Formula)>,
 }
@@ -902,8 +906,27 @@ impl<'m> Command<'m> {
             errors: Vec::new(),
             warnings: Vec::new(),
             expect: None,
+            inductive: None,
+            using_invariants: Vec::new(),
             extra_facts: Vec::new(),
         }
+    }
+
+    /// Proves a `check` of `always P` for any number of steps within the scope
+    /// using k-induction (`k >= 1`, N9). If the inductive step fails from a
+    /// possibly unreachable state, falls back to bounded trace checking with a
+    /// note in the result.
+    pub fn by_induction(mut self, k: usize) -> Command<'m> {
+        self.inductive = Some(k.max(1));
+        self
+    }
+
+    /// Adds a helper invariant `Q` (for `by induction ... using Q`, N9) that is
+    /// proved jointly with the target promise so that a false helper can never
+    /// produce a false proof.
+    pub fn using_invariant(mut self, invariant: Formula) -> Command<'m> {
+        self.using_invariants.push(invariant);
+        self
     }
 
     /// Records the command's expected outcome (`0` for no instance/counterexample,
@@ -1515,6 +1538,15 @@ impl<'m> Command<'m> {
         let bounds = self.bounds()?;
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
+        let mut fallback_note: Option<String> = None;
+        if self.is_check
+            && let Some(k) = self.inductive
+        {
+            match self.try_inductive(&bounds, &facts, k, &opts, &mut make_solver)? {
+                Ok(out) => return Ok(out),
+                Err(note) => fallback_note = Some(note),
+            }
+        }
         let mut out = if self.is_check {
             if let Some(coi_out) =
                 crate::coi::try_check_coi(&bounds, &facts, &self.formula, &opts, &mut make_solver)?
@@ -1529,7 +1561,223 @@ impl<'m> Command<'m> {
         if let Some(trace) = &out.trace {
             out.labels = self.model.labels(trace);
         }
+        if out.note.is_none() {
+            out.note = fallback_note;
+        }
         Ok(out)
+    }
+
+    /// Attempts a k-induction proof of `self.formula` (N9).
+    /// Returns `Ok(Ok(outcome))` when induction settles the check (`Proved` or
+    /// `Vacuous`), or `Ok(Err(note))` when induction does not close and the
+    /// caller should fall back to bounded trace checking with `note`.
+    fn try_inductive<S, F>(
+        &self,
+        bounds: &Bounds,
+        facts: &Formula,
+        k: usize,
+        opts: &Options,
+        make_solver: &mut F,
+    ) -> Result<Result<Outcome, String>, Vec<Error>>
+    where
+        S: crate::sat::Solver + 'static,
+        F: FnMut() -> S,
+    {
+        use crate::solve::{Next, Stats, Verdict, solve_fixed_states};
+
+        let Some((extra_init, prop)) = extract_always_state(&self.formula) else {
+            return Ok(Err(
+                "induction applies only to promises of the form `always P` (where P reads one state); fell back to bounded traces"
+                    .to_string(),
+            ));
+        };
+
+        let mut joint_parts = vec![prop];
+        for h in &self.using_invariants {
+            if let Some((None, hp)) = extract_always_state(h) {
+                joint_parts.push(hp);
+            } else if !h.is_temporal() {
+                joint_parts.push(h.clone());
+            } else {
+                return Ok(Err(
+                    "helper invariant in `using` must be a state invariant `always Q`; fell back to bounded traces"
+                        .to_string(),
+                ));
+            }
+        }
+        let joint = Formula::and_all(joint_parts);
+
+        let mut static_facts = Vec::new();
+        let mut init_only = Vec::new();
+        let mut state_invs = Vec::new();
+        let mut step_rels = Vec::new();
+        if let Some(ei) = extra_init {
+            init_only.push(ei);
+        }
+        let mut conjuncts = Vec::new();
+        flatten_and_conjuncts(facts, &mut conjuncts);
+        for c in conjuncts {
+            if !c.is_temporal() {
+                if formula_mentions_changing(&c) {
+                    init_only.push(c);
+                } else {
+                    static_facts.push(c);
+                }
+            } else if let elinvar_logic::FormulaKind::Temporal(
+                elinvar_logic::TemporalOp::Always,
+                inner,
+            ) = c.kind()
+            {
+                if !inner.is_temporal() {
+                    state_invs.push(inner.clone());
+                } else if is_one_step_formula(inner) {
+                    step_rels.push(inner.clone());
+                } else {
+                    return Ok(Err(
+                        "model has multi-step or liveness temporal facts outside induction; fell back to bounded traces"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                return Ok(Err(
+                    "model has non-invariant temporal facts outside induction; fell back to bounded traces"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let state_inv = Formula::and_all(state_invs);
+        let step_rel = Formula::and_all(step_rels);
+        let static_f = Formula::and_all(static_facts);
+        let init_f = Formula::and_all(init_only);
+
+        let after_n = |f: &Formula, n: usize| -> Formula {
+            let mut cur = f.clone();
+            for _ in 0..n {
+                cur = cur.after();
+            }
+            cur
+        };
+
+        let mut total_stats = Stats::default();
+
+        // Step 1: Base case over states 0..k.
+        let mut base_parts = vec![static_f.clone(), init_f.clone()];
+        for t in 0..k {
+            base_parts.push(after_n(&state_inv, t));
+        }
+        for t in 0..k.saturating_sub(1) {
+            base_parts.push(after_n(&step_rel, t));
+        }
+        let base_facts = Formula::and_all(base_parts);
+        let base_bad = Formula::or_all((0..k).map(|t| after_n(&joint, t).not()));
+        let (base_next, st1) = solve_fixed_states(
+            bounds,
+            &base_facts.and(&base_bad),
+            k,
+            opts,
+            &mut *make_solver,
+        )?;
+        total_stats.primary_variables = total_stats.primary_variables.max(st1.primary_variables);
+        total_stats.gates = total_stats.gates.max(st1.gates);
+        total_stats.conflicts += st1.conflicts;
+
+        match base_next {
+            Next::Unknown => {
+                return Ok(Err(
+                    "induction base case ran out of budget; fell back to bounded traces"
+                        .to_string(),
+                ));
+            }
+            Next::Instance(_) | Next::Trace(_) => {
+                return Ok(Err(
+                    "induction base case failed; checking bounded traces for a counterexample"
+                        .to_string(),
+                ));
+            }
+            Next::Done => {}
+        }
+
+        // Verify initial state (0..k prefix) is satisfiable so Vacuous is never masked.
+        let (vac_next, st_v) = solve_fixed_states(bounds, &base_facts, k, opts, &mut *make_solver)?;
+        total_stats.conflicts += st_v.conflicts;
+        match vac_next {
+            Next::Done if k == 1 => {
+                return Ok(Ok(Outcome {
+                    verdict: Verdict::Vacuous,
+                    instance: None,
+                    trace: None,
+                    labels: Vec::new(),
+                    note: None,
+                    stats: total_stats,
+                }));
+            }
+            Next::Done | Next::Unknown => {
+                return Ok(Err(
+                    "induction could not confirm a non-vacuous base prefix; fell back to bounded traces"
+                        .to_string(),
+                ));
+            }
+            Next::Instance(_) | Next::Trace(_) => {}
+        }
+
+        // Step 2: Inductive step over k + 1 states (0..=k) from an arbitrary state 0.
+        let mut step_parts = vec![static_f];
+        for t in 0..=k {
+            step_parts.push(after_n(&state_inv, t));
+        }
+        for t in 0..k {
+            step_parts.push(after_n(&step_rel, t));
+            step_parts.push(after_n(&joint, t));
+        }
+        let step_facts = Formula::and_all(step_parts);
+        let step_bad = after_n(&joint, k).not();
+        let (step_next, st2) = solve_fixed_states(
+            bounds,
+            &step_facts.and(&step_bad),
+            k + 1,
+            opts,
+            &mut *make_solver,
+        )?;
+        total_stats.primary_variables = total_stats.primary_variables.max(st2.primary_variables);
+        total_stats.gates = total_stats.gates.max(st2.gates);
+        total_stats.conflicts += st2.conflicts;
+
+        match step_next {
+            Next::Done => {
+                let kind = if k == 1 {
+                    "induction".to_string()
+                } else {
+                    format!("{k}-induction")
+                };
+                Ok(Ok(Outcome {
+                    verdict: Verdict::Proved,
+                    instance: None,
+                    trace: None,
+                    labels: Vec::new(),
+                    note: Some(format!("proved for any number of steps by {kind}")),
+                    stats: total_stats,
+                }))
+            }
+            Next::Trace(t) => {
+                let labels = self.model.labels(&t);
+                let step_desc = labels
+                    .get(k - 1)
+                    .and_then(|l| l.action.as_ref())
+                    .map(|a| format!(" (action `{a}`)"))
+                    .unwrap_or_default();
+                Ok(Err(format!(
+                    "inductive step failed{step_desc} from a possibly unreachable state; fell back to bounded traces"
+                )))
+            }
+            Next::Instance(_) => Ok(Err(
+                "inductive step failed from a possibly unreachable state; fell back to bounded traces"
+                    .to_string(),
+            )),
+            Next::Unknown => Ok(Err(
+                "inductive step ran out of budget; fell back to bounded traces".to_string(),
+            )),
+        }
     }
 
     /// Explains why a `check` command holds (or is vacuous) within its scope
@@ -1674,5 +1922,168 @@ fn size_fact(s: &Expr, k: usize, exact: bool) -> Formula {
         Formula::some(decls, &sum.equals(s).and(&Formula::and_all(disjoint)))
     } else {
         s.no().or(&Formula::some(decls, &sum.equals(s)))
+    }
+}
+
+fn extract_always_state(f: &Formula) -> Option<(Option<Formula>, Formula)> {
+    use elinvar_logic::{FormulaKind, TemporalOp};
+    match f.kind() {
+        FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
+            Some((None, inner.clone()))
+        }
+        FormulaKind::And(fs) if fs.len() == 1 => extract_always_state(&fs[0]),
+        FormulaKind::Implies(a, b) if !a.is_temporal() => {
+            let (extra, p) = extract_always_state(b)?;
+            let init = match extra {
+                Some(e) => a.and(&e),
+                None => a.clone(),
+            };
+            Some((Some(init), p))
+        }
+        _ => None,
+    }
+}
+
+fn flatten_and_conjuncts(f: &Formula, out: &mut Vec<Formula>) {
+    match f.kind() {
+        elinvar_logic::FormulaKind::And(fs) => {
+            for sub in fs {
+                flatten_and_conjuncts(sub, out);
+            }
+        }
+        _ => out.push(f.clone()),
+    }
+}
+
+fn formula_mentions_changing(f: &Formula) -> bool {
+    use elinvar_logic::{ExprKind, FormulaKind, IntExprKind};
+    fn expr_ch(e: &Expr) -> bool {
+        match e.kind() {
+            ExprKind::Relation(r) => r.is_changing(),
+            ExprKind::Variable(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => false,
+            ExprKind::Unary(_, a) | ExprKind::Prime(a) => expr_ch(a),
+            ExprKind::Binary(_, a, b) => expr_ch(a) || expr_ch(b),
+            ExprKind::Comprehension(decls, body) => {
+                decls.iter().any(|d| expr_ch(&d.expr)) || formula_mentions_changing(body)
+            }
+            ExprKind::IfThenElse(c, a, b) => {
+                formula_mentions_changing(c) || expr_ch(a) || expr_ch(b)
+            }
+            ExprKind::IntToSet(i) => int_ch(i),
+        }
+    }
+    fn int_ch(i: &elinvar_logic::IntExpr) -> bool {
+        match i.kind() {
+            IntExprKind::Constant(_) => false,
+            IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_ch(e),
+            IntExprKind::Binary(_, a, b) => int_ch(a) || int_ch(b),
+            IntExprKind::Negate(a) => int_ch(a),
+            IntExprKind::IfThenElse(c, a, b) => {
+                formula_mentions_changing(c) || int_ch(a) || int_ch(b)
+            }
+            IntExprKind::SumOver(decls, body) => {
+                decls.iter().any(|d| expr_ch(&d.expr)) || int_ch(body)
+            }
+        }
+    }
+    match f.kind() {
+        FormulaKind::Constant(_) => false,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => expr_ch(a) || expr_ch(b),
+        FormulaKind::Multiplicity(_, e) => expr_ch(e),
+        FormulaKind::Not(a) | FormulaKind::Temporal(_, a) => formula_mentions_changing(a),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().any(formula_mentions_changing),
+        FormulaKind::Implies(a, b)
+        | FormulaKind::Iff(a, b)
+        | FormulaKind::TemporalBinary(_, a, b) => {
+            formula_mentions_changing(a) || formula_mentions_changing(b)
+        }
+        FormulaKind::Quantified(_, decls, body) => {
+            decls.iter().any(|d| expr_ch(&d.expr)) || formula_mentions_changing(body)
+        }
+        FormulaKind::IntCompare(_, a, b) => int_ch(a) || int_ch(b),
+    }
+}
+
+/// Whether `f` reads only the current and next state (primes or depth-1
+/// `after`, with no `always`/`eventually`/`until`/past operators).
+fn is_one_step_formula(f: &Formula) -> bool {
+    use elinvar_logic::{ExprKind, FormulaKind, IntExprKind, TemporalOp};
+    fn expr_non_temporal(e: &Expr) -> bool {
+        match e.kind() {
+            ExprKind::Relation(_)
+            | ExprKind::Variable(_)
+            | ExprKind::None
+            | ExprKind::Univ
+            | ExprKind::Iden => true,
+            ExprKind::Prime(_) => false,
+            ExprKind::Unary(_, a) => expr_non_temporal(a),
+            ExprKind::Binary(_, a, b) => expr_non_temporal(a) && expr_non_temporal(b),
+            ExprKind::Comprehension(decls, body) => {
+                decls.iter().all(|d| expr_non_temporal(&d.expr)) && !body.is_temporal()
+            }
+            ExprKind::IfThenElse(c, a, b) => {
+                !c.is_temporal() && expr_non_temporal(a) && expr_non_temporal(b)
+            }
+            ExprKind::IntToSet(i) => int_non_temporal(i),
+        }
+    }
+    fn int_non_temporal(i: &elinvar_logic::IntExpr) -> bool {
+        match i.kind() {
+            IntExprKind::Constant(_) => true,
+            IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_non_temporal(e),
+            IntExprKind::Binary(_, a, b) => int_non_temporal(a) && int_non_temporal(b),
+            IntExprKind::Negate(a) => int_non_temporal(a),
+            IntExprKind::IfThenElse(c, a, b) => {
+                !c.is_temporal() && int_non_temporal(a) && int_non_temporal(b)
+            }
+            IntExprKind::SumOver(decls, body) => {
+                decls.iter().all(|d| expr_non_temporal(&d.expr)) && int_non_temporal(body)
+            }
+        }
+    }
+    fn expr_ok(e: &Expr) -> bool {
+        match e.kind() {
+            ExprKind::Relation(_)
+            | ExprKind::Variable(_)
+            | ExprKind::None
+            | ExprKind::Univ
+            | ExprKind::Iden => true,
+            ExprKind::Prime(inner) => expr_non_temporal(inner),
+            ExprKind::Unary(_, a) => expr_ok(a),
+            ExprKind::Binary(_, a, b) => expr_ok(a) && expr_ok(b),
+            ExprKind::Comprehension(decls, body) => {
+                decls.iter().all(|d| expr_ok(&d.expr)) && is_one_step_formula(body)
+            }
+            ExprKind::IfThenElse(c, a, b) => is_one_step_formula(c) && expr_ok(a) && expr_ok(b),
+            ExprKind::IntToSet(i) => int_ok(i),
+        }
+    }
+    fn int_ok(i: &elinvar_logic::IntExpr) -> bool {
+        match i.kind() {
+            IntExprKind::Constant(_) => true,
+            IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_ok(e),
+            IntExprKind::Binary(_, a, b) => int_ok(a) && int_ok(b),
+            IntExprKind::Negate(a) => int_ok(a),
+            IntExprKind::IfThenElse(c, a, b) => is_one_step_formula(c) && int_ok(a) && int_ok(b),
+            IntExprKind::SumOver(decls, body) => {
+                decls.iter().all(|d| expr_ok(&d.expr)) && int_ok(body)
+            }
+        }
+    }
+    match f.kind() {
+        FormulaKind::Constant(_) => true,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => expr_ok(a) && expr_ok(b),
+        FormulaKind::Multiplicity(_, e) => expr_ok(e),
+        FormulaKind::Not(a) => is_one_step_formula(a),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().all(is_one_step_formula),
+        FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            is_one_step_formula(a) && is_one_step_formula(b)
+        }
+        FormulaKind::Quantified(_, decls, body) => {
+            decls.iter().all(|d| expr_ok(&d.expr)) && is_one_step_formula(body)
+        }
+        FormulaKind::Temporal(TemporalOp::After, inner) => !inner.is_temporal(),
+        FormulaKind::Temporal(_, _) | FormulaKind::TemporalBinary(_, _, _) => false,
+        FormulaKind::IntCompare(_, a, b) => int_ok(a) && int_ok(b),
     }
 }

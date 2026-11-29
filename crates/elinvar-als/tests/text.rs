@@ -844,3 +844,108 @@ check Y { all b: B | b.g != b } for 3
         rx.warnings
     );
 }
+
+#[test]
+fn n9_induction_using_and_k_induction() {
+    // 1-induction, non-inductive fallback, `using Q`, bogus `using` soundness,
+    // and broken invariant counterexample.
+    let als = r#"
+sig Item {}
+var sig Active in Item {}
+var sig Seen in Item {}
+
+pred add[x: Item] {
+    x not in Active
+    Active' = Active + x
+    Seen' = Seen + x
+}
+pred drop[x: Item] {
+    x in Active
+    Active' = Active - x
+    Seen' = Seen
+}
+pred noop { Active' = Active and Seen' = Seen }
+
+fact Init { no Active and no Seen }
+fact Steps { always (noop or (some x: Item | add[x]) or (some x: Item | drop[x])) }
+
+-- Directly 1-inductive: Active is always a subset of Seen.
+assert ActiveInSeen { always (Active in Seen) }
+check ActiveInSeen for 4 by induction expect 0
+
+-- Needs `using ActiveInSeen` to close by 1-induction if a second predicate
+-- depends on it, or test a non-inductive property with an extra `var` flag:
+var sig Clean in Item {}
+fact InitClean { no Clean }
+fact CleanStep {
+    always (
+        (Clean' = Clean and (all x: Clean | x in Active implies x in Seen))
+        or (some x: Item | x in Active and Clean' = Clean + x)
+    )
+}
+-- Clean in Seen is true in all reachable states, but not 1-inductive alone
+-- (an unreachable state could have x in Active - Seen and add x to Clean).
+assert CleanInSeen { always (Clean in Seen) }
+CleanInSeenNoHelp: check CleanInSeen for 3 but 4 steps by induction
+CleanInSeenWithHelp: check CleanInSeen for 4 by induction using ActiveInSeen expect 0
+
+-- A false invariant still produces a counterexample, even with `by induction`.
+assert NeverActive { always no Active }
+check NeverActive for 2 but 3 steps by induction expect 1
+"#;
+    let m = elinvar_als::read("n9.als", als).unwrap();
+
+    let r1 = m.command(m.find("ActiveInSeen").unwrap()).report();
+    assert_eq!(r1.verdict, Some(Verdict::Proved), "{}", r1.story);
+    assert_eq!(r1.expect_met, Some(true));
+    assert!(r1.story.contains("PROVED"), "{}", r1.story);
+
+    // Without helper, inductive step fails from an unreachable state and falls back to traces.
+    let r2 = m.command(m.find("CleanInSeenNoHelp").unwrap()).report();
+    assert_eq!(r2.verdict, Some(Verdict::Holds), "{}", r2.story);
+    assert!(
+        r2.note
+            .as_deref()
+            .is_some_and(|n| n.contains("possibly unreachable state")),
+        "note: {:?}\nstory:\n{}",
+        r2.note,
+        r2.story
+    );
+
+    // With `using ActiveInSeen`, joint 1-induction closes as Proved!
+    let r3 = m.command(m.find("CleanInSeenWithHelp").unwrap()).report();
+    assert_eq!(r3.verdict, Some(Verdict::Proved), "{}", r3.story);
+    assert_eq!(r3.expect_met, Some(true));
+
+    // False invariant falls back and reports a real counterexample.
+    let r4 = m.command(m.find("NeverActive").unwrap()).report();
+    assert_eq!(r4.verdict, Some(Verdict::Counterexample), "{}", r4.story);
+    assert_eq!(r4.expect_met, Some(true));
+
+    // 2-induction (`by induction 2`): 3-state cycle A -> B -> A, never C.
+    // From arbitrary state: S=C -> S'=C is forbidden only if transitions disallow it;
+    // here: A -> B, B -> A, X -> C (only from unreachable X, and nothing enters X!).
+    // 1-induction fails (start at X, step to C), while 2-induction succeeds (nothing steps into X)!
+    let kind_als = r#"
+enum Phase { A, B, X, C }
+one sig Machine { var p: one Phase }
+fact Init { Machine.p = A }
+fact Step {
+    always (
+        (Machine.p = A and Machine.p' = B)
+        or (Machine.p = B and Machine.p' = A)
+        or (Machine.p = X and Machine.p' = C)
+        or (Machine.p = C and Machine.p' = C)
+    )
+}
+assert NeverC { always (Machine.p != C) }
+K1: check NeverC for 4 but 4 steps by induction
+K2: check NeverC for 4 by induction 2
+"#;
+    let m2 = elinvar_als::read("kind.als", kind_als).unwrap();
+    let rk1 = m2.command(m2.find("K1").unwrap()).report();
+    assert_eq!(rk1.verdict, Some(Verdict::Holds), "{}", rk1.story);
+    let rk2 = m2.command(m2.find("K2").unwrap()).report();
+    assert_eq!(rk2.verdict, Some(Verdict::Proved), "{}", rk2.story);
+    assert!(rk2.story.contains("2-induction"), "{}", rk2.story);
+}

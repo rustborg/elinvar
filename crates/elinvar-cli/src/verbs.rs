@@ -28,6 +28,8 @@ pub struct Overrides {
     pub budget: Option<u64>,
     pub explain: bool,
     pub brief: bool,
+    /// Optional k-induction override (`--induction` / `--induction K`, N9).
+    pub inductive: Option<usize>,
 }
 
 fn status_of(r: &Report) -> u8 {
@@ -44,7 +46,7 @@ fn status_of(r: &Report) -> u8 {
         };
     }
     match r.verdict {
-        Some(Verdict::Holds | Verdict::Found) => 0,
+        Some(Verdict::Holds | Verdict::Proved | Verdict::Found) => 0,
         Some(Verdict::Counterexample | Verdict::None) => 1,
         Some(Verdict::Unknown | Verdict::Vacuous) => 2,
         Some(_) | None => 3,
@@ -183,6 +185,11 @@ fn solve_with_modules(
             }
             if let Some(b) = over.budget {
                 cmd = cmd.budget(Budget::conflicts(b));
+            }
+            if let Some(k) = over.inductive
+                && check
+            {
+                cmd = cmd.by_induction(k);
             }
             if over.explain && check {
                 cmd.report_explained()

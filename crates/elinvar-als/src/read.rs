@@ -98,6 +98,10 @@ pub struct CommandSpec {
     seq_scope: Option<usize>,
     /// The file's `expect` for it.
     pub expect: Option<u64>,
+    /// Optional k-induction depth (`by induction [k]`, N9).
+    inductive: Option<usize>,
+    /// Helper invariants from `using Q1, Q2` (N9).
+    using_invariants: Vec<Formula>,
     /// Why the command cannot run, when the file asks for what Elinvar
     /// does not do (LOGIC.md 15.2).
     error: Option<Error>,
@@ -157,6 +161,12 @@ impl AlsModel {
         }
         if let Some(e) = spec.expect {
             cmd = cmd.expect(e);
+        }
+        if let Some(k) = spec.inductive {
+            cmd = cmd.by_induction(k);
+        }
+        for inv in &spec.using_invariants {
+            cmd = cmd.using_invariant(inv.clone());
         }
         let bw = spec.bitwidth.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
         if let Some((ints, seq_int)) = &self.seq_int {
@@ -848,6 +858,8 @@ fn read_inner(
             bitwidth: None,
             seq_scope: None,
             expect: None,
+            inductive: None,
+            using_invariants: Vec::new(),
             error: None,
         });
     }
@@ -1953,6 +1965,29 @@ impl<'t> Reader<'t> {
                     ),
                 }
             }
+            let mut using_invariants = Vec::new();
+            for (uname, upos) in &c.using {
+                if let Some((_, node)) = self.asserts.iter().find(|(n, _)| *n == uname.as_str()) {
+                    if let Some(uf) = self.formula(node, &Env::default()) {
+                        using_invariants.push(uf);
+                    }
+                } else if let Some(p) = self
+                    .preds
+                    .iter()
+                    .find(|p| p.name == *uname && p.params.is_empty())
+                    .cloned()
+                {
+                    if let Some(uf) = self.formula(&p.body, &Env::default()) {
+                        using_invariants.push(uf);
+                    }
+                } else {
+                    self.err(
+                        "als.unknown_name",
+                        format!("`{uname}` is not an assertion or parameterless predicate"),
+                        *upos,
+                    );
+                }
+            }
             if let Some(f) = formula {
                 out.push(CommandSpec {
                     name,
@@ -1964,6 +1999,8 @@ impl<'t> Reader<'t> {
                     bitwidth,
                     seq_scope,
                     expect: c.expect,
+                    inductive: c.inductive,
+                    using_invariants,
                     error: c
                         .scope
                         .unbounded

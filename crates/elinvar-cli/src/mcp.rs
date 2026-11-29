@@ -201,6 +201,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         budget: opt_u64(args, "budget")?,
         explain: opt_bool(args, "explain")?,
         brief: opt_bool(args, "brief")?,
+        inductive: opt_usize(args, "induction")?,
     };
     match name {
         "check" | "run" => {

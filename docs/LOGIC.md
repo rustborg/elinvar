@@ -809,7 +809,7 @@ writes and `cargo x verify` checks is current. Its fields:
 | `elinvar` | the schema version, 1 |
 | `command` | `run` or `check` |
 | `name` | the command's name |
-| `verdict` | `found`, `none`, `counterexample`, `holds`, `vacuous`, or `unknown` |
+| `verdict` | `found`, `none`, `counterexample`, `holds`, `proved`, `vacuous`, or `unknown` |
 | `scope` | for each top-level set, the most atoms searched; and `steps`, the most states, for a model with changing relations |
 | `shrunk_to` | for a counterexample, the scope it was shrunk to ([section 14.3](#143-shrinking)) |
 | `fully_shrunk` | whether shrinking finished within its budget |
@@ -849,9 +849,11 @@ that scope. Then:
   says `nothing changes`.
 - `broken at state k, as step k + 1 begins` when the result has
   `broken_at`.
-- For `holds`, `vacuous`, and `none`, the scope searched, and for
-  `vacuous`, that the rules allow no case in it.
-- For `unknown`, the note.
+- For `holds`, `proved`, `vacuous`, and `none`, the scope searched, and for
+  `vacuous`, that the rules allow no case in it. `proved` states that the
+  promise holds for any number of steps within the scope by k-induction.
+- For `unknown` (or when an inductive check fell back to bounded traces from
+  a possibly unreachable state), the note.
 - For errors, one line per error: place, code, message, and fix.
 
 ### 14.3 Shrinking
