@@ -1990,148 +1990,150 @@ impl<'t> Reader<'t> {
                     Val::F(self.formula(a, env)?.temporal(op))
                 }
             },
-            Term::Infix(op, a, b) if let Some(o) = self.infix_ordering(op, a, b, env) => {
-                let old = self.prefer.replace(o);
-                let out = self.val_unplaced(n, env);
-                self.prefer = old;
-                return out;
+            Term::Infix(op, a, b) => {
+                if let Some(o) = self.infix_ordering(op, a, b, env) {
+                    let old = self.prefer.replace(o);
+                    let out = self.val_unplaced(n, env);
+                    self.prefer = old;
+                    return out;
+                }
+                match *op {
+                    // An overloaded field after a join, a restriction, or under
+                    // a closure or a transpose: the one the other side's type
+                    // picks out.
+                    "." | "<:" if self.overloaded_term(b, env).is_some() => {
+                        let (f, tr) = self.overloaded_term(b, env).expect("checked in the guard");
+                        let x = self.expr(a, env)?;
+                        // The left side's last column, which for `<:` is its only
+                        // one, meets the field's first, or under `~` its last.
+                        let sigs: Vec<String> = self
+                            .col_types(&x)
+                            .and_then(|t| t.last().cloned())
+                            .unwrap_or_default();
+                        let field = self.pick_field(f, &sigs, tr != Some("~"), b.pos)?;
+                        let field = match tr {
+                            Some("^") => field.closure(),
+                            Some("*") => field.reflexive_closure(),
+                            Some("~") => field.transpose(),
+                            _ => field,
+                        };
+                        Val::E(if *op == "." {
+                            x.join(&field)
+                        } else {
+                            x.domain_restriction(&field)
+                        })
+                    }
+                    ":>" | "." if self.overloaded_term(a, env).is_some() => {
+                        let (f, tr) = self.overloaded_term(a, env).expect("checked in the guard");
+                        let y = self.expr(b, env)?;
+                        // The right side's first column, which for `:>` is its
+                        // only one, meets the field's last, or under `~` its first.
+                        let sigs: Vec<String> = self
+                            .col_types(&y)
+                            .and_then(|t| t.first().cloned())
+                            .unwrap_or_default();
+                        let field = self.pick_field(f, &sigs, tr == Some("~"), a.pos)?;
+                        let field = match tr {
+                            Some("^") => field.closure(),
+                            Some("*") => field.reflexive_closure(),
+                            Some("~") => field.transpose(),
+                            _ => field,
+                        };
+                        Val::E(if *op == "." {
+                            field.join(&y)
+                        } else {
+                            field.range_restriction(&y)
+                        })
+                    }
+                    "." => {
+                        // `a.p` calls `p` with `a` when `p` has parameters; a
+                        // function without parameters is joined, as a relation.
+                        if let Term::Name(f) = &b.term
+                            && self.param_count(f).is_some_and(|k| k > 0)
+                            && !env.vars.iter().any(|(n, _)| n == f)
+                        {
+                            let recv = self.val(a, env)?;
+                            return self.call(f, vec![recv], b.pos);
+                        }
+                        Val::E(self.expr(a, env)?.join(&self.expr(b, env)?))
+                    }
+                    "+" | "-" | "&" | "++" | "<:" | ":>" => {
+                        let bop = match *op {
+                            "+" => BinaryOp::Union,
+                            "-" => BinaryOp::Difference,
+                            "&" => BinaryOp::Intersection,
+                            "++" => BinaryOp::Override,
+                            "<:" => BinaryOp::DomainRestriction,
+                            _ => BinaryOp::RangeRestriction,
+                        };
+                        let x = self.expr(a, env)?;
+                        let y = self.expr(b, env)?;
+                        Val::E(x.apply_binary(bop, &y))
+                    }
+                    // LOGIC.md 15.1: integers compare as integers; `=` and `!=`
+                    // only when both sides are integers, as in Alloy.
+                    "<" | ">" | "=<" | ">=" => {
+                        let x = self.int(a, env)?;
+                        let y = self.int(b, env)?;
+                        let cmp = match *op {
+                            "<" => IntComparison::Less,
+                            ">" => IntComparison::Greater,
+                            "=<" => IntComparison::LessOrEqual,
+                            _ => IntComparison::GreaterOrEqual,
+                        };
+                        Val::F(x.compare_with(cmp, &y))
+                    }
+                    "in" | "=" | "!=" | "!in" => {
+                        let va = self.val(a, env)?;
+                        let vb = self.val(b, env)?;
+                        if let (Val::I(x), Val::I(y), "=" | "!=") = (&va, &vb, *op) {
+                            let eq = x.equals(y);
+                            return Some(Val::F(if *op == "=" { eq } else { eq.not() }));
+                        }
+                        let x = self.as_expr(va, a.pos)?;
+                        let y = self.as_expr(vb, b.pos)?;
+                        // `r in A -> lone B` also says what the arrow's
+                        // multiplicity says of `r`.
+                        let typed = if matches!(*op, "in" | "!in") && Self::has_mult(b) {
+                            Some(Formula::and_all(self.constrain(&x, b, env)?))
+                        } else {
+                            None
+                        };
+                        Val::F(match (*op, typed) {
+                            ("in", Some(c)) => x.is_in(&y).and(&c),
+                            ("!in", Some(c)) => x.is_in(&y).and(&c).not(),
+                            ("in", None) => x.is_in(&y),
+                            ("=", _) => x.equals(&y),
+                            ("!=", _) => x.equals(&y).not(),
+                            _ => x.is_in(&y).not(),
+                        })
+                    }
+                    "&&" | "||" | "=>" | "<=>" => {
+                        let x = self.formula(a, env)?;
+                        let y = self.formula(b, env)?;
+                        Val::F(match *op {
+                            "&&" => x.and(&y),
+                            "||" => x.or(&y),
+                            "=>" => x.implies(&y),
+                            _ => x.iff(&y),
+                        })
+                    }
+                    "until" | "releases" | "since" | "triggered" => {
+                        let top = match *op {
+                            "until" => TemporalBinaryOp::Until,
+                            "releases" => TemporalBinaryOp::Releases,
+                            "since" => TemporalBinaryOp::Since,
+                            _ => TemporalBinaryOp::Triggered,
+                        };
+                        let x = self.formula(a, env)?;
+                        let y = self.formula(b, env)?;
+                        Val::F(x.temporal_binary(top, &y))
+                    }
+                    // `->` and the arrows with multiplicities: outside a field's
+                    // type, a product.
+                    _ => Val::E(self.expr(a, env)?.product(&self.expr(b, env)?)),
+                }
             }
-            Term::Infix(op, a, b) => match *op {
-                // An overloaded field after a join, a restriction, or under
-                // a closure or a transpose: the one the other side's type
-                // picks out.
-                "." | "<:" if self.overloaded_term(b, env).is_some() => {
-                    let (f, tr) = self.overloaded_term(b, env).expect("checked in the guard");
-                    let x = self.expr(a, env)?;
-                    // The left side's last column, which for `<:` is its only
-                    // one, meets the field's first, or under `~` its last.
-                    let sigs: Vec<String> = self
-                        .col_types(&x)
-                        .and_then(|t| t.last().cloned())
-                        .unwrap_or_default();
-                    let field = self.pick_field(f, &sigs, tr != Some("~"), b.pos)?;
-                    let field = match tr {
-                        Some("^") => field.closure(),
-                        Some("*") => field.reflexive_closure(),
-                        Some("~") => field.transpose(),
-                        _ => field,
-                    };
-                    Val::E(if *op == "." {
-                        x.join(&field)
-                    } else {
-                        x.domain_restriction(&field)
-                    })
-                }
-                ":>" | "." if self.overloaded_term(a, env).is_some() => {
-                    let (f, tr) = self.overloaded_term(a, env).expect("checked in the guard");
-                    let y = self.expr(b, env)?;
-                    // The right side's first column, which for `:>` is its
-                    // only one, meets the field's last, or under `~` its first.
-                    let sigs: Vec<String> = self
-                        .col_types(&y)
-                        .and_then(|t| t.first().cloned())
-                        .unwrap_or_default();
-                    let field = self.pick_field(f, &sigs, tr == Some("~"), a.pos)?;
-                    let field = match tr {
-                        Some("^") => field.closure(),
-                        Some("*") => field.reflexive_closure(),
-                        Some("~") => field.transpose(),
-                        _ => field,
-                    };
-                    Val::E(if *op == "." {
-                        field.join(&y)
-                    } else {
-                        field.range_restriction(&y)
-                    })
-                }
-                "." => {
-                    // `a.p` calls `p` with `a` when `p` has parameters; a
-                    // function without parameters is joined, as a relation.
-                    if let Term::Name(f) = &b.term
-                        && self.param_count(f).is_some_and(|k| k > 0)
-                        && !env.vars.iter().any(|(n, _)| n == f)
-                    {
-                        let recv = self.val(a, env)?;
-                        return self.call(f, vec![recv], b.pos);
-                    }
-                    Val::E(self.expr(a, env)?.join(&self.expr(b, env)?))
-                }
-                "+" | "-" | "&" | "++" | "<:" | ":>" => {
-                    let bop = match *op {
-                        "+" => BinaryOp::Union,
-                        "-" => BinaryOp::Difference,
-                        "&" => BinaryOp::Intersection,
-                        "++" => BinaryOp::Override,
-                        "<:" => BinaryOp::DomainRestriction,
-                        _ => BinaryOp::RangeRestriction,
-                    };
-                    let x = self.expr(a, env)?;
-                    let y = self.expr(b, env)?;
-                    Val::E(x.apply_binary(bop, &y))
-                }
-                // LOGIC.md 15.1: integers compare as integers; `=` and `!=`
-                // only when both sides are integers, as in Alloy.
-                "<" | ">" | "=<" | ">=" => {
-                    let x = self.int(a, env)?;
-                    let y = self.int(b, env)?;
-                    let cmp = match *op {
-                        "<" => IntComparison::Less,
-                        ">" => IntComparison::Greater,
-                        "=<" => IntComparison::LessOrEqual,
-                        _ => IntComparison::GreaterOrEqual,
-                    };
-                    Val::F(x.compare_with(cmp, &y))
-                }
-                "in" | "=" | "!=" | "!in" => {
-                    let va = self.val(a, env)?;
-                    let vb = self.val(b, env)?;
-                    if let (Val::I(x), Val::I(y), "=" | "!=") = (&va, &vb, *op) {
-                        let eq = x.equals(y);
-                        return Some(Val::F(if *op == "=" { eq } else { eq.not() }));
-                    }
-                    let x = self.as_expr(va, a.pos)?;
-                    let y = self.as_expr(vb, b.pos)?;
-                    // `r in A -> lone B` also says what the arrow's
-                    // multiplicity says of `r`.
-                    let typed = if matches!(*op, "in" | "!in") && Self::has_mult(b) {
-                        Some(Formula::and_all(self.constrain(&x, b, env)?))
-                    } else {
-                        None
-                    };
-                    Val::F(match (*op, typed) {
-                        ("in", Some(c)) => x.is_in(&y).and(&c),
-                        ("!in", Some(c)) => x.is_in(&y).and(&c).not(),
-                        ("in", None) => x.is_in(&y),
-                        ("=", _) => x.equals(&y),
-                        ("!=", _) => x.equals(&y).not(),
-                        _ => x.is_in(&y).not(),
-                    })
-                }
-                "&&" | "||" | "=>" | "<=>" => {
-                    let x = self.formula(a, env)?;
-                    let y = self.formula(b, env)?;
-                    Val::F(match *op {
-                        "&&" => x.and(&y),
-                        "||" => x.or(&y),
-                        "=>" => x.implies(&y),
-                        _ => x.iff(&y),
-                    })
-                }
-                "until" | "releases" | "since" | "triggered" => {
-                    let top = match *op {
-                        "until" => TemporalBinaryOp::Until,
-                        "releases" => TemporalBinaryOp::Releases,
-                        "since" => TemporalBinaryOp::Since,
-                        _ => TemporalBinaryOp::Triggered,
-                    };
-                    let x = self.formula(a, env)?;
-                    let y = self.formula(b, env)?;
-                    Val::F(x.temporal_binary(top, &y))
-                }
-                // `->` and the arrows with multiplicities: outside a field's
-                // type, a product.
-                _ => Val::E(self.expr(a, env)?.product(&self.expr(b, env)?)),
-            },
             Term::IfElse(c, a, b) => {
                 let cond = self.formula(c, env)?;
                 match (self.val(a, env)?, self.val(b, env)?) {
@@ -2151,21 +2153,20 @@ impl<'t> Reader<'t> {
                     }
                 }
             }
-            Term::Box(e, args)
+            Term::Box(e, args) => {
                 if self.prefer.is_none()
                     && self.ambiguous_ordering(e, env)
                     && let Some(o) = args
                         .first()
-                        .and_then(|a| self.ordering_by_type(a, false, env)) =>
-            {
-                // LOGIC.md 15.1: `min [ks]` with several orderings open is
-                // the ordering of its argument's type.
-                let old = self.prefer.replace(o);
-                let out = self.val_unplaced(n, env);
-                self.prefer = old;
-                return out;
-            }
-            Term::Box(e, args) => {
+                        .and_then(|a| self.ordering_by_type(a, false, env))
+                {
+                    // LOGIC.md 15.1: `min [ks]` with several orderings open is
+                    // the ordering of its argument's type.
+                    let old = self.prefer.replace(o);
+                    let out = self.val_unplaced(n, env);
+                    self.prefer = old;
+                    return out;
+                }
                 // `int[e]` is the sum of `e`'s integer atoms and `Int[n]` the
                 // atom of `n` (LOGIC.md 15.1).
                 if let Term::Name(f) = &e.term
