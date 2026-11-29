@@ -14,7 +14,20 @@ struct Task {
     model: String,
     command: String,
     hole: bool,
+    expect: Option<String>,
     prose: String,
+}
+
+impl Task {
+    fn expected_verdict(&self) -> &str {
+        if let Some(e) = &self.expect {
+            e
+        } else if self.hole {
+            "counterexample"
+        } else {
+            "holds"
+        }
+    }
 }
 
 fn tasks(root: &Path) -> Result<Vec<Task>, String> {
@@ -38,17 +51,18 @@ fn tasks(root: &Path) -> Result<Vec<Task>, String> {
                 .strip_prefix("---\n")
                 .and_then(|t| t.split_once("\n---\n"))
                 .ok_or_else(|| format!("agents: {name}: no `---` header"))?;
-            let field = |k: &str| {
+            let opt = |k: &str| {
                 header
                     .lines()
                     .find_map(|l| l.strip_prefix(&format!("{k}: ")))
                     .map(str::to_string)
-                    .ok_or_else(|| format!("agents: {name}: no `{k}`"))
             };
+            let field = |k: &str| opt(k).ok_or_else(|| format!("agents: {name}: no `{k}`"));
             Ok(Task {
                 model: field("model")?,
                 command: field("command")?,
                 hole: field("hole")? == "true",
+                expect: opt("expect"),
                 prose: prose.trim().to_string(),
                 name,
             })
@@ -94,8 +108,9 @@ pub fn replay(root: &Path) -> Outcome {
 
 /// Whether an answer passes a task.
 fn passes(root: &Path, task: &Task, answer: &Value) -> Result<bool, String> {
-    if !task.hole {
-        return Ok(answer["verdict"] == "holds");
+    let want = task.expected_verdict();
+    if want != "counterexample" {
+        return Ok(answer["verdict"] == want);
     }
     let text = std::fs::read_to_string(root.join(&task.model)).map_err(|e| e.to_string())?;
     elinvar_cli::verbs::replay(&task.model, &text, &task.command, answer)
@@ -116,7 +131,7 @@ pub fn check(root: &Path) -> Outcome {
             Some(&t.command),
             Default::default(),
         );
-        let want = if t.hole { "counterexample" } else { "holds" };
+        let want = t.expected_verdict();
         if out.json["verdict"] != want {
             eprintln!(
                 "agents: {}: the reference gives {}, not {want}",

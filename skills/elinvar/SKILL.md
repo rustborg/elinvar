@@ -17,11 +17,15 @@ reading them one at a time does not find.
 ## The loop
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
+   Or turn a SQL schema into a starter model with `elinvar import schema.sql`.
 2. `elinvar check model.als --json`. One call per check; nothing is kept between calls.
+   Add `--explain` to get the minimal unsatisfiable core of named facts when a check
+   gives `holds` or `vacuous`.
 3. Read the verdict. On a counterexample, read its `story`: the steps that break the
-   promise, already shrunk to the fewest atoms.
+   promise, already shrunk to the fewest atoms. Render it with
+   `elinvar render result.json --mermaid` (or `--dot`).
 4. Fix the design, or the model if it says something the design does not, and check
-   again.
+   again. Compare two revisions directly with `elinvar diff old.als new.als --json`.
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.
@@ -70,16 +74,21 @@ check NoLeak for 3 but 6 steps
   `elinvar check model.als NAME`.
 
 The subset: signatures (`abstract`, `one`, `lone`, `some`, `extends`, `in`, `var`,
-`enum`), fields with multiplicities, arrows, and type-resolved overloading, facts,
-predicates and functions, assertions, `run` and `check` with scopes, bitwidths (`for 5 Int`),
-steps, and `expect`; the operators of relational logic (`. -> + - & ++ <: :> ~ ^ * []`),
-bounded wrapping integers (`#`, `Int`, `int`, `sum`, comparisons, and `util/integer`),
-quantifiers, `let`, comprehension, `open` (`util/ordering`, `util/relation`, `util/graph`,
-`util/boolean`, and local `.als` modules beside the file), and the temporal operators
-(`always eventually after before historically once until releases since triggered` and `'`).
-Not read: sequences, strings, unbounded `1.. steps`, `sum disj`, recursive predicates or
-functions, and other `util/` library modules. Each is an `als.unsupported` error with its
-line, never a wrong answer.
+`enum`), fields with multiplicities, arrows, sequences (`seq T`, `seq/Int`, `for N seq`),
+and type-resolved overloading, facts, predicates and functions, assertions, `run` and
+`check` with scopes, bitwidths (`for 5 Int`), steps, and `expect`; the operators of
+relational logic (`. -> + - & ++ <: :> ~ ^ * []`), bounded wrapping integers (`#`, `Int`,
+`int`, `sum`, comparisons, `int/max`, `int/min`, `int/next`, `int/prev`, `prevs`,
+`nexts`, and `util/integer`), sequences (`util/sequniv` operations: `elems`, `inds`,
+`first`, `last`, `rest`, `butlast`, `add`, `delete`, `insert`, `setAt`, `subseq`,
+`append`, `hasDups`, `isEmpty`, `idxOf`, `lastIdxOf`, `indsOf`, `afterLastIdx`,
+`maxIdx`, `minIdx`), quantifiers, `let`, comprehension, `open` (`util/ordering`,
+`util/relation`, `util/graph`, `util/boolean`, `util/sequniv`, and local `.als` modules
+beside the file), and the temporal operators (`always eventually after before
+historically once until releases since triggered` and `'`).
+Not read: strings, unbounded `1.. steps`, `sum disj`, recursive predicates or functions,
+and other `util/` library modules. Each is an `als.unsupported` error with its line,
+never a wrong answer.
 
 ## What not to claim
 
