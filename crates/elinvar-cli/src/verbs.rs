@@ -90,8 +90,11 @@ pub fn solve(
         );
         return error_output(verb, vec![e]);
     }
+    // Each command is solved on its own thread; its report depends on it
+    // alone, and the reports come back in the file's order (AGENTS.md law 16).
+    use rayon::prelude::*;
     let reports = chosen
-        .into_iter()
+        .into_par_iter()
         .map(|spec| {
             let mut cmd = model.command(spec);
             if let Some(k) = over.scope {

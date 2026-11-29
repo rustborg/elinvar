@@ -13,3 +13,6 @@ elinvar = { path = "../elinvar", version = "0.1.0" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rayon = "1.12.0"

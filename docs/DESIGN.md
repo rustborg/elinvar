@@ -465,7 +465,11 @@ everywhere (R14). That needs every step to be a function of its input:
   clauses come last, in a fixed order.
 - No collection on a result path iterates in hash order (AGENTS.md law 16).
 - The default solver runs with a fixed seed, one thread, and no time-based
-  decision.
+  decision. Separate solves may run on separate threads, as the command
+  line runs a file's commands and the comparison with Alloy runs the
+  corpus's, because each result depends on its own command alone and the
+  results are reported in a fixed order; two threads never share one
+  solve.
 - Shrinking tries its candidates in a fixed order ([section 9.6](#96-stories-and-shrinking)).
 
 The check: the corpus's first instances and their order are golden files,
@@ -963,6 +967,12 @@ Decided on 2026-11-28, by the user:
   counter in `elinvar` (section 10). The solver's hot path, unit
   propagation, walks pointers and gains nothing from SIMD, so it does not
   use it.
+- Threads, through `rayon`, asked for by the user on 2026-11-29: the
+  command line solves a file's commands in parallel, and the comparison
+  with Alloy in `cargo x corpus` runs its commands in parallel. The library
+  stays single-threaded (AGENTS.md law 23), and one solve is never split,
+  since which thread finished first would then choose the answer
+  ([section 7.8](#78-determinism)).
 
 Assumed on 2026-11-28 while the user's answers are pending, each the
 recommended option of a question put to them; each is easy to reverse:

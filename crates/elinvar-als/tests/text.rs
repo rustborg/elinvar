@@ -234,40 +234,53 @@ fn agrees_with_alloy() {
             None => by_file.push((file.to_string(), vec![entry])),
         }
     }
-    let (mut agree, mut unread, mut disagree, mut unsettled) =
-        (0, Vec::new(), Vec::new(), Vec::new());
     // `ELINVAR_CORPUS_FILE=<path>` compares that file alone.
     let only = std::env::var("ELINVAR_CORPUS_FILE").ok();
-    for (file, commands) in &by_file {
-        if only.as_ref().is_some_and(|o| o != file) {
-            continue;
-        }
-        let path = if file.starts_with("corpus/") {
-            root().join(file)
-        } else {
-            match upstream(file) {
-                Some(p) => p,
-                None => continue,
-            }
-        };
-        let text = std::fs::read_to_string(&path).unwrap();
-        // Alloy's 16 integer atoms are in every universe (LOGIC.md 10), and
-        // a model's own modules are found beside it.
-        let options = elinvar_als::ReadOptions::default().alloy_int_atoms(true);
-        let path_str = path.to_string_lossy().into_owned();
-        let loader =
-            |m: &str| std::fs::read_to_string(elinvar_als::module_file(&path_str, &text, m)).ok();
-        let Ok(model) = elinvar_als::read_with_loader(file, &text, options, &loader) else {
-            unread.push(file.clone());
-            continue;
-        };
-        for (index, label, answer) in commands {
+    // Files are read, and commands run, on as many threads as there are
+    // cores; each command's outcome depends on it alone, and the outcomes
+    // are reported in the order of the file (AGENTS.md law 16).
+    use rayon::prelude::*;
+    let read: Vec<(&String, &Answers, Option<elinvar_als::AlsModel>)> = by_file
+        .par_iter()
+        .filter(|(file, _)| only.as_ref().is_none_or(|o| o == file))
+        .filter_map(|(file, commands)| {
+            let path = if file.starts_with("corpus/") {
+                root().join(file)
+            } else {
+                upstream(file)?
+            };
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Alloy's 16 integer atoms are in every universe (LOGIC.md 10),
+            // and a model's own modules are found beside it.
+            let options = elinvar_als::ReadOptions::default().alloy_int_atoms(true);
+            let path_str = path.to_string_lossy().into_owned();
+            let loader = |m: &str| {
+                std::fs::read_to_string(elinvar_als::module_file(&path_str, &text, m)).ok()
+            };
+            let model = elinvar_als::read_with_loader(file, &text, options, &loader).ok();
+            Some((file, commands, model))
+        })
+        .collect();
+    enum Outcome {
+        Agree(String),
+        Disagree(String),
+        Unsettled(String),
+        Unread(String),
+        Skipped,
+    }
+    let jobs: Vec<(&String, &elinvar_als::AlsModel, &(usize, String, String))> = read
+        .iter()
+        .filter_map(|(file, commands, model)| model.as_ref().map(|m| (file, commands, m)))
+        .flat_map(|(file, commands, m)| commands.iter().map(move |c| (*file, m, c)))
+        .collect();
+    let outcomes: Vec<Outcome> = jobs
+        .par_iter()
+        .map(|&(file, model, (index, label, answer))| {
             let Some(spec) = model.commands.get(*index) else {
-                disagree.push(format!("{file} {index} {label}: no such command"));
-                continue;
+                return Outcome::Disagree(format!("{file} {index} {label}: no such command"));
             };
             if answer != "SAT" && answer != "UNSAT" {
-                continue;
+                return Outcome::Skipped;
             }
             // A budget per command: one that runs out is listed as
             // unsettled, not as agreeing or disagreeing.
@@ -276,32 +289,49 @@ fn agrees_with_alloy() {
                 .budget(elinvar::sat::Budget::conflicts(2_000_000))
                 .report();
             if r.verdict == Some(Verdict::Unknown) {
-                unsettled.push(format!("{file} {index} {label}"));
-                continue;
+                return Outcome::Unsettled(format!("{file} {index} {label}"));
             }
             // A command the reader cannot run, such as one with unbounded
             // steps, is listed with the files not read.
             if !r.errors.is_empty() && r.errors.iter().all(|e| e.code == "als.unsupported") {
-                unread.push(format!("{file} {index} {label}"));
-                continue;
+                return Outcome::Unread(format!("{file} {index} {label}"));
             }
             let sat = match r.verdict {
                 Some(Verdict::Found | Verdict::Counterexample) => Some(true),
                 Some(Verdict::None | Verdict::Holds | Verdict::Vacuous) => Some(false),
                 _ => None,
             };
-            println!(
+            let line = format!(
                 "{file} {index} {label}: Alloy {answer}, Elinvar {:?}",
                 r.verdict
             );
             if sat == Some(answer == "SAT") {
-                agree += 1;
+                Outcome::Agree(line)
             } else {
-                disagree.push(format!(
-                    "{file} {index} {label}: Alloy {answer}, Elinvar {:?}",
-                    r.verdict
-                ));
+                Outcome::Disagree(line)
             }
+        })
+        .collect();
+    let (mut agree, mut unread, mut disagree, mut unsettled) =
+        (0, Vec::new(), Vec::new(), Vec::new());
+    for (file, _, model) in &read {
+        if model.is_none() {
+            unread.push((*file).clone());
+        }
+    }
+    for o in outcomes {
+        match o {
+            Outcome::Agree(line) => {
+                println!("{line}");
+                agree += 1;
+            }
+            Outcome::Disagree(line) => {
+                println!("{line}");
+                disagree.push(line);
+            }
+            Outcome::Unsettled(c) => unsettled.push(c),
+            Outcome::Unread(c) => unread.push(c),
+            Outcome::Skipped => {}
         }
     }
     println!(
