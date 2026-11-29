@@ -99,7 +99,9 @@ fn explain_and_help() {
     ] {
         assert!(text.contains(code), "{code}");
     }
-    for verb in ["check", "run", "diff", "import", "eval", "explain", "serve"] {
+    for verb in [
+        "check", "run", "diff", "import", "render", "eval", "explain", "serve",
+    ] {
         let (code, text) = elinvar(&[verb, "--help"]);
         assert_eq!(code, 0, "{verb}");
         assert!(text.starts_with("elinvar"), "{verb}");
@@ -148,7 +150,15 @@ fn mcp_session() {
         .collect();
     assert_eq!(
         names,
-        ["check", "run", "diff", "import_sql", "eval", "explain"]
+        [
+            "check",
+            "run",
+            "diff",
+            "import_sql",
+            "render",
+            "eval",
+            "explain"
+        ]
     );
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let result: Value = serde_json::from_str(text).unwrap();
@@ -239,4 +249,43 @@ fn import_sql_produces_runnable_alloy_model() {
     assert_eq!(code, 0, "{out}");
     let (code, out) = elinvar(&["check", als_path.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn render_dot_and_mermaid_for_instance_and_trace() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-render-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Static instance (hierarchy counterexample).
+    let (_, json) = elinvar(&["check", &hole("hierarchy.als"), "EveryoneHasATop", "--json"]);
+    let inst_res = dir.join("hierarchy.json");
+    std::fs::write(&inst_res, json).unwrap();
+    let (code, dot) = elinvar(&["render", inst_res.to_str().unwrap(), "--dot"]);
+    assert_eq!(code, 0, "{dot}");
+    assert!(dot.starts_with("digraph elinvar {"));
+    assert!(dot.contains("manager"));
+    let (code, mmd) = elinvar(&["render", inst_res.to_str().unwrap(), "--mermaid"]);
+    assert_eq!(code, 0, "{mmd}");
+    assert!(mmd.starts_with("flowchart LR"));
+    assert!(mmd.contains("manager"));
+
+    // Temporal trace (sharing counterexample), full and single state.
+    let (_, json) = elinvar(&["check", &hole("sharing.als"), "NotesNeedAccess", "--json"]);
+    let trace_res = dir.join("sharing.json");
+    std::fs::write(&trace_res, json).unwrap();
+    let (code, dot) = elinvar(&["render", trace_res.to_str().unwrap(), "--dot"]);
+    assert_eq!(code, 0, "{dot}");
+    assert!(dot.contains("subgraph cluster_state_0"));
+    assert!(dot.contains("subgraph cluster_state_3"));
+    let (code, mmd) = elinvar(&[
+        "render",
+        trace_res.to_str().unwrap(),
+        "--format",
+        "mermaid",
+        "--state",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{mmd}");
+    assert!(mmd.starts_with("flowchart LR"));
+    assert!(mmd.contains("shared"));
 }

@@ -4,7 +4,7 @@
 
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
-use elinvar::{DiffVerdict, Options, Report, Verdict, diff_models};
+use elinvar::{DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance};
 use elinvar_als::Evaluable;
 use serde_json::{Value, json};
 
@@ -326,6 +326,176 @@ pub fn import_sql(file: &str, sql: &str) -> Output {
             status: 0,
         },
         Err(errors) => error_output("import", errors),
+    }
+}
+
+/// Rebuilds an `Instance` from JSON without needing the model file, using the
+/// relation names and arities recorded in the JSON.
+fn instance_from_json(v: &Value) -> Result<Instance, String> {
+    let atoms: Vec<&str> = v["atoms"]
+        .as_array()
+        .ok_or("an instance without atoms")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let u = Universe::new(atoms).map_err(|e| e.message)?;
+    let mut inst = Instance::new(&u);
+    for r in v["relations"]
+        .as_array()
+        .ok_or("an instance without relations")?
+    {
+        let name = r["name"].as_str().ok_or("a relation without a name")?;
+        let arity = r["arity"].as_u64().ok_or("a relation without arity")? as usize;
+        let rel = Relation::new(name, arity);
+        let tuples: Vec<Vec<&str>> = r["tuples"]
+            .as_array()
+            .ok_or("a relation without tuples")?
+            .iter()
+            .map(|t| {
+                t.as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
+        let set = u.tuple_set(arity, &refs).map_err(|e| e.message)?;
+        inst.set(&rel, set).map_err(|e| e.message)?;
+    }
+    Ok(inst)
+}
+
+/// `render`: turns a result JSON's instance or trace into Graphviz DOT or
+/// Mermaid (REQUIREMENTS.md section 3).
+pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Output {
+    let fmt_name = match format {
+        DiagramFormat::Dot => "dot",
+        DiagramFormat::Mermaid => "mermaid",
+        _ => "dot",
+    };
+    let rendered = if result["instance"].is_object() {
+        instance_from_json(&result["instance"]).map(|i| render_instance(&i, format))
+    } else if result["trace"].is_object() {
+        let t = &result["trace"];
+        let states_v = t["states"].as_array().cloned().unwrap_or_default();
+        if let Some(k) = state
+            && k >= states_v.len()
+        {
+            Err(format!(
+                "state {k} is out of range (trace has {} states)",
+                states_v.len()
+            ))
+        } else {
+            (|| -> Result<String, String> {
+                let fixed = instance_from_json(&t["fixed"])?;
+                let mut states = Vec::with_capacity(states_v.len());
+                for s in &states_v {
+                    states.push(instance_from_json(s)?);
+                }
+                let mut out = String::new();
+                if let Some(k) = state {
+                    // Merge fixed and state k into one instance over fixed's universe.
+                    let mut combined = fixed.clone();
+                    for (r, ts) in states[k].entries() {
+                        let tuples: Vec<Vec<String>> = ts
+                            .iter()
+                            .map(|tup| tup.names().iter().map(|s| (*s).to_string()).collect())
+                            .collect();
+                        let refs: Vec<Vec<&str>> = tuples
+                            .iter()
+                            .map(|row| row.iter().map(String::as_str).collect())
+                            .collect();
+                        let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+                        let set = combined
+                            .universe()
+                            .tuple_set(r.arity(), &slices)
+                            .map_err(|e| e.message)?;
+                        combined
+                            .set(&Relation::new(r.name(), r.arity()), set)
+                            .map_err(|e| e.message)?;
+                    }
+                    out = render_instance(&combined, format);
+                } else {
+                    match format {
+                        DiagramFormat::Dot => {
+                            out.push_str("digraph elinvar {\n  rankdir=LR;\n  node [shape=box];\n")
+                        }
+                        DiagramFormat::Mermaid => out.push_str("flowchart LR\n"),
+                        _ => out.push_str("digraph elinvar {\n"),
+                    }
+                    for (k, st) in states.iter().enumerate() {
+                        let mut combined = fixed.clone();
+                        for (r, ts) in st.entries() {
+                            let tuples: Vec<Vec<String>> = ts
+                                .iter()
+                                .map(|tup| tup.names().iter().map(|s| (*s).to_string()).collect())
+                                .collect();
+                            let refs: Vec<Vec<&str>> = tuples
+                                .iter()
+                                .map(|row| row.iter().map(String::as_str).collect())
+                                .collect();
+                            let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+                            let set = combined
+                                .universe()
+                                .tuple_set(r.arity(), &slices)
+                                .map_err(|e| e.message)?;
+                            combined
+                                .set(&Relation::new(r.name(), r.arity()), set)
+                                .map_err(|e| e.message)?;
+                        }
+                        let sub = render_instance(&combined, format);
+                        match format {
+                            DiagramFormat::Dot => {
+                                out.push_str(&format!(
+                                    "  subgraph cluster_state_{k} {{\n    label=\"state {k}\";\n"
+                                ));
+                                for line in sub.lines().skip(3) {
+                                    if line.trim() == "}" {
+                                        continue;
+                                    }
+                                    // Prefix node ids with state index so subgraphs stay disjoint.
+                                    let prefixed = line.replacen('"', &format!("\"s{k}_"), 1);
+                                    let prefixed =
+                                        prefixed.replacen("-> \"", &format!("-> \"s{k}_"), 1);
+                                    out.push_str("  ");
+                                    out.push_str(&prefixed);
+                                    out.push('\n');
+                                }
+                                out.push_str("  }\n");
+                            }
+                            DiagramFormat::Mermaid => {
+                                out.push_str(&format!("  subgraph state_{k}[\"state {k}\"]\n"));
+                                for line in sub.lines().skip(1) {
+                                    out.push_str("  ");
+                                    out.push_str(&line.replace("n_", &format!("s{k}_")));
+                                    out.push('\n');
+                                }
+                                out.push_str("  end\n");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if format == DiagramFormat::Dot {
+                        out.push_str("}\n");
+                    }
+                }
+                Ok(out)
+            })()
+        }
+    } else {
+        Err("the result has no instance and no trace to render".to_string())
+    };
+    match rendered {
+        Ok(diagram) => Output {
+            json: json!({
+                "elinvar": 1,
+                "format": fmt_name,
+                "state": state,
+                "diagram": diagram,
+            }),
+            text: diagram,
+            status: 0,
+        },
+        Err(m) => eval_error(m),
     }
 }
 

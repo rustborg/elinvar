@@ -58,6 +58,19 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "render",
+            "description": "Render an instance or trace from a check or run result as Graphviz DOT or Mermaid.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "result": { "type": "object", "description": "one result object from check or run" },
+                    "format": { "type": "string", "enum": ["dot", "mermaid"], "description": "output diagram format (default dot)" },
+                    "state": { "type": "integer", "minimum": 0, "description": "for a trace, render only this state" }
+                },
+                "required": ["result"]
+            }
+        },
+        {
             "name": "eval",
             "description": "Evaluate an expression or formula on the instance or trace of a result from check or run, at a state, without solving again.",
             "inputSchema": {
@@ -117,6 +130,15 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
             Ok(verbs::import_sql("schema.sql", sql))
+        }
+        "render" => {
+            let format = match args["format"].as_str() {
+                None | Some("dot") => elinvar::DiagramFormat::Dot,
+                Some("mermaid") => elinvar::DiagramFormat::Mermaid,
+                Some(other) => return Err(format!("unknown format `{other}`")),
+            };
+            let state = args["state"].as_u64().map(|n| n as usize);
+            Ok(verbs::render(&args["result"], format, state))
         }
         "eval" => {
             let expr = args["expression"]

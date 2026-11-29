@@ -17,12 +17,13 @@ verbs:
   run FILE [NAME]          run every run command, or the one named
   diff OLD NEW             compare two Alloy models and show cases allowed by one only
   import FILE              import SQL DDL (CREATE TABLE) into an Alloy 6 model
+  render RESULT            render a result JSON's instance or trace as Graphviz dot or Mermaid
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
   explain [CODE|schema:result]
                            explain an error code, print the result's JSON Schema, or
                            list every code
-  serve --mcp              offer check, run, diff, import_sql, eval, and explain as MCP tools over stdio
+  serve --mcp              offer all verbs as MCP tools over stdio
 
 `elinvar <verb> --help` explains each verb in full.
 
@@ -95,6 +96,21 @@ flags:
 
 exit status: 0 imported; 3 errors.";
 
+const RENDER_HELP: &str =
+    "elinvar render RESULT [--format dot|mermaid] [--dot] [--mermaid] [--state K] [--json]
+
+Renders the instance or trace of RESULT (a JSON file from `elinvar check --json`
+or `elinvar run --json`) as Graphviz DOT (default) or Mermaid.
+
+flags:
+  --format FMT  output format: `dot` (default) or `mermaid`
+  --dot         shorthand for `--format dot`
+  --mermaid     shorthand for `--format mermaid`
+  --state K     for a trace, render only state K (from 0)
+  --json        print `{ elinvar, format, state, diagram }` as JSON
+
+exit status: 0 rendered; 3 errors.";
+
 const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--json]
 
 Evaluates EXPR, an expression or a formula in the model of FILE, on the instance
@@ -125,7 +141,8 @@ struct Args {
     help: bool,
     mcp: bool,
     over: Overrides,
-    state: usize,
+    state: Option<usize>,
+    format: elinvar::DiagramFormat,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -135,7 +152,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         help: false,
         mcp: false,
         over: Overrides::default(),
-        state: 0,
+        state: None,
+        format: elinvar::DiagramFormat::Dot,
     };
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -149,10 +167,20 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--explain" => a.over.explain = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
+            "--dot" => a.format = elinvar::DiagramFormat::Dot,
+            "--mermaid" => a.format = elinvar::DiagramFormat::Mermaid,
+            "--format" => match it.next().map(String::as_str) {
+                Some("dot") => a.format = elinvar::DiagramFormat::Dot,
+                Some("mermaid") => a.format = elinvar::DiagramFormat::Mermaid,
+                Some(other) => {
+                    return Err(format!("unknown format `{other}` (use `dot` or `mermaid`)"));
+                }
+                None => return Err("--format needs `dot` or `mermaid`".to_string()),
+            },
             "--scope" => a.over.scope = Some(number("--scope")?),
             "--steps" => a.over.steps = Some(number("--steps")?),
             "--budget" => a.over.budget = Some(number("--budget")? as u64),
-            "--state" => a.state = number("--state")?,
+            "--state" => a.state = Some(number("--state")?),
             f if f.starts_with("--") => return Err(format!("unknown flag `{f}`")),
             _ => a.positional.push(x.clone()),
         }
@@ -252,6 +280,24 @@ fn main() -> ExitCode {
             };
             print(&verbs::import_sql(file, &sql), a.json)
         }
+        "render" => {
+            if a.help {
+                println!("{RENDER_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            let [result] = p[..] else {
+                return usage("expected RESULT (a result JSON file)", RENDER_HELP);
+            };
+            let result_text = match read(result) {
+                Ok(r) => r,
+                Err(m) => return usage(&m, RENDER_HELP),
+            };
+            let value: serde_json::Value = match serde_json::from_str(&result_text) {
+                Ok(v) => v,
+                Err(e) => return usage(&format!("`{result}` is not JSON: {e}"), RENDER_HELP),
+            };
+            print(&verbs::render(&value, a.format, a.state), a.json)
+        }
         "eval" => {
             if a.help {
                 println!("{EVAL_HELP}");
@@ -268,7 +314,10 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(e) => return usage(&format!("`{result}` is not JSON: {e}"), EVAL_HELP),
             };
-            print(&verbs::eval(file, &text, &value, expr, a.state), a.json)
+            print(
+                &verbs::eval(file, &text, &value, expr, a.state.unwrap_or(0)),
+                a.json,
+            )
         }
         "explain" => {
             if a.help {
