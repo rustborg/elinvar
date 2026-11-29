@@ -325,15 +325,15 @@ fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
     }
 }
 
-/// LOGIC.md 14.1: the first state where `P` fails, for `always P`.
+/// LOGIC.md 14.1: the first state where `P` fails, for `always P`, a
+/// single-formula block holding it, or `A implies always P`.
 fn broken_at(assertion: &Formula, trace: &Trace) -> Option<usize> {
-    // A block of one formula, as model text writes an assertion, is that
-    // formula.
     let mut a = assertion;
-    while let FormulaKind::And(fs) = a.kind() {
-        match fs.as_slice() {
-            [only] => a = only,
-            _ => return None,
+    loop {
+        match a.kind() {
+            FormulaKind::And(fs) if fs.len() == 1 => a = &fs[0],
+            FormulaKind::Implies(_, rhs) => a = rhs,
+            _ => break,
         }
     }
     let FormulaKind::Temporal(TemporalOp::Always, p) = a.kind() else {
@@ -640,10 +640,13 @@ pub fn story(r: &Report) -> String {
             } else {
                 "COUNTEREXAMPLE"
             };
-            let size = r.shrunk_to.as_ref().unwrap_or(&r.scope);
+            let (prep, size) = match &r.shrunk_to {
+                Some(s) => ("with", s),
+                None => ("in scope", &r.scope),
+            };
             match &r.trace {
                 None => {
-                    let _ = writeln!(out, "{title}: {word} with {}", sizes_text(size));
+                    let _ = writeln!(out, "{title}: {word} {prep} {}", sizes_text(size));
                     if let Some(i) = &r.instance {
                         instance_lines(&mut out, i, "  ");
                     }
@@ -651,7 +654,7 @@ pub fn story(r: &Report) -> String {
                 Some(t) => {
                     let _ = writeln!(
                         out,
-                        "{title}: {word} in {} states, with {}",
+                        "{title}: {word} in {} states, {prep} {}",
                         t.states.len(),
                         sizes_text(size)
                     );

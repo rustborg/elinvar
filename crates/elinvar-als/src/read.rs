@@ -945,6 +945,7 @@ impl<'t> Reader<'t> {
                     }
                     _ => {}
                 }
+                self.m.set_place(&e, self.place(*pos));
                 self.sigs.push((name.clone(), e));
             }
             if rest.len() == before {
@@ -1224,9 +1225,12 @@ impl<'t> Reader<'t> {
                         if cols.iter().any(Vec::is_empty) {
                             continue;
                         }
-                        // A second field of one name is named after its
-                        // signature too, so relations keep distinct names.
-                        let rel_name = if self.fields.iter().any(|(n, _, _)| n == fname) {
+                        // A second field of one name, or a field sharing a
+                        // signature's name, is named after its signature too,
+                        // so relations keep distinct names.
+                        let rel_name = if self.fields.iter().any(|(n, _, _)| n == fname)
+                            || self.sigs.iter().any(|(n, _)| n == fname)
+                        {
                             format!("{sig_name}.{fname}")
                         } else {
                             fname.clone()
@@ -1234,6 +1238,7 @@ impl<'t> Reader<'t> {
                         let col_refs: Vec<Vec<&Expr>> =
                             cols.iter().map(|c| c.iter().collect()).collect();
                         let rel = self.m.relation_over_unions(&rel_name, &col_refs, d.var);
+                        self.m.set_place(&rel, self.place(*fpos));
                         let tf = te.join(&rel);
                         let facts = if d.mult == Some("seq") {
                             vec![self.is_seq_formula(&tf, &ty)]
@@ -2129,13 +2134,13 @@ impl<'t> Reader<'t> {
         if let Some((_, v)) = env.vars.iter().rev().find(|(n, _)| n == name) {
             return Some(v.clone());
         }
-        if let Some(e) = self.sig(name) {
-            return Some(Val::E(e));
-        }
         if let Some((_, f)) = env.this_fields.iter().rev().find(|(n, _)| n == name)
             && let Some((_, Val::E(this))) = env.vars.iter().find(|(n, _)| n == "this")
         {
             return Some(Val::E(this.join(f)));
+        }
+        if let Some(e) = self.sig(name) {
+            return Some(Val::E(e));
         }
         let field_name = self.resolve(name);
         let named: Vec<Expr> = self

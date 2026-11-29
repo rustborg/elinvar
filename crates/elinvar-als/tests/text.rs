@@ -674,3 +674,58 @@ fn module_file_supports_windows_and_unix_paths() {
         r"C:\work\sub\helper.als"
     );
 }
+
+#[test]
+fn field_sharing_sig_name_and_implication_broken_at_and_run_scope_wording() {
+    // B5: a field with the same name as a signature works, including inside a sig fact.
+    let als = r#"
+sig tags {}
+sig posts {
+  tags: one Int
+} {
+  int[tags] > 0
+}
+run Show { some posts and some tags } for 3
+"#;
+    let m = elinvar_als::read("b5.als", als).unwrap();
+    let r = m.command(m.find("Show").unwrap()).report();
+    assert_eq!(r.verdict, Some(Verdict::Found), "{}", r.story);
+    // W7: unshrunk `run` uses "in scope", not "with".
+    assert!(
+        r.story.starts_with("run Show: found in scope "),
+        "{}",
+        r.story
+    );
+
+    // B6: bounds errors from Model::bounds never point into Elinvar's own Rust source.
+    let mut dup = elinvar::Model::new();
+    let a = dup.set("A");
+    let r = dup.relation("A", &[&a, &a]);
+    dup.set_place(&r, elinvar::logic::Place::new("dup.als", 2, 5));
+    let rep = dup.run(&a.some()).scope(2).report();
+    assert_eq!(rep.errors.len(), 1);
+    assert_eq!(rep.errors[0].code, "bounds.duplicate_name");
+    assert_eq!(
+        rep.errors[0].place,
+        Some(elinvar::logic::Place::new("dup.als", 2, 5))
+    );
+
+    // W6: `broken_at` works when the assertion is written as `A implies always P`.
+    let lamp = r#"
+sig Lamp { var on: lone Lamp }
+pred init { no on }
+pred light[l: Lamp] { no l.on and on' = on + l->l }
+pred nothing { on' = on }
+assert A { (init and always (nothing or some l: Lamp | light[l])) implies always no on }
+check A for 2 but 4 steps
+"#;
+    let m = elinvar_als::read("lamp.als", lamp).unwrap();
+    let r = m.command(m.find("A").unwrap()).report();
+    assert_eq!(r.verdict, Some(Verdict::Counterexample), "{}", r.story);
+    assert_eq!(r.broken_at, Some(1), "{}", r.story);
+    assert!(
+        r.story.contains("broken at state 1, as step 2 begins"),
+        "{}",
+        r.story
+    );
+}

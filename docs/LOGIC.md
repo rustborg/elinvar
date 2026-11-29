@@ -815,7 +815,7 @@ writes and `cargo x verify` checks is current. Its fields:
 | `fully_shrunk` | whether shrinking finished within its budget |
 | `instance` | the instance, without changing relations |
 | `trace` | the trace: `fixed`, `states`, `loop_to`, and `steps`, one per state: the action and its arguments, and for each changing relation the tuples it gains and loses |
-| `broken_at` | for a counterexample to `always P`, or to a block holding only `always P`, the first state where `P` fails |
+| `broken_at` | for a counterexample to `always P`, to a block holding only `always P`, or to `A implies always P`, the first state where `P` fails |
 | `note` | for `unknown`, which budget ran out and what is known |
 | `errors` | every error, each with `code`, `message`, `fix`, and `place` |
 | `stats` | primary variables, gates, and conflicts |
@@ -829,7 +829,9 @@ and tuples are named, never numbered.
 
 The text of a result is made from the data, never the other way round. Its
 first line is the command, the verdict, and the size: for example `check
-NoCycle: COUNTEREXAMPLE with Employee: 2`. Then:
+NoCycle: COUNTEREXAMPLE with Employee: 2` when shrunk to those atoms, or
+`run Show: found in scope Employee: 3` when an unshrunk instance is found in
+that scope. Then:
 
 - An instance: each relation the user declared with its tuples, sets as
   `{A, B}` and tuples as `A -> B`, in declaration order; then each witness

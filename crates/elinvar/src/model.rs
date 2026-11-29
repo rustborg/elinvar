@@ -6,8 +6,8 @@ use crate::solve::{
     HoldsCore, Options, Outcome, StepLabel, check_with_solver, explain_core, run_with_solver,
 };
 use elinvar_logic::{
-    Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Relation, Trace, TupleSet,
-    Universe, Variable, evaluate_trace_at,
+    Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Place, Relation, Trace,
+    TupleSet, Universe, Variable, evaluate_trace_at,
 };
 use std::collections::BTreeMap;
 
@@ -71,6 +71,8 @@ struct SetDecl {
     /// The set of integer atoms, `Int` (LOGIC.md 16.1): exactly the
     /// integers of the command's bitwidth.
     ints: bool,
+    /// Where the set was declared, when known (such as model text).
+    place: Option<Place>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +81,8 @@ struct RelationDecl {
     /// Each column, as the union of the sets it ranges over.
     columns: Vec<Vec<usize>>,
     multiplicity: Option<Multiplicity>,
+    /// Where the relation was declared, when known (such as model text).
+    place: Option<Place>,
 }
 
 /// A named step with parameters (LOGIC.md 13.5).
@@ -222,6 +226,7 @@ impl Model {
             is_abstract,
             one: false,
             ints: false,
+            place: None,
         });
         e
     }
@@ -606,8 +611,22 @@ impl Model {
             relation,
             columns,
             multiplicity,
+            place: None,
         });
         e
+    }
+
+    /// Records the source place of a set or relation declared on this model,
+    /// so any bounds error on it points to that place rather than Elinvar's
+    /// internal source.
+    pub fn set_place(&mut self, expr: &Expr, place: Place) {
+        if let ExprKind::Relation(rel) = expr.kind() {
+            if let Some(s) = self.sets.iter_mut().find(|s| &s.relation == rel) {
+                s.place = Some(place);
+            } else if let Some(r) = self.relations.iter_mut().find(|r| &r.relation == rel) {
+                r.place = Some(place);
+            }
+        }
     }
 
     /// A relation over the given columns, each a set of this model.
@@ -1190,10 +1209,14 @@ impl<'m> Command<'m> {
         if names.is_empty() {
             names.push("unused".to_string());
         }
-        let u = Universe::new(names).map_err(|e| vec![e])?;
+        let strip = |mut e: Error| {
+            e.place = None;
+            vec![e]
+        };
+        let u = Universe::new(names).map_err(strip)?;
         let u = if has_ints || self.bitwidth != elinvar_logic::DEFAULT_BITWIDTH {
             let pairs: Vec<(&str, i64)> = ints.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-            u.with_ints(self.bitwidth, &pairs).map_err(|e| vec![e])?
+            u.with_ints(self.bitwidth, &pairs).map_err(strip)?
         } else {
             u
         };
@@ -1242,15 +1265,22 @@ impl<'m> Command<'m> {
             Ok(t)
         };
         let mut b = Bounds::new(&u);
-        let one = |e: Error| vec![e];
+        let at_place = |place: &Option<Place>| {
+            let p = place.clone();
+            move |mut e: Error| {
+                e.place = p;
+                vec![e]
+            }
+        };
         for (i, s) in m.sets.iter().enumerate() {
-            let lower = make_set(&set_lower[i]).map_err(one)?;
-            let upper = make_set(&set_upper[i]).map_err(one)?;
-            b.bound(&s.relation, lower, upper).map_err(one)?;
+            let lower = make_set(&set_lower[i]).map_err(at_place(&s.place))?;
+            let upper = make_set(&set_upper[i]).map_err(at_place(&s.place))?;
+            b.bound(&s.relation, lower, upper)
+                .map_err(at_place(&s.place))?;
         }
         let n = u.size() as u64;
         for r in &m.relations {
-            let mut upper = TupleSet::empty(&u, r.columns.len()).map_err(one)?;
+            let mut upper = TupleSet::empty(&u, r.columns.len()).map_err(at_place(&r.place))?;
             let mut indices = vec![0u64];
             for c in &r.columns {
                 let mut atoms: Vec<u64> = Vec::new();
@@ -1268,23 +1298,25 @@ impl<'m> Command<'m> {
                     .collect();
             }
             for i in indices {
-                upper.insert_index(i).map_err(one)?;
+                upper.insert_index(i).map_err(at_place(&r.place))?;
             }
-            b.bound_upper(&r.relation, upper).map_err(one)?;
+            b.bound_upper(&r.relation, upper)
+                .map_err(at_place(&r.place))?;
         }
         // LOGIC.md 12.9: an ordering follows its set's atoms in order.
         for (i, first, next) in &m.orderings {
+            let place = &m.sets[*i].place;
             let atoms: Vec<u64> = ranges[*i].clone().collect();
-            let mut f = TupleSet::empty(&u, 1).map_err(one)?;
-            let mut nx = TupleSet::empty(&u, 2).map_err(one)?;
+            let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
+            let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
             if let Some(&a) = atoms.first() {
-                f.insert_index(a).map_err(one)?;
+                f.insert_index(a).map_err(at_place(place))?;
             }
             for w in atoms.windows(2) {
-                nx.insert_index(w[0] * n + w[1]).map_err(one)?;
+                nx.insert_index(w[0] * n + w[1]).map_err(at_place(place))?;
             }
-            b.bound_exactly(first, f).map_err(one)?;
-            b.bound_exactly(next, nx).map_err(one)?;
+            b.bound_exactly(first, f).map_err(at_place(place))?;
+            b.bound_exactly(next, nx).map_err(at_place(place))?;
         }
         Ok(b)
     }
