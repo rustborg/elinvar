@@ -93,6 +93,17 @@ fn alloy_models_unmodified() {
             "examples/systems/marksweepgc.als",
             &[Verdict::Holds, Verdict::Holds, Verdict::Holds],
         ),
+        // util/ordering: `expect 1` for the run, `expect 0` for the check.
+        (
+            "examples/tutorial/farmer.als",
+            &[Verdict::Found, Verdict::Holds],
+        ),
+        // `expect 1`, `expect 0`. Its `run ShowDijkstra ... expect 1`
+        // disagrees with Elinvar's `none`; see CORPUS.md section 6.
+        (
+            "examples/algorithms/dijkstra.als",
+            &[Verdict::Found, Verdict::None, Verdict::Holds],
+        ),
     ];
     for (rel, want) in cases {
         let Some(path) = upstream(rel) else { continue };
@@ -106,7 +117,7 @@ fn errors_have_codes_and_places_in_the_text() {
     let cases = [
         ("sig A { f: set A }\nfact { no B }", "als.unknown_name", 2),
         ("sig A {}\nfact { #A = 2 }", "als.unsupported", 2),
-        ("open util/ordering[A]\nsig A {}", "als.unsupported", 1),
+        ("open util/boolean\nsig A {}", "als.unsupported", 1),
         (
             "sig A { f: set A }\nfact { A + f in A }\nrun {}",
             "arity.mismatch",
@@ -157,4 +168,39 @@ fn codes_match_the_spec() {
     in_spec.sort_unstable();
     in_code.sort_unstable();
     assert_eq!(in_spec, in_code);
+}
+
+/// examples/temporal/leader.als and leader_events.als, which open
+/// util/ordering. Reasoning: `safety` holds; leader.als's `liveness`, with
+/// its fairness assumption commented out, fails, and leader_events.als's,
+/// with fairness and some node, holds. A few seconds each in a release
+/// build; `cargo x corpus` runs them.
+#[test]
+#[ignore = "slow: a few seconds in a release build; run by `cargo x corpus`"]
+fn leader_models() {
+    let cases: &[(&str, &[Verdict])] = &[
+        (
+            "examples/temporal/leader.als",
+            &[
+                Verdict::Found,
+                Verdict::Found,
+                Verdict::Holds,
+                Verdict::Counterexample,
+            ],
+        ),
+        (
+            "examples/temporal/leader_events.als",
+            &[
+                Verdict::Found,
+                Verdict::Found,
+                Verdict::Holds,
+                Verdict::Holds,
+            ],
+        ),
+    ];
+    for (rel, want) in cases {
+        let Some(path) = upstream(rel) else { continue };
+        let got: Vec<Verdict> = run_all(&path).into_iter().map(|(_, v, _)| v).collect();
+        assert_eq!(&got, want, "{rel}");
+    }
 }

@@ -16,7 +16,7 @@ mod symmetry;
 mod translate;
 
 pub use elinvar_logic as logic;
-pub use model::{Action, Command, MODEL_CODES, Model, Step};
+pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};
 pub use report::{
     Change, RESULT_SCHEMA, RESULT_VERSION, Report, SHRINK_CONFLICTS, Sizes, StepReport,
     TraceReport, story,

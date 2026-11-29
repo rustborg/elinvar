@@ -561,6 +561,15 @@ builder turns them into bounds and facts (R11).
   atoms that a set under a smaller scope leaves out.
 - A command needs a scope for every top-level set that is not `one`: there
   is no default in the Rust builder (DESIGN.md section 13, open item 7).
+- A set's scope makes room for the subsets declared `one` below it, as
+  Alloy's `ScopeComputer.computeLowerBound` does; and an abstract top-level
+  set without a scope of its own, whose extensions are all `one`, holds
+  exactly those, as `derive_abstract_scope` does.
+- An ordering on a top-level set makes its scope exact and gives it two
+  relations, `first` and `next`, bounded exactly: the set's atoms in atom
+  order, `first` the first of them and `next` each to the one after. This is
+  the order Alloy fixes for `util/ordering` whatever symmetry breaking says
+  (DESIGN.md section 7.5).
 
 | Code | When | Message carries |
 |---|---|---|
@@ -817,11 +826,14 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `let x = e \| F`, `let x = e { F }` | `F` with `x` replaced by `e` |
 | `all disj x, y: e \| F` | `x` and `y` differ |
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
+| `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with one ordering open and no declaration of the name, as `next` |
+| `this/A` | `A` |
 
 ### 15.2 What is not read
 
-Integers and `Int`, `#`, sequences, strings, `open` (modules, `util/ordering`
-among them), field overloading (two fields with one name), scopes on sets
+Integers and `Int`, `#`, sequences, strings, `open` of any module but
+`util/ordering`, an ordering on a set that is not top-level, field
+overloading (two fields with one name), scopes on sets
 that are not top-level, `;` between formulas, functions and predicates that
 call themselves, and the unbounded `1..` steps. Each is
 `als.unsupported`, with the construct and the line.

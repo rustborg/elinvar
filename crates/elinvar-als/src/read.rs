@@ -116,6 +116,25 @@ impl AlsModel {
 /// (`->lone`, `one->`) and the number of columns to its left.
 type Arrow = Option<(&'static str, usize)>;
 
+/// The functions and predicates of `util/ordering`, with their numbers of
+/// parameters.
+const ORDERING_FNS: [(&str, usize); 14] = [
+    ("first", 0),
+    ("last", 0),
+    ("next", 0),
+    ("prev", 0),
+    ("prevs", 1),
+    ("nexts", 1),
+    ("lt", 2),
+    ("gt", 2),
+    ("lte", 2),
+    ("gte", 2),
+    ("larger", 2),
+    ("smaller", 2),
+    ("max", 1),
+    ("min", 1),
+];
+
 #[derive(Clone)]
 enum Val {
     E(Expr),
@@ -132,6 +151,8 @@ struct Env {
 struct Reader<'t> {
     file: &'t str,
     m: Model,
+    /// Open orderings: alias and ordering (LOGIC.md 15.1).
+    orderings: Vec<(String, elinvar::Ordering)>,
     sigs: Vec<(String, Expr)>,
     fields: Vec<(String, Expr)>,
     preds: Vec<&'t ParamsT>,
@@ -183,6 +204,7 @@ fn read_inner(
     let mut r = Reader {
         file,
         m: Model::new(),
+        orderings: Vec::new(),
         sigs: Vec::new(),
         fields: Vec::new(),
         preds: tree.preds.iter().collect(),
@@ -205,6 +227,19 @@ fn read_inner(
     }
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
+    for (alias, (elem, pos)) in &tree.orderings {
+        match r.sig(elem) {
+            Some(set) => {
+                let o = r.m.ordering(&set);
+                r.orderings.push((alias.clone(), o));
+            }
+            None => r.err(
+                "als.unknown_name",
+                format!("`{elem}` is not a signature"),
+                *pos,
+            ),
+        }
+    }
     r.field_decls(&tree.sigs);
     for f in &tree.facts {
         if let Some(f) = r.formula(f, &Env::default()) {
@@ -255,15 +290,19 @@ impl<'t> Reader<'t> {
         for s in &tree.sigs {
             names.extend(s.names.iter().cloned());
         }
+        // Predicates and functions are told apart by their numbers of
+        // parameters, as Alloy tells overloads apart.
         for p in tree.preds.iter().chain(&tree.funs) {
-            names.push((p.name.clone(), p.pos));
+            let count: usize = p.params.iter().map(|d| d.names.len()).sum();
+            names.push((format!("{}/{count}", p.name), p.pos));
         }
         for (n, p, _) in &tree.asserts {
             names.push((n.clone(), *p));
         }
         for (n, p) in names {
             if seen.contains(&n) {
-                self.err("als.duplicate", format!("`{n}` is declared twice"), p);
+                let shown = n.split('/').next().unwrap_or(&n).to_string();
+                self.err("als.duplicate", format!("`{shown}` is declared twice"), p);
             } else {
                 seen.push(n);
             }
@@ -311,7 +350,11 @@ impl<'t> Reader<'t> {
                         if s.is_abstract {
                             abstract_subs.push(name.clone());
                         }
-                        self.m.extends(name, p)
+                        if s.mult == Some("one") {
+                            self.m.one_extends(name, p)
+                        } else {
+                            self.m.extends(name, p)
+                        }
                     }
                     (Some(p), false, false) => self.m.subset(name, p),
                     (Some(p), false, true) => self.m.changing_subset(name, p),
@@ -324,7 +367,10 @@ impl<'t> Reader<'t> {
                         continue;
                     }
                 };
-                let top_one = parent_expr.is_none() && s.mult == Some("one");
+                // `one` is the builder's own for a top-level set and for an
+                // extension; it is a fact only for a subset.
+                let top_one =
+                    s.mult == Some("one") && (parent_expr.is_none() || s.extends.is_some());
                 match s.mult {
                     Some(m) if !top_one => {
                         let f = e.apply_multiplicity(mult(m));
@@ -664,23 +710,119 @@ impl<'t> Reader<'t> {
         })
     }
 
+    /// The most parameters a predicate, function, or ordering function of
+    /// this name takes; `None` if there is none.
     fn param_count(&self, name: &str) -> Option<usize> {
         self.preds
             .iter()
             .chain(&self.funs)
-            .find(|p| p.name == name)
+            .filter(|p| p.name == name)
             .map(|p| p.params.iter().map(|d| d.names.len()).sum())
+            .max()
+            .or_else(|| self.ordering_fn(name).map(|(_, f)| ORDERING_FNS[f].1))
     }
 
     fn callable(&self, name: &str) -> bool {
-        self.preds.iter().any(|p| p.name == name) || self.funs.iter().any(|p| p.name == name)
+        self.preds.iter().any(|p| p.name == name)
+            || self.funs.iter().any(|p| p.name == name)
+            || self.ordering_fn(name).is_some()
+    }
+
+    /// A function of `util/ordering`: `o/next` for the ordering with alias
+    /// `o`, or `next` when one ordering is open (LOGIC.md 15.1).
+    fn ordering_fn(&self, name: &str) -> Option<(usize, usize)> {
+        let (alias, f) = match name.split_once('/') {
+            Some((a, f)) => (Some(a), f),
+            None => (None, name),
+        };
+        let k = ORDERING_FNS.iter().position(|(n, _)| *n == f)?;
+        let o = match alias {
+            Some(a) => self.orderings.iter().position(|(x, _)| x == a)?,
+            None if self.orderings.len() == 1 => 0,
+            None => return None,
+        };
+        Some((o, k))
+    }
+
+    /// LOGIC.md 15.1: the definitions of `util/ordering.als` at the pinned
+    /// commit, with `first` and `next` fixed by the bounds.
+    fn ordering_call(&mut self, o: usize, k: usize, args: &[Expr]) -> Val {
+        let ord = &self.orderings[o].1;
+        let (elem, first, next) = (ord.set.clone(), ord.first.clone(), ord.next.clone());
+        let prev = next.transpose();
+        let lt = |a: &Expr, b: &Expr| a.is_in(&b.join(&prev.closure()));
+        let gt = |a: &Expr, b: &Expr| a.is_in(&b.join(&next.closure()));
+        match ORDERING_FNS[k].0 {
+            "first" => Val::E(first),
+            "last" => Val::E(elem.difference(&next.join(&elem))),
+            "next" => Val::E(next.clone()),
+            "prev" => Val::E(prev.clone()),
+            "prevs" => Val::E(args[0].join(&prev.closure())),
+            "nexts" => Val::E(args[0].join(&next.closure())),
+            "lt" => Val::F(lt(&args[0], &args[1])),
+            "gt" => Val::F(gt(&args[0], &args[1])),
+            "lte" => Val::F(args[0].equals(&args[1]).or(&lt(&args[0], &args[1]))),
+            "gte" => Val::F(args[0].equals(&args[1]).or(&gt(&args[0], &args[1]))),
+            "larger" => Val::E(Expr::if_then_else(
+                &lt(&args[0], &args[1]),
+                &args[1],
+                &args[0],
+            )),
+            "smaller" => Val::E(Expr::if_then_else(
+                &lt(&args[0], &args[1]),
+                &args[0],
+                &args[1],
+            )),
+            "max" => Val::E(args[0].difference(&args[0].join(&prev.closure()))),
+            _ => Val::E(args[0].difference(&args[0].join(&next.closure()))),
+        }
     }
 
     /// Inlines a call (LOGIC.md 15.1).
     fn call(&mut self, name: &str, args: Vec<Val>, pos: Pos) -> Option<Val> {
-        let (p, is_fun) = match self.preds.iter().find(|p| p.name == name) {
-            Some(p) => (*p, false),
-            None => (*self.funs.iter().find(|p| p.name == name)?, true),
+        let declared = self.preds.iter().chain(&self.funs).any(|p| p.name == name);
+        if !declared && let Some((o, k)) = self.ordering_fn(name) {
+            let want = ORDERING_FNS[k].1;
+            if args.len() != want {
+                self.err(
+                    "als.arguments",
+                    format!(
+                        "`{name}` takes {want} arguments and is given {}",
+                        args.len()
+                    ),
+                    pos,
+                );
+                return None;
+            }
+            let mut exprs = Vec::new();
+            for a in args {
+                match a {
+                    Val::E(e) => exprs.push(e),
+                    Val::F(_) => {
+                        self.err("als.sort", format!("a formula given to `{name}`"), pos);
+                        return None;
+                    }
+                }
+            }
+            return Some(self.ordering_call(o, k, &exprs));
+        }
+        // Among overloads, the one with as many parameters as arguments.
+        let count = |p: &&ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
+        let pred = self
+            .preds
+            .iter()
+            .find(|p| p.name == name && count(p) == args.len());
+        let fun = self
+            .funs
+            .iter()
+            .find(|p| p.name == name && count(p) == args.len());
+        let (p, is_fun) = match (pred, fun) {
+            (Some(p), _) => (*p, false),
+            (None, Some(f)) => (*f, true),
+            (None, None) => match self.preds.iter().find(|p| p.name == name) {
+                Some(p) => (*p, false),
+                None => (*self.funs.iter().find(|p| p.name == name)?, true),
+            },
         };
         let params: Vec<&String> = p
             .params
@@ -902,8 +1044,10 @@ impl<'t> Reader<'t> {
                 }
             }
             Term::Box(e, args) => {
+                // `f[x]` calls `f` when it has parameters; a function with
+                // none is a relation, and `f[x]` joins it: `x.f`.
                 if let Term::Name(f) = &e.term
-                    && self.callable(f)
+                    && self.param_count(f).is_some_and(|k| k > 0)
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
                     let mut vals = Vec::new();
@@ -914,7 +1058,7 @@ impl<'t> Reader<'t> {
                 }
                 if let Term::Infix(".", recv, name) = &e.term
                     && let Term::Name(f) = &name.term
-                    && self.callable(f)
+                    && self.param_count(f).is_some_and(|k| k > 0)
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
                     let mut vals = vec![self.val(recv, env)?];

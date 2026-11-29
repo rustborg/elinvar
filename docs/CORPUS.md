@@ -247,8 +247,35 @@ build.
 | `examples/temporal/trash` | 8 | reasoning in `corpus.rs`; its two `for 1.. steps` commands, which ask for unbounded traces, are run with 10 steps | 0.6 s |
 | `examples/temporal/buffer` | 5 | reasoning in `corpus.rs` | 10 s |
 
-The other two temporal models, `leader` and `leader_events`, open
-`util/ordering` and are not translated yet.
+Read as text only, unmodified, since `util/ordering` is read (LOGIC.md
+section 15.1), in `crates/elinvar-als/tests/text.rs`:
+
+| Model | Commands | Expected answers from | Agrees |
+|---|---|---|---|
+| `examples/tutorial/farmer` | 2 | `expect` lines | yes |
+| `examples/algorithms/dijkstra` | 3 | `expect` lines | two of three; see below |
+| `examples/temporal/leader` | 4 | reasoning in `text.rs` | yes |
+| `examples/temporal/leader_events` | 4 | reasoning in `text.rs` | yes |
+
+`dijkstra`'s `run ShowDijkstra for 5 State, 2 Process, 2 Mutex expect 1`
+is where Elinvar disagrees: it finds no instance. The file's own `check
+DijkstraPreventsDeadlocks for 5 State, 5 Process, 4 Mutex expect 0` asserts
+`GrabOrRelease => !Deadlock`, and `ShowDijkstra` is `GrabOrRelease and
+Deadlock and some waits`. An instance at 2 mutexes and 2 processes would
+stay one with two unused mutexes added, the frames per mutex holding for
+them trivially, and so would be a counterexample to the check; the two
+`expect` lines cannot both be right. By hand, lock ordering rules a
+deadlock out: a process waits only for a mutex above every one it holds,
+so a cycle of waiting processes would climb the order for ever. Elinvar's
+`none` agrees with that and with the check. Whether Alloy really finds an
+instance is for `cargo x oracle` to settle.
+
+The other models that open `util/ordering` still do not read: `hotel1` to
+`hotel4` and the appendix E hotels declare a field whose type names another
+field, or overload a field name; `addressBook3a` to `3d` declare a field
+whose type names another field; `ringElection1` and `2` call `first`
+unqualified with two orderings open; `firewire` declares a variable over a
+relation. Each is reported as an error with its line.
 
 One command is slow. `check BelowToo'' for 10` of `ceilingsAndFloors` is a
 counting argument in disguise: injective floors and ceilings among as many

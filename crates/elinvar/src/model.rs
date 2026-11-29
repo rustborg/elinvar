@@ -54,6 +54,8 @@ struct SetDecl {
     relation: Relation,
     kind: SetKind,
     is_abstract: bool,
+    /// A subset declared to hold exactly one atom.
+    one: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +151,20 @@ pub struct Model {
     relations: Vec<RelationDecl>,
     facts: Vec<Formula>,
     actions: Vec<Action>,
+    /// Orderings: the set, and its `first` and `next` (LOGIC.md 12.9).
+    orderings: Vec<(usize, Relation, Relation)>,
     errors: Vec<Error>,
+}
+
+/// An ordering of a set's atoms (LOGIC.md 12.9): `first` and `next`.
+#[derive(Clone, Debug)]
+pub struct Ordering {
+    /// The set.
+    pub set: Expr,
+    /// Its first atom.
+    pub first: Expr,
+    /// Each atom to the one after it.
+    pub next: Expr,
 }
 
 impl Model {
@@ -189,6 +204,7 @@ impl Model {
             relation,
             kind,
             is_abstract,
+            one: false,
         });
         e
     }
@@ -242,6 +258,21 @@ impl Model {
             },
             false,
         )
+    }
+
+    /// An extension of `parent` with exactly one atom: Alloy's `one sig X
+    /// extends P`. Its parent's scope makes room for it (LOGIC.md 12.9).
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::subset`].
+    pub fn one_extends(&mut self, name: &str, parent: &Expr) -> Expr {
+        let e = self.extends(name, parent);
+        if let Some(s) = self.sets.last_mut() {
+            s.one = true;
+        }
+        self.fact(e.one());
+        e
     }
 
     /// A subset of `parent`, disjoint from the parent's other extensions.
@@ -301,13 +332,48 @@ impl Model {
         self.add_relation_changing(name, &[domain, range], Some(multiplicity), true)
     }
 
-    /// Every set and relation of the model, in declaration order.
+    /// Every set and relation of the model, in declaration order, then the
+    /// relations of orderings.
     pub fn relations(&self) -> Vec<Relation> {
         self.sets
             .iter()
             .map(|s| s.relation.clone())
             .chain(self.relations.iter().map(|r| r.relation.clone()))
+            .chain(
+                self.orderings
+                    .iter()
+                    .flat_map(|(_, f, n)| [f.clone(), n.clone()]),
+            )
             .collect()
+    }
+
+    /// An ordering of a top-level set (LOGIC.md 12.9): its scope becomes
+    /// exact, and `first` and `next` follow its atoms in order.
+    ///
+    /// # Panics
+    ///
+    /// If `set` is not a set of this model.
+    pub fn ordering(&mut self, set: &Expr) -> Ordering {
+        let i = self.parent(set);
+        let name = self.sets[i].relation.name().to_string();
+        let first = Relation::unary(format!("{name}/first"));
+        let next = Relation::binary(format!("{name}/next"));
+        if matches!(self.sets[i].kind, SetKind::Sub { .. }) {
+            self.errors.push(model_error(
+                "model.not_a_set",
+                format!("an ordering on `{name}`, which is not a top-level set"),
+            ));
+        }
+        self.orderings.push((i, first.clone(), next.clone()));
+        Ordering {
+            set: set.clone(),
+            first: Expr::relation(&first),
+            next: Expr::relation(&next),
+        }
+    }
+
+    fn is_ordered(&self, i: usize) -> bool {
+        self.orderings.iter().any(|(j, _, _)| *j == i)
     }
 
     pub(crate) fn has_changing(&self) -> bool {
@@ -602,24 +668,54 @@ impl<'m> Command<'m> {
     /// The top-level sets with the scope this command gives them: the set,
     /// its name, the most atoms, and whether that number is exact (as it
     /// is for a `one` set). A set without a scope is left out.
+    /// The size of top-level set `i` under this command (LOGIC.md 12.9):
+    /// the most atoms and whether that is exact, or `None` without a scope.
+    fn size_of(&self, i: usize) -> Option<(usize, bool)> {
+        let m = self.model;
+        let s = &m.sets[i];
+        let own = self
+            .scopes
+            .iter()
+            .rev()
+            .find(|(e, _, _)| m.index_of(e) == Some(i));
+        let ordered = m.is_ordered(i);
+        // `one` subsets must fit, as Alloy's ScopeComputer.computeLowerBound
+        // makes them.
+        let ones = (0..m.sets.len())
+            .filter(|&j| j != i && m.sets[j].one && m.top(j) == i)
+            .count();
+        let children: Vec<&SetDecl> = m
+            .sets
+            .iter()
+            .filter(|t| {
+                t.kind
+                    == SetKind::Sub {
+                        parent: i,
+                        extends: true,
+                    }
+            })
+            .collect();
+        let all_one = !children.is_empty() && children.iter().all(|c| c.one);
+        let (k, exact) = match (&s.kind, own, self.default_scope) {
+            (SetKind::One, _, _) => (1, true),
+            (SetKind::Sub { .. }, _, _) => return None,
+            (SetKind::Top, Some((_, k, exact)), _) => (*k, *exact || ordered),
+            // ScopeComputer.derive_abstract_scope: an abstract set without
+            // its own scope, whose extensions are all `one`, has their sum.
+            (SetKind::Top, None, _) if s.is_abstract && all_one => (children.len(), true),
+            (SetKind::Top, None, Some(k)) => (k, ordered),
+            (SetKind::Top, None, None) => return None,
+        };
+        Some((k.max(ones), exact))
+    }
+
     pub(crate) fn top_sizes(&self) -> Vec<(Expr, String, usize, bool)> {
         let m = self.model;
         m.sets
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
-                let own = self
-                    .scopes
-                    .iter()
-                    .rev()
-                    .find(|(e, _, _)| m.index_of(e) == Some(i));
-                let (k, exact) = match (&s.kind, own, self.default_scope) {
-                    (SetKind::One, _, _) => (1, true),
-                    (SetKind::Sub { .. }, _, _) => return None,
-                    (SetKind::Top, Some((_, k, exact)), _) => (*k, *exact),
-                    (SetKind::Top, None, Some(k)) => (k, false),
-                    (SetKind::Top, None, None) => return None,
-                };
+                let (k, exact) = self.size_of(i)?;
                 Some((
                     Expr::relation(&s.relation),
                     s.relation.name().to_string(),
@@ -693,17 +789,10 @@ impl<'m> Command<'m> {
         let mut errors = m.errors.clone();
         let mut sizes: Vec<(usize, bool)> = Vec::new();
         for (i, s) in m.sets.iter().enumerate() {
-            let own = self
-                .scopes
-                .iter()
-                .rev()
-                .find(|(e, _, _)| m.index_of(e) == Some(i));
-            let size = match (&s.kind, own, self.default_scope) {
-                (SetKind::One, _, _) => (1, true),
-                (SetKind::Sub { .. }, _, _) => (0, false),
-                (SetKind::Top, Some((_, k, exact)), _) => (*k, *exact),
-                (SetKind::Top, None, Some(k)) => (k, false),
-                (SetKind::Top, None, None) => {
+            let size = match (&s.kind, self.size_of(i)) {
+                (SetKind::Sub { .. }, _) => (0, false),
+                (_, Some(size)) => size,
+                (_, None) => {
                     errors.push(model_error(
                         "model.no_scope",
                         format!("`{}` has no scope", s.relation),
@@ -774,6 +863,20 @@ impl<'m> Command<'m> {
                 upper.insert_index(i).map_err(one)?;
             }
             b.bound_upper(&r.relation, upper).map_err(one)?;
+        }
+        // LOGIC.md 12.9: an ordering follows its set's atoms in order.
+        for (i, first, next) in &m.orderings {
+            let atoms: Vec<u64> = ranges[*i].clone().collect();
+            let mut f = TupleSet::empty(&u, 1).map_err(one)?;
+            let mut nx = TupleSet::empty(&u, 2).map_err(one)?;
+            if let Some(&a) = atoms.first() {
+                f.insert_index(a).map_err(one)?;
+            }
+            for w in atoms.windows(2) {
+                nx.insert_index(w[0] * n + w[1]).map_err(one)?;
+            }
+            b.bound_exactly(first, f).map_err(one)?;
+            b.bound_exactly(next, nx).map_err(one)?;
         }
         Ok(b)
     }

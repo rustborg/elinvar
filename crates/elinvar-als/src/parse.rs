@@ -242,6 +242,8 @@ pub struct FileT {
     pub asserts: Vec<(String, Pos, Node)>,
     pub commands: Vec<CommandT>,
     pub unsupported: Vec<(String, Pos)>,
+    /// `open util/ordering[S] as alias`: (alias, S).
+    pub orderings: Vec<(String, (String, Pos))>,
 }
 
 pub struct Parser<'f> {
@@ -343,10 +345,16 @@ impl<'f> Parser<'f> {
         match self.peek().clone() {
             Tok::Name(n) if !is_keyword(&n) => {
                 self.next();
-                // A qualified name: `this/A` reads as `A`.
+                // A qualified name: `this/A` reads as `A`, and `o/next` is
+                // kept whole, for the reader to resolve.
                 if self.is_sym("/") {
                     self.next();
-                    return self.name();
+                    let (rest, _) = self.name()?;
+                    return Ok(if n == "this" {
+                        (rest, pos)
+                    } else {
+                        (format!("{n}/{rest}"), pos)
+                    });
                 }
                 Ok((n, pos))
             }
@@ -385,18 +393,30 @@ impl<'f> Parser<'f> {
                     }
                     "open" => {
                         self.next();
-                        let mut name = self.name()?.0;
-                        while self.eat_sym("/") {
-                            name = format!("{name}/{}", self.name()?.0);
-                        }
-                        f.unsupported.push((format!("`open {name}`"), pos));
+                        let name = self.name()?.0;
+                        let mut args = Vec::new();
                         if self.eat_sym("[") {
                             while !self.eat_sym("]") {
-                                self.next();
+                                if matches!(self.peek(), Tok::End) {
+                                    return self.error("`]`");
+                                }
+                                match self.next() {
+                                    Tok::Name(n) if n != "exactly" => {
+                                        args.push((n, self.toks[self.at - 1].1));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
-                        if self.eat_word("as") {
-                            self.name()?;
+                        let alias = if self.eat_word("as") {
+                            self.name()?.0
+                        } else {
+                            name.rsplit('/').next().unwrap_or(&name).to_string()
+                        };
+                        if name == "util/ordering" && args.len() == 1 {
+                            f.orderings.push((alias, args.remove(0)));
+                        } else {
+                            f.unsupported.push((format!("`open {name}`"), pos));
                         }
                     }
                     "fact" => {
@@ -624,10 +644,18 @@ impl<'f> Parser<'f> {
         let pos = self.pos();
         let check = self.is_word("check");
         self.next();
+        let mut label = label;
         let target = if self.is_sym("{") {
             Err(self.block()?)
         } else {
-            Ok(self.name()?)
+            let named = self.name()?;
+            // `run name { ... }`: a named block.
+            if self.is_sym("{") {
+                label = Some(named.0);
+                Err(self.block()?)
+            } else {
+                Ok(named)
+            }
         };
         let mut scope = ScopeT {
             default: None,
@@ -830,9 +858,9 @@ impl<'f> Parser<'f> {
             3 => {
                 let a = self.expr(4)?;
                 if self.eat_sym("=>") || self.eat_word("implies") {
-                    let b = self.expr(3)?;
+                    let b = self.operand(3)?;
                     if self.eat_word("else") {
-                        let c = self.expr(3)?;
+                        let c = self.operand(3)?;
                         return Ok(Node {
                             term: Term::IfElse(Box::new(a), Box::new(b), Box::new(c)),
                             pos,
@@ -946,6 +974,12 @@ impl<'f> Parser<'f> {
     /// The operand of `!` or a temporal prefix: a quantifier or `let`
     /// there reaches as far right as it can, as in `always all x: A | F`.
     fn prefix_operand(&mut self) -> P<Node> {
+        self.operand(6)
+    }
+
+    /// An operand parsed at `level`, unless a quantifier or `let` starts
+    /// it: that reaches as far right as it can, as in `F or some x: A | G`.
+    fn operand(&mut self, level: u8) -> P<Node> {
         let save = self.at;
         if self.is_word("let") {
             return self.expr(0);
@@ -958,7 +992,7 @@ impl<'f> Parser<'f> {
                 return self.expr(0);
             }
         }
-        self.expr(6)
+        self.expr(level)
     }
 
     fn left(&mut self, level: u8, ops: &[(&str, &'static str)], next: u8) -> P<Node> {
@@ -972,7 +1006,7 @@ impl<'f> Parser<'f> {
                 return Ok(a);
             };
             self.next();
-            let b = self.expr(next)?;
+            let b = self.operand(next)?;
             a = Node {
                 term: Term::Infix(op, Box::new(a), Box::new(b)),
                 pos,

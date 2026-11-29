@@ -273,6 +273,21 @@ fn corpus(root: &Path) -> Result<Vec<String>, String> {
     if !output.status.success() {
         return Err("corpus".to_string());
     }
+    // The same models read as text, unmodified (CORPUS.md section 3).
+    run(
+        "corpus",
+        cargo(root).args([
+            "test",
+            "--release",
+            "--locked",
+            "--package",
+            "elinvar-als",
+            "--test",
+            "text",
+            "--",
+            "--include-ignored",
+        ]),
+    )?;
     Ok(stdout
         .lines()
         // The test harness may print `test name ... ` before the report.

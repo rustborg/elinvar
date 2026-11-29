@@ -22,8 +22,10 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
   models' `expect` lines, their comments, and reasoning ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
 - No agent baseline is recorded: `cargo x agents --agent CMD` needs an agent to run
   (DESIGN.md section 9.8).
-- `util/ordering` is not read, so `leader` and `leader_events` and the 23 models that
-  open a module are not in the corpus.
+- `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
+  unmodified; the other models that open it use constructs not yet read
+  ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)). `dijkstra`'s `ShowDijkstra` disagrees with its `expect`
+  line, which contradicts the file's own check; the oracle would settle it.
 - Three corpus commands are slow, the scope-10 counting problem above all
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)); stronger symmetry breaking is the remedy.
 
