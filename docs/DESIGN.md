@@ -1022,11 +1022,10 @@ Open:
 2. The default solver. Decided above: Elinvar's own.
 3. The time translation. Settled on 2026-11-28 when LOGIC.md section 13 was
    written, as [section 8.3](#83-translation) said it would be: unrolling in the circuit
-   ([LOGIC.md section 13.4](LOGIC.md#134-finding-traces)). When the formula has no past
-   operators, one problem per length `L` chooses the loop target with
-   selector variables (ruling out all `L` loop targets in one solve when
-   unsatisfiable, then picking the earliest `j` under assumptions); with
-   past operators, one problem per `(L, j)` unrolls positions by past depth.
+   ([LOGIC.md section 13.4](LOGIC.md#134-finding-traces)). For `L > 1`, one problem
+   per length `L` unrolls `past_depth + 1` copies and chooses the loop target
+   with selector variables (ruling out all `L` loop targets in one solve when
+   unsatisfiable, then picking the earliest `j` under assumptions).
 4. Whether phase 5, the agent door, should come before phase 4. Settled on
    2026-11-28: phase 4 ran first so stories and shrinking were ready for the
    command line and MCP, and both phases are built.

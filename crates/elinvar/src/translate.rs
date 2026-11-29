@@ -33,12 +33,13 @@ impl Table {
 }
 
 /// The shape of a trace: `states` states looping to a fixed `loop_to` or,
-/// when `loop_to` is `None` (only for `past_depth == 0` and `states > 1`),
-/// choosing the loop target with selector variables in the circuit.
+/// when `loop_to` is `None` (`states > 1`), choosing the loop target with
+/// selector variables in the circuit across `past_depth + 1` copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub states: usize,
     pub loop_to: Option<usize>,
+    pub past_depth: usize,
     pub positions: usize,
 }
 
@@ -53,19 +54,22 @@ impl Shape {
         Shape {
             states,
             loop_to: Some(loop_to),
+            past_depth,
             positions: loop_to + (past_depth + 1) * (states - loop_to),
         }
     }
 
-    /// `states` states with a circuit-chosen loop target (`past_depth == 0`).
-    pub fn variable_loop(states: usize) -> Shape {
+    /// `states` states with a circuit-chosen loop target and `past_depth + 1`
+    /// unrolling copies (`pos = d * states + k` for copy `d` and state `k`).
+    pub fn variable_loop(states: usize, past_depth: usize) -> Shape {
         if states <= 1 {
-            return Shape::single(0);
+            return Shape::single(past_depth);
         }
         Shape {
             states,
             loop_to: None,
-            positions: states,
+            past_depth,
+            positions: (past_depth + 1) * states,
         }
     }
 
@@ -82,6 +86,9 @@ impl Shape {
     }
 
     fn state_at(&self, p: usize) -> usize {
+        if self.loop_to.is_none() {
+            return p % self.states;
+        }
         if p < self.states {
             p
         } else {
@@ -465,23 +472,26 @@ impl<'c> Translator<'c> {
                 }
             }
             ExprKind::Prime(a) => {
-                if self.shape.loop_to.is_some() || self.pos + 1 < self.shape.states {
-                    let next = if self.shape.loop_to.is_some() {
-                        self.shape.next(self.pos)
-                    } else {
-                        self.pos + 1
-                    };
+                if self.shape.loop_to.is_some() {
+                    let next = self.shape.next(self.pos);
                     return self.at(next, |tr| tr.expr(a));
                 }
-                let tables: Vec<Table> = (0..self.shape.states)
-                    .map(|j| self.at(j, |tr| tr.expr(a)))
+                let l = self.shape.states;
+                let d = self.pos / l;
+                let k = self.pos % l;
+                if k + 1 < l {
+                    return self.at(self.pos + 1, |tr| tr.expr(a));
+                }
+                let d_next = (d + 1).min(self.shape.past_depth);
+                let tables: Vec<Table> = (0..l)
+                    .map(|j| self.at(d_next * l + j, |tr| tr.expr(a)))
                     .collect();
                 let keys: std::collections::BTreeSet<u64> = tables
                     .iter()
                     .flat_map(|t| t.entries.keys().copied())
                     .collect();
                 for idx in keys {
-                    let parts: Vec<Bool> = (0..self.shape.states)
+                    let parts: Vec<Bool> = (0..l)
                         .map(|j| {
                             let lv = self.loop_vars[j];
                             self.circuit.and([lv, tables[j].get(idx)])
@@ -786,8 +796,8 @@ impl<'c> Translator<'c> {
                     }
                 }
             }
-            FormulaKind::Temporal(op, g) => self.temporal(*op, g),
-            FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(*op, a, b),
+            FormulaKind::Temporal(op, g) => self.temporal(f, *op, g),
+            FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(f, *op, a, b),
             FormulaKind::IntCompare(op, a, b) => {
                 let (x, y) = (self.int(a), self.int(b));
                 match op {
@@ -1080,53 +1090,104 @@ impl<'c> Translator<'c> {
             .collect()
     }
 
+    /// Successor of `self.pos` in variable-loop mode, evaluating `f`.
+    fn var_next(&mut self, f: &Formula) -> Bool {
+        let l = self.shape.states;
+        let d = self.pos / l;
+        let k = self.pos % l;
+        if k + 1 < l {
+            return self.at(self.pos + 1, |tr| tr.formula(f));
+        }
+        let d_next = (d + 1).min(self.shape.past_depth);
+        let parts: Vec<Bool> = (0..l)
+            .map(|j| {
+                let v = self.at(d_next * l + j, |tr| tr.formula(f));
+                let lv = self.loop_vars[j];
+                self.circuit.and([lv, v])
+            })
+            .collect();
+        self.circuit.or(parts)
+    }
+
+    /// Predecessor of `self.pos` in variable-loop mode, evaluating `f`
+    /// (`init` at `(0, 0)` where there is no predecessor).
+    fn var_pred(&mut self, f: &Formula, init: Bool) -> Bool {
+        let l = self.shape.states;
+        let d = self.pos / l;
+        let k = self.pos % l;
+        if d == 0 {
+            return if k == 0 {
+                init
+            } else {
+                self.at(k - 1, |tr| tr.formula(f))
+            };
+        }
+        let from_wrap = self.at((d - 1) * l + (l - 1), |tr| tr.formula(f));
+        if k == 0 {
+            return from_wrap;
+        }
+        let from_prev = self.at(d * l + (k - 1), |tr| tr.formula(f));
+        let is_loop_start = self.loop_vars[k];
+        self.circuit.ite(is_loop_start, from_wrap, from_prev)
+    }
+
     /// LOGIC.md 13.2 and 13.4: the definitions on the positions of 13.3,
     /// with `and` for "every" and `or` for "some".
-    fn temporal(&mut self, op: TemporalOp, g: &Formula) -> Bool {
+    fn temporal(&mut self, outer: &Formula, op: TemporalOp, g: &Formula) -> Bool {
         let p = self.pos;
         if self.shape.loop_to.is_none() {
             let l = self.shape.states;
+            let d = p / l;
+            let k = p % l;
+            let max_d = self.shape.past_depth;
             return match op {
-                TemporalOp::After => {
-                    if p + 1 < l {
-                        self.at(p + 1, |tr| tr.formula(g))
-                    } else {
-                        let parts: Vec<Bool> = (0..l)
-                            .map(|j| {
-                                let v = self.at(j, |tr| tr.formula(g));
-                                let lv = self.loop_vars[j];
-                                self.circuit.and([lv, v])
-                            })
-                            .collect();
-                        self.circuit.or(parts)
-                    }
-                }
+                TemporalOp::After => self.var_next(g),
                 TemporalOp::Always => {
-                    let mut parts = Vec::with_capacity(l);
-                    for q in p..l {
-                        parts.push(self.at(q, |tr| tr.formula(g)));
+                    if d < max_d {
+                        let here = self.formula(g);
+                        let next = self.var_next(outer);
+                        return self.circuit.and([here, next]);
                     }
-                    for q in 0..p {
-                        let v = self.at(q, |tr| tr.formula(g));
+                    let base = d * l;
+                    let mut parts = Vec::with_capacity(l);
+                    for q in k..l {
+                        parts.push(self.at(base + q, |tr| tr.formula(g)));
+                    }
+                    for q in 0..k {
+                        let v = self.at(base + q, |tr| tr.formula(g));
                         let il = self.in_loop[q];
                         parts.push(self.circuit.implies(il, v));
                     }
                     self.circuit.and(parts)
                 }
                 TemporalOp::Eventually => {
-                    let mut parts = Vec::with_capacity(l);
-                    for q in p..l {
-                        parts.push(self.at(q, |tr| tr.formula(g)));
+                    if d < max_d {
+                        let here = self.formula(g);
+                        let next = self.var_next(outer);
+                        return self.circuit.or([here, next]);
                     }
-                    for q in 0..p {
-                        let v = self.at(q, |tr| tr.formula(g));
+                    let base = d * l;
+                    let mut parts = Vec::with_capacity(l);
+                    for q in k..l {
+                        parts.push(self.at(base + q, |tr| tr.formula(g)));
+                    }
+                    for q in 0..k {
+                        let v = self.at(base + q, |tr| tr.formula(g));
                         let il = self.in_loop[q];
                         parts.push(self.circuit.and([il, v]));
                     }
                     self.circuit.or(parts)
                 }
-                TemporalOp::Before | TemporalOp::Historically | TemporalOp::Once => {
-                    unreachable!("variable-loop shape is used only when past_depth == 0")
+                TemporalOp::Before => self.var_pred(g, Bool::FALSE),
+                TemporalOp::Once => {
+                    let here = self.formula(g);
+                    let prev = self.var_pred(outer, Bool::FALSE);
+                    self.circuit.or([here, prev])
+                }
+                TemporalOp::Historically => {
+                    let here = self.formula(g);
+                    let prev = self.var_pred(outer, Bool::TRUE);
+                    self.circuit.and([here, prev])
                 }
             };
         }
@@ -1200,21 +1261,63 @@ impl<'c> Translator<'c> {
         self.circuit.or(cases)
     }
 
-    fn temporal_binary(&mut self, op: TemporalBinaryOp, f: &Formula, g: &Formula) -> Bool {
+    fn temporal_binary(
+        &mut self,
+        outer: &Formula,
+        op: TemporalBinaryOp,
+        f: &Formula,
+        g: &Formula,
+    ) -> Bool {
         let p = self.pos;
         if self.shape.loop_to.is_none() {
-            let states: Vec<usize> = (0..self.shape.states).collect();
-            let fs = self.values_at(&states, f);
-            let gs = self.values_at(&states, g);
+            let l = self.shape.states;
+            let d = p / l;
+            let k = p % l;
+            let max_d = self.shape.past_depth;
             return match op {
-                TemporalBinaryOp::Until => self.until_var(p, &fs, &gs),
-                TemporalBinaryOp::Releases => {
-                    let nfs: Vec<Bool> = fs.into_iter().map(|v| !v).collect();
-                    let ngs: Vec<Bool> = gs.into_iter().map(|v| !v).collect();
-                    !self.until_var(p, &nfs, &ngs)
+                TemporalBinaryOp::Until => {
+                    if d < max_d {
+                        let fv = self.formula(f);
+                        let gv = self.formula(g);
+                        let next = self.var_next(outer);
+                        let cont = self.circuit.and([fv, next]);
+                        return self.circuit.or([gv, cont]);
+                    }
+                    let base = d * l;
+                    let states: Vec<usize> = (base..base + l).collect();
+                    let fs = self.values_at(&states, f);
+                    let gs = self.values_at(&states, g);
+                    self.until_var(k, &fs, &gs)
                 }
-                TemporalBinaryOp::Since | TemporalBinaryOp::Triggered => {
-                    unreachable!("variable-loop shape is used only when past_depth == 0")
+                TemporalBinaryOp::Releases => {
+                    if d < max_d {
+                        let fv = self.formula(f);
+                        let gv = self.formula(g);
+                        let next = self.var_next(outer);
+                        let keep = self.circuit.or([fv, next]);
+                        return self.circuit.and([gv, keep]);
+                    }
+                    let base = d * l;
+                    let states: Vec<usize> = (base..base + l).collect();
+                    let nfs: Vec<Bool> =
+                        self.values_at(&states, f).into_iter().map(|v| !v).collect();
+                    let ngs: Vec<Bool> =
+                        self.values_at(&states, g).into_iter().map(|v| !v).collect();
+                    !self.until_var(k, &nfs, &ngs)
+                }
+                TemporalBinaryOp::Since => {
+                    let fv = self.formula(f);
+                    let gv = self.formula(g);
+                    let prev = self.var_pred(outer, Bool::FALSE);
+                    let cont = self.circuit.and([fv, prev]);
+                    self.circuit.or([gv, cont])
+                }
+                TemporalBinaryOp::Triggered => {
+                    let fv = self.formula(f);
+                    let gv = self.formula(g);
+                    let prev = self.var_pred(outer, Bool::TRUE);
+                    let keep = self.circuit.or([fv, prev]);
+                    self.circuit.and([gv, keep])
                 }
             };
         }

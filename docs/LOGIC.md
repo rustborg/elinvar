@@ -708,17 +708,17 @@ A command with changing relations or temporal operators has a limit `S`
 on steps, 10 unless the command says otherwise, as Alloy's is
 (`ScopeComputer.java`, `maxtrace`). For `L` from 1 to `S`:
 
-- When the formula has no past operators (past depth 0) and `L > 1`, the
-  circuit allocates `L` loop-target selector variables after the primary
-  variables, constrained so that exactly one is true, and solves one
-  problem for all loop targets of length `L` together. When that problem is
-  unsatisfiable, every loop target of length `L` is ruled out at once; when
-  it is satisfiable, assumptions on the selector variables in order `0` to
-  `L - 1` find the earliest loop target, and enumeration continues in the
-  same order.
-- When the formula has past operators (or `L = 1`), for each `j` from 0 to
-  `L - 1` it solves the static problem "a trace of `L` states looping to `j`
-  satisfies the formula".
+- For `L = 1`, the loop target is fixed to 0.
+- For `L > 1`, the circuit allocates `L` loop-target selector variables
+  after the primary variables, constrained so that exactly one is true, and
+  unrolls `(past_depth + 1)` copies of the `L` states (`pos = d * L + k` for
+  copy `d` in `0..=past_depth` and state `k` in `0..L`). Stepping past state
+  `L - 1` multiplexes on the selector variables to `(min(d + 1, past_depth), j)`;
+  stepping back at `(d, k)` with `d > 0` chooses `(d - 1, L - 1)` when `j = k`
+  and `(d, k - 1)` otherwise. One solve rules out every loop target of length
+  `L` when unsatisfiable; when satisfiable, assumptions on the selector
+  variables in order `0` to `L - 1` find the earliest loop target, and
+  enumeration continues in the same order.
 
 In both cases the first trace returned is the shortest, and of those the
 one that loops back earliest. A command with no changing relation solves

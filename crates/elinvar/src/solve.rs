@@ -409,15 +409,9 @@ impl<'f> Engine<'f> {
         let temporal = bounds.relations().any(Relation::is_changing);
         let depth = formula.past_depth();
         let shapes: Vec<Shape> = if temporal {
-            if depth == 0 {
-                (1..=options.steps.max(1))
-                    .map(Shape::variable_loop)
-                    .collect()
-            } else {
-                (1..=options.steps.max(1))
-                    .flat_map(|l| (0..l).map(move |j| Shape::new(l, j, depth)))
-                    .collect()
-            }
+            (1..=options.steps.max(1))
+                .map(|l| Shape::variable_loop(l, depth))
+                .collect()
         } else {
             vec![Shape::single(depth)]
         };
