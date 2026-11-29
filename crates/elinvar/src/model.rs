@@ -686,6 +686,9 @@ pub struct Command<'m> {
     default_scope: Option<usize>,
     scopes: Vec<(Expr, usize, bool)>,
     pub(crate) options: Options,
+    /// Errors of this command alone, such as a scope a reader of model
+    /// text could not give it.
+    errors: Vec<Error>,
 }
 
 impl<'m> Command<'m> {
@@ -698,6 +701,7 @@ impl<'m> Command<'m> {
             default_scope: None,
             scopes: Vec::new(),
             options: Options::default(),
+            errors: Vec::new(),
         }
     }
 
@@ -814,6 +818,12 @@ impl<'m> Command<'m> {
         elinvar_logic::evaluate_trace(trace, &f)
     }
 
+    /// The same command with an error of its own, reported when it runs.
+    pub fn with_error(mut self, e: Error) -> Command<'m> {
+        self.errors.push(e);
+        self
+    }
+
     /// Another budget for each solve, keeping the other options.
     pub fn budget(mut self, budget: crate::sat::Budget) -> Command<'m> {
         self.options.budget = budget;
@@ -832,6 +842,7 @@ impl<'m> Command<'m> {
     pub fn bounds(&self) -> Result<Bounds, Vec<Error>> {
         let m = self.model;
         let mut errors = m.errors.clone();
+        errors.extend(self.errors.iter().cloned());
         let mut sizes: Vec<(usize, bool)> = Vec::new();
         for (i, s) in m.sets.iter().enumerate() {
             let size = match (&s.kind, self.size_of(i)) {

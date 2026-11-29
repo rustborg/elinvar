@@ -73,6 +73,9 @@ pub struct CommandSpec {
     steps: Option<usize>,
     /// The file's `expect` for it.
     pub expect: Option<u64>,
+    /// Why the command cannot run, when the file asks for what Elinvar
+    /// does not do (LOGIC.md 15.2).
+    error: Option<Error>,
 }
 
 /// A model read from text, with its commands.
@@ -102,6 +105,9 @@ impl AlsModel {
         }
         if let Some(n) = spec.steps {
             cmd = cmd.steps(n);
+        }
+        if let Some(e) = &spec.error {
+            cmd = cmd.with_error(e.clone());
         }
         cmd
     }
@@ -185,7 +191,7 @@ pub fn read_with_expression(
     let mut parser = crate::parse::Parser::new("expression", tokens);
     let node = parser.expr(0).map_err(|e| vec![e])?;
     parser.at_end().map_err(|e| vec![e])?;
-    read_inner(file, text, Some(&node), ReadOptions::default())
+    read_inner(file, text, Some(&node), ReadOptions::default(), &no_modules)
         .map(|(m, t)| (m, t.expect("an expression was given")))
 }
 
@@ -351,7 +357,173 @@ pub fn read(file: &str, text: &str) -> Result<AlsModel, Vec<Error>> {
 
 /// Reads model text with options.
 pub fn read_with(file: &str, text: &str, options: ReadOptions) -> Result<AlsModel, Vec<Error>> {
-    read_inner(file, text, None, options).map(|(m, _)| m)
+    read_inner(file, text, None, options, &no_modules).map(|(m, _)| m)
+}
+
+/// Reads model text with options, finding the model's own modules with
+/// `loader`.
+pub fn read_with_loader(
+    file: &str,
+    text: &str,
+    options: ReadOptions,
+    loader: Loader<'_>,
+) -> Result<AlsModel, Vec<Error>> {
+    read_inner(file, text, None, options, loader).map(|(m, _)| m)
+}
+
+/// Finds a model's own module by its path, as in `open chapter6/memory/a`;
+/// `None` when there is none.
+pub type Loader<'l> = &'l dyn Fn(&str) -> Option<String>;
+
+fn no_modules(_: &str) -> Option<String> {
+    None
+}
+
+/// The file a module path names, relative to the directory of the file
+/// that opens it, as Alloy finds it: the opening file's own module name
+/// says how deep it sits below the root of the paths.
+pub fn module_file(opening_file: &str, opening_text: &str, module: &str) -> String {
+    let declared = opening_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("--") && !l.starts_with("//"))
+        .and_then(|l| l.strip_prefix("module "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|m| m.split('[').next().unwrap_or(m).to_string());
+    let mut dir: Vec<&str> = opening_file.split('/').collect();
+    dir.pop();
+    if let Some(m) = declared {
+        for _ in 1..m.split('/').count() {
+            dir.pop();
+        }
+    }
+    let mut path = dir.join("/");
+    if !path.is_empty() {
+        path.push('/');
+    }
+    format!("{path}{module}.als")
+}
+
+/// The parameters of the main module become signatures when nothing
+/// declares them, as in Alloy.
+fn main_module_params(tree: &mut FileT) {
+    for p in tree.module_params.clone() {
+        if !tree
+            .sigs
+            .iter()
+            .any(|s| s.names.iter().any(|(n, _)| *n == p))
+        {
+            tree.sigs.push(SigT {
+                names: vec![(p, Pos { line: 1, column: 1 })],
+                is_abstract: false,
+                mult: None,
+                var: false,
+                extends: None,
+                inside: None,
+                fields: Vec::new(),
+                fact: None,
+            });
+        }
+    }
+}
+
+/// Opens a model's own modules (LOGIC.md 15.1): each declaration of a
+/// module opened as `a` is named `a/name`, its parameters are the
+/// arguments it is opened with, and a module it opens as `b` is `a/b`.
+fn merge_local_modules(
+    tree: &mut FileT,
+    loader: Loader<'_>,
+    open: &mut Vec<String>,
+) -> Result<(), Vec<Error>> {
+    let opens = std::mem::take(&mut tree.local_opens);
+    for (name, args, alias, pos) in opens {
+        let place = Place::new(name.clone(), pos.line, pos.column);
+        let Some(text) = loader(&name) else {
+            return Err(vec![als_error(
+                "als.unsupported",
+                format!("`open {name}`: the module's file is not found"),
+                place,
+            )]);
+        };
+        if open.contains(&alias) {
+            continue;
+        }
+        open.push(alias.clone());
+        let mut module = load_module(&name, &text, &args, &alias)?;
+        let nested = std::mem::take(&mut module.local_opens);
+        let mut inner = FileT {
+            local_opens: nested
+                .into_iter()
+                .map(|(n, a, al, p)| (n, a, format!("{alias}/{al}"), p))
+                .collect(),
+            ..FileT::default()
+        };
+        merge_local_modules(&mut inner, loader, open)?;
+        for part in [inner, module] {
+            tree.sigs.extend(part.sigs);
+            tree.facts.extend(part.facts);
+            tree.preds.extend(part.preds);
+            tree.funs.extend(part.funs);
+            tree.asserts.extend(part.asserts);
+            tree.opens.extend(part.opens);
+            tree.orderings.extend(part.orderings);
+            tree.unsupported.extend(part.unsupported);
+        }
+    }
+    Ok(())
+}
+
+/// Parses a module with its declarations named `alias/name` and its
+/// parameters replaced by `args`.
+fn load_module(name: &str, text: &str, args: &[String], alias: &str) -> Result<FileT, Vec<Error>> {
+    use crate::parse::{Lexer, Parser, Tok};
+    let toks = Lexer::tokens(name, text).map_err(|e| vec![e])?;
+    let first = Parser::new(name, toks.clone())
+        .file()
+        .map_err(|e| vec![e])?;
+    let mut declared: Vec<String> = Vec::new();
+    for s in &first.sigs {
+        declared.extend(s.names.iter().map(|(n, _)| n.clone()));
+        for d in &s.fields {
+            declared.extend(d.names.iter().map(|(n, _)| n.clone()));
+        }
+    }
+    for p in first.preds.iter().chain(&first.funs) {
+        declared.push(p.name.clone());
+    }
+    declared.extend(first.asserts.iter().map(|(n, _, _)| n.clone()));
+    let aliases: Vec<String> = first
+        .local_opens
+        .iter()
+        .map(|(_, _, a, _)| a.clone())
+        .collect();
+    let params = first.module_params.clone();
+    let mut toks = toks;
+    for i in 0..toks.len() {
+        let after_slash = i > 0 && matches!(toks[i - 1].0, Tok::Sym("/"));
+        let before_slash = matches!(toks.get(i + 1), Some((Tok::Sym("/"), _)));
+        let Tok::Name(n) = &toks[i].0 else { continue };
+        if after_slash {
+            continue;
+        }
+        let renamed = if before_slash && aliases.contains(n) {
+            Some(format!("{alias}/{n}"))
+        } else if let Some(k) = params.iter().position(|p| p == n) {
+            args.get(k).cloned()
+        } else if declared.contains(n) && !before_slash {
+            Some(format!("{alias}/{n}"))
+        } else {
+            None
+        };
+        if let Some(r) = renamed {
+            toks[i].0 = Tok::Name(r);
+        }
+    }
+    let mut module = Parser::new(name, toks).file().map_err(|e| vec![e])?;
+    // A module's own commands are not the model's.
+    module.commands.clear();
+    module.module_params.clear();
+    Ok(module)
 }
 
 fn read_inner(
@@ -359,11 +531,14 @@ fn read_inner(
     text: &str,
     expression: Option<&Node>,
     options: ReadOptions,
+    loader: Loader<'_>,
 ) -> Result<(AlsModel, Option<Evaluable>), Vec<Error>> {
     let tokens = crate::parse::Lexer::tokens(file, text).map_err(|e| vec![e])?;
     let mut tree = crate::parse::Parser::new(file, tokens)
         .file()
         .map_err(|e| vec![e])?;
+    merge_local_modules(&mut tree, loader, &mut Vec::new())?;
+    main_module_params(&mut tree);
     merge_modules(&mut tree).map_err(|e| vec![e])?;
     let mut r = Reader {
         file,
@@ -441,6 +616,7 @@ fn read_inner(
             scopes: Vec::new(),
             steps: None,
             expect: None,
+            error: None,
         });
     }
     let term = expression.and_then(|n| match r.val(n, &Env::default())? {
@@ -505,10 +681,35 @@ impl<'t> Reader<'t> {
     }
 
     fn sig(&self, name: &str) -> Option<Expr> {
+        let name = self.resolve(name);
         self.sigs
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| *n == name)
             .map(|(_, e)| e.clone())
+    }
+
+    /// A name as declared: itself, or the one declaration of a module whose
+    /// name ends in `/name` (LOGIC.md 15.1). With several, unchanged.
+    fn resolve(&self, name: &str) -> String {
+        let declared = self
+            .sigs
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(self.fields.iter().map(|(n, _, _)| n.as_str()))
+            .chain(self.preds.iter().chain(&self.funs).map(|p| p.name.as_str()));
+        let mut found: Vec<&str> = Vec::new();
+        for d in declared {
+            if d == name {
+                return name.to_string();
+            }
+            if d.contains('/') && d.rsplit('/').next() == Some(name) && !found.contains(&d) {
+                found.push(d);
+            }
+        }
+        match found.as_slice() {
+            [one] => (*one).to_string(),
+            _ => name.to_string(),
+        }
     }
 
     /// Signatures, each after the one it extends or is in.
@@ -890,12 +1091,31 @@ impl<'t> Reader<'t> {
 
     /// `x.f` for an overloaded field: the one whose first column is the
     /// last of `x`'s.
+    /// Whether a field declared as `declared` is named by `name`: the same
+    /// name, or a module's field `a/name` named without its module.
+    fn names_field(declared: &str, name: &str) -> bool {
+        declared == name
+            || (!name.contains('/') && declared.rsplit('/').next() == Some(name))
+            || declared.rsplit('.').next() == Some(name)
+    }
+
+    /// How many fields `name` could mean.
+    fn same_named_fields(&self, name: &str) -> usize {
+        if self.fields.iter().filter(|(n, _, _)| n == name).count() == 1 {
+            return 1;
+        }
+        self.fields
+            .iter()
+            .filter(|(n, _, _)| Self::names_field(n, name))
+            .count()
+    }
+
     fn overloaded(&mut self, x: &Expr, f: &str, pos: Pos) -> Option<Expr> {
         let last = self.col_types(x).and_then(|t| t.last().cloned());
         let candidates: Vec<Expr> = self
             .fields
             .iter()
-            .filter(|(n, _, _)| n == f)
+            .filter(|(n, _, _)| Self::names_field(n, f))
             .map(|(_, e, _)| e.clone())
             .collect();
         let chosen: Vec<&Expr> = candidates
@@ -1000,6 +1220,13 @@ impl<'t> Reader<'t> {
                     scopes,
                     steps: c.scope.steps.map(|s| s as usize),
                     expect: c.expect,
+                    error: c.scope.unbounded.map(|p| {
+                        als_error(
+                            "als.unsupported",
+                            "an unbounded number of steps (`1..`)".to_string(),
+                            self.place(p),
+                        )
+                    }),
                 });
             }
         }
@@ -1078,6 +1305,8 @@ impl<'t> Reader<'t> {
     /// The most parameters a predicate, function, or ordering function of
     /// this name takes; `None` if there is none.
     fn param_count(&self, name: &str) -> Option<usize> {
+        let name = self.resolve(name);
+        let name = name.as_str();
         self.preds
             .iter()
             .chain(&self.funs)
@@ -1088,6 +1317,8 @@ impl<'t> Reader<'t> {
     }
 
     fn callable(&self, name: &str) -> bool {
+        let name = self.resolve(name);
+        let name = name.as_str();
         self.preds.iter().any(|p| p.name == name)
             || self.funs.iter().any(|p| p.name == name)
             || self.ordering_fn(name).is_some()
@@ -1145,6 +1376,8 @@ impl<'t> Reader<'t> {
 
     /// Inlines a call (LOGIC.md 15.1).
     fn call(&mut self, name: &str, args: Vec<Val>, pos: Pos) -> Option<Val> {
+        let resolved = self.resolve(name);
+        let name = resolved.as_str();
         let declared = self.preds.iter().chain(&self.funs).any(|p| p.name == name);
         if !declared && let Some((o, k)) = self.ordering_fn(name) {
             let want = ORDERING_FNS[k].1;
@@ -1246,10 +1479,11 @@ impl<'t> Reader<'t> {
         {
             return Some(Val::E(this.join(f)));
         }
+        let field_name = self.resolve(name);
         let named: Vec<Expr> = self
             .fields
             .iter()
-            .filter(|(n, _, _)| n == name)
+            .filter(|(n, _, _)| *n == field_name)
             .map(|(_, e, _)| e.clone())
             .collect();
         match named.as_slice() {
@@ -1375,7 +1609,7 @@ impl<'t> Reader<'t> {
             },
             Term::Infix(op, a, b) => match *op {
                 "." if matches!(&b.term, Term::Name(f)
-                    if self.fields.iter().filter(|(n, _, _)| n == f).count() > 1
+                    if self.same_named_fields(f) > 1
                         && !env.vars.iter().any(|(n, _)| n == f)
                         && !env.this_fields.iter().any(|(n, _)| n == f)) =>
                 {

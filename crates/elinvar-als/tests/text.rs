@@ -247,9 +247,13 @@ fn agrees_with_alloy() {
             }
         };
         let text = std::fs::read_to_string(&path).unwrap();
-        // Alloy's 16 integer atoms are in every universe (LOGIC.md 10).
+        // Alloy's 16 integer atoms are in every universe (LOGIC.md 10), and
+        // a model's own modules are found beside it.
         let options = elinvar_als::ReadOptions::default().alloy_int_atoms(true);
-        let Ok(model) = elinvar_als::read_with(file, &text, options) else {
+        let path_str = path.to_string_lossy().into_owned();
+        let loader =
+            |m: &str| std::fs::read_to_string(elinvar_als::module_file(&path_str, &text, m)).ok();
+        let Ok(model) = elinvar_als::read_with_loader(file, &text, options, &loader) else {
             unread.push(file.clone());
             continue;
         };
@@ -269,6 +273,12 @@ fn agrees_with_alloy() {
                 .report();
             if r.verdict == Some(Verdict::Unknown) {
                 unsettled.push(format!("{file} {index} {label}"));
+                continue;
+            }
+            // A command the reader cannot run, such as one with unbounded
+            // steps, is listed with the files not read.
+            if !r.errors.is_empty() && r.errors.iter().all(|e| e.code == "als.unsupported") {
+                unread.push(format!("{file} {index} {label}"));
                 continue;
             }
             let sat = match r.verdict {

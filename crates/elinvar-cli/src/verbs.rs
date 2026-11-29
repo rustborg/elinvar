@@ -65,7 +65,10 @@ pub fn solve(
     name: Option<&str>,
     over: Overrides,
 ) -> Output {
-    let model = match elinvar_als::read(file, text) {
+    // The model's own modules, found beside it as Alloy finds them.
+    let loader =
+        |module: &str| std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok();
+    let model = match elinvar_als::read_with_loader(file, text, Default::default(), &loader) {
         Ok(m) => m,
         Err(errors) => return error_output(verb, errors),
     };

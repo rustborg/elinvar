@@ -845,6 +845,8 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
 | `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with one ordering open and no declaration of the name, as `next` |
 | `open util/relation`, `open util/graph[S]`, `open util/boolean`, with or without `as` | their predicates, functions, and signatures, in Elinvar's own statement of them (`crates/elinvar-als/src/modules/`), with Alloy's names and parameters; called as `alias/name` or `name`, a declaration of the model's own winning over a module's of one name and number of parameters |
+| `open m [A, B] as a` of the model's own module `m` | the module's signatures, fields, facts, predicates, functions, and assertions, each named `a/name`, with the module's parameters read as `A` and `B`, and a module it opens as `b` named `a/b`; its commands are not the model's. The file is found beside the opening one, as Alloy finds it: the opening file's own `module` name says how deep it sits. A name used without its module means the one declaration that ends in `/name`; a field so named among several is chosen by type |
+| `module m [A, B]` heading the model itself | `A` and `B` are signatures, unless the model declares them |
 | `this/A` | `A` |
 | `@f` in a signature fact | the field `f` itself, not `this.f` |
 | a file without commands | Alloy's default command, `run {}` named `Default` |
@@ -852,15 +854,16 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Integers and `Int`, `#`, sequences, strings, `open` of any module but
-`util/ordering`, `util/relation`, `util/graph`, and `util/boolean`, among
-them a model's own modules, an ordering on a set that is not top-level, a declaration
+Integers and `Int`, `#`, sequences, strings, the unbounded `1..` steps (an error of that command
+alone, when it runs; the file's other commands run), `open` of a library module other than `util/ordering`, `util/relation`,
+`util/graph`, and `util/boolean`, or of a model's own module whose file is
+not found (model text given without a file, as over MCP, has none), an ordering on a set that is not top-level, a declaration
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature (such as one over
 `univ` or a union of signatures), an overloaded field whose meaning the type
 does not settle, scopes on sets
-that are not top-level, `;` between formulas, functions and predicates that
-call themselves, and the unbounded `1..` steps. Each is
+that are not top-level, `;` between formulas, and functions and predicates
+that call themselves. Each is
 `als.unsupported`, with the construct and the line.
 
 ### 15.3 Errors

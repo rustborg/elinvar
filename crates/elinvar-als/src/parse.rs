@@ -238,6 +238,8 @@ pub struct ParamsT {
 
 #[derive(Clone, Debug)]
 pub struct ScopeT {
+    /// Where a `1..` without a limit on steps is written.
+    pub unbounded: Option<Pos>,
     pub default: Option<u64>,
     pub sets: Vec<(String, u64, bool, Pos)>,
     pub steps: Option<u64>,
@@ -267,6 +269,12 @@ pub struct FileT {
     /// `open util/relation`, `util/graph[S]`, `util/boolean`: the module,
     /// its arguments, and its alias.
     pub opens: Vec<(String, Vec<String>, String)>,
+    /// `open` of the model's own modules: the module, its arguments, its
+    /// alias, and where it is written.
+    pub local_opens: Vec<(String, Vec<String>, String, Pos)>,
+    /// `module name [params]`.
+    pub module_name: Option<String>,
+    pub module_params: Vec<String>,
 }
 
 pub struct Parser<'f> {
@@ -413,13 +421,16 @@ impl<'f> Parser<'f> {
                 Tok::Name(w) => match w.as_str() {
                     "module" => {
                         self.next();
-                        self.name()?;
-                        while self.eat_sym("/") {
-                            self.name()?;
-                        }
+                        f.module_name = Some(self.name()?.0);
                         if self.eat_sym("[") {
                             while !self.eat_sym("]") {
-                                self.next();
+                                if matches!(self.peek(), Tok::End) {
+                                    return self.error("`]`");
+                                }
+                                match self.next() {
+                                    Tok::Name(n) if n != "exactly" => f.module_params.push(n),
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -452,8 +463,15 @@ impl<'f> Parser<'f> {
                         {
                             f.opens
                                 .push((name, args.into_iter().map(|(a, _)| a).collect(), alias));
-                        } else {
+                        } else if name.starts_with("util/") {
                             f.unsupported.push((format!("`open {name}`"), pos));
+                        } else {
+                            f.local_opens.push((
+                                name,
+                                args.into_iter().map(|(a, _)| a).collect(),
+                                alias,
+                                pos,
+                            ));
                         }
                     }
                     "fact" => {
@@ -703,6 +721,7 @@ impl<'f> Parser<'f> {
             }
         };
         let mut scope = ScopeT {
+            unbounded: None,
             default: None,
             sets: Vec::new(),
             steps: None,
@@ -771,12 +790,10 @@ impl<'f> Parser<'f> {
                 match self.next() {
                     Tok::Number(m) => max = m,
                     _ => {
-                        return Err(Error::with_fix(
-                            "als.unsupported",
-                            "an unbounded number of steps (`1..`)",
-                            "give a limit on steps, such as `1..10 steps`",
-                        )
-                        .at(Place::new(self.file, pos.line, pos.column)));
+                        // `1.. steps`: unbounded; this command alone is
+                        // reported, when it runs.
+                        self.at -= 1;
+                        scope.unbounded = Some(pos);
                     }
                 }
             }
