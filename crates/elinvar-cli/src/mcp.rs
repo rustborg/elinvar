@@ -88,8 +88,9 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "old_model": { "type": "string", "description": "the old model text" },
-                    "new_model": { "type": "string", "description": "the new model text" },
+                    "old_model": { "type": "string", "description": "the old model text (Alloy 6, or SQL DDL when `sql` is true)" },
+                    "new_model": { "type": "string", "description": "the new model text (Alloy 6, or SQL DDL when `sql` is true)" },
+                    "sql": { "type": "boolean", "description": "treat both inputs as SQL DDL schemas (imported strictly)" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" }
@@ -114,12 +115,12 @@ fn tools() -> Value {
         },
         {
             "name": "render",
-            "description": "Render an instance or trace from a check or run result as Graphviz DOT or Mermaid.",
+            "description": "Render an instance or trace from a check or run result as Graphviz DOT, Mermaid, or executable SQL replay statements.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "result": { "type": "object", "description": "one result object from check or run" },
-                    "format": { "type": "string", "enum": ["dot", "mermaid"], "description": "output diagram format (default dot)" },
+                    "format": { "type": "string", "enum": ["dot", "mermaid", "sql"], "description": "output format: dot (default), mermaid, or sql" },
                     "state": { "type": "integer", "minimum": 0, "description": "for a trace, render only this state" }
                 },
                 "required": ["result"]
@@ -219,7 +220,12 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let new = args["new_model"]
                 .as_str()
                 .ok_or("`new_model` must be the new model's text")?;
-            Ok(verbs::diff_inline("old.als", old, "new.als", new, over))
+            let (old_name, new_name) = if opt_bool(args, "sql")? {
+                ("old.sql", "new.sql")
+            } else {
+                ("old.als", "new.als")
+            };
+            Ok(verbs::diff_inline(old_name, old, new_name, new, over))
         }
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;

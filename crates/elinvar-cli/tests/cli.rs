@@ -396,6 +396,62 @@ fn import_sql_produces_runnable_alloy_model() {
     std::fs::write(&temporal_path, temporal_als).unwrap();
     let (code, run_out) = elinvar(&["run", temporal_path.to_str().unwrap(), "Show"]);
     assert_eq!(code, 0, "{run_out}");
+
+    // W2: `elinvar render result.json --sql` turns a trace into SQL statements.
+    let (code, run_json) = elinvar(&["run", temporal_path.to_str().unwrap(), "Show", "--json"]);
+    assert_eq!(code, 0, "{run_json}");
+    let res_path = dir.join("trig_result.json");
+    std::fs::write(&res_path, run_json).unwrap();
+    let (code, replay_sql) = elinvar(&["render", res_path.to_str().unwrap(), "--sql"]);
+    assert_eq!(code, 0, "{replay_sql}");
+    assert!(
+        replay_sql.starts_with("PRAGMA foreign_keys = ON;"),
+        "{replay_sql}"
+    );
+    assert!(replay_sql.contains("-- state 0 (start)"), "{replay_sql}");
+
+    // W2 on static imported model (users + orders with FK and enum).
+    let (code, static_json) = elinvar(&["run", als_path.to_str().unwrap(), "Show", "--json"]);
+    assert_eq!(code, 0, "{static_json}");
+    let static_res = dir.join("static_result.json");
+    std::fs::write(&static_res, static_json).unwrap();
+    let (code, static_sql) = elinvar(&["render", static_res.to_str().unwrap(), "--sql"]);
+    assert_eq!(code, 0, "{static_sql}");
+    assert!(
+        static_sql.starts_with("PRAGMA foreign_keys = ON;"),
+        "{static_sql}"
+    );
+
+    // W8: `elinvar diff old.sql new.sql` compares two schemas strictly and
+    // reports newly refused/allowed rows as SQL.
+    let old_sql = dir.join("old.sql");
+    let new_sql = dir.join("new.sql");
+    std::fs::write(
+        &old_sql,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 18));\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &new_sql,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 21));\n",
+    )
+    .unwrap();
+    let (code, diff_out) = elinvar(&["diff", old_sql.to_str().unwrap(), new_sql.to_str().unwrap()]);
+    assert_eq!(code, 1, "{diff_out}");
+    assert!(diff_out.contains("diff: tightened"), "{diff_out}");
+    assert!(diff_out.contains("INSERT INTO people"), "{diff_out}");
+
+    // W8 + N1: diff refuses SQL schemas with skipped rules so an unread rule
+    // is never mistaken for a migration difference.
+    let bad_sql = dir.join("bad.sql");
+    std::fs::write(
+        &bad_sql,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, age INTEGER NOT NULL CHECK (length(age) > 0));\n",
+    )
+    .unwrap();
+    let (code, diff_err) = elinvar(&["diff", old_sql.to_str().unwrap(), bad_sql.to_str().unwrap()]);
+    assert_eq!(code, 3, "{diff_err}");
+    assert!(diff_err.contains("sql.skipped"), "{diff_err}");
 }
 
 #[test]

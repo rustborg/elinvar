@@ -7,7 +7,7 @@ use elinvar_logic::Instance;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-/// Output diagram format for [`render_instance`], [`render_trace`], and
+/// Output format for [`render_instance`], [`render_trace`], and
 /// [`render_report`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -16,6 +16,9 @@ pub enum DiagramFormat {
     Dot,
     /// Mermaid flowchart (`flowchart LR`).
     Mermaid,
+    /// Executable SQL (`INSERT`, `UPDATE`, `DELETE`) statements to replay an
+    /// instance or trace on a real database.
+    Sql,
 }
 
 fn dot_escape(s: &str) -> String {
@@ -147,9 +150,12 @@ fn emit_mermaid_body(out: &mut String, snap: &Snapshot, prefix: &str, indent: &s
     }
 }
 
-/// Renders a single static [`Instance`] as Graphviz DOT or Mermaid.
+/// Renders a single static [`Instance`] as Graphviz DOT, Mermaid, or SQL.
 #[must_use]
 pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
+    if format == DiagramFormat::Sql {
+        return render_sql_states(instance, &[], &[], None);
+    }
     let snap = snapshot_of(&[instance]);
     let mut out = String::new();
     match format {
@@ -162,6 +168,7 @@ pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
             out.push_str("flowchart LR\n");
             emit_mermaid_body(&mut out, &snap, "n_", "  ");
         }
+        DiagramFormat::Sql => unreachable!("handled above"),
     }
     out
 }
@@ -185,6 +192,9 @@ fn render_states_with_notes(
     state: Option<usize>,
     format: DiagramFormat,
 ) -> String {
+    if format == DiagramFormat::Sql {
+        return render_sql_states(fixed, states, notes, state);
+    }
     let mut out = String::new();
     if let Some(k) = state {
         let mut list = vec![fixed];
@@ -206,6 +216,7 @@ fn render_states_with_notes(
                 emit_mermaid_body(&mut out, &snap, &format!("s{k}_"), "    ");
                 out.push_str("  end\n");
             }
+            DiagramFormat::Sql => unreachable!("handled above"),
         }
         return out;
     }
@@ -235,7 +246,539 @@ fn render_states_with_notes(
                 out.push_str("  end\n");
             }
         }
+        DiagramFormat::Sql => unreachable!("handled above"),
     }
+    out
+}
+
+fn is_sql_helper_sig(name: &str) -> bool {
+    matches!(
+        name,
+        "Int" | "seq/Int" | "SqlBool" | "SqlTrue" | "SqlFalse" | "first" | "next"
+    ) || name.starts_with('$')
+        || name.ends_with("/first")
+        || name.ends_with("/next")
+        || name.ends_with("_row")
+        || name.ends_with("_enum")
+        || name.ends_with("_val")
+        || name.ends_with("_ord")
+}
+
+fn sql_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn strip_sql_suffix(name: &str) -> &str {
+    name.strip_suffix("_sql").unwrap_or(name)
+}
+
+struct SqlMeta {
+    /// Table names in declaration order.
+    tables: Vec<String>,
+    /// Atom -> table name (from unary table sets and `*_row` pools).
+    atom_table: BTreeMap<String, String>,
+    /// Atom -> SQL literal for booleans, enum/domain singletons, and ordered values.
+    special_lits: BTreeMap<String, String>,
+    /// Table -> ordered column names (Alloy relation names, plus clean SQL column names).
+    table_cols: BTreeMap<String, Vec<(String, String)>>,
+    /// Foreign-key edges: `child_table -> BTreeSet<parent_table>`.
+    fk_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Deterministic 1-based fallback ID for row atoms in tables without an `id` column.
+    fallback_ids: BTreeMap<String, usize>,
+}
+
+fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
+    let mut unary_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unary_order: Vec<String> = Vec::new();
+    let mut binary_order: Vec<String> = Vec::new();
+    let mut binary_pairs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    for inst in std::iter::once(fixed).chain(states.iter()) {
+        for (rel, set) in inst.entries() {
+            let rname = rel.name().to_string();
+            if rel.arity() == 1 {
+                if !unary_sets.contains_key(&rname) {
+                    unary_order.push(rname.clone());
+                }
+                let entry = unary_sets.entry(rname).or_default();
+                for t in set.iter() {
+                    if let Some(&a) = t.names().first()
+                        && !entry.iter().any(|x| x == a)
+                    {
+                        entry.push(a.to_string());
+                    }
+                }
+            } else if rel.arity() == 2 {
+                if !binary_pairs.contains_key(&rname) {
+                    binary_order.push(rname.clone());
+                }
+                let entry = binary_pairs.entry(rname).or_default();
+                for t in set.iter() {
+                    let ns = t.names();
+                    if ns.len() == 2 {
+                        let pair = (ns[0].to_string(), ns[1].to_string());
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut special_lits: BTreeMap<String, String> = BTreeMap::new();
+    let mut value_sub_sigs: BTreeSet<String> = BTreeSet::new();
+
+    // Booleans.
+    if let Some(atoms) = unary_sets.get("SqlTrue") {
+        for a in atoms {
+            special_lits.insert(a.clone(), "1".to_string());
+        }
+    }
+    if let Some(atoms) = unary_sets.get("SqlFalse") {
+        for a in atoms {
+            special_lits.insert(a.clone(), "0".to_string());
+        }
+    }
+
+    // Enum and domain literal singletons (`{prefix}_enum` / `{prefix}_val`).
+    let value_parents: Vec<(String, BTreeSet<String>)> = unary_sets
+        .iter()
+        .filter(|(k, _)| k.ends_with("_enum") || k.ends_with("_val"))
+        .map(|(k, v)| {
+            let prefix = k
+                .strip_suffix("_enum")
+                .or_else(|| k.strip_suffix("_val"))
+                .unwrap_or(k);
+            (format!("{prefix}_"), v.iter().cloned().collect())
+        })
+        .collect();
+    for (name, atoms) in &unary_sets {
+        if is_sql_helper_sig(name) || atoms.is_empty() {
+            continue;
+        }
+        for (prefix, parent_atoms) in &value_parents {
+            if let Some(raw_val) = name.strip_prefix(prefix.as_str())
+                && atoms.iter().all(|a| parent_atoms.contains(a))
+            {
+                value_sub_sigs.insert(name.clone());
+                let clean = strip_sql_suffix(raw_val);
+                for a in atoms {
+                    special_lits.insert(a.clone(), sql_quote_str(clean));
+                }
+                break;
+            }
+        }
+    }
+
+    // Ordered signatures via `first` / `next` (or `alias/first`, `alias/next`).
+    for (uname, atoms) in &unary_sets {
+        if uname == "first" || uname.ends_with("/first") {
+            let next_name = if let Some(prefix) = uname.strip_suffix("/first") {
+                format!("{prefix}/next")
+            } else {
+                "next".to_string()
+            };
+            let next_map: BTreeMap<&str, &str> = binary_pairs
+                .get(&next_name)
+                .map(|ps| ps.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect())
+                .unwrap_or_default();
+            if let Some(mut cur) = atoms.first().map(String::as_str) {
+                let mut rank = 1usize;
+                let mut seen = BTreeSet::new();
+                while seen.insert(cur) {
+                    special_lits
+                        .entry(cur.to_string())
+                        .or_insert_with(|| rank.to_string());
+                    rank += 1;
+                    match next_map.get(cur) {
+                        Some(&nxt) => cur = nxt,
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // Table signatures and atom -> table mapping (including `{table}_row` pools).
+    let mut tables: Vec<String> = Vec::new();
+    let mut atom_table: BTreeMap<String, String> = BTreeMap::new();
+    for name in &unary_order {
+        if is_sql_helper_sig(name) || value_sub_sigs.contains(name) {
+            continue;
+        }
+        tables.push(name.clone());
+        if let Some(atoms) = unary_sets.get(name) {
+            for a in atoms {
+                atom_table.insert(a.clone(), name.clone());
+            }
+        }
+        let pool_name = format!("{name}_row");
+        if let Some(pool_atoms) = unary_sets.get(&pool_name) {
+            for a in pool_atoms {
+                atom_table.insert(a.clone(), name.clone());
+            }
+        }
+    }
+
+    // Associate binary relations with tables and detect FK dependencies.
+    let mut table_cols: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut fk_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for t in &tables {
+        table_cols.insert(t.clone(), Vec::new());
+        fk_deps.insert(t.clone(), BTreeSet::new());
+    }
+    for rel_name in &binary_order {
+        if rel_name == "next" || rel_name.ends_with("/next") || rel_name.starts_with('$') {
+            continue;
+        }
+        let Some(pairs) = binary_pairs.get(rel_name) else {
+            continue;
+        };
+        let explicit_owner = rel_name
+            .split_once('.')
+            .and_then(|(t, col)| tables.iter().any(|x| x == t).then_some((t, col)));
+        let mut owners: BTreeSet<String> = BTreeSet::new();
+        if let Some((t, _)) = explicit_owner {
+            owners.insert(t.to_string());
+        } else {
+            for (lhs, _) in pairs {
+                if let Some(t) = atom_table.get(lhs) {
+                    owners.insert(t.clone());
+                }
+            }
+        }
+        for owner in owners {
+            let col_raw = explicit_owner.map(|(_, c)| c).unwrap_or(rel_name.as_str());
+            let col_clean = strip_sql_suffix(col_raw).to_string();
+            let entry = table_cols.entry(owner.clone()).or_default();
+            if !entry.iter().any(|(r, _)| r == rel_name) {
+                entry.push((rel_name.clone(), col_clean));
+            }
+            for (lhs, rhs) in pairs {
+                if atom_table.get(lhs).is_some_and(|t| t == &owner)
+                    && let Some(target) = atom_table.get(rhs)
+                    && target != &owner
+                {
+                    fk_deps
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(target.clone());
+                }
+            }
+        }
+    }
+
+    // Topological sort of tables (parents before children), preserving
+    // declaration order for ties (AGENTS.md law 16).
+    let mut sorted = Vec::with_capacity(tables.len());
+    let mut placed: BTreeSet<String> = BTreeSet::new();
+    while sorted.len() < tables.len() {
+        let mut progressed = false;
+        for t in &tables {
+            if placed.contains(t) {
+                continue;
+            }
+            let ready = fk_deps
+                .get(t)
+                .is_none_or(|deps| deps.iter().all(|d| placed.contains(d)));
+            if ready {
+                placed.insert(t.clone());
+                sorted.push(t.clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // Break FK cycles deterministically by declaration order.
+            for t in &tables {
+                if placed.insert(t.clone()) {
+                    sorted.push(t.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut fallback_ids = BTreeMap::new();
+    for (idx, a) in atom_table.keys().enumerate() {
+        fallback_ids.insert(a.clone(), idx + 1);
+    }
+
+    SqlMeta {
+        tables: sorted,
+        atom_table,
+        special_lits,
+        table_cols,
+        fk_deps,
+        fallback_ids,
+    }
+}
+
+/// Extracted row values at a single state: `table -> row_atom -> col_name -> raw_atom`.
+type StateRows = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
+
+fn extract_state_rows(meta: &SqlMeta, fixed: &Instance, state: Option<&Instance>) -> StateRows {
+    let mut rows: StateRows = BTreeMap::new();
+    for t in &meta.tables {
+        rows.insert(t.clone(), BTreeMap::new());
+    }
+    let insts: Vec<&Instance> = match state {
+        Some(s) => vec![fixed, s],
+        None => vec![fixed],
+    };
+    // Live rows of each table in this state.
+    for inst in &insts {
+        for (rel, set) in inst.entries() {
+            if rel.arity() == 1
+                && let Some(trows) = rows.get_mut(rel.name())
+            {
+                for tup in set.iter() {
+                    if let Some(&a) = tup.names().first() {
+                        trows.entry(a.to_string()).or_default();
+                    }
+                }
+            }
+        }
+    }
+    // Column values for live rows.
+    for inst in &insts {
+        for (rel, set) in inst.entries() {
+            if rel.arity() != 2 {
+                continue;
+            }
+            let rname = rel.name();
+            for tup in set.iter() {
+                let ns = tup.names();
+                if ns.len() != 2 {
+                    continue;
+                }
+                let (lhs, rhs) = (ns[0], ns[1]);
+                let owner = rname
+                    .split_once('.')
+                    .map(|(t, _)| t)
+                    .or_else(|| meta.atom_table.get(lhs).map(String::as_str));
+                let Some(owner) = owner else { continue };
+                let Some(cols) = meta.table_cols.get(owner) else {
+                    continue;
+                };
+                let Some((_, col_clean)) = cols.iter().find(|(r, _)| r == rname) else {
+                    continue;
+                };
+                if let Some(trows) = rows.get_mut(owner)
+                    && let Some(row_map) = trows.get_mut(lhs)
+                {
+                    row_map.insert(col_clean.clone(), rhs.to_string());
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn format_sql_val(
+    meta: &SqlMeta,
+    rows: &StateRows,
+    prev_rows: Option<&StateRows>,
+    raw: &str,
+) -> String {
+    if let Some(lit) = meta.special_lits.get(raw) {
+        return lit.clone();
+    }
+    if raw.parse::<i64>().is_ok() {
+        return raw.to_string();
+    }
+    if let Some(target_table) = meta.atom_table.get(raw) {
+        // Resolve FK row atom to the referenced row's `id` value if present.
+        for src in [Some(rows), prev_rows].into_iter().flatten() {
+            if let Some(id_raw) = src
+                .get(target_table)
+                .and_then(|m| m.get(raw))
+                .and_then(|cols| cols.get("id"))
+            {
+                if id_raw.parse::<i64>().is_ok() {
+                    return id_raw.clone();
+                }
+                if let Some(lit) = meta.special_lits.get(id_raw) {
+                    return lit.clone();
+                }
+                return sql_quote_str(id_raw);
+            }
+        }
+        if let Some(&fid) = meta.fallback_ids.get(raw) {
+            return fid.to_string();
+        }
+    }
+    sql_quote_str(raw)
+}
+
+fn emit_insert_stmt(
+    out: &mut String,
+    meta: &SqlMeta,
+    rows: &StateRows,
+    table: &str,
+    row_atom: &str,
+    row_cols: &BTreeMap<String, String>,
+) {
+    let cols = meta.table_cols.get(table).map(Vec::as_slice).unwrap_or(&[]);
+    if cols.is_empty() {
+        let _ = writeln!(out, "INSERT INTO {table} DEFAULT VALUES; -- {row_atom}");
+        return;
+    }
+    let col_names: Vec<&str> = cols.iter().map(|(_, c)| c.as_str()).collect();
+    let vals: Vec<String> = cols
+        .iter()
+        .map(|(_, c)| match row_cols.get(c) {
+            Some(v) => format_sql_val(meta, rows, None, v),
+            None => "NULL".to_string(),
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "INSERT INTO {table} ({}) VALUES ({});",
+        col_names.join(", "),
+        vals.join(", ")
+    );
+}
+
+fn where_clause(
+    meta: &SqlMeta,
+    rows: &StateRows,
+    table: &str,
+    row_cols: &BTreeMap<String, String>,
+) -> String {
+    if let Some(id_val) = row_cols.get("id") {
+        return format!("id = {}", format_sql_val(meta, rows, None, id_val));
+    }
+    let cols = meta.table_cols.get(table).map(Vec::as_slice).unwrap_or(&[]);
+    let parts: Vec<String> = cols
+        .iter()
+        .map(|(_, c)| match row_cols.get(c) {
+            Some(v) => format!("{c} = {}", format_sql_val(meta, rows, None, v)),
+            None => format!("{c} IS NULL"),
+        })
+        .collect();
+    if parts.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        parts.join(" AND ")
+    }
+}
+
+fn render_sql_states(
+    fixed: &Instance,
+    states: &[Instance],
+    notes: &[String],
+    state: Option<usize>,
+) -> String {
+    let meta = build_sql_meta(fixed, states);
+    let mut out = String::from("PRAGMA foreign_keys = ON;\n");
+    if states.is_empty() {
+        let rows = extract_state_rows(&meta, fixed, None);
+        for t in &meta.tables {
+            if let Some(trows) = rows.get(t) {
+                for (row_atom, row_cols) in trows {
+                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols);
+                }
+            }
+        }
+        return out;
+    }
+
+    if let Some(k) = state {
+        let rows = extract_state_rows(&meta, fixed, states.get(k));
+        let _ = writeln!(out, "-- state {k}");
+        for t in &meta.tables {
+            if let Some(trows) = rows.get(t) {
+                for (row_atom, row_cols) in trows {
+                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Full trace: initial state as INSERTs, then step-by-step INSERT / UPDATE / DELETE.
+    let mut prev = extract_state_rows(&meta, fixed, states.first());
+    out.push_str("-- state 0 (start)\n");
+    for t in &meta.tables {
+        if let Some(trows) = prev.get(t) {
+            for (row_atom, row_cols) in trows {
+                emit_insert_stmt(&mut out, &meta, &prev, t, row_atom, row_cols);
+            }
+        }
+    }
+
+    for k in 0..states.len().saturating_sub(1) {
+        let next = extract_state_rows(&meta, fixed, states.get(k + 1));
+        let note = notes.get(k).map(String::as_str).unwrap_or("");
+        let _ = writeln!(out, "-- step {}{note}", k + 1);
+        let mut emitted = false;
+
+        // 1. Inserts (parent-first topological order).
+        for t in &meta.tables {
+            let empty = BTreeMap::new();
+            let pmap = prev.get(t).unwrap_or(&empty);
+            let nmap = next.get(t).unwrap_or(&empty);
+            for (row_atom, row_cols) in nmap {
+                if !pmap.contains_key(row_atom) {
+                    emit_insert_stmt(&mut out, &meta, &next, t, row_atom, row_cols);
+                    emitted = true;
+                }
+            }
+        }
+
+        // 2. Updates.
+        for t in &meta.tables {
+            let empty = BTreeMap::new();
+            let pmap = prev.get(t).unwrap_or(&empty);
+            let nmap = next.get(t).unwrap_or(&empty);
+            let cols = meta.table_cols.get(t).map(Vec::as_slice).unwrap_or(&[]);
+            for (row_atom, new_cols) in nmap {
+                let Some(old_cols) = pmap.get(row_atom) else {
+                    continue;
+                };
+                let mut sets = Vec::new();
+                for (_, c) in cols {
+                    let old_v = old_cols
+                        .get(c)
+                        .map(|v| format_sql_val(&meta, &prev, None, v))
+                        .unwrap_or_else(|| "NULL".to_string());
+                    let new_v = new_cols
+                        .get(c)
+                        .map(|v| format_sql_val(&meta, &next, Some(&prev), v))
+                        .unwrap_or_else(|| "NULL".to_string());
+                    if old_v != new_v {
+                        sets.push(format!("{c} = {new_v}"));
+                    }
+                }
+                if !sets.is_empty() {
+                    let wh = where_clause(&meta, &prev, t, old_cols);
+                    let _ = writeln!(out, "UPDATE {t} SET {} WHERE {wh};", sets.join(", "));
+                    emitted = true;
+                }
+            }
+        }
+
+        // 3. Deletes (child-first reverse topological order).
+        for t in meta.tables.iter().rev() {
+            let empty = BTreeMap::new();
+            let pmap = prev.get(t).unwrap_or(&empty);
+            let nmap = next.get(t).unwrap_or(&empty);
+            for (row_atom, old_cols) in pmap {
+                if !nmap.contains_key(row_atom) {
+                    let wh = where_clause(&meta, &prev, t, old_cols);
+                    let _ = writeln!(out, "DELETE FROM {t} WHERE {wh};");
+                    emitted = true;
+                }
+            }
+        }
+
+        if !emitted {
+            out.push_str("-- (no row changes)\n");
+        }
+        prev = next;
+    }
+    let _ = &meta.fk_deps;
     out
 }
 

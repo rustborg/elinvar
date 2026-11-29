@@ -17,16 +17,20 @@ reading them one at a time does not find.
 ## The loop
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
-   Or turn a SQL schema into a starter model with `elinvar import schema.sql`.
+   Or turn a SQL schema into a model with `elinvar import schema.sql` (add `--temporal`
+   for stateful `var` tables, insert/update/delete steps, and triggers; `--strict` to
+   fail on any unread rule; `--tables a,b` and `--only-ruled` to narrow large schemas).
 2. `elinvar check model.als --json` (pass `-` as any single file argument to read from
    stdin without writing a temp file). One call per check; nothing is kept between calls.
    Add `--explain` to get the minimal unsatisfiable core of named facts when a check
-   gives `holds` or `vacuous`.
-3. Read the verdict. On a counterexample, read its `story`: the steps that break the
-   promise, already shrunk to the fewest atoms. Render it with
-   `elinvar render result.json --mermaid` (or pipe `elinvar check m.als --json | elinvar render - --mermaid`).
+   gives `holds` or `vacuous`, or `--brief` to omit empty and ordering relations in text.
+3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`). On a
+   counterexample, read its `story`: the steps that break the promise, already shrunk to
+   the fewest atoms. Render it with `elinvar render result.json --mermaid` or replay a
+   schema counterexample on SQLite with `elinvar render result.json --sql`.
 4. Fix the design, or the model if it says something the design does not, and check
-   again. Compare two revisions directly with `elinvar diff old.als new.als --json`.
+   again. Compare two revisions directly with `elinvar diff old.als new.als --json`, or
+   two SQL schemas with `elinvar diff old.sql new.sql`.
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.

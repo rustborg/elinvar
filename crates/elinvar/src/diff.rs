@@ -240,6 +240,19 @@ fn diff_story(r: &DiffReport) -> String {
 /// and `options`, returning a [`DiffReport`] with shrunk witnesses for any
 /// cases allowed by one model and forbidden by the other.
 pub fn diff_models(old: &Model, new: &Model, scope: usize, options: &Options) -> DiffReport {
+    diff_models_with_bitwidth(old, new, scope, elinvar_logic::DEFAULT_BITWIDTH, options)
+}
+
+/// Like [`diff_models`], using `bitwidth` for bounded `Int` atoms on both
+/// sides (used, for example, when comparing two imported SQL schemas whose
+/// integer literals need more than 4 bits).
+pub fn diff_models_with_bitwidth(
+    old: &Model,
+    new: &Model,
+    scope: usize,
+    bitwidth: u32,
+    options: &Options,
+) -> DiffReport {
     let errors = check_compatible(old, new);
     if !errors.is_empty() {
         let mut r = DiffReport {
@@ -262,12 +275,14 @@ pub fn diff_models(old: &Model, new: &Model, scope: usize, options: &Options) ->
         .check(&new_in_old)
         .named("OnlyInOld")
         .scope(scope)
+        .bitwidth(bitwidth)
         .options(*options)
         .report();
     let rep_new = new
         .check(&old_in_new)
         .named("OnlyInNew")
         .scope(scope)
+        .bitwidth(bitwidth)
         .options(*options)
         .report();
 

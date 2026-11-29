@@ -650,11 +650,13 @@ arguments (AGENTS.md law 32):
 elinvar check sharing.als                    every check in the file
 elinvar check sharing.als NotesNeedAccess    one of them
 elinvar check sharing.als --explain          with minimal unsat-core facts on holds/vacuous
-elinvar run sharing.als show --scope 4       find an instance of a predicate
+elinvar run sharing.als show --scope 4 --brief
+                                             find an instance, showing only non-empty relations
 elinvar eval sharing.als result.json 'Item.shared' --state 2
-elinvar diff old.als new.als --json          compare two design revisions
-elinvar import schema.sql                    turn SQL DDL into an Alloy 6 model
-elinvar render result.json --mermaid         render an instance or trace as Mermaid or Graphviz dot
+elinvar diff old.als new.als --json          compare two design revisions (or two `.sql` schemas)
+elinvar import schema.sql --strict --temporal
+                                             turn SQL DDL (and triggers) into an Alloy 6 model
+elinvar render result.json --sql             render an instance or trace as DOT, Mermaid, or SQL
 elinvar explain arity.mismatch               an error code, in full
 elinvar explain schema:result                a schema
 elinvar serve --mcp                          the same verbs as MCP tools
@@ -779,10 +781,10 @@ uses the same numbers, so "broken at step 3" is `"broken_at": 3`. Errors and
 warnings are entries with a code, a place, a message, and a fix. Atom names
 come from the set they belong to and a number, as Alloy's do.
 
-Graphviz `dot` and Mermaid `flowchart` renderings of an instance or trace
-are produced directly from the same result data (`render_instance`,
-`render_trace`, `render_report`, and `elinvar render`; REQUIREMENTS.md
-section 3).
+Graphviz `dot`, Mermaid `flowchart`, and executable SQL replay renderings of an
+instance or trace are produced directly from the same result data
+(`render_instance`, `render_trace`, `render_report`, and `elinvar render`;
+REQUIREMENTS.md section 3).
 
 ### 9.6 Stories and shrinking
 

@@ -39,7 +39,7 @@ mod translate;
 
 #[cfg(feature = "bitslice")]
 pub use bitslice::count_bitsliced;
-pub use diff::{DiffReport, DiffVerdict, diff_models};
+pub use diff::{DiffReport, DiffVerdict, diff_models, diff_models_with_bitwidth};
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};
 pub use render::{DiagramFormat, render_instance, render_report, render_states, render_trace};

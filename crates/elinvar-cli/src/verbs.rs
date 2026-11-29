@@ -5,8 +5,8 @@
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
 use elinvar::{
-    DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance,
-    render_states, story_brief,
+    DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models_with_bitwidth,
+    render_instance, render_report, render_states, story_brief,
 };
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
@@ -400,7 +400,35 @@ pub fn diff_inline(
     diff_with_modules(old_file, old_text, false, new_file, new_text, false, over)
 }
 
+fn is_sql_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+}
+
+fn import_sql_strict_for_diff(file: &str, sql: &str) -> Result<AlsModel, Output> {
+    let imp = elinvar_als::import_sql(file, sql).map_err(|e| error_output("diff", e))?;
+    if !imp.skipped.is_empty() {
+        let errors: Vec<Error> = imp
+            .skipped
+            .iter()
+            .map(|s| {
+                Error::with_fix(
+                    "sql.skipped",
+                    format!("not read: {} ({})", s.sql, s.reason),
+                    "rewrite or remove the unsupported SQL rule before diffing schemas so an unread rule is not mistaken for a migration change",
+                )
+                .at(s.place.clone())
+            })
+            .collect();
+        return Err(error_output("diff", errors));
+    }
+    elinvar_als::read(file, &imp.model).map_err(|e| error_output("diff", e))
+}
+
 /// `diff` where either side may come from stdin (`allow_local == false`).
+/// If both file paths end in `.sql`, both schemas are imported strictly
+/// (N1: any skipped rule is an error) and compared as models (W8).
 pub fn diff_with_modules(
     old_file: &str,
     old_text: &str,
@@ -410,13 +438,28 @@ pub fn diff_with_modules(
     new_local: bool,
     over: Overrides,
 ) -> Output {
-    let old_model = match read_model("diff", old_file, old_text, old_local) {
-        Ok(m) => m,
-        Err(out) => return out,
+    let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
+    let old_model = if sql_mode {
+        match import_sql_strict_for_diff(old_file, old_text) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    } else {
+        match read_model("diff", old_file, old_text, old_local) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
     };
-    let new_model = match read_model("diff", new_file, new_text, new_local) {
-        Ok(m) => m,
-        Err(out) => return out,
+    let new_model = if sql_mode {
+        match import_sql_strict_for_diff(new_file, new_text) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    } else {
+        match read_model("diff", new_file, new_text, new_local) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
     };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
@@ -426,7 +469,20 @@ pub fn diff_with_modules(
     if let Some(b) = over.budget {
         opts = opts.budget(Budget::conflicts(b));
     }
-    let report = diff_models(&old_model.model, &new_model.model, scope, &opts);
+    let old_bw = old_model
+        .commands
+        .iter()
+        .filter_map(|c| c.bitwidth())
+        .max()
+        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+    let new_bw = new_model
+        .commands
+        .iter()
+        .filter_map(|c| c.bitwidth())
+        .max()
+        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+    let bw = old_bw.max(new_bw);
+    let report = diff_models_with_bitwidth(&old_model.model, &new_model.model, scope, bw, &opts);
     let status = if !report.errors.is_empty() {
         3
     } else {
@@ -437,12 +493,23 @@ pub fn diff_with_modules(
             Some(_) | None => 3,
         }
     };
-    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
-    Output {
-        json,
-        text: report.story,
-        status,
+    let mut text = report.story.clone();
+    if sql_mode && report.errors.is_empty() {
+        if let Some(r) = &report.only_in_old
+            && let Ok(sql_out) = render_report(r, None, DiagramFormat::Sql)
+        {
+            text.push_str("\n-- SQL rows allowed by old, refused by new:\n");
+            text.push_str(&sql_out);
+        }
+        if let Some(r) = &report.only_in_new
+            && let Ok(sql_out) = render_report(r, None, DiagramFormat::Sql)
+        {
+            text.push_str("\n-- SQL rows allowed by new, refused by old:\n");
+            text.push_str(&sql_out);
+        }
     }
+    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    Output { json, text, status }
 }
 
 /// `import`: turns SQL DDL (`CREATE TABLE`, `CREATE UNIQUE INDEX`, foreign
@@ -536,12 +603,13 @@ fn instance_from_json(v: &Value) -> Result<Instance, String> {
     Ok(inst)
 }
 
-/// A diagram format by its name, as `--format` and the MCP `render` tool
-/// take it.
+/// A diagram or replay format by its name, as `--format` and the MCP `render`
+/// tool take it.
 pub fn diagram_format(name: &str) -> Option<DiagramFormat> {
     match name {
         "dot" => Some(DiagramFormat::Dot),
         "mermaid" => Some(DiagramFormat::Mermaid),
+        "sql" => Some(DiagramFormat::Sql),
         _ => None,
     }
 }
@@ -549,6 +617,7 @@ pub fn diagram_format(name: &str) -> Option<DiagramFormat> {
 fn format_name(format: DiagramFormat) -> &'static str {
     match format {
         DiagramFormat::Mermaid => "mermaid",
+        DiagramFormat::Sql => "sql",
         _ => "dot",
     }
 }

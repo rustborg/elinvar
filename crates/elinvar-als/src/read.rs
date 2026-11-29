@@ -98,6 +98,14 @@ pub struct CommandSpec {
     error: Option<Error>,
 }
 
+impl CommandSpec {
+    /// The explicit `Int` bitwidth requested by the command, if any.
+    #[must_use]
+    pub fn bitwidth(&self) -> Option<u32> {
+        self.bitwidth
+    }
+}
+
 /// A model read from text, with its commands.
 #[derive(Clone, Debug)]
 #[non_exhaustive]

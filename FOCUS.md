@@ -30,6 +30,17 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-29: closed every issue from first real SQLite schema use (`ISSUES.md`): fixed
+  SQL 3-valued `CHECK` logic, paired-column string resolution, FK-vs-PK comparisons,
+  auto-sized `Int` bitwidth and `util/ordering` promotion for comparison-only columns,
+  collision-free naming, field/sig name collisions in `elinvar-als`, internal error
+  places, `broken_at` on implication assertions, and `found in scope` wording; added
+  skipped-rule reporting (`skipped`, `-- not read` comments, stderr summary, `--strict`,
+  `sql.skipped`), richer `CHECK` expressions (`IS`/`IS NOT`, `BETWEEN`, `NOT IN`, int
+  `IN`, boolean equality), composite FKs, partial unique indexes, temporal SQL import
+  with triggers (`--temporal`), selective import (`--tables`, `--only-ruled`), Alloy-text
+  step naming, `als.int_wrap` and `als.unframed_var` warnings, compact/`--brief` stories,
+  SQL replay rendering (`render --sql`), and strict SQL schema diff (`diff old.sql new.sql`).
 - 2026-11-29: post-roadmap enhancements landed: gated SIMD `bitslice` (`macerator`) behind
   an optional feature so default `elinvar` depends only on `elinvar-logic` and `serde`,
   added crates.io publish metadata, and fixed mdbook subpath redirects; extended

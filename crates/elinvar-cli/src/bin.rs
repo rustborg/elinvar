@@ -17,9 +17,9 @@ usage: elinvar <verb> [arguments] [flags]
 verbs:
   check FILE [NAME]        run every check command of an Alloy file, or the one named
   run FILE [NAME]          run every run command, or the one named
-  diff OLD NEW             compare two Alloy models and show cases allowed by one only
-  import FILE              import SQL DDL (CREATE TABLE) into an Alloy 6 model
-  render RESULT            render a result JSON's instance or trace as Graphviz dot or Mermaid
+  diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
+  import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
+  render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
   explain [CODE|schema:result|skill]
@@ -71,9 +71,11 @@ exit status: 0 found; 1 none; 2 unknown; 3 errors.";
 
 const DIFF_HELP: &str = "elinvar diff OLD NEW [--json] [--scope N] [--steps N] [--budget N]
 
-Compares two Alloy 6 models sharing the same signatures and fields. Finds a
-minimal shrunk instance or trace allowed by OLD and forbidden by NEW
-(tightened), and one allowed by NEW and forbidden by OLD (loosened).
+Compares two Alloy 6 models sharing the same signatures and fields, or two
+`.sql` schemas (strictly imported so no skipped rule is mistaken for a
+migration change). Finds a minimal shrunk instance or trace allowed by OLD
+and forbidden by NEW (tightened), and one allowed by NEW and forbidden by OLD
+(loosened).
 
 Verdicts:
   equivalent  both models allow the same cases up to the scope
@@ -111,15 +113,17 @@ flags:
 exit status: 0 imported; 3 errors (or skipped rules with `--strict`).";
 
 const RENDER_HELP: &str =
-    "elinvar render RESULT [--format dot|mermaid] [--dot] [--mermaid] [--state K] [--json]
+    "elinvar render RESULT [--format dot|mermaid|sql] [--dot] [--mermaid] [--sql] [--state K] [--json]
 
 Renders the instance or trace of RESULT (a JSON file from `elinvar check --json`
-or `elinvar run --json`) as Graphviz DOT (default) or Mermaid.
+or `elinvar run --json`) as Graphviz DOT (default), Mermaid, or executable SQL
+statements (`--sql`) to replay the instance or trace on a real database.
 
 flags:
-  --format FMT  output format: `dot` (default) or `mermaid`
+  --format FMT  output format: `dot` (default), `mermaid`, or `sql`
   --dot         shorthand for `--format dot`
   --mermaid     shorthand for `--format mermaid`
+  --sql         shorthand for `--format sql`
   --state K     for a trace, render only state K (from 0)
   --json        print `{ elinvar, format, state, diagram }` as JSON
 
@@ -218,10 +222,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.format = elinvar::DiagramFormat::Mermaid;
                 a.format_set = true;
             }
+            "--sql" => {
+                a.format = elinvar::DiagramFormat::Sql;
+                a.format_set = true;
+            }
             "--format" => {
-                let name = it.next().ok_or("--format needs `dot` or `mermaid`")?;
-                a.format = verbs::diagram_format(name)
-                    .ok_or_else(|| format!("unknown format `{name}` (use `dot` or `mermaid`)"))?;
+                let name = it
+                    .next()
+                    .ok_or("--format needs `dot`, `mermaid`, or `sql`")?;
+                a.format = verbs::diagram_format(name).ok_or_else(|| {
+                    format!("unknown format `{name}` (use `dot`, `mermaid`, or `sql`)")
+                })?;
                 a.format_set = true;
             }
             "--scope" => a.over.scope = Some(number("--scope")?),
@@ -257,7 +268,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.format_set && verb != "render" {
         return Err(format!(
-            "`--format`, `--dot`, and `--mermaid` are only valid for `render`, not `{verb}`"
+            "`--format`, `--dot`, `--mermaid`, and `--sql` are only valid for `render`, not `{verb}`"
         ));
     }
     if a.state.is_some() && !matches!(verb, "eval" | "render") {
