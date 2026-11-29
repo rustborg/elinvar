@@ -175,6 +175,10 @@ struct Search {
     circuit: Circuit,
     solver: Cdcl,
     primaries: Vec<Primary>,
+    loop_vars: Vec<Bool>,
+    checked_sat: bool,
+    cur_loop: usize,
+    saved: Option<(Instance, Vec<Instance>, usize, Vec<Lit>)>,
     exhausted: bool,
 }
 
@@ -182,15 +186,19 @@ impl Search {
     fn new(bounds: &Bounds, formula: &Formula, shape: Shape, options: &Options) -> Search {
         let mut circuit = Circuit::new();
         let mut solver = Cdcl::new();
-        let (root, primaries) = {
-            let (mut tr, primaries) = Translator::new(&mut circuit, bounds, shape);
+        let (root, primaries, loop_vars) = {
+            let (mut tr, primaries, loop_vars) = Translator::new(&mut circuit, bounds, shape);
             let mut root = tr.formula(formula);
+            if !loop_vars.is_empty() && root != Bool::FALSE {
+                let lc = tr.loop_constraint();
+                root = tr.circuit.and([root, lc]);
+            }
             if options.symmetry_breaking && root != Bool::FALSE {
                 let sbp =
                     symmetry::predicate(&mut tr, bounds, &primaries, options.predicate_length);
                 root = tr.circuit.and([root, sbp]);
             }
-            (root, primaries)
+            (root, primaries, loop_vars)
         };
         let satisfiable = circuit.assert(&mut solver, root);
         Search {
@@ -199,6 +207,10 @@ impl Search {
             circuit,
             solver,
             primaries,
+            loop_vars,
+            checked_sat: false,
+            cur_loop: 0,
+            saved: None,
             exhausted: !satisfiable,
         }
     }
@@ -208,37 +220,99 @@ impl Search {
         self.solver.value(l.var()) != l.is_negative()
     }
 
-    /// The next model, read as the fixed instance and the states, with the
-    /// model ruled out afterwards (LOGIC.md 12.6). `None` when there are no
-    /// more; `Err` when the budget ran out.
-    fn next(&mut self, budget: &Budget) -> Result<Option<(Instance, Vec<Instance>)>, ()> {
+    fn block_clause(&self, loop_j: Option<usize>) -> Vec<Lit> {
+        let mut block: Vec<Lit> = self
+            .primaries
+            .iter()
+            .map(|p| {
+                let l = self.circuit.lit(p.value);
+                if self.is_true(p.value) { !l } else { l }
+            })
+            .collect();
+        if let Some(j) = loop_j {
+            block.push(!self.circuit.lit(self.loop_vars[j]));
+        }
+        block
+    }
+
+    /// The next model, read as `(fixed, states, loop_to)`, with the model
+    /// ruled out afterwards (LOGIC.md 12.6 and 13.4). `None` when there are
+    /// no more; `Err` when the budget ran out.
+    fn next(&mut self, budget: &Budget) -> Result<Option<(Instance, Vec<Instance>, usize)>, ()> {
         if self.exhausted {
             return Ok(None);
         }
-        match self.solver.solve(&[], budget) {
-            Solved::Unsat => {
-                self.exhausted = true;
-                Ok(None)
-            }
-            Solved::Unknown => Err(()),
-            Solved::Sat => {
-                let read = self.read();
-                let block: Vec<Lit> = self
-                    .primaries
-                    .iter()
-                    .map(|p| {
-                        let l = self.circuit.lit(p.value);
-                        if self.is_true(p.value) { !l } else { l }
-                    })
-                    .collect();
-                if block.is_empty() {
+        if self.loop_vars.is_empty() {
+            let j = self.shape.loop_to.unwrap_or(0);
+            return match self.solver.solve(&[], budget) {
+                Solved::Unsat => {
                     self.exhausted = true;
-                } else {
-                    self.solver.add_clause(&block);
+                    Ok(None)
                 }
-                Ok(Some(read))
+                Solved::Unknown => Err(()),
+                Solved::Sat => {
+                    let (fixed, states) = self.read();
+                    let block = self.block_clause(None);
+                    if block.is_empty() {
+                        self.exhausted = true;
+                    } else {
+                        self.solver.add_clause(&block);
+                    }
+                    Ok(Some((fixed, states, j)))
+                }
+            };
+        }
+        // Variable-loop search: one solve rules out all `L` loop targets when
+        // UNSAT; when SAT, find the earliest loop target `0..L` under
+        // assumptions on the same solver.
+        if !self.checked_sat {
+            match self.solver.solve(&[], budget) {
+                Solved::Unsat => {
+                    self.exhausted = true;
+                    return Ok(None);
+                }
+                Solved::Unknown => return Err(()),
+                Solved::Sat => {
+                    self.checked_sat = true;
+                    let j = self
+                        .loop_vars
+                        .iter()
+                        .position(|&lv| self.is_true(lv))
+                        .expect("loop_constraint forces exactly one loop target true");
+                    let (fixed, states) = self.read();
+                    let block = self.block_clause(Some(j));
+                    if j == 0 {
+                        self.solver.add_clause(&block);
+                        return Ok(Some((fixed, states, 0)));
+                    }
+                    self.saved = Some((fixed, states, j, block));
+                }
             }
         }
+        while self.cur_loop < self.loop_vars.len() {
+            if self
+                .saved
+                .as_ref()
+                .is_some_and(|(_, _, j, _)| *j == self.cur_loop)
+            {
+                let (fixed, states, j, block) = self.saved.take().expect("checked just above");
+                self.solver.add_clause(&block);
+                return Ok(Some((fixed, states, j)));
+            }
+            let lv = self.circuit.lit(self.loop_vars[self.cur_loop]);
+            match self.solver.solve(&[lv], budget) {
+                Solved::Sat => {
+                    let (fixed, states) = self.read();
+                    let block = self.block_clause(Some(self.cur_loop));
+                    self.solver.add_clause(&block);
+                    return Ok(Some((fixed, states, self.cur_loop)));
+                }
+                Solved::Unsat => self.cur_loop += 1,
+                Solved::Unknown => return Err(()),
+            }
+        }
+        self.exhausted = true;
+        Ok(None)
     }
 
     /// A model under assumptions, without ruling it out afterwards.
@@ -334,9 +408,15 @@ impl Finder {
         let temporal = bounds.relations().any(Relation::is_changing);
         let depth = formula.past_depth();
         let shapes: Vec<Shape> = if temporal {
-            (1..=options.steps.max(1))
-                .flat_map(|l| (0..l).map(move |j| Shape::new(l, j, depth)))
-                .collect()
+            if depth == 0 {
+                (1..=options.steps.max(1))
+                    .map(Shape::variable_loop)
+                    .collect()
+            } else {
+                (1..=options.steps.max(1))
+                    .flat_map(|l| (0..l).map(move |j| Shape::new(l, j, depth)))
+                    .collect()
+            }
         } else {
             vec![Shape::single(depth)]
         };
@@ -377,7 +457,7 @@ impl Finder {
                 };
                 self.next_shape += 1;
                 let search = Search::new(&self.bounds, &self.skolemized, shape, &self.options);
-                self.stats.primary_variables = search.circuit.primary_count();
+                self.stats.primary_variables = search.primaries.len() as u32;
                 self.stats.gates = search.circuit.gate_count();
                 self.current = Some(search);
             }
@@ -388,8 +468,7 @@ impl Finder {
                     self.conflicts += search.solver.total_conflicts;
                     self.current = None;
                 }
-                Ok(Some((fixed, states))) => {
-                    let loop_to = search.shape.loop_to;
+                Ok(Some((fixed, states, loop_to))) => {
                     return if self.temporal {
                         let trace = Trace::new(fixed, states, loop_to)
                             .expect("a shape has states and a loop target among them");

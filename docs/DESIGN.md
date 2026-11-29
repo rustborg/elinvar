@@ -1017,11 +1017,12 @@ Open:
    follows them. A file that does follows AGENTS.md law 38.
 2. The default solver. Decided above: Elinvar's own.
 3. The time translation. Settled on 2026-11-28 when LOGIC.md section 13 was
-   written, as [section 8.3](#83-translation) said it would be: unrolling in the circuit,
-   one problem per number of states and loop target, positions unrolled by
-   past depth ([LOGIC.md section 13.4](LOGIC.md#134-finding-traces)). One problem per loop target is
-   more solves than one with a variable loop, and simpler to see correct;
-   it is revisited if traces are slow.
+   written, as [section 8.3](#83-translation) said it would be: unrolling in the circuit
+   ([LOGIC.md section 13.4](LOGIC.md#134-finding-traces)). When the formula has no past
+   operators, one problem per length `L` chooses the loop target with
+   selector variables (ruling out all `L` loop targets in one solve when
+   unsatisfiable, then picking the earliest `j` under assumptions); with
+   past operators, one problem per `(L, j)` unrolls positions by past depth.
 4. Whether phase 5, the agent door, should come before phase 4. For: it is
    the first door, and reading `.als` early would let the corpus run without
    hand translation. Against: R16 wants the corpus twice, and stories and

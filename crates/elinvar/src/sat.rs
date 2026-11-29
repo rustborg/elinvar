@@ -180,6 +180,9 @@ pub struct Cdcl {
     trail_lim: Vec<usize>,
     qhead: usize,
     seen: Vec<bool>,
+    /// Reusable stamp table for computing learnt-clause LBD without allocating.
+    lbd_mark: Vec<u32>,
+    lbd_stamp: u32,
     model: Vec<bool>,
     restarts: u32,
     /// Conflicts over the solver's life, for statistics.
@@ -215,6 +218,8 @@ impl Cdcl {
             trail_lim: Vec::new(),
             qhead: 0,
             seen: Vec::new(),
+            lbd_mark: Vec::new(),
+            lbd_stamp: 0,
             model: Vec::new(),
             restarts: 0,
             total_conflicts: 0,
@@ -568,6 +573,27 @@ impl Cdcl {
         self.qhead = 0;
     }
 
+    fn compute_lbd(&mut self, lits: &[Lit]) -> u32 {
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_mark.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let stamp = self.lbd_stamp;
+        let mut count = 0u32;
+        for &l in lits {
+            let lvl = self.level[l.var().0 as usize] as usize;
+            if lvl >= self.lbd_mark.len() {
+                self.lbd_mark.resize(lvl + 1, 0);
+            }
+            if self.lbd_mark[lvl] != stamp {
+                self.lbd_mark[lvl] = stamp;
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn search(
         &mut self,
         limit: u64,
@@ -592,13 +618,8 @@ impl Cdcl {
                     self.enqueue(learnt[0], None);
                 } else {
                     let first = learnt[0];
-                    let mut levels: Vec<u32> = learnt
-                        .iter()
-                        .map(|l| self.level[l.var().0 as usize])
-                        .collect();
-                    levels.sort_unstable();
-                    levels.dedup();
-                    let cref = self.push_clause(&learnt, true, levels.len() as u32);
+                    let lbd = self.compute_lbd(&learnt);
+                    let cref = self.push_clause(&learnt, true, lbd);
                     self.learnts += 1;
                     self.attach(cref);
                     self.enqueue(first, Some(cref));

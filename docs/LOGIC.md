@@ -706,12 +706,23 @@ the fixed instance and in every state.
 
 A command with changing relations or temporal operators has a limit `S`
 on steps, 10 unless the command says otherwise, as Alloy's is
-(`ScopeComputer.java`, `maxtrace`). For `L` from 1 to `S`, and for each
-`L` every `j` from 0 to `L - 1`, it solves the static problem "a trace of
-`L` states looping to `j` satisfies the formula". The first problem with
-an instance gives the answer, so the trace found is the shortest, and of
-those the one that loops back earliest. A command with no changing
-relation solves only `L = 1`.
+(`ScopeComputer.java`, `maxtrace`). For `L` from 1 to `S`:
+
+- When the formula has no past operators (past depth 0) and `L > 1`, the
+  circuit allocates `L` loop-target selector variables after the primary
+  variables, constrained so that exactly one is true, and solves one
+  problem for all loop targets of length `L` together. When that problem is
+  unsatisfiable, every loop target of length `L` is ruled out at once; when
+  it is satisfiable, assumptions on the selector variables in order `0` to
+  `L - 1` find the earliest loop target, and enumeration continues in the
+  same order.
+- When the formula has past operators (or `L = 1`), for each `j` from 0 to
+  `L - 1` it solves the static problem "a trace of `L` states looping to `j`
+  satisfies the formula".
+
+In both cases the first trace returned is the shortest, and of those the
+one that loops back earliest. A command with no changing relation solves
+only `L = 1`.
 
 In the circuit (section 12.3), a changing relation has one table per
 state, and its primary variables come block by block, state by state, at

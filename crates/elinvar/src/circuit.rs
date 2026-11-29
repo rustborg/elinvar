@@ -80,11 +80,6 @@ impl Circuit {
         Bool(self.primary * 2)
     }
 
-    /// The number of primary variables.
-    pub fn primary_count(&self) -> u32 {
-        self.primary
-    }
-
     /// The number of gates.
     pub fn gate_count(&self) -> usize {
         self.gates.len()

@@ -32,12 +32,13 @@ impl Table {
     }
 }
 
-/// The shape of a trace: `states` states looping to `loop_to`, and the
-/// positions of LOGIC.md 13.3 for a formula's past depth.
+/// The shape of a trace: `states` states looping to a fixed `loop_to` or,
+/// when `loop_to` is `None` (only for `past_depth == 0` and `states > 1`),
+/// choosing the loop target with selector variables in the circuit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub states: usize,
-    pub loop_to: usize,
+    pub loop_to: Option<usize>,
     pub positions: usize,
 }
 
@@ -47,17 +48,29 @@ impl Shape {
         Shape::new(1, 0, past_depth)
     }
 
-    /// `states` states looping to `loop_to`.
+    /// `states` states looping to a fixed `loop_to`.
     pub fn new(states: usize, loop_to: usize, past_depth: usize) -> Shape {
         Shape {
             states,
-            loop_to,
+            loop_to: Some(loop_to),
             positions: loop_to + (past_depth + 1) * (states - loop_to),
         }
     }
 
+    /// `states` states with a circuit-chosen loop target (`past_depth == 0`).
+    pub fn variable_loop(states: usize) -> Shape {
+        if states <= 1 {
+            return Shape::single(0);
+        }
+        Shape {
+            states,
+            loop_to: None,
+            positions: states,
+        }
+    }
+
     fn period(&self) -> usize {
-        self.states - self.loop_to
+        self.states - self.loop_to.expect("fixed loop target")
     }
 
     fn next(&self, p: usize) -> usize {
@@ -72,11 +85,12 @@ impl Shape {
         if p < self.states {
             p
         } else {
-            self.loop_to + (p - self.loop_to) % self.period()
+            let j = self.loop_to.expect("fixed loop target");
+            j + (p - j) % self.period()
         }
     }
 
-    /// The positions from `p` on, until one repeats.
+    /// The positions from `p` on, until one repeats (fixed loop only).
     fn forward(&self, p: usize) -> Vec<usize> {
         let mut seq = vec![p];
         let mut q = p;
@@ -99,6 +113,10 @@ pub struct Translator<'c> {
     pos: usize,
     /// A fixed relation has one table; a changing one, one per state.
     relations: Vec<(Relation, Vec<Table>)>,
+    /// Selector variables `loop_0..loop_{L-1}` when `shape.loop_to` is `None`.
+    loop_vars: Vec<Bool>,
+    /// `in_loop[q] = loop_0 or ... or loop_q`: whether state `q` is in the loop.
+    in_loop: Vec<Bool>,
     env: Vec<(Variable, u64)>,
     free_vars: BTreeMap<usize, Vec<Variable>>,
     expr_cache: BTreeMap<(usize, usize, Vec<u64>), Table>,
@@ -124,12 +142,13 @@ impl<'c> Translator<'c> {
     /// Makes the tables of the relations: true on the lower bound, a new
     /// primary variable on the rest of the upper bound, relation by
     /// relation, a changing relation's state by state, and by tuple index
-    /// (LOGIC.md 12.3 and 13.4).
+    /// (LOGIC.md 12.3 and 13.4). When `shape.loop_to` is `None`, also
+    /// allocates one loop-selector variable per state after the primaries.
     pub fn new(
         circuit: &'c mut Circuit,
         bounds: &Bounds,
         shape: Shape,
-    ) -> (Translator<'c>, Vec<Primary>) {
+    ) -> (Translator<'c>, Vec<Primary>, Vec<Bool>) {
         let mut relations = Vec::new();
         let mut primaries = Vec::new();
         for (pos, (r, lower, upper)) in bounds.entries().enumerate() {
@@ -160,27 +179,48 @@ impl<'c> Translator<'c> {
             }
             relations.push((r.clone(), tables));
         }
-        (
-            Translator {
-                circuit,
-                n: bounds.universe().size() as u64,
-                shape,
-                pos: 0,
-                relations,
-                env: Vec::new(),
-                free_vars: BTreeMap::new(),
-                expr_cache: BTreeMap::new(),
-                formula_cache: BTreeMap::new(),
-                int_cache: BTreeMap::new(),
-                width: bounds.universe().bitwidth() as usize,
-                ints: bounds
-                    .universe()
-                    .int_atoms()
-                    .map(|(a, v)| (a as u64, v))
-                    .collect(),
-            },
-            primaries,
-        )
+        let loop_vars: Vec<Bool> = if shape.loop_to.is_none() {
+            (0..shape.states).map(|_| circuit.new_var()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut in_loop = Vec::with_capacity(loop_vars.len());
+        let mut acc = Bool::FALSE;
+        for &lv in &loop_vars {
+            acc = circuit.or([acc, lv]);
+            in_loop.push(acc);
+        }
+        let tr = Translator {
+            circuit,
+            n: bounds.universe().size() as u64,
+            shape,
+            pos: 0,
+            relations,
+            loop_vars: loop_vars.clone(),
+            in_loop,
+            env: Vec::new(),
+            free_vars: BTreeMap::new(),
+            expr_cache: BTreeMap::new(),
+            formula_cache: BTreeMap::new(),
+            int_cache: BTreeMap::new(),
+            width: bounds.universe().bitwidth() as usize,
+            ints: bounds
+                .universe()
+                .int_atoms()
+                .map(|(a, v)| (a as u64, v))
+                .collect(),
+        };
+        (tr, primaries, loop_vars)
+    }
+
+    /// Constrains the loop selector variables so that exactly one state is
+    /// the loop target (`Bool::TRUE` when the loop target is fixed).
+    pub fn loop_constraint(&mut self) -> Bool {
+        if self.loop_vars.is_empty() {
+            return Bool::TRUE;
+        }
+        let vs = self.loop_vars.clone();
+        self.count(Multiplicity::One, vs)
     }
 
     fn pow(&self, k: usize) -> u64 {
@@ -425,8 +465,31 @@ impl<'c> Translator<'c> {
                 }
             }
             ExprKind::Prime(a) => {
-                let next = self.shape.next(self.pos);
-                return self.at(next, |tr| tr.expr(a));
+                if self.shape.loop_to.is_some() || self.pos + 1 < self.shape.states {
+                    let next = if self.shape.loop_to.is_some() {
+                        self.shape.next(self.pos)
+                    } else {
+                        self.pos + 1
+                    };
+                    return self.at(next, |tr| tr.expr(a));
+                }
+                let tables: Vec<Table> = (0..self.shape.states)
+                    .map(|j| self.at(j, |tr| tr.expr(a)))
+                    .collect();
+                let keys: std::collections::BTreeSet<u64> = tables
+                    .iter()
+                    .flat_map(|t| t.entries.keys().copied())
+                    .collect();
+                for idx in keys {
+                    let parts: Vec<Bool> = (0..self.shape.states)
+                        .map(|j| {
+                            let lv = self.loop_vars[j];
+                            self.circuit.and([lv, tables[j].get(idx)])
+                        })
+                        .collect();
+                    let v = self.circuit.or(parts);
+                    out.insert(idx, v);
+                }
             }
             ExprKind::IntToSet(v) => {
                 // LOGIC.md 16.4: an integer atom's entry is whether the
@@ -1021,6 +1084,52 @@ impl<'c> Translator<'c> {
     /// with `and` for "every" and `or` for "some".
     fn temporal(&mut self, op: TemporalOp, g: &Formula) -> Bool {
         let p = self.pos;
+        if self.shape.loop_to.is_none() {
+            let l = self.shape.states;
+            return match op {
+                TemporalOp::After => {
+                    if p + 1 < l {
+                        self.at(p + 1, |tr| tr.formula(g))
+                    } else {
+                        let parts: Vec<Bool> = (0..l)
+                            .map(|j| {
+                                let v = self.at(j, |tr| tr.formula(g));
+                                let lv = self.loop_vars[j];
+                                self.circuit.and([lv, v])
+                            })
+                            .collect();
+                        self.circuit.or(parts)
+                    }
+                }
+                TemporalOp::Always => {
+                    let mut parts = Vec::with_capacity(l);
+                    for q in p..l {
+                        parts.push(self.at(q, |tr| tr.formula(g)));
+                    }
+                    for q in 0..p {
+                        let v = self.at(q, |tr| tr.formula(g));
+                        let il = self.in_loop[q];
+                        parts.push(self.circuit.implies(il, v));
+                    }
+                    self.circuit.and(parts)
+                }
+                TemporalOp::Eventually => {
+                    let mut parts = Vec::with_capacity(l);
+                    for q in p..l {
+                        parts.push(self.at(q, |tr| tr.formula(g)));
+                    }
+                    for q in 0..p {
+                        let v = self.at(q, |tr| tr.formula(g));
+                        let il = self.in_loop[q];
+                        parts.push(self.circuit.and([il, v]));
+                    }
+                    self.circuit.or(parts)
+                }
+                TemporalOp::Before | TemporalOp::Historically | TemporalOp::Once => {
+                    unreachable!("variable-loop shape is used only when past_depth == 0")
+                }
+            };
+        }
         match op {
             TemporalOp::After => {
                 let q = self.shape.next(p);
@@ -1068,8 +1177,47 @@ impl<'c> Translator<'c> {
         self.circuit.or(cases)
     }
 
+    /// `fs until gs` from `p` on a variable-loop lasso of length `fs.len()`.
+    fn until_var(&mut self, p: usize, fs: &[Bool], gs: &[Bool]) -> Bool {
+        let l = fs.len();
+        let mut cases = Vec::with_capacity(l);
+        let mut so_far = Bool::TRUE;
+        for q in p..l {
+            cases.push(self.circuit.and([so_far, gs[q]]));
+            so_far = self.circuit.and([so_far, fs[q]]);
+        }
+        for j in 0..p {
+            let mut wrap_cases = Vec::with_capacity(p - j);
+            let mut w_so_far = Bool::TRUE;
+            for q in j..p {
+                wrap_cases.push(self.circuit.and([w_so_far, gs[q]]));
+                w_so_far = self.circuit.and([w_so_far, fs[q]]);
+            }
+            let w_until = self.circuit.or(wrap_cases);
+            let lv = self.loop_vars[j];
+            cases.push(self.circuit.and([so_far, lv, w_until]));
+        }
+        self.circuit.or(cases)
+    }
+
     fn temporal_binary(&mut self, op: TemporalBinaryOp, f: &Formula, g: &Formula) -> Bool {
         let p = self.pos;
+        if self.shape.loop_to.is_none() {
+            let states: Vec<usize> = (0..self.shape.states).collect();
+            let fs = self.values_at(&states, f);
+            let gs = self.values_at(&states, g);
+            return match op {
+                TemporalBinaryOp::Until => self.until_var(p, &fs, &gs),
+                TemporalBinaryOp::Releases => {
+                    let nfs: Vec<Bool> = fs.into_iter().map(|v| !v).collect();
+                    let ngs: Vec<Bool> = gs.into_iter().map(|v| !v).collect();
+                    !self.until_var(p, &nfs, &ngs)
+                }
+                TemporalBinaryOp::Since | TemporalBinaryOp::Triggered => {
+                    unreachable!("variable-loop shape is used only when past_depth == 0")
+                }
+            };
+        }
         let forward = self.shape.forward(p);
         let back: Vec<usize> = (0..=p).rev().collect();
         match op {
