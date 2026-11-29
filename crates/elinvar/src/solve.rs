@@ -342,34 +342,58 @@ impl Search {
         let mut states: Vec<Instance> = (0..self.shape.states)
             .map(|_| Instance::new(universe))
             .collect();
-        for (pos, (r, lower, _)) in self.bounds.entries().enumerate() {
-            let set_for = |state: usize| {
-                let mut set = lower.clone();
-                for p in self
-                    .primaries
-                    .iter()
-                    .filter(|p| p.relation == pos && p.state == state)
-                {
-                    if self.is_true(p.value) {
-                        set.insert_index(p.tuple)
-                            .expect("a primary variable's tuple is in its relation's upper bound");
-                    }
-                }
-                set
-            };
+        // Each relation's set in each of its states (one for a static
+        // relation, as `Translator::new` allocates them): the lower bound and
+        // the true primaries.
+        let mut sets: Vec<Vec<TupleSet>> = self
+            .bounds
+            .entries()
+            .map(|(r, lower, _)| {
+                let count = if r.is_changing() {
+                    self.shape.states
+                } else {
+                    1
+                };
+                vec![lower.clone(); count]
+            })
+            .collect();
+        for p in &self.primaries {
+            if self.is_true(p.value) {
+                sets[p.relation][p.state]
+                    .insert_index(p.tuple)
+                    .expect("a primary variable's tuple is in its relation's upper bound");
+            }
+        }
+        for (r, sets) in self.bounds.relations().zip(sets) {
             if r.is_changing() {
-                for (state, instance) in states.iter_mut().enumerate() {
+                for (instance, set) in states.iter_mut().zip(sets) {
                     instance
-                        .set(r, set_for(state))
+                        .set(r, set)
                         .expect("the bounds' relations are distinct and well formed");
                 }
             } else {
+                let set = sets
+                    .into_iter()
+                    .next()
+                    .expect("a static relation has one set");
                 fixed
-                    .set(r, set_for(0))
+                    .set(r, set)
                     .expect("the bounds' relations are distinct and well formed");
             }
         }
         (fixed, states)
+    }
+}
+
+/// The trace shapes a search tries in turn: one per loop length up to
+/// `steps` for a temporal problem, else a single state.
+fn shapes(temporal: bool, steps: usize, depth: usize) -> Vec<Shape> {
+    if temporal {
+        (1..=steps.max(1))
+            .map(|l| Shape::variable_loop(l, depth))
+            .collect()
+    } else {
+        vec![Shape::single(depth)]
     }
 }
 
@@ -384,7 +408,7 @@ struct Engine<'f> {
     next_shape: usize,
     current: Option<Search>,
     make_solver: Box<dyn FnMut() -> Box<dyn Solver> + 'f>,
-    conflicts: u64,
+    /// The counts so far; `conflicts` covers finished searches only.
     stats: Stats,
 }
 
@@ -407,14 +431,7 @@ impl<'f> Engine<'f> {
             return Err(remaining);
         }
         let temporal = bounds.relations().any(Relation::is_changing);
-        let depth = formula.past_depth();
-        let shapes: Vec<Shape> = if temporal {
-            (1..=options.steps.max(1))
-                .map(|l| Shape::variable_loop(l, depth))
-                .collect()
-        } else {
-            vec![Shape::single(depth)]
-        };
+        let shapes = shapes(temporal, options.steps, formula.past_depth());
         Ok(Engine {
             user_bounds: bounds.clone(),
             bounds: sk.bounds,
@@ -426,15 +443,13 @@ impl<'f> Engine<'f> {
             next_shape: 0,
             current: None,
             make_solver,
-            conflicts: 0,
             stats: Stats::default(),
         })
     }
 
     fn stats(&self) -> Stats {
         let mut stats = self.stats;
-        stats.conflicts =
-            self.conflicts + self.current.as_ref().map_or(0, |s| s.solver.conflicts());
+        stats.conflicts += self.current.as_ref().map_or(0, |s| s.solver.conflicts());
         stats
     }
 
@@ -456,7 +471,7 @@ impl<'f> Engine<'f> {
             match search.next(&self.options.budget) {
                 Err(()) => return Next::Unknown,
                 Ok(None) => {
-                    self.conflicts += search.solver.conflicts();
+                    self.stats.conflicts += search.solver.conflicts();
                     self.current = None;
                 }
                 Ok(Some((fixed, states, loop_to))) => {
@@ -734,52 +749,37 @@ pub(crate) fn shrink_tuples(
     };
     let spent = |s: &Search| s.solver.conflicts();
     let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
-    let first = search.solve_assuming(&[], &left(&search));
-    let mut current = match first {
-        Ok(Some(found)) => found,
-        Ok(None) => return None,
-        Err(()) => return None,
+    let Ok(Some(mut current)) = search.solve_assuming(&[], &left(&search)) else {
+        return None;
     };
     let mut forced: Vec<Lit> = Vec::new();
     let mut finished = true;
     for k in 0..search.primaries.len() {
         let p = search.primaries[k];
-        let currently_true = {
-            let table_owner = if temporal
-                && sk
-                    .bounds
-                    .entries()
-                    .nth(p.relation)
-                    .is_some_and(|(r, _, _)| r.is_changing())
-            {
-                &current.1[p.state]
-            } else {
-                &current.0
-            };
-            let r = sk
-                .bounds
-                .relations()
-                .nth(p.relation)
-                .expect("a primary variable's relation is in the bounds");
-            table_owner
-                .get(r)
-                .is_some_and(|t| t.contains_index(p.tuple))
+        let (r, _, _) = sk
+            .bounds
+            .entries()
+            .nth(p.relation)
+            .expect("a primary variable's relation is in the bounds");
+        let owner = if temporal && r.is_changing() {
+            &current.1[p.state]
+        } else {
+            &current.0
         };
-        if !currently_true {
+        if !owner.get(r).is_some_and(|t| t.contains_index(p.tuple)) {
             continue;
         }
-        let mut assumptions = forced.clone();
-        assumptions.push(!search.circuit.lit(p.value));
         if spent(&search) >= budget {
             finished = false;
             break;
         }
-        match search.solve_assuming(&assumptions, &left(&search)) {
-            Ok(Some(found)) => {
-                current = found;
-                forced = assumptions;
+        // Try without this tuple, keeping it out if a model remains.
+        forced.push(!search.circuit.lit(p.value));
+        match search.solve_assuming(&forced, &left(&search)) {
+            Ok(Some(found)) => current = found,
+            Ok(None) => {
+                forced.pop();
             }
-            Ok(None) => {}
             Err(()) => {
                 finished = false;
                 break;
@@ -1054,18 +1054,8 @@ pub fn explain_core(
     for f in &sk_rules {
         depth = depth.max(f.past_depth());
     }
-    let lengths: Vec<usize> = if temporal {
-        (1..=options.steps.max(1)).collect()
-    } else {
-        vec![1]
-    };
     let mut used_mask = vec![false; rules.len()];
-    for l in lengths {
-        let shape = if temporal {
-            Shape::variable_loop(l, depth)
-        } else {
-            Shape::single(depth)
-        };
+    for shape in shapes(temporal, options.steps, depth) {
         let mut circuit = Circuit::new();
         let mut solver = Cdcl::new();
         let (root, rule_bools) = {

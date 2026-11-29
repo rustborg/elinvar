@@ -11,7 +11,8 @@ use elinvar_logic::{
     IntExprKind, IntOp, Multiplicity, Quantifier, Relation, TemporalBinaryOp, TemporalOp, UnaryOp,
     Variable,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// A table: tuple index to value. Absent entries are false.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +22,18 @@ pub struct Table {
 }
 
 impl Table {
+    fn new(arity: usize) -> Table {
+        Table {
+            arity,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The tuple indices either table has an entry for, in order.
+    fn union_keys(a: &Table, b: &Table) -> BTreeSet<u64> {
+        a.entries.keys().chain(b.entries.keys()).copied().collect()
+    }
+
     fn get(&self, i: u64) -> Bool {
         self.entries.get(&i).copied().unwrap_or(Bool::FALSE)
     }
@@ -126,7 +139,7 @@ pub struct Translator<'c> {
     in_loop: Vec<Bool>,
     env: Vec<(Variable, u64)>,
     free_vars: BTreeMap<usize, Vec<Variable>>,
-    expr_cache: BTreeMap<(usize, usize, Vec<u64>), Table>,
+    expr_cache: BTreeMap<(usize, usize, Vec<u64>), Rc<Table>>,
     formula_cache: BTreeMap<(usize, usize, Vec<u64>), Bool>,
     int_cache: BTreeMap<(usize, usize, Vec<u64>), Vec<Bool>>,
     /// The bitwidth, and the integer atoms with their integers, in index
@@ -163,10 +176,7 @@ impl<'c> Translator<'c> {
             let count = if r.is_changing() { shape.states } else { 1 };
             let mut tables = Vec::with_capacity(count);
             for state in 0..count {
-                let mut t = Table {
-                    arity: r.arity(),
-                    entries: BTreeMap::new(),
-                };
+                let mut t = Table::new(r.arity());
                 for i in upper.indices() {
                     let v = if lower.binary_search(&i).is_ok() {
                         Bool::TRUE
@@ -395,24 +405,21 @@ impl<'c> Translator<'c> {
     }
 
     /// The table of an expression.
-    pub fn expr(&mut self, e: &Expr) -> Table {
+    pub fn expr(&mut self, e: &Expr) -> Rc<Table> {
         let fv = self.expr_free(e);
         let key = (node_id_expr(e), self.pos, self.key(&fv));
         if let Some(t) = self.expr_cache.get(&key) {
-            return t.clone();
+            return Rc::clone(t);
         }
-        let t = self.expr_uncached(e);
-        self.expr_cache.insert(key, t.clone());
+        let t = Rc::new(self.expr_uncached(e));
+        self.expr_cache.insert(key, Rc::clone(&t));
         t
     }
 
     fn expr_uncached(&mut self, e: &Expr) -> Table {
         let n = self.n;
         let arity = Self::arity(e);
-        let mut out = Table {
-            arity,
-            entries: BTreeMap::new(),
-        };
+        let mut out = Table::new(arity);
         match e.kind() {
             ExprKind::Relation(r) => return self.relation_table(r).clone(),
             ExprKind::Variable(v) => {
@@ -474,19 +481,19 @@ impl<'c> Translator<'c> {
             ExprKind::Prime(a) => {
                 if self.shape.loop_to.is_some() {
                     let next = self.shape.next(self.pos);
-                    return self.at(next, |tr| tr.expr(a));
+                    return Rc::unwrap_or_clone(self.at(next, |tr| tr.expr(a)));
                 }
                 let l = self.shape.states;
                 let d = self.pos / l;
                 let k = self.pos % l;
                 if k + 1 < l {
-                    return self.at(self.pos + 1, |tr| tr.expr(a));
+                    return Rc::unwrap_or_clone(self.at(self.pos + 1, |tr| tr.expr(a)));
                 }
                 let d_next = (d + 1).min(self.shape.past_depth);
-                let tables: Vec<Table> = (0..l)
+                let tables: Vec<Rc<Table>> = (0..l)
                     .map(|j| self.at(d_next * l + j, |tr| tr.expr(a)))
                     .collect();
-                let keys: std::collections::BTreeSet<u64> = tables
+                let keys: BTreeSet<u64> = tables
                     .iter()
                     .flat_map(|t| t.entries.keys().copied())
                     .collect();
@@ -515,12 +522,7 @@ impl<'c> Translator<'c> {
                 let cv = self.formula(c);
                 let ta = self.expr(a);
                 let tb = self.expr(b);
-                let keys: std::collections::BTreeSet<u64> = ta
-                    .entries
-                    .keys()
-                    .chain(tb.entries.keys())
-                    .copied()
-                    .collect();
+                let keys = Table::union_keys(&ta, &tb);
                 for i in keys {
                     let v = self.circuit.ite(cv, ta.get(i), tb.get(i));
                     out.insert(i, v);
@@ -532,14 +534,10 @@ impl<'c> Translator<'c> {
 
     fn binary(&mut self, op: BinaryOp, a: &Table, b: &Table, arity: usize) -> Table {
         let n = self.n;
-        let mut out = Table {
-            arity,
-            entries: BTreeMap::new(),
-        };
+        let mut out = Table::new(arity);
         match op {
             BinaryOp::Union => {
-                let keys: std::collections::BTreeSet<u64> =
-                    a.entries.keys().chain(b.entries.keys()).copied().collect();
+                let keys = Table::union_keys(a, b);
                 for i in keys {
                     let v = self.circuit.or([a.get(i), b.get(i)]);
                     out.insert(i, v);
@@ -580,8 +578,7 @@ impl<'c> Translator<'c> {
                     let v = self.circuit.or(vs);
                     row_any.insert(r, v);
                 }
-                let keys: std::collections::BTreeSet<u64> =
-                    a.entries.keys().chain(b.entries.keys()).copied().collect();
+                let keys = Table::union_keys(a, b);
                 for i in keys {
                     let blocked = row_any.get(&(i / row)).copied().unwrap_or(Bool::FALSE);
                     let keep = self.circuit.and([a.get(i), !blocked]);
@@ -623,10 +620,7 @@ impl<'c> Translator<'c> {
                 }
             }
         }
-        let mut out = Table {
-            arity: a.arity + b.arity - 2,
-            entries: BTreeMap::new(),
-        };
+        let mut out = Table::new(a.arity + b.arity - 2);
         for (i, vs) in sums {
             let v = self.circuit.or(vs);
             out.insert(i, v);
@@ -662,7 +656,7 @@ impl<'c> Translator<'c> {
             return;
         }
         let range = self.expr(&decls[k].expr);
-        for (atom, g) in range.entries {
+        for (&atom, &g) in &range.entries {
             self.env.push((decls[k].var.clone(), atom));
             chosen.push(atom);
             guards.push(g);
@@ -727,12 +721,7 @@ impl<'c> Translator<'c> {
             FormulaKind::Equal(a, b) => {
                 let ta = self.expr(a);
                 let tb = self.expr(b);
-                let keys: std::collections::BTreeSet<u64> = ta
-                    .entries
-                    .keys()
-                    .chain(tb.entries.keys())
-                    .copied()
-                    .collect();
+                let keys = Table::union_keys(&ta, &tb);
                 // LOGIC.md 12.3: equality is inclusion both ways.
                 let mut parts = Vec::new();
                 for i in keys {
@@ -1229,7 +1218,12 @@ impl<'c> Translator<'c> {
     fn until_along(&mut self, seq: &[usize], f: &Formula, g: &Formula) -> Bool {
         let fs = self.values_at(seq, f);
         let gs = self.values_at(seq, g);
-        let mut cases = Vec::with_capacity(seq.len());
+        self.until_values(fs, gs)
+    }
+
+    /// `fs until gs` over values already taken along a sequence of positions.
+    fn until_values(&mut self, fs: Vec<Bool>, gs: Vec<Bool>) -> Bool {
+        let mut cases = Vec::with_capacity(fs.len());
         let mut so_far = Bool::TRUE;
         for (fv, gv) in fs.into_iter().zip(gs) {
             cases.push(self.circuit.and([so_far, gv]));
@@ -1334,15 +1328,9 @@ impl<'c> Translator<'c> {
                 } else {
                     back
                 };
-                let fs = self.values_at(&seq, f);
-                let gs = self.values_at(&seq, g);
-                let mut cases = Vec::with_capacity(seq.len());
-                let mut so_far = Bool::TRUE;
-                for (fv, gv) in fs.into_iter().zip(gs) {
-                    cases.push(self.circuit.and([so_far, !gv]));
-                    so_far = self.circuit.and([so_far, !fv]);
-                }
-                !self.circuit.or(cases)
+                let fs = self.values_at(&seq, f).into_iter().map(|v| !v).collect();
+                let gs = self.values_at(&seq, g).into_iter().map(|v| !v).collect();
+                !self.until_values(fs, gs)
             }
         }
     }

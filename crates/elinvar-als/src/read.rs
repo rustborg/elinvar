@@ -51,7 +51,7 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
     ),
 ];
 
-fn als_error(code: &'static str, message: String, place: Place) -> Error {
+pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Error {
     let fix = ALS_CODES
         .iter()
         .find(|c| c.code == code)
@@ -1592,38 +1592,27 @@ impl<'t> Reader<'t> {
         })
     }
 
-    fn expr(&mut self, n: &Node, env: &Env) -> Option<Expr> {
-        match self.val(n, env)? {
-            Val::E(e) => Some(e),
-            // Alloy's toSet (TranslateAlloyToKodkod): an integer where a set
-            // belongs is its atom.
-            Val::I(i) => Some(i.to_set()),
-            Val::F(_) => {
-                self.err(
-                    "als.sort",
-                    "a formula where an expression belongs".to_string(),
-                    n.pos,
-                );
-                None
-            }
+    /// The values of a call's arguments, the receiver of `recv.f[args]`
+    /// first.
+    fn call_vals(&mut self, recv: Option<&Node>, args: &[Node], env: &Env) -> Option<Vec<Val>> {
+        let mut vals = Vec::with_capacity(args.len() + 1);
+        if let Some(r) = recv {
+            vals.push(self.val(r, env)?);
         }
+        for a in args {
+            vals.push(self.val(a, env)?);
+        }
+        Some(vals)
     }
 
-    /// An integer: a set where an integer belongs is the sum of its integer
-    /// atoms, as Alloy's toInt makes it (TranslateAlloyToKodkod).
+    fn expr(&mut self, n: &Node, env: &Env) -> Option<Expr> {
+        let v = self.val(n, env)?;
+        self.as_expr(v, n.pos)
+    }
+
     fn int(&mut self, n: &Node, env: &Env) -> Option<IntExpr> {
-        match self.val(n, env)? {
-            Val::I(i) => Some(i),
-            Val::E(e) => Some(e.sum()),
-            Val::F(_) => {
-                self.err(
-                    "als.sort",
-                    "a formula where an integer belongs".to_string(),
-                    n.pos,
-                );
-                None
-            }
-        }
+        let v = self.val(n, env)?;
+        self.as_int(v, n.pos)
     }
 
     /// `Int`, the set of integer atoms, made the first time a model uses an
@@ -1636,7 +1625,8 @@ impl<'t> Reader<'t> {
         e
     }
 
-    /// A value as a set: an integer is its atom.
+    /// A value as a set: an integer is its atom, as Alloy's toSet makes it
+    /// (TranslateAlloyToKodkod).
     fn as_expr(&mut self, v: Val, pos: Pos) -> Option<Expr> {
         match v {
             Val::E(e) => Some(e),
@@ -1652,7 +1642,8 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// A value as an integer: a set is the sum of its integer atoms.
+    /// A value as an integer: a set is the sum of its integer atoms, as
+    /// Alloy's toInt makes it (TranslateAlloyToKodkod).
     fn as_int(&mut self, v: Val, pos: Pos) -> Option<IntExpr> {
         match v {
             Val::I(i) => Some(i),
@@ -2540,132 +2531,66 @@ impl<'t> Reader<'t> {
                         Val::E(self.int(a, env)?.to_set())
                     });
                 }
-                // Qualified `seq/...` or `int/...` / `integer/...` builtins.
-                if let Term::Name(f) = &e.term
+                // A call: `f[args]`, or `recv.f[args]` with `recv` as its
+                // first argument.
+                let call = match &e.term {
+                    Term::Name(f) => Some((f, None, e.pos)),
+                    Term::Infix(".", recv, name) => match &name.term {
+                        Term::Name(f) => Some((f, Some(&**recv), name.pos)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((f, recv, pos)) = call
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
-                    if f.starts_with("seq/") && Self::is_seq_builtin(f, args.len()) {
-                        let mut vals = Vec::new();
-                        for a in args {
-                            vals.push(self.val(a, env)?);
-                        }
-                        return self.seq_builtin(f, &vals, e.pos);
+                    let arity = args.len() + usize::from(recv.is_some());
+                    // Qualified `seq/...` or `int/...` / `integer/...` builtins.
+                    if f.starts_with("seq/") && Self::is_seq_builtin(f, arity) {
+                        let vals = self.call_vals(recv, args, env)?;
+                        return self.seq_builtin(f, &vals, pos);
                     }
                     if (f.starts_with("int/") || f.starts_with("integer/"))
-                        && Self::is_int_builtin(f, args.len())
+                        && Self::is_int_builtin(f, arity)
                     {
-                        let mut vals = Vec::new();
-                        for a in args {
-                            vals.push(self.val(a, env)?);
+                        let vals = self.call_vals(recv, args, env)?;
+                        return self.int_builtin(f, &vals, pos);
+                    }
+                    // Sequence builtins when the first argument is a sequence
+                    // (or no user pred/fun/ordering declares the name).
+                    if Self::is_seq_builtin(f, arity) {
+                        let vals = self.call_vals(recv, args, env)?;
+                        if (self.param_count(f).is_none()
+                            || vals.first().is_some_and(|v| self.is_seq_val(v)))
+                            && !vals.first().is_some_and(|v| self.is_int_val(v))
+                        {
+                            return self.seq_builtin(f, &vals, pos);
                         }
-                        return self.int_builtin(f, &vals, e.pos);
                     }
-                }
-                if let Term::Infix(".", recv, name) = &e.term
-                    && let Term::Name(f) = &name.term
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    if f.starts_with("seq/") && Self::is_seq_builtin(f, args.len() + 1) {
-                        let mut vals = vec![self.val(recv, env)?];
-                        for a in args {
-                            vals.push(self.val(a, env)?);
+                    // The functions of util/integer, which Alloy opens in every
+                    // module, where the model declares none of the name (or
+                    // when the argument is an Int set for max/min/prevs/nexts).
+                    if Self::is_int_builtin(f, arity) {
+                        let vals = self.call_vals(recv, args, env)?;
+                        if self.param_count(f).is_none()
+                            || vals.first().is_some_and(|v| self.is_int_val(v))
+                        {
+                            return self.int_builtin(f, &vals, pos);
                         }
-                        return self.seq_builtin(f, &vals, name.pos);
                     }
-                    if (f.starts_with("int/") || f.starts_with("integer/"))
-                        && Self::is_int_builtin(f, args.len() + 1)
-                    {
-                        let mut vals = vec![self.val(recv, env)?];
-                        for a in args {
-                            vals.push(self.val(a, env)?);
-                        }
-                        return self.int_builtin(f, &vals, name.pos);
+                    // `f[x]` calls `f` when it has parameters; a function with
+                    // none is a relation, and `f[x]` joins it: `x.f`.
+                    if self.param_count(f).is_some_and(|k| k > 0) {
+                        let vals = match recv {
+                            None => args
+                                .iter()
+                                .enumerate()
+                                .map(|(i, a)| self.argument(f, i, args.len(), a, env))
+                                .collect::<Option<Vec<_>>>()?,
+                            Some(_) => self.call_vals(recv, args, env)?,
+                        };
+                        return self.call(f, vals, pos);
                     }
-                }
-                // Sequence builtins when the first argument is a sequence (or
-                // no user pred/fun/ordering declares the name).
-                if let Term::Name(f) = &e.term
-                    && Self::is_seq_builtin(f, args.len())
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.val(a, env)?);
-                    }
-                    if (self.param_count(f).is_none()
-                        || vals.first().is_some_and(|v| self.is_seq_val(v)))
-                        && !vals.first().is_some_and(|v| self.is_int_val(v))
-                    {
-                        return self.seq_builtin(f, &vals, e.pos);
-                    }
-                }
-                if let Term::Infix(".", recv, name) = &e.term
-                    && let Term::Name(f) = &name.term
-                    && Self::is_seq_builtin(f, args.len() + 1)
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = vec![self.val(recv, env)?];
-                    for a in args {
-                        vals.push(self.val(a, env)?);
-                    }
-                    if (self.param_count(f).is_none() || self.is_seq_val(&vals[0]))
-                        && !self.is_int_val(&vals[0])
-                    {
-                        return self.seq_builtin(f, &vals, name.pos);
-                    }
-                }
-                // The functions of util/integer, which Alloy opens in every
-                // module, where the model declares none of the name (or when
-                // the argument is an Int set for max/min/prevs/nexts).
-                if let Term::Name(f) = &e.term
-                    && Self::is_int_builtin(f, args.len())
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.val(a, env)?);
-                    }
-                    if self.param_count(f).is_none()
-                        || vals.first().is_some_and(|v| self.is_int_val(v))
-                    {
-                        return self.int_builtin(f, &vals, e.pos);
-                    }
-                }
-                if let Term::Infix(".", recv, name) = &e.term
-                    && let Term::Name(f) = &name.term
-                    && Self::is_int_builtin(f, args.len() + 1)
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = vec![self.val(recv, env)?];
-                    for a in args {
-                        vals.push(self.val(a, env)?);
-                    }
-                    if self.param_count(f).is_none() || self.is_int_val(&vals[0]) {
-                        return self.int_builtin(f, &vals, name.pos);
-                    }
-                }
-                // `f[x]` calls `f` when it has parameters; a function with
-                // none is a relation, and `f[x]` joins it: `x.f`.
-                if let Term::Name(f) = &e.term
-                    && self.param_count(f).is_some_and(|k| k > 0)
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = Vec::new();
-                    for (i, a) in args.iter().enumerate() {
-                        vals.push(self.argument(f, i, args.len(), a, env)?);
-                    }
-                    return self.call(f, vals, e.pos);
-                }
-                if let Term::Infix(".", recv, name) = &e.term
-                    && let Term::Name(f) = &name.term
-                    && self.param_count(f).is_some_and(|k| k > 0)
-                    && !env.vars.iter().any(|(n, _)| n == f)
-                {
-                    let mut vals = vec![self.val(recv, env)?];
-                    for a in args {
-                        vals.push(self.val(a, env)?);
-                    }
-                    return self.call(f, vals, name.pos);
                 }
                 // e[a, b] is b.(a.e).
                 let mut out = self.expr(e, env)?;

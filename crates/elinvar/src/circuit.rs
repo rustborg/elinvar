@@ -185,8 +185,7 @@ impl Circuit {
 
     /// `or` of the inputs: the `not` of the `and` of their `not`s.
     pub fn or(&mut self, inputs: impl IntoIterator<Item = Bool>) -> Bool {
-        let negated: Vec<Bool> = inputs.into_iter().map(|x| !x).collect();
-        !self.and(negated)
+        !self.and(inputs.into_iter().map(|x| !x))
     }
 
     /// `a implies b`

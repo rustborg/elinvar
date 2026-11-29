@@ -664,9 +664,11 @@ impl Cdcl {
                 self.seen[v] = false;
             }
         }
-        // Keep assumption order and drop duplicates.
+        // Keep assumption order and drop duplicates: each core literal is
+        // taken once, by its first assumption.
+        let mut core: std::collections::BTreeSet<Lit> = core.into_iter().collect();
         for &assump in assumptions {
-            if core.contains(&assump) && !self.conflict.contains(&assump) {
+            if core.remove(&assump) {
                 self.conflict.push(assump);
             }
         }

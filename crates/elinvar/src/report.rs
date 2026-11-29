@@ -346,25 +346,31 @@ impl Report {
     /// The result of a command that could not run: its errors, and no
     /// verdict (LOGIC.md 14.1).
     pub fn of_errors(command: &'static str, name: &str, errors: Vec<Error>) -> Report {
-        let mut report = Report {
+        let mut report = Report::empty(command, name.to_string(), Sizes::default());
+        report.errors = errors;
+        report.story = story(&report);
+        report
+    }
+
+    /// A result with nothing found yet and no story.
+    fn empty(command: &'static str, name: String, scope: Sizes) -> Report {
+        Report {
             elinvar: RESULT_VERSION,
             command,
-            name: name.to_string(),
+            name,
             verdict: None,
-            scope: Sizes::default(),
+            scope,
             shrunk_to: None,
             fully_shrunk: true,
             instance: None,
             trace: None,
             broken_at: None,
             note: None,
-            errors,
+            errors: Vec::new(),
             stats: Stats::default(),
             core: None,
             story: String::new(),
-        };
-        report.story = story(&report);
-        report
+        }
     }
 }
 
@@ -395,23 +401,11 @@ impl Command<'_> {
         S: Solver + 'static,
         F: FnMut() -> S,
     {
-        let mut report = Report {
-            elinvar: RESULT_VERSION,
-            command: if self.is_check { "check" } else { "run" },
-            name: self.name.clone(),
-            verdict: None,
-            scope: self.scope_sizes(),
-            shrunk_to: None,
-            fully_shrunk: true,
-            instance: None,
-            trace: None,
-            broken_at: None,
-            note: None,
-            errors: Vec::new(),
-            stats: Stats::default(),
-            core: None,
-            story: String::new(),
-        };
+        let mut report = Report::empty(
+            if self.is_check { "check" } else { "run" },
+            self.name.clone(),
+            self.scope_sizes(),
+        );
         match self.solve_with(&mut make_solver) {
             Err(errors) => report.errors = errors,
             Ok(out) => {

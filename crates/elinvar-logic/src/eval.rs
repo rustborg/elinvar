@@ -79,12 +79,7 @@ pub fn evaluate_trace_int_at(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), 0);
-    let mut p = position;
-    while p >= ev.positions {
-        p -= ev.period;
-    }
-    ev.pos = p;
+    let mut ev = Evaluator::on_trace(trace, 0, position);
     let v = ev.int(n);
     ev.done(v).map_err(|e| vec![e])
 }
@@ -111,18 +106,7 @@ pub fn evaluate_trace_at(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut ev = Evaluator::new(
-        trace.fixed(),
-        trace.states(),
-        trace.loop_to(),
-        formula.past_depth(),
-    );
-    // Positions past the evaluator's own range repeat its last period.
-    let mut p = position;
-    while p >= ev.positions {
-        p -= ev.period;
-    }
-    ev.pos = p;
+    let mut ev = Evaluator::on_trace(trace, formula.past_depth(), position);
     ev.env = bindings
         .iter()
         .map(|(v, a)| (v.clone(), BTreeSet::from([*a as u64])))
@@ -142,12 +126,7 @@ pub fn evaluate_trace_expr_at(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), 0);
-    let mut p = position;
-    while p >= ev.positions {
-        p -= ev.period;
-    }
-    ev.pos = p;
+    let mut ev = Evaluator::on_trace(trace, 0, position);
     let set = ev.expr(expr);
     ev.done(TupleSet::from_indices(
         trace.universe(),
@@ -194,6 +173,18 @@ struct Evaluator<'a> {
 }
 
 impl<'a> Evaluator<'a> {
+    /// An evaluator of `trace` standing at `position`. Positions past the
+    /// evaluator's own range repeat its last period.
+    fn on_trace(trace: &'a Trace, past_depth: usize, position: usize) -> Evaluator<'a> {
+        let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), past_depth);
+        let mut p = position;
+        while p >= ev.positions {
+            p -= ev.period;
+        }
+        ev.pos = p;
+        ev
+    }
+
     fn new(
         fixed: &'a Instance,
         states: &'a [Instance],

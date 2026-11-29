@@ -54,12 +54,11 @@ pub struct Lexer<'a> {
 }
 
 pub fn syntax(file: &str, pos: Pos, message: String) -> Error {
-    elinvar::logic::Error::with_fix(
+    crate::read::als_error(
         "als.syntax",
         message,
-        "write the model in the subset of Alloy 6 that LOGIC.md section 15 lists",
+        Place::new(file, pos.line, pos.column),
     )
-    .at(Place::new(file, pos.line, pos.column))
 }
 
 impl<'a> Lexer<'a> {

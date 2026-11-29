@@ -3,7 +3,7 @@
 //! minimal shrunk instance or trace allowed by one and forbidden by the
 //! other, or confirm they agree up to the chosen scope.
 
-use crate::model::{MODEL_CODES, Model};
+use crate::model::{Model, model_error};
 use crate::report::{RESULT_VERSION, Report};
 use crate::solve::{Options, Verdict};
 use elinvar_logic::{
@@ -69,11 +69,7 @@ impl fmt::Display for DiffReport {
 }
 
 fn diff_error(message: String) -> Error {
-    let fix = MODEL_CODES
-        .iter()
-        .find(|c| c.code == "model.diff_mismatch")
-        .map_or("", |c| c.fix);
-    Error::with_fix("model.diff_mismatch", message, fix)
+    model_error("model.diff_mismatch", message)
 }
 
 fn relation_map(model: &Model) -> BTreeMap<String, Relation> {

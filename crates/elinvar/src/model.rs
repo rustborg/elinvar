@@ -45,7 +45,7 @@ pub const MODEL_CODES: &[Code] = &[
     ),
 ];
 
-fn model_error(code: &'static str, message: String) -> Error {
+pub(crate) fn model_error(code: &'static str, message: String) -> Error {
     let fix = MODEL_CODES
         .iter()
         .find(|c| c.code == code)
@@ -679,133 +679,23 @@ impl Model {
     /// The facts the declarations imply, then the model's own.
     pub(crate) fn all_facts(&self) -> Formula {
         let mut fs = Vec::new();
-        for (i, s) in self.sets.iter().enumerate() {
-            let e = Expr::relation(&s.relation);
-            if let SetKind::Sub { parent, .. } = s.kind {
-                let inside = e.is_in(&Expr::relation(&self.sets[parent].relation));
-                // A changing set is inside its parent in every state.
-                fs.push(if s.relation.is_changing() {
-                    inside.always()
-                } else {
-                    inside
-                });
-            }
-            let extensions: Vec<Expr> = self
-                .sets
-                .iter()
-                .filter(|t| {
-                    t.kind
-                        == SetKind::Sub {
-                            parent: i,
-                            extends: true,
-                        }
-                })
-                .map(|t| Expr::relation(&t.relation))
-                .collect();
-            for a in 0..extensions.len() {
-                for b in a + 1..extensions.len() {
-                    fs.push(extensions[a].intersection(&extensions[b]).no());
-                }
-            }
-            if s.is_abstract && !extensions.is_empty() {
-                let union = extensions[1..]
-                    .iter()
-                    .fold(extensions[0].clone(), |acc, x| acc.union(x));
-                fs.push(e.equals(&union));
-            }
+        for i in 0..self.sets.len() {
+            fs.extend(self.set_facts(i));
         }
         for r in &self.relations {
-            let e = Expr::relation(&r.relation);
-            let cols: Vec<Expr> = r
-                .columns
-                .iter()
-                .map(|c| {
-                    let sets: Vec<Expr> = c
-                        .iter()
-                        .map(|&i| Expr::relation(&self.sets[i].relation))
-                        .collect();
-                    sets[1..]
-                        .iter()
-                        .fold(sets[0].clone(), |acc, x| acc.union(x))
-                })
-                .collect();
-            let product = cols[1..]
-                .iter()
-                .fold(cols[0].clone(), |acc, c| acc.product(c));
-            let mut typing = vec![e.is_in(&product)];
-            if let Some(m) = r.multiplicity {
-                let x = Variable::new("x");
-                typing.push(Formula::all(
-                    vec![Decl::new(&x, &cols[0])],
-                    &Expr::variable(&x).join(&e).apply_multiplicity(m),
-                ));
-            }
-            // A changing relation is typed in every state.
-            for t in typing {
-                fs.push(if r.relation.is_changing() {
-                    t.always()
-                } else {
-                    t
-                });
-            }
+            fs.extend(self.field_facts(r));
         }
-        if !self.actions.is_empty() {
-            // LOGIC.md 13.5: every step is an action, or nothing changes.
-            let mut steps: Vec<Formula> =
-                self.actions.iter().map(Action::happens_somehow).collect();
-            steps.push(Formula::and_all(
-                self.changing_relations()
-                    .iter()
-                    .map(|r| {
-                        let e = Expr::relation(r);
-                        e.prime().equals(&e)
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            fs.push(Formula::or_all(steps).always());
-        }
+        fs.extend(self.step_fact());
         fs.extend(self.facts.iter().map(|(_, f)| f.clone()));
         Formula::and_all(fs)
     }
 
     /// Every fact of the model paired with a human-readable rule label, for
-    /// unsat-core explanations.
+    /// unsat-core explanations: the facts of `all_facts`, grouped.
     pub(crate) fn named_facts(&self) -> Vec<(String, Formula)> {
         let mut out = Vec::new();
         for (i, s) in self.sets.iter().enumerate() {
-            let e = Expr::relation(&s.relation);
-            let mut parts = Vec::new();
-            if let SetKind::Sub { parent, .. } = s.kind {
-                let inside = e.is_in(&Expr::relation(&self.sets[parent].relation));
-                parts.push(if s.relation.is_changing() {
-                    inside.always()
-                } else {
-                    inside
-                });
-            }
-            let extensions: Vec<Expr> = self
-                .sets
-                .iter()
-                .filter(|t| {
-                    t.kind
-                        == SetKind::Sub {
-                            parent: i,
-                            extends: true,
-                        }
-                })
-                .map(|t| Expr::relation(&t.relation))
-                .collect();
-            for a in 0..extensions.len() {
-                for b in a + 1..extensions.len() {
-                    parts.push(extensions[a].intersection(&extensions[b]).no());
-                }
-            }
-            if s.is_abstract && !extensions.is_empty() {
-                let union = extensions[1..]
-                    .iter()
-                    .fold(extensions[0].clone(), |acc, x| acc.union(x));
-                parts.push(e.equals(&union));
-            }
+            let parts = self.set_facts(i);
             if !parts.is_empty() {
                 out.push((
                     format!("sig {}", s.relation.name()),
@@ -814,62 +704,114 @@ impl Model {
             }
         }
         for r in &self.relations {
-            let e = Expr::relation(&r.relation);
-            let cols: Vec<Expr> = r
-                .columns
-                .iter()
-                .map(|c| {
-                    let sets: Vec<Expr> = c
-                        .iter()
-                        .map(|&i| Expr::relation(&self.sets[i].relation))
-                        .collect();
-                    sets[1..]
-                        .iter()
-                        .fold(sets[0].clone(), |acc, x| acc.union(x))
-                })
-                .collect();
-            let product = cols[1..]
-                .iter()
-                .fold(cols[0].clone(), |acc, c| acc.product(c));
-            let mut typing = vec![e.is_in(&product)];
-            if let Some(m) = r.multiplicity {
-                let x = Variable::new("x");
-                typing.push(Formula::all(
-                    vec![Decl::new(&x, &cols[0])],
-                    &Expr::variable(&x).join(&e).apply_multiplicity(m),
-                ));
-            }
-            let parts: Vec<Formula> = typing
-                .into_iter()
-                .map(|t| {
-                    if r.relation.is_changing() {
-                        t.always()
-                    } else {
-                        t
-                    }
-                })
-                .collect();
             out.push((
                 format!("field {}", r.relation.name()),
-                Formula::and_all(parts),
+                Formula::and_all(self.field_facts(r)),
             ));
         }
-        if !self.actions.is_empty() {
-            let mut steps: Vec<Formula> =
-                self.actions.iter().map(Action::happens_somehow).collect();
-            steps.push(Formula::and_all(
-                self.changing_relations()
-                    .iter()
-                    .map(|r| {
-                        let e = Expr::relation(r);
-                        e.prime().equals(&e)
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            out.push(("actions".to_string(), Formula::or_all(steps).always()));
+        if let Some(f) = self.step_fact() {
+            out.push(("actions".to_string(), f));
         }
         out.extend(self.facts.iter().cloned());
         out
+    }
+
+    /// The indices of the sets that extend set `i`, in declaration order.
+    fn extensions(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..self.sets.len()).filter(move |&j| {
+            self.sets[j].kind
+                == SetKind::Sub {
+                    parent: i,
+                    extends: true,
+                }
+        })
+    }
+
+    /// The facts set `i`'s declaration implies: inside its parent, its
+    /// extensions disjoint, and, if abstract, the union of its extensions.
+    fn set_facts(&self, i: usize) -> Vec<Formula> {
+        let s = &self.sets[i];
+        let e = Expr::relation(&s.relation);
+        let mut fs = Vec::new();
+        if let SetKind::Sub { parent, .. } = s.kind {
+            let inside = e.is_in(&Expr::relation(&self.sets[parent].relation));
+            // A changing set is inside its parent in every state.
+            fs.push(if s.relation.is_changing() {
+                inside.always()
+            } else {
+                inside
+            });
+        }
+        let extensions: Vec<Expr> = self
+            .extensions(i)
+            .map(|j| Expr::relation(&self.sets[j].relation))
+            .collect();
+        for a in 0..extensions.len() {
+            for b in a + 1..extensions.len() {
+                fs.push(extensions[a].intersection(&extensions[b]).no());
+            }
+        }
+        if s.is_abstract && !extensions.is_empty() {
+            let union = extensions[1..]
+                .iter()
+                .fold(extensions[0].clone(), |acc, x| acc.union(x));
+            fs.push(e.equals(&union));
+        }
+        fs
+    }
+
+    /// The facts a field's declaration implies: its typing and multiplicity.
+    fn field_facts(&self, r: &RelationDecl) -> Vec<Formula> {
+        let e = Expr::relation(&r.relation);
+        let cols: Vec<Expr> = r
+            .columns
+            .iter()
+            .map(|c| {
+                let sets: Vec<Expr> = c
+                    .iter()
+                    .map(|&i| Expr::relation(&self.sets[i].relation))
+                    .collect();
+                sets[1..]
+                    .iter()
+                    .fold(sets[0].clone(), |acc, x| acc.union(x))
+            })
+            .collect();
+        let product = cols[1..]
+            .iter()
+            .fold(cols[0].clone(), |acc, c| acc.product(c));
+        let mut typing = vec![e.is_in(&product)];
+        if let Some(m) = r.multiplicity {
+            let x = Variable::new("x");
+            typing.push(Formula::all(
+                vec![Decl::new(&x, &cols[0])],
+                &Expr::variable(&x).join(&e).apply_multiplicity(m),
+            ));
+        }
+        // A changing relation is typed in every state.
+        if r.relation.is_changing() {
+            typing.into_iter().map(|t| t.always()).collect()
+        } else {
+            typing
+        }
+    }
+
+    /// LOGIC.md 13.5: every step is an action, or nothing changes. `None`
+    /// for a model without actions.
+    fn step_fact(&self) -> Option<Formula> {
+        if self.actions.is_empty() {
+            return None;
+        }
+        let mut steps: Vec<Formula> = self.actions.iter().map(Action::happens_somehow).collect();
+        steps.push(Formula::and_all(
+            self.changing_relations()
+                .iter()
+                .map(|r| {
+                    let e = Expr::relation(r);
+                    e.prime().equals(&e)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        Some(Formula::or_all(steps).always())
     }
 
     /// The top-level set a set's atoms come from.
@@ -929,50 +871,34 @@ impl<'m> Command<'m> {
         self
     }
 
-    /// The top-level sets with the scope this command gives them: the set,
-    /// its name, the most atoms, and whether that number is exact (as it
-    /// is for a `one` set). A set without a scope is left out.
+    /// The scope this command gives set `i` itself, the last one given
+    /// winning: the most atoms and whether that is exact (LOGIC.md 12.9).
+    fn own_scope(&self, i: usize) -> Option<(usize, bool)> {
+        self.scopes
+            .iter()
+            .rev()
+            .find(|(e, _, _)| self.model.index_of(e) == Some(i))
+            .map(|&(_, k, exact)| (k, exact))
+    }
+
     /// The size of top-level set `i` under this command (LOGIC.md 12.9):
     /// the most atoms and whether that is exact, or `None` without a scope.
     fn size_of(&self, i: usize) -> Option<(usize, bool)> {
         let m = self.model;
         let s = &m.sets[i];
-        let own = self
-            .scopes
-            .iter()
-            .rev()
-            .find(|(e, _, _)| m.index_of(e) == Some(i));
+        let own = self.own_scope(i);
         let ordered = m.is_ordered(i);
         // `one` subsets must fit, as Alloy's ScopeComputer.computeLowerBound
         // makes them.
         let ones = (0..m.sets.len())
             .filter(|&j| j != i && m.sets[j].one && m.top(j) == i)
             .count();
-        let children: Vec<&SetDecl> = m
-            .sets
-            .iter()
-            .filter(|t| {
-                t.kind
-                    == SetKind::Sub {
-                        parent: i,
-                        extends: true,
-                    }
-            })
-            .collect();
-        let all_one = !children.is_empty() && children.iter().all(|c| c.one);
-        // LOGIC.md 12.9: an extension's own scope, as ScopeComputer has it.
-        let scope_of = |j: usize| {
-            self.scopes
-                .iter()
-                .rev()
-                .find(|(e, _, _)| m.index_of(e) == Some(j))
-                .map(|(_, k, exact)| (*k, *exact))
-        };
-        let child_index = |c: &SetDecl| m.sets.iter().position(|t| t.relation == c.relation);
+        let children: Vec<usize> = m.extensions(i).collect();
+        let all_one = !children.is_empty() && children.iter().all(|&c| m.sets[c].one);
         // Exactly scoped extensions must fit, as `one` ones do.
         let exact_below: usize = children
             .iter()
-            .filter_map(|c| child_index(c).and_then(scope_of))
+            .filter_map(|&c| self.own_scope(c))
             .filter(|&(_, exact)| exact)
             .map(|(k, _)| k)
             .sum();
@@ -980,11 +906,11 @@ impl<'m> Command<'m> {
         // each of whose extensions has a scope or is `one`, has their sum.
         let children_sum: Option<usize> = children
             .iter()
-            .map(|c| {
-                if c.one {
+            .map(|&c| {
+                if m.sets[c].one {
                     Some(1)
                 } else {
-                    child_index(c).and_then(scope_of).map(|(k, _)| k)
+                    self.own_scope(c).map(|(k, _)| k)
                 }
             })
             .sum();
@@ -994,7 +920,7 @@ impl<'m> Command<'m> {
         let (k, exact) = match (&s.kind, own, self.default_scope) {
             (SetKind::One, _, _) => (1, true),
             (SetKind::Sub { .. }, _, _) => return None,
-            (SetKind::Top, Some((_, k, exact)), _) => (*k, *exact || ordered),
+            (SetKind::Top, Some((k, exact)), _) => (k, exact || ordered),
             // ScopeComputer.derive_abstract_scope: an abstract set without
             // its own scope, whose extensions are all `one`, has their sum.
             (SetKind::Top, None, _) if s.is_abstract && all_one => (children.len(), true),
@@ -1014,28 +940,14 @@ impl<'m> Command<'m> {
     /// `one`, gives the one left the difference (LOGIC.md 12.9).
     fn derived_scopes(&self) -> Vec<(Expr, usize, bool)> {
         let m = self.model;
-        let own = |j: usize| {
-            self.scopes
-                .iter()
-                .rev()
-                .find(|(e, _, _)| m.index_of(e) == Some(j))
-                .map(|(_, k, _)| *k)
-        };
+        let own = |j: usize| self.own_scope(j).map(|(k, _)| k);
         let mut out = Vec::new();
         for (i, s) in m.sets.iter().enumerate() {
             if !s.is_abstract {
                 continue;
             }
             let Some(total) = own(i) else { continue };
-            let children: Vec<usize> = (0..m.sets.len())
-                .filter(|&j| {
-                    m.sets[j].kind
-                        == SetKind::Sub {
-                            parent: i,
-                            extends: true,
-                        }
-                })
-                .collect();
+            let children: Vec<usize> = m.extensions(i).collect();
             let missing: Vec<usize> = children
                 .iter()
                 .copied()
@@ -1072,8 +984,17 @@ impl<'m> Command<'m> {
     }
 
     pub(crate) fn facts_for(&self, bounds: Option<&Bounds>) -> Formula {
+        let mut fs = vec![self.model.all_facts()];
+        fs.extend(self.scope_facts(bounds).into_iter().map(|(_, f)| f));
+        fs.extend(self.extra_facts.iter().map(|(_, f)| f.clone()));
+        Formula::and_all(fs)
+    }
+
+    /// The size facts of the scoped extensions, labelled `scope <set>`, for
+    /// `facts_for` and `explain_holds`.
+    fn scope_facts(&self, bounds: Option<&Bounds>) -> Vec<(String, Formula)> {
         let m = self.model;
-        let mut fs = vec![m.all_facts()];
+        let mut out = Vec::new();
         let mut done: Vec<usize> = Vec::new();
         let mut scopes: Vec<(Expr, usize, bool)> = self.scopes.clone();
         scopes.extend(self.derived_scopes());
@@ -1098,12 +1019,17 @@ impl<'m> Command<'m> {
             if !*exact && *k >= room {
                 continue;
             }
-            fs.push(size_fact(e, *k, *exact));
+            out.push((
+                format!("scope {}", m.sets[i].relation.name()),
+                size_fact(e, *k, *exact),
+            ));
         }
-        fs.extend(self.extra_facts.iter().map(|(_, f)| f.clone()));
-        Formula::and_all(fs)
+        out
     }
 
+    /// The top-level sets with the scope this command gives them: the set,
+    /// its name, the most atoms, and whether that number is exact (as it
+    /// is for a `one` set). A set without a scope is left out.
     pub(crate) fn top_sizes(&self) -> Vec<(Expr, String, usize, bool)> {
         let m = self.model;
         m.sets
@@ -1370,17 +1296,7 @@ impl<'m> Command<'m> {
         top_exact: bool,
     ) -> Option<(Vec<(usize, Vec<u64>)>, Vec<(usize, Vec<u64>)>)> {
         let m = self.model;
-        let ext_children = |parent: usize| -> Vec<usize> {
-            (0..m.sets.len())
-                .filter(|&j| {
-                    m.sets[j].kind
-                        == SetKind::Sub {
-                            parent,
-                            extends: true,
-                        }
-                })
-                .collect()
-        };
+        let ext_children = |parent: usize| -> Vec<usize> { m.extensions(parent).collect() };
         // Collect every set in `top`'s extension tree; skip if any changes.
         let mut tree = vec![top];
         let mut cursor = 0;
@@ -1399,11 +1315,7 @@ impl<'m> Command<'m> {
             if m.sets[j].one {
                 return Some(1);
             }
-            self.scopes
-                .iter()
-                .rev()
-                .find(|(e, _, _)| m.index_of(e) == Some(j))
-                .and_then(|&(_, k, exact)| exact.then_some(k))
+            self.own_scope(j).and_then(|(k, exact)| exact.then_some(k))
         };
         if !tree.iter().any(|&j| exact_target(j).is_some()) {
             return None;
@@ -1525,36 +1437,7 @@ impl<'m> Command<'m> {
         }
         let bounds = self.bounds()?;
         let mut rules = self.model.named_facts();
-        // Include any scope-size facts not already enforced by exact bounds.
-        let m = self.model;
-        let mut done: Vec<usize> = Vec::new();
-        let mut scopes: Vec<(Expr, usize, bool)> = self.scopes.clone();
-        scopes.extend(self.derived_scopes());
-        for (e, k, exact) in scopes.iter().rev() {
-            let Some(i) = m.index_of(e) else { continue };
-            if done.contains(&i) || !matches!(m.sets[i].kind, SetKind::Sub { extends: true, .. }) {
-                continue;
-            }
-            done.push(i);
-            if *exact
-                && let (Some(lo), Some(hi)) = (
-                    bounds.lower(&m.sets[i].relation),
-                    bounds.upper(&m.sets[i].relation),
-                )
-                && lo == hi
-                && lo.len() == *k
-            {
-                continue;
-            }
-            let room = self.size_of(m.top(i)).map_or(0, |(n, _)| n);
-            if !*exact && *k >= room {
-                continue;
-            }
-            rules.push((
-                format!("scope {}", m.sets[i].relation.name()),
-                size_fact(e, *k, *exact),
-            ));
-        }
+        rules.extend(self.scope_facts(Some(&bounds)));
         rules.extend(self.extra_facts.iter().cloned());
         explain_core(&bounds, &rules, &self.formula, &self.options)
     }
@@ -1565,9 +1448,22 @@ impl Model {
     /// action and arguments that happen at it.
     pub(crate) fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
         let n = trace.universe().size();
+        // Each action's arguments in range and its formula, built once.
+        let happens: Vec<Formula> = self
+            .actions
+            .iter()
+            .map(|a| {
+                let in_range = a
+                    .vars
+                    .iter()
+                    .zip(&a.ranges)
+                    .map(|(v, r)| Expr::variable(v).is_in(r));
+                Formula::and_all(in_range.chain([a.formula.clone()]))
+            })
+            .collect();
         (0..trace.states().len())
             .map(|k| {
-                for a in &self.actions {
+                for (a, f) in self.actions.iter().zip(&happens) {
                     let arity = a.vars.len();
                     let total = n.pow(arity as u32);
                     for code in 0..total {
@@ -1579,13 +1475,7 @@ impl Model {
                         }
                         let bindings: Vec<(Variable, usize)> =
                             a.vars.iter().cloned().zip(atoms.iter().copied()).collect();
-                        let in_range = a
-                            .vars
-                            .iter()
-                            .zip(&a.ranges)
-                            .map(|(v, r)| Expr::variable(v).is_in(r));
-                        let f = Formula::and_all(in_range.chain([a.formula.clone()]));
-                        if evaluate_trace_at(trace, &f, k, &bindings) == Ok(true) {
+                        if evaluate_trace_at(trace, f, k, &bindings) == Ok(true) {
                             return StepLabel {
                                 action: Some(a.name.clone()),
                                 args: atoms
