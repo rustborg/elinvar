@@ -9,25 +9,27 @@ Updated 2026-11-28.
 
 ## Now
 
-Phase 5, the agent door: `elinvar-als` reads a documented subset of Alloy 6, `elinvar-cli`
-gives the `elinvar` binary with `check`, `run`, `eval`, and `explain`, `serve --mcp`,
-`SKILL.md`, and the agent suite (R34, R35). LOGIC.md is extended first.
+Every phase of the roadmap is built. What remains is owed work, below, and the first
+release: CI green on three platforms, then a minimum Rust version and crates published
+(AGENTS.md law 9).
 
-Carried over from phase 0: CI has not yet run `cargo x verify` on the three platforms.
-`verify` has passed on macOS only (decided 2026-11-28 to go ahead meanwhile), and the first
-green run on Linux and Windows is still owed.
+## Owed
 
-Owed from phase 2: the first instances are golden files, but they are compared on three
-platforms only once CI runs; `cargo x oracle` is not written (no Java); one corpus command
-is slow ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
-
-Owed from phase 3: the temporal models `leader` and `leader_events`, which open
-`util/ordering`, are not translated.
+- CI has never run: GitHub refuses the jobs for a billing reason. `cargo x verify` has
+  passed on macOS only, so Linux, Windows, and the golden first instances on three
+  platforms are unchecked.
+- `cargo x oracle` is not written: no Java here. Expected corpus answers come from the
+  models' `expect` lines, their comments, and reasoning ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)).
+- No agent baseline is recorded: `cargo x agents --agent CMD` needs an agent to run
+  (DESIGN.md section 9.8).
+- `util/ordering` is not read, so `leader` and `leader_events` and the 23 models that
+  open a module are not in the corpus.
+- Three corpus commands are slow, the scope-10 counting problem above all
+  ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)); stronger symmetry breaking is the remedy.
 
 ## Next, in order
 
-1. After phase 5: the owed items above, and stronger symmetry breaking for the slow corpus
-   commands.
+1. CI green, then the owed items above in their order.
 
 ## Not now
 
@@ -37,6 +39,11 @@ Owed from phase 3: the temporal models `leader` and `leader_events`, which open
 
 ## Done lately
 
+- 2026-11-28: phase 5. `elinvar-als` reads the subset of Alloy 6 in LOGIC.md section 15;
+  eight of Alloy's models and the three planted holes run unmodified and agree. The
+  `elinvar` binary has `check`, `run`, `eval`, `explain`, and `serve --mcp`; `SKILL.md`
+  guides agents; the agent suite has four tasks, validated by `verify`; `cargo x dist`
+  packages a release.
 - 2026-11-28: phase 4. Results as data with a JSON Schema and generated code table,
   stories, shrinking to fewer atoms and tuples, `assert_holds`, and a prelude. The README
   example is 32 lines of Rust, and its failure is the story of share, unfollow, note, with

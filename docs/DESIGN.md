@@ -1,6 +1,6 @@
 # Elinvar: design
 
-Status: draft 1, 2026-11-28. Phases 1 to 4 are built.
+Status: draft 1, 2026-11-28. Phases 1 to 5 are built.
 Companions: [REQUIREMENTS.md](../REQUIREMENTS.md) (what Elinvar must do; `R` numbers refer to it),
 [LOGIC.md](LOGIC.md) (the relational logic and its meaning),
 [CORPUS.md](CORPUS.md) (the models checked against Alloy),

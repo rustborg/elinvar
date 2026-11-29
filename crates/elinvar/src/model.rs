@@ -301,6 +301,15 @@ impl Model {
         self.add_relation_changing(name, &[domain, range], Some(multiplicity), true)
     }
 
+    /// Every set and relation of the model, in declaration order.
+    pub fn relations(&self) -> Vec<Relation> {
+        self.sets
+            .iter()
+            .map(|s| s.relation.clone())
+            .chain(self.relations.iter().map(|r| r.relation.clone()))
+            .collect()
+    }
+
     pub(crate) fn has_changing(&self) -> bool {
         !self.changing_relations().is_empty()
     }
@@ -647,6 +656,26 @@ impl<'m> Command<'m> {
     /// At most `n` states in a trace (LOGIC.md 13.4).
     pub fn steps(mut self, n: usize) -> Command<'m> {
         self.options.steps = n;
+        self
+    }
+
+    /// Whether a trace shows what this command looks for: for `check`, the
+    /// facts hold and the assertion fails; for `run`, the facts and the
+    /// formula hold. The agent suite replays an agent's answer so (DESIGN.md
+    /// section 9.8). A static instance is a trace of one state.
+    pub fn witnessed_by(&self, trace: &Trace) -> Result<bool, Vec<Error>> {
+        let facts = self.model.all_facts();
+        let f = if self.is_check {
+            facts.and(&self.formula.not())
+        } else {
+            facts.and(&self.formula)
+        };
+        elinvar_logic::evaluate_trace(trace, &f)
+    }
+
+    /// Another budget for each solve, keeping the other options.
+    pub fn budget(mut self, budget: crate::sat::Budget) -> Command<'m> {
+        self.options.budget = budget;
         self
     }
 

@@ -97,6 +97,31 @@ pub fn evaluate_trace_at(
     Ok(ev.formula(formula))
 }
 
+/// The tuple set an expression with no free variables denotes on a trace
+/// at position `position` (for `elinvar eval`).
+pub fn evaluate_trace_expr_at(
+    trace: &Trace,
+    expr: &Expr,
+    position: usize,
+) -> Result<TupleSet, Vec<Error>> {
+    let errors = check_expr(expr, Against::Trace(trace));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), 0);
+    let mut p = position;
+    while p >= ev.positions {
+        p -= ev.period;
+    }
+    ev.pos = p;
+    let set = ev.expr(expr);
+    Ok(TupleSet::from_indices(
+        trace.universe(),
+        set.arity,
+        set.indices,
+    ))
+}
+
 /// Evaluates a formula already checked against a trace with the same
 /// relations.
 pub(crate) fn evaluate_trace_checked(

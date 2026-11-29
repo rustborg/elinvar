@@ -1,0 +1,225 @@
+//! `elinvar`: the command line (DESIGN.md section 9.3, R34). Every command
+//! is a verb, modes are flags, subjects are arguments (AGENTS.md law 32).
+//! This is the one crate that reads files and stdin (AGENTS.md law 8).
+
+use elinvar_cli::{mcp, verbs};
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use verbs::{Output, Overrides};
+
+const HELP: &str = "elinvar: find the holes in a design before you build it
+
+usage: elinvar <verb> [arguments] [flags]
+
+verbs:
+  check FILE [NAME]        run every check command of an Alloy file, or the one named
+  run FILE [NAME]          run every run command, or the one named
+  eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
+                           trace, without solving again
+  explain [CODE|schema:result]
+                           explain an error code, print the result's JSON Schema, or
+                           list every code
+  serve --mcp              offer check, run, eval, and explain as MCP tools over stdio
+
+`elinvar <verb> --help` explains each verb in full.
+
+exit status: 0 every promise holds, or the instance was found; 1 a counterexample was
+found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or the
+arguments have errors.";
+
+const CHECK_HELP: &str = "elinvar check FILE [NAME] [--json] [--scope N] [--steps N] [--budget N]
+
+Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
+section 15, or only the one named NAME (its label, or the assertion it checks).
+
+Each result says one of:
+  holds           no counterexample up to the scope searched; a larger case might
+                  still break the promise
+  counterexample  a case that breaks it, shrunk to the fewest atoms and tuples
+  vacuous         the rules allow no case at all, so nothing can break the promise:
+                  the rules are wrong, not the promise right
+  unknown         the budget ran out first; the note says what is known
+
+flags:
+  --json        print the result as JSON (schema: `elinvar explain schema:result`);
+                one result is an object, several are an array
+  --scope N     the scope of every top-level signature the command does not name
+  --steps N     at most N states in a trace
+  --budget N    at most N solver conflicts per solve (default 10000000)
+
+exit status: 0 all hold; 1 a counterexample; 2 unknown or vacuous; 3 errors.";
+
+const RUN_HELP: &str = "elinvar run FILE [NAME] [--json] [--scope N] [--steps N] [--budget N]
+
+Runs every `run` command of FILE, or only the one named NAME (its label, or the
+predicate it runs), and shows an instance of the facts and the predicate, or says
+there is none up to the scope. Flags as for `elinvar check --help`.
+
+exit status: 0 found; 1 none; 2 unknown; 3 errors.";
+
+const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--json]
+
+Evaluates EXPR, an expression or a formula in the model of FILE, on the instance
+or trace of RESULT, a file with the JSON of one result of `elinvar check --json`
+or `elinvar run --json` for that model. Relations are matched by name. With a
+trace, --state K picks the state, from 0 (default 0).
+
+An expression prints its tuples, `{A, B}` or `{A -> B}`; a formula prints `true`
+or `false`.
+
+exit status: 0 evaluated; 3 errors.";
+
+const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema:result] [--json]
+
+With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
+With `schema:result`, prints the JSON Schema of a result. With nothing, lists
+every code.";
+
+const SERVE_HELP: &str = "elinvar serve --mcp
+
+Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
+line. The tools are check, run, eval, and explain: each takes the model as text
+and returns the same JSON as `--json`. The server keeps no state between calls.";
+
+struct Args {
+    positional: Vec<String>,
+    json: bool,
+    help: bool,
+    mcp: bool,
+    over: Overrides,
+    state: usize,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        positional: Vec::new(),
+        json: false,
+        help: false,
+        mcp: false,
+        over: Overrides::default(),
+        state: 0,
+    };
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        let mut number = |flag: &str| -> Result<usize, String> {
+            it.next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("{flag} needs a number"))
+        };
+        match x.as_str() {
+            "--json" => a.json = true,
+            "--help" | "-h" => a.help = true,
+            "--mcp" => a.mcp = true,
+            "--scope" => a.over.scope = Some(number("--scope")?),
+            "--steps" => a.over.steps = Some(number("--steps")?),
+            "--budget" => a.over.budget = Some(number("--budget")? as u64),
+            "--state" => a.state = number("--state")?,
+            f if f.starts_with("--") => return Err(format!("unknown flag `{f}`")),
+            _ => a.positional.push(x.clone()),
+        }
+    }
+    Ok(a)
+}
+
+fn read(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
+}
+
+fn print(out: &Output, json: bool) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    let _ = if json {
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&out.json).unwrap_or_default()
+        )
+    } else {
+        write!(stdout, "{}", out.text)
+    };
+    ExitCode::from(out.status)
+}
+
+fn usage(message: &str, help: &str) -> ExitCode {
+    eprintln!("elinvar: {message}\n\n{help}");
+    ExitCode::from(3)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(verb) = args.first() else {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    };
+    let a = match parse(&args[1..]) {
+        Ok(a) => a,
+        Err(m) => return usage(&m, HELP),
+    };
+    let p: Vec<&str> = a.positional.iter().map(String::as_str).collect();
+    match verb.as_str() {
+        "--help" | "-h" | "help" => {
+            println!("{HELP}");
+            ExitCode::SUCCESS
+        }
+        "check" | "run" => {
+            let help = if verb == "check" {
+                CHECK_HELP
+            } else {
+                RUN_HELP
+            };
+            if a.help {
+                println!("{help}");
+                return ExitCode::SUCCESS;
+            }
+            let (file, name) = match p[..] {
+                [f] => (f, None),
+                [f, n] => (f, Some(n)),
+                _ => return usage("expected FILE and an optional NAME", help),
+            };
+            let text = match read(file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, help),
+            };
+            let verb: &'static str = if verb == "check" { "check" } else { "run" };
+            print(&verbs::solve(verb, file, &text, name, a.over), a.json)
+        }
+        "eval" => {
+            if a.help {
+                println!("{EVAL_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            let [file, result, expr] = p[..] else {
+                return usage("expected FILE, RESULT, and EXPR", EVAL_HELP);
+            };
+            let (text, result_text) = match (read(file), read(result)) {
+                (Ok(t), Ok(r)) => (t, r),
+                (Err(m), _) | (_, Err(m)) => return usage(&m, EVAL_HELP),
+            };
+            let value: serde_json::Value = match serde_json::from_str(&result_text) {
+                Ok(v) => v,
+                Err(e) => return usage(&format!("`{result}` is not JSON: {e}"), EVAL_HELP),
+            };
+            print(&verbs::eval(file, &text, &value, expr, a.state), a.json)
+        }
+        "explain" => {
+            if a.help {
+                println!("{EXPLAIN_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            print(&verbs::explain(p.first().copied()), a.json)
+        }
+        "serve" => {
+            if a.help || !a.mcp {
+                println!("{SERVE_HELP}");
+                return if a.help {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(3)
+                };
+            }
+            mcp::serve();
+            ExitCode::SUCCESS
+        }
+        other => usage(&format!("unknown verb `{other}`"), HELP),
+    }
+}

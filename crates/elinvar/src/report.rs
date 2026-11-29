@@ -304,10 +304,44 @@ fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
 
 /// LOGIC.md 14.1: the first state where `P` fails, for `always P`.
 fn broken_at(assertion: &Formula, trace: &Trace) -> Option<usize> {
-    let FormulaKind::Temporal(TemporalOp::Always, p) = assertion.kind() else {
+    // A block of one formula, as model text writes an assertion, is that
+    // formula.
+    let mut a = assertion;
+    while let FormulaKind::And(fs) = a.kind() {
+        match fs.as_slice() {
+            [only] => a = only,
+            _ => return None,
+        }
+    }
+    let FormulaKind::Temporal(TemporalOp::Always, p) = a.kind() else {
         return None;
     };
     (0..trace.states().len()).find(|&k| evaluate_trace_at(trace, p, k, &[]) == Ok(false))
+}
+
+impl Report {
+    /// The result of a command that could not run: its errors, and no
+    /// verdict (LOGIC.md 14.1).
+    pub fn of_errors(command: &'static str, name: &str, errors: Vec<Error>) -> Report {
+        let mut report = Report {
+            elinvar: RESULT_VERSION,
+            command,
+            name: name.to_string(),
+            verdict: None,
+            scope: Sizes::default(),
+            shrunk_to: None,
+            fully_shrunk: true,
+            instance: None,
+            trace: None,
+            broken_at: None,
+            note: None,
+            errors,
+            stats: Stats::default(),
+            story: String::new(),
+        };
+        report.story = story(&report);
+        report
+    }
 }
 
 impl Command<'_> {
@@ -550,9 +584,12 @@ pub fn story(r: &Report) -> String {
                         }
                     }
                     for s in &t.steps {
+                        // A model without actions has no names for its steps;
+                        // "nothing" is said only when nothing changes.
                         let action = match &s.action {
-                            Some(a) => format!("{a}({})", s.args.join(", ")),
-                            None => "nothing".to_string(),
+                            Some(a) => format!("  {a}({})", s.args.join(", ")),
+                            None if s.changes.is_empty() => "  nothing changes".to_string(),
+                            None => String::new(),
                         };
                         let changes: Vec<String> = s
                             .changes
@@ -583,7 +620,7 @@ pub fn story(r: &Report) -> String {
                         };
                         let _ = writeln!(
                             out,
-                            "  step {}  {action}{}{loops}",
+                            "  step {}{action}{}{loops}",
                             s.step + 1,
                             if changes.is_empty() {
                                 String::new()

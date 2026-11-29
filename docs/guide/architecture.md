@@ -2,8 +2,7 @@
 
 One engine, several front doors: `cargo test`, the command line, and an MCP
 server are clients of the same calls and the same result types
-([DESIGN.md section 5](../DESIGN.md#5-architecture)). `elinvar-logic`, `elinvar`, and `xtask`
-exist today; the rest is the plan.
+([DESIGN.md section 5](../DESIGN.md#5-architecture)). All of it exists.
 
 ```
  cargo test (Rust model)     elinvar check model.als --json     agents over MCP

@@ -3,8 +3,9 @@
 Find the holes in a design before you build it. A relational model finder in Rust,
 inspired by [Alloy](https://alloytools.org/).
 
-**Status: the Rust library is built (phases 1 to 4); the command line is next.** The plan is in the
-[documents](#documents) below. What is being worked on now is in [FOCUS.md](FOCUS.md).
+**Status: phases 1 to 5 are built: the library, Alloy text, the command line, and MCP.**
+Not yet released. What is owed is in [FOCUS.md](FOCUS.md), and the plan in the
+[documents](#documents) below.
 
 ## What it is
 
@@ -49,6 +50,37 @@ The hole: share, end the follow, leave a note. Rule 3 forgot to ask whether the 
 still on. Two people, one item, and three steps are enough to show it, which is why
 searching small cases works.
 
+## Using it
+
+From a model in Alloy 6 text (the subset of [LOGIC.md section 15](docs/LOGIC.md#15-model-text)):
+
+```
+cargo install --path crates/elinvar-cli
+
+elinvar check corpus/holes/sharing.als            every check in the file, as stories
+elinvar check corpus/holes/sharing.als --json     the same, as data
+elinvar eval corpus/holes/sharing.als result.json 'Item.canOpen' --state 2
+elinvar explain arity.mismatch                    an error code, in full
+elinvar serve --mcp                               the same verbs as MCP tools
+```
+
+From Rust, beside the code, in `cargo test`: the README's example is
+[crates/elinvar/tests/readme.rs](crates/elinvar/tests/readme.rs), 32 lines, and
+`assert_holds` fails with the story:
+
+```
+check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
+  start
+    owner = {Item0 -> Person1}
+    follows = {Person0 -> Person1}
+  step 1  share(Item0, Person0)  shared gains {Item0 -> Person0}
+  step 2  unfollow(Person0, Person1)  follows loses {Person0 -> Person1}
+  step 3  note(Item0, Person0)  notes gains {Item0 -> Person0}
+  broken at state 2, as step 3 begins
+```
+
+Agents start from [skills/elinvar/SKILL.md](skills/elinvar/SKILL.md).
+
 ## Documents
 
 | Document | Contents |
@@ -57,6 +89,7 @@ searching small cases works.
 | [docs/DESIGN.md](docs/DESIGN.md) | vision, principles, crates, the core, finding, time, front doors, verification, roadmap, decisions |
 | [docs/LOGIC.md](docs/LOGIC.md) | the relational logic: every operator's meaning, the error codes, worked examples |
 | [docs/CORPUS.md](docs/CORPUS.md) | the models checked against Alloy, and planted holes |
+| [docs/CODES.md](docs/CODES.md) | every error code, with when it is raised and how to fix it |
 | [AGENTS.md](AGENTS.md) | the laws for changing Elinvar, and the `cargo x` verbs |
 | [docs/introduction.md](docs/introduction.md) | the book: a guide for newcomers, with the documents above; `cargo x docs` serves it |
 

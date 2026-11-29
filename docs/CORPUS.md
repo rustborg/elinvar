@@ -119,6 +119,11 @@ Alloy's `.als` files are not copied: the terms of Alloy's LICENSE at
 ([DESIGN.md section 13](DESIGN.md#13-decisions-and-open-questions)). `cargo x fetch` puts them in `target/upstream/` for
 reading.
 
+From phase 5, `crates/elinvar-als/tests/text.rs` also reads eight of these
+models straight from `target/upstream/`, unmodified, and checks they give
+the same verdicts as their Rust translations; the planted holes are read as
+text too.
+
 `cargo x test` runs every corpus command but those marked slow.
 `cargo x corpus` builds in release mode and runs all of them, slow ones
 included, printing each command's verdict, size, and time; `cargo x bench

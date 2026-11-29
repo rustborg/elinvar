@@ -12,6 +12,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "elinvar-als"
+version = "0.1.0"
+dependencies = [
+ "elinvar",
+]
+
+[[package]]
+name = "elinvar-cli"
+version = "0.1.0"
+dependencies = [
+ "elinvar",
+ "elinvar-als",
+ "serde_json",
+]
+
+[[package]]
 name = "elinvar-logic"
 version = "0.1.0"
 dependencies = [
@@ -114,6 +130,9 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "elinvar",
+ "elinvar-als",
+ "elinvar-cli",
+ "serde_json",
 ]
 
 [[package]]

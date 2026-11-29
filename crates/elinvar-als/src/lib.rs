@@ -1,0 +1,18 @@
+//! Reads a documented subset of Alloy 6 into an Elinvar model (LOGIC.md
+//! section 15). Model text is data: reading it never runs code or reaches
+//! the network (AGENTS.md law 11).
+//!
+//! ```
+//! let text = "sig Person { knows: set Person }
+//!             assert NoSelf { no p: Person | p in p.knows }
+//!             check NoSelf for 3";
+//! let model = elinvar_als::read("example.als", text).unwrap();
+//! let check = &model.commands[0];
+//! let report = model.command(check).report();
+//! assert_eq!(report.verdict, Some(elinvar::Verdict::Counterexample));
+//! ```
+
+mod parse;
+mod read;
+
+pub use read::{ALS_CODES, AlsModel, CommandSpec, Evaluable, read, read_with_expression};

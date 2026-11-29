@@ -14,7 +14,7 @@ pred Granted { all u: User, d: u.access | some grants.d }
 pred GrantedToMember { all u: User, d: u.access | some (u.member & grants.d) }
 
 -- The promise: users reach only what their groups grant.
-assert OnlyThroughGroups { access in member.grants }
+pred OnlyThroughGroups { access in member.grants }
 
 -- The hole: a user with access to a document granted to a group they are
 -- not in.

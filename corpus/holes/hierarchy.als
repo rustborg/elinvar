@@ -12,10 +12,11 @@ pred Acyclic { no e: Employee | e in e.^manager }
 
 -- The promise: following managers up from anyone reaches someone with no
 -- manager.
-assert EveryoneHasATop { all e: Employee | some t: e.*manager | no t.manager }
+pred everyoneHasATop { all e: Employee | some t: e.*manager | no t.manager }
+assert EveryoneHasATop { everyoneHasATop }
 
 -- The hole: two people managing each other.
 check EveryoneHasATop for 3 expect 1
 
 -- The sibling: with the rule as meant, the promise holds.
-check { Acyclic => EveryoneHasATop } for 3 expect 0
+check { Acyclic => everyoneHasATop } for 3 expect 0

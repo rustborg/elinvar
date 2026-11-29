@@ -403,6 +403,18 @@ impl Expr {
         &self.0.errors
     }
 
+    /// The same node, at another place: for a node built from model text,
+    /// the place in the text. Errors recorded at this node move with it.
+    pub fn placed(&self, place: Place) -> Expr {
+        let errors = self
+            .0
+            .errors
+            .iter()
+            .map(|e| e.clone().at(place.clone()))
+            .collect();
+        expr_node(self.0.kind.clone(), self.0.arity, errors, place)
+    }
+
     /// Whether two handles are the same node.
     pub fn same_node(&self, other: &Expr) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -741,6 +753,17 @@ impl Formula {
     /// The errors recorded when this node was built, not its parts'.
     pub fn own_errors(&self) -> &[Error] {
         &self.0.errors
+    }
+
+    /// The same node, at another place, as [`Expr::placed`].
+    pub fn placed(&self, place: Place) -> Formula {
+        let errors = self
+            .0
+            .errors
+            .iter()
+            .map(|e| e.clone().at(place.clone()))
+            .collect();
+        formula_node(self.0.kind.clone(), self.0.well_formed, errors, place)
     }
 
     /// Whether two handles are the same node.

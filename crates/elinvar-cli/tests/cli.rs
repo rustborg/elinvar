@@ -1,0 +1,153 @@
+//! DESIGN.md sections 9.3 and 9.7: the command line and the MCP server, run
+//! as a user or an agent runs them.
+
+#![allow(clippy::unwrap_used)] // test helpers, as clippy.toml allows in tests
+
+use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_elinvar");
+
+fn hole(name: &str) -> String {
+    format!("{}/../../corpus/holes/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn elinvar(args: &[&str]) -> (i32, String) {
+    let out = Command::new(BIN).args(args).output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn check_exit_statuses_and_json() {
+    let file = hole("hierarchy.als");
+    let (code, text) = elinvar(&["check", &file, "EveryoneHasATop"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("COUNTEREXAMPLE"));
+    let (code, json) = elinvar(&["check", &file, "EveryoneHasATop", "--json"]);
+    assert_eq!(code, 1);
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["verdict"], "counterexample");
+    assert_eq!(v["elinvar"], 1);
+    let (code, _) = elinvar(&["check", &file, "check$2"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn errors_exit_3_with_codes() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.als");
+    std::fs::write(&bad, "sig A {}\nfact { some B }\ncheck { no A }").unwrap();
+    let (code, json) = elinvar(&["check", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 3);
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["errors"][0]["code"], "als.unknown_name");
+    assert_eq!(v["errors"][0]["place"]["line"], 2);
+    let (code, _) = elinvar(&["check", &hole("hierarchy.als"), "NoSuch"]);
+    assert_eq!(code, 3);
+}
+
+#[test]
+fn vacuous_exits_2() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-v-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("v.als");
+    std::fs::write(
+        &f,
+        "sig A {}\nfact { some A and no A }\ncheck { no A } for 2",
+    )
+    .unwrap();
+    let (code, text) = elinvar(&["check", f.to_str().unwrap()]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("VACUOUS"));
+}
+
+#[test]
+fn eval_on_a_result() {
+    let file = hole("sharing.als");
+    let (_, json) = elinvar(&["check", &file, "NotesNeedAccess", "--json"]);
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let result = dir.join("result.json");
+    std::fs::write(&result, json).unwrap();
+    let r = result.to_str().unwrap();
+    let (code, text) = elinvar(&["eval", &file, r, "Item.canOpen", "--state", "2"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.trim(), "{Person1}");
+    let (code, text) = elinvar(&["eval", &file, r, "some notes", "--state", "3"]);
+    assert_eq!((code, text.trim()), (0, "true"));
+}
+
+#[test]
+fn explain_and_help() {
+    let (code, text) = elinvar(&["explain", "arity.mismatch"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("fix:"));
+    let (code, text) = elinvar(&["explain", "schema:result"]);
+    assert_eq!(code, 0);
+    let _: Value = serde_json::from_str(&text).unwrap();
+    let (_, text) = elinvar(&["explain"]);
+    for code in [
+        "universe.empty",
+        "model.no_scope",
+        "als.syntax",
+        "eval.result",
+    ] {
+        assert!(text.contains(code), "{code}");
+    }
+    for verb in ["check", "run", "eval", "explain", "serve"] {
+        let (code, text) = elinvar(&[verb, "--help"]);
+        assert_eq!(code, 0, "{verb}");
+        assert!(text.starts_with("elinvar"), "{verb}");
+    }
+}
+
+#[test]
+fn mcp_session() {
+    let mut child = Command::new(BIN)
+        .args(["serve", "--mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let model = std::fs::read_to_string(hole("access.als")).unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "check", "arguments": { "model": model, "command": "check$1" } }
+    });
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        call
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "a notification gets no reply");
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "elinvar");
+    let names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["check", "run", "eval", "explain"]);
+    let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let result: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(result["verdict"], "counterexample");
+}

@@ -1,0 +1,26 @@
+[package]
+name = "elinvar-cli"
+description = "The elinvar command line: check, run, eval, explain, and an MCP server"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "elinvar"
+path = "src/bin.rs"
+# Its documentation is `--help`; rustdoc of it would collide with the
+# `elinvar` library's.
+doc = false
+
+[dependencies]
+elinvar = { path = "../elinvar", version = "0.1.0" }
+elinvar-als = { path = "../elinvar-als", version = "0.1.0" }
+serde_json = "1.0.149"
+
+[lints]
+workspace = true

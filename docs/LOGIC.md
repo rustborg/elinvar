@@ -13,7 +13,7 @@ Contents: 1 Universe, atoms, tuples · 2 Relations, bounds, instances ·
 3 Expressions · 4 Formulas · 5 Declarations and variables · 6 Errors ·
 7 The evaluator · 8 Counting by brute force · 9 Worked examples ·
 10 Compatibility with Alloy and Kodkod · 11 Not yet specified ·
-12 Finding · 13 Time · 14 Answers
+12 Finding · 13 Time · 14 Answers · 15 Model text
 
 ## 1. Universe, atoms, tuples
 
@@ -404,10 +404,7 @@ Phase 3 is specified in [section 13](#13-time).
 
 Phase 4 is specified in [section 14](#14-answers).
 
-Phase 5:
-
-- The subset of Alloy 6 that `elinvar-als` reads, construct by construct,
-  and the error code for each construct outside it.
+Phase 5 is specified in [section 15](#15-model-text).
 
 ## 12. Finding
 
@@ -729,7 +726,7 @@ writes and `cargo x verify` checks is current. Its fields:
 | `fully_shrunk` | whether shrinking finished within its budget |
 | `instance` | the instance, without changing relations |
 | `trace` | the trace: `fixed`, `states`, `loop_to`, and `steps`, one per state: the action and its arguments, and for each changing relation the tuples it gains and loses |
-| `broken_at` | for a counterexample to `always P`, the first state where `P` fails |
+| `broken_at` | for a counterexample to `always P`, or to a block holding only `always P`, the first state where `P` fails |
 | `note` | for `unknown`, which budget ran out and what is known |
 | `errors` | every error, each with `code`, `message`, `fix`, and `place` |
 | `stats` | primary variables, gates, and conflicts |
@@ -751,7 +748,9 @@ NoCycle: COUNTEREXAMPLE with Employee: 2`. Then:
   state 0 that hold tuples; then one line per step, `step k + 1` for the
   step out of state `k` (DESIGN.md section 9.5 numbers them so), with its
   action and arguments, the tuples each changing relation gains and loses,
-  and for the last, the state it loops back to.
+  and for the last, the state it loops back to. A model without actions,
+  such as one read from text, names no action; a step that changes nothing
+  says `nothing changes`.
 - `broken at state k, as step k + 1 begins` when the result has
   `broken_at`.
 - For `holds`, `vacuous`, and `none`, the scope searched, and for
@@ -785,3 +784,61 @@ smallest counterexample so far is returned and `fully_shrunk` is false.
 `assert_holds` runs a check and returns if the verdict is `holds`.
 Otherwise it panics, and the panic's message is the story: a
 counterexample, `vacuous`, `unknown`, or the errors (R26).
+
+## 15. Model text
+
+Phase 5 ([DESIGN.md section 9.4](DESIGN.md#94-model-text), R34): the subset of Alloy 6 that `elinvar-als`
+reads into a model of the builder (section 12.9). A construct outside it is
+an error that names it, never a wrong answer (DESIGN.md section 9.4).
+
+### 15.1 What is read
+
+| Construct | Read as |
+|---|---|
+| `//`, `--`, `/* */` comments | nothing |
+| `module` | nothing |
+| `sig A {}`, `abstract sig`, `one sig`, `lone sig`, `some sig` | a top-level set; `one` a one set; `lone` and `some` add the fact `lone A` or `some A` |
+| `sig B extends A`, `sig B in A` | an extension or a subset |
+| `sig A, B {}` | one declaration per name |
+| `var sig` | a changing set |
+| `enum E { a, b }` | an abstract set with a one extension per name |
+| a field `f: m e` | a relation from the signature to `e`; `m` is `one` (the default), `lone`, `some`, or `set`; `e` is a signature |
+| a field `f: A m -> n B` | a relation of the signature, `A`, and `B`, with `n` constraining each pair of the signature and `A`, and `m` each pair of the signature and `B` |
+| `var` field | a changing relation |
+| `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` read as `this.f` |
+| `fact`, `fact name` | a fact |
+| `pred`, `fun`, with parameters | inlined at each use: `p[a, b]`, `a.p[b]`, and `p` with no parameters |
+| `assert name { F }` | an assertion for `check` |
+| `run`, `check`, with a name, a predicate or assertion, or a block | a command |
+| `for N`, `for N but k A, exactly j B`, `for k A, j B` | scopes of top-level sets; a set the command does not name gets `N`, or 3 when there is no `N`, as in Alloy |
+| `n steps`, `m..n steps` | at most `n` states |
+| `expect 0`, `expect 1` | the expected answer, kept for the corpus: 1 is a counterexample or an instance |
+| operators | those of sections 3, 4, and 13, written as in Alloy, with `!` for `not`, `&&` and `\|\|`, `=>` and `<=>`, `!=`, `not in` and `!in`, `a[b]` for `b.a`, and `F => G else H` for formulas and expressions |
+| `let x = e \| F`, `let x = e { F }` | `F` with `x` replaced by `e` |
+| `all disj x, y: e \| F` | `x` and `y` differ |
+| `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
+
+### 15.2 What is not read
+
+Integers and `Int`, `#`, sequences, strings, `open` (modules, `util/ordering`
+among them), field overloading (two fields with one name), scopes on sets
+that are not top-level, `;` between formulas, functions and predicates that
+call themselves, and the unbounded `1..` steps. Each is
+`als.unsupported`, with the construct and the line.
+
+### 15.3 Errors
+
+| Code | When | Message carries |
+|---|---|---|
+| `als.syntax` | text that is not Alloy, or not this subset's grammar | what was expected, what was found |
+| `als.unknown_name` | a name that is no signature, field, predicate, function, parameter, or variable in scope | the name |
+| `als.unsupported` | a construct of section 15.2 | the construct |
+| `als.sort` | a formula where an expression belongs, or the other way round | what was expected |
+| `als.duplicate` | two declarations of one name | the name |
+| `als.arguments` | a predicate or function called with the wrong number of arguments | both numbers |
+| `als.no_command` | a command name the file does not have | the name |
+| `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | what is missing |
+
+Every error's place is the file, line, and column in the model text. The
+errors of the logic, such as `arity.mismatch`, carry the place of the text
+that built the node.

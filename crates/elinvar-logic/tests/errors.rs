@@ -217,8 +217,8 @@ fn errors_serialize_with_code_fix_and_place() {
     assert!(v["place"]["line"].as_u64().unwrap() > 0);
 }
 
-/// Every code in the tables of LOGIC.md, but the model builder's, is in
-/// `CODES`, and every code in `CODES` is in a table.
+/// Every code in the tables of LOGIC.md, but those of the model builder and
+/// the text reader, is in `CODES`, and every code in `CODES` is in a table.
 #[test]
 fn codes_match_the_spec() {
     let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/LOGIC.md"))
@@ -236,7 +236,7 @@ fn codes_match_the_spec() {
         .filter_map(|l| l.strip_prefix("| `"))
         .filter_map(|l| l.split('`').next())
         .filter(is_code)
-        .filter(|c| !c.starts_with("model."))
+        .filter(|c| !["model.", "als.", "eval."].iter().any(|p| c.starts_with(p)))
         .collect();
     let mut in_code: Vec<&str> = CODES.iter().map(|c| c.code).collect();
     let mut sorted_spec = in_spec.clone();

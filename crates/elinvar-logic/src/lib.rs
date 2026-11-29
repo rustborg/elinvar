@@ -38,7 +38,9 @@ pub use bounds::{Bounds, Instance};
 pub use check::{Against, check_expr, check_formula, check_formula_bound};
 pub use enumerate::{Instances, count, count_traces, instances, traces};
 pub use error::{CODES, Code, Error, Place, explain};
-pub use eval::{evaluate, evaluate_expr, evaluate_trace, evaluate_trace_at};
+pub use eval::{
+    evaluate, evaluate_expr, evaluate_trace, evaluate_trace_at, evaluate_trace_expr_at,
+};
 pub use relation::{Relation, Variable};
 pub use trace::Trace;
 pub use universe::{Tuple, TupleSet, Universe};

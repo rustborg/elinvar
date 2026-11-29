@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 elinvar = { path = "../crates/elinvar" }
+elinvar-als = { path = "../crates/elinvar-als" }
+elinvar-cli = { path = "../crates/elinvar-cli" }
+serde_json = "1.0.149"
 
 [lints]
 workspace = true

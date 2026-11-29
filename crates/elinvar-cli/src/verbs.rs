@@ -1,0 +1,298 @@
+//! The verbs, shared by the command line and the MCP server (DESIGN.md
+//! sections 9.3 and 9.7). Each returns its output as JSON and as text, and
+//! the exit status the command line gives.
+
+use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
+use elinvar::sat::Budget;
+use elinvar::{Report, Verdict};
+use elinvar_als::Evaluable;
+use serde_json::{Value, json};
+
+/// What a verb produced.
+pub struct Output {
+    pub json: Value,
+    pub text: String,
+    /// 0 every promise holds or the instance was found; 1 a counterexample
+    /// or no instance; 2 unknown or vacuous; 3 errors (DESIGN.md 9.3).
+    pub status: u8,
+}
+
+/// Overrides of what the file says.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Overrides {
+    pub scope: Option<usize>,
+    pub steps: Option<usize>,
+    pub budget: Option<u64>,
+}
+
+fn status_of(r: &Report) -> u8 {
+    if !r.errors.is_empty() {
+        return 3;
+    }
+    match r.verdict {
+        Some(Verdict::Holds | Verdict::Found) => 0,
+        Some(Verdict::Counterexample | Verdict::None) => 1,
+        Some(Verdict::Unknown | Verdict::Vacuous) => 2,
+        Some(_) | None => 3,
+    }
+}
+
+fn from_reports(reports: Vec<Report>) -> Output {
+    let status = reports.iter().map(status_of).max().unwrap_or(0);
+    let text = reports
+        .iter()
+        .map(|r| r.story.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let json = if reports.len() == 1 {
+        serde_json::to_value(&reports[0]).unwrap_or(Value::Null)
+    } else {
+        serde_json::to_value(&reports).unwrap_or(Value::Null)
+    };
+    Output { json, text, status }
+}
+
+fn error_output(verb: &'static str, errors: Vec<Error>) -> Output {
+    from_reports(vec![Report::of_errors(verb, "", errors)])
+}
+
+/// `check` and `run`: every command of that kind in the text, or the one
+/// named.
+pub fn solve(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    name: Option<&str>,
+    over: Overrides,
+) -> Output {
+    let model = match elinvar_als::read(file, text) {
+        Ok(m) => m,
+        Err(errors) => return error_output(verb, errors),
+    };
+    let check = verb == "check";
+    let chosen: Vec<_> = model
+        .commands
+        .iter()
+        .filter(|c| c.check == check && name.is_none_or(|n| c.name == n))
+        .collect();
+    if chosen.is_empty() {
+        let what = match name {
+            Some(n) => format!("the file has no {verb} command named `{n}`"),
+            None => format!("the file has no {verb} command"),
+        };
+        let e = Error::with_fix(
+            "als.no_command",
+            what,
+            "name a command of the file, or give none to run them all",
+        );
+        return error_output(verb, vec![e]);
+    }
+    let reports = chosen
+        .into_iter()
+        .map(|spec| {
+            let mut cmd = model.command(spec);
+            if let Some(k) = over.scope {
+                cmd = cmd.scope(k);
+            }
+            if let Some(n) = over.steps {
+                cmd = cmd.steps(n);
+            }
+            if let Some(b) = over.budget {
+                cmd = cmd.budget(Budget::conflicts(b));
+            }
+            cmd.report()
+        })
+        .collect();
+    from_reports(reports)
+}
+
+fn eval_error(message: String) -> Output {
+    let fix = elinvar_als::ALS_CODES
+        .iter()
+        .find(|c| c.code == "eval.result")
+        .map_or("", |c| c.fix);
+    let e = Error::with_fix("eval.result", message, fix);
+    Output {
+        json: json!({ "errors": [e] }),
+        text: format!("error[{}]: {}\n  fix: {}\n", e.code, e.message, e.fix),
+        status: 3,
+    }
+}
+
+/// Rebuilds an instance from its JSON, matching relations by name; names
+/// the model does not have, such as witnesses, are left out.
+fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance, String> {
+    let mut i = Instance::new(u);
+    for r in v["relations"]
+        .as_array()
+        .ok_or("an instance without relations")?
+    {
+        let name = r["name"].as_str().ok_or("a relation without a name")?;
+        let Some(rel) = relations.iter().find(|x| x.name() == name) else {
+            continue;
+        };
+        let tuples: Vec<Vec<&str>> = r["tuples"]
+            .as_array()
+            .ok_or("a relation without tuples")?
+            .iter()
+            .map(|t| {
+                t.as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
+        let set = u
+            .tuple_set(rel.arity(), &refs)
+            .map_err(|e| e.message.clone())?;
+        i.set(rel, set).map_err(|e| e.message)?;
+    }
+    Ok(i)
+}
+
+/// The instance or trace of a result, its relations matched by name to
+/// `relations`.
+pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String> {
+    let (atoms_of, fixed_v, states_v, loop_to) = if result["trace"].is_object() {
+        let t = &result["trace"];
+        (
+            &t["fixed"]["atoms"],
+            &t["fixed"],
+            t["states"].as_array().cloned().unwrap_or_default(),
+            t["loop_to"].as_u64().unwrap_or(0) as usize,
+        )
+    } else if result["instance"].is_object() {
+        let i = &result["instance"];
+        (&i["atoms"], i, Vec::new(), 0)
+    } else {
+        return Err("the result has no instance and no trace".to_string());
+    };
+    let atoms: Vec<&str> = atoms_of
+        .as_array()
+        .ok_or("the result has no atoms")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let u = Universe::new(atoms).map_err(|e| e.message)?;
+    let fixed = instance(&u, fixed_v, relations)?;
+    if states_v.is_empty() {
+        return Ok(Trace::of_instance(&fixed));
+    }
+    let states = states_v
+        .iter()
+        .map(|s| instance(&u, s, relations))
+        .collect::<Result<Vec<_>, _>>()?;
+    Trace::new(fixed, states, loop_to).map_err(|e| e.message)
+}
+
+/// `eval`: an expression or formula on a result's instance or trace, at a
+/// state, without solving again (DESIGN.md 9.1).
+pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usize) -> Output {
+    let (model, term) = match elinvar_als::read_with_expression(file, text, expression) {
+        Ok(x) => x,
+        Err(errors) => return error_output("eval", errors),
+    };
+    let relations = model.model.relations();
+    let trace = match trace_of(result, &relations) {
+        Ok(t) => t,
+        Err(m) => return eval_error(m),
+    };
+    let value = match &term {
+        Evaluable::Expr(e) => elinvar::logic::evaluate_trace_expr_at(&trace, e, state)
+            .map(|t| serde_json::to_value(&t).unwrap_or(Value::Null)),
+        Evaluable::Formula(f) => {
+            elinvar::logic::evaluate_trace_at(&trace, f, state, &[]).map(Value::Bool)
+        }
+    };
+    match value {
+        Ok(v) => {
+            let text = match &v {
+                Value::Bool(b) => format!("{b}\n"),
+                Value::Array(tuples) => {
+                    let parts: Vec<String> = tuples
+                        .iter()
+                        .map(|t| {
+                            t.as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(" -> ")
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    format!("{{{}}}\n", parts.join(", "))
+                }
+                other => format!("{other}\n"),
+            };
+            Output {
+                json: json!({ "elinvar": 1, "expression": expression, "state": state, "value": v }),
+                text,
+                status: 0,
+            }
+        }
+        Err(errors) => error_output("eval", errors),
+    }
+}
+
+/// Every code: the logic's, the engine's, and the reader's.
+fn all_codes() -> Vec<&'static elinvar::logic::Code> {
+    elinvar::codes().chain(elinvar_als::ALS_CODES).collect()
+}
+
+/// `explain`: a code, a schema, or the list of codes.
+pub fn explain(subject: Option<&str>) -> Output {
+    match subject {
+        None => {
+            let codes = all_codes();
+            let text = codes
+                .iter()
+                .map(|c| format!("{:<32} {}\n", c.code, c.when))
+                .collect::<String>();
+            Output {
+                json: serde_json::to_value(&codes).unwrap_or(Value::Null),
+                text,
+                status: 0,
+            }
+        }
+        Some("schema:result") => Output {
+            json: serde_json::from_str(elinvar::RESULT_SCHEMA).unwrap_or(Value::Null),
+            text: elinvar::RESULT_SCHEMA.to_string(),
+            status: 0,
+        },
+        Some(code) => match all_codes().into_iter().find(|c| c.code == code) {
+            Some(c) => Output {
+                json: serde_json::to_value(c).unwrap_or(Value::Null),
+                text: format!("{}\n  when: {}\n  fix: {}\n", c.code, c.when, c.fix),
+                status: 0,
+            },
+            None => Output {
+                json: json!({ "error": format!("no code or schema `{code}`") }),
+                text: format!(
+                    "no code or schema `{code}`; `elinvar explain` lists every code, and \
+                     `elinvar explain schema:result` prints the result's schema\n"
+                ),
+                status: 3,
+            },
+        },
+    }
+}
+
+/// The agent suite's replay (DESIGN.md section 9.8): whether `result`, an
+/// agent's answer, is a real counterexample to command `name` of the
+/// reference model.
+pub fn replay(file: &str, text: &str, name: &str, result: &Value) -> Result<bool, String> {
+    let model = elinvar_als::read(file, text).map_err(|e| format!("{e:?}"))?;
+    let spec = model
+        .find(name)
+        .ok_or_else(|| format!("the reference has no command `{name}`"))?;
+    if result["verdict"] != "counterexample" && result["verdict"] != "found" {
+        return Ok(false);
+    }
+    let trace = trace_of(result, &model.model.relations())?;
+    model
+        .command(spec)
+        .witnessed_by(&trace)
+        .map_err(|e| format!("{e:?}"))
+}

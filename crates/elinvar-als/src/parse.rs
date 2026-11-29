@@ -1,0 +1,1203 @@
+//! Tokens and the syntax tree of the Alloy subset (LOGIC.md section 15.1).
+//! The tree is untyped: whether a term is a formula or an expression is
+//! decided when it is read into a model (`read.rs`).
+
+use elinvar::logic::{Error, Place};
+
+/// Where a token or a term starts in the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pos {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tok {
+    Name(String),
+    Number(u64),
+    Sym(&'static str),
+    End,
+}
+
+const SYMBOLS: [&str; 33] = [
+    "<=>", "=>", "->", "++", "<:", ":>", "!=", "!in", "&&", "||", "..", "<=", ">=", "=<", "{", "}",
+    "[", "]", "(", ")", ",", ":", "|", ".", "+", "-", "&", "~", "^", "*", "=", "!", "'",
+];
+
+const MORE_SYMBOLS: [&str; 6] = ["#", ";", "<", ">", "@", "/"];
+
+pub struct Lexer<'a> {
+    text: &'a [u8],
+    at: usize,
+    line: u32,
+    column: u32,
+}
+
+pub fn syntax(file: &str, pos: Pos, message: String) -> Error {
+    elinvar::logic::Error::with_fix(
+        "als.syntax",
+        message,
+        "write the model in the subset of Alloy 6 that LOGIC.md section 15 lists",
+    )
+    .at(Place::new(file, pos.line, pos.column))
+}
+
+impl<'a> Lexer<'a> {
+    fn new(text: &'a str) -> Lexer<'a> {
+        Lexer {
+            text: text.as_bytes(),
+            at: 0,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn bump(&mut self) {
+        if self.text[self.at] == b'\n' {
+            self.line += 1;
+            self.column = 1;
+        } else {
+            self.column += 1;
+        }
+        self.at += 1;
+    }
+
+    fn starts(&self, s: &str) -> bool {
+        self.text[self.at..].starts_with(s.as_bytes())
+    }
+
+    fn skip_space(&mut self) -> Result<(), Pos> {
+        loop {
+            while self.at < self.text.len() && self.text[self.at].is_ascii_whitespace() {
+                self.bump();
+            }
+            if self.starts("//") || self.starts("--") {
+                while self.at < self.text.len() && self.text[self.at] != b'\n' {
+                    self.bump();
+                }
+            } else if self.starts("/*") {
+                let start = self.pos();
+                while self.at < self.text.len() && !self.starts("*/") {
+                    self.bump();
+                }
+                if self.at >= self.text.len() {
+                    return Err(start);
+                }
+                self.bump();
+                self.bump();
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn pos(&self) -> Pos {
+        Pos {
+            line: self.line,
+            column: self.column,
+        }
+    }
+
+    /// All tokens, with their places.
+    pub fn tokens(file: &str, text: &'a str) -> Result<Vec<(Tok, Pos)>, Error> {
+        let mut lx = Lexer::new(text);
+        let mut out = Vec::new();
+        loop {
+            lx.skip_space()
+                .map_err(|p| syntax(file, p, "a comment that does not end".to_string()))?;
+            let pos = lx.pos();
+            if lx.at >= lx.text.len() {
+                out.push((Tok::End, pos));
+                return Ok(out);
+            }
+            let c = lx.text[lx.at];
+            if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+                let start = lx.at;
+                while lx.at < lx.text.len()
+                    && (lx.text[lx.at].is_ascii_alphanumeric()
+                        || lx.text[lx.at] == b'_'
+                        || lx.text[lx.at] == b'"'
+                        || lx.text[lx.at] == b'$')
+                {
+                    lx.bump();
+                }
+                let name = String::from_utf8_lossy(&lx.text[start..lx.at]).into_owned();
+                out.push((Tok::Name(name), pos));
+            } else if c.is_ascii_digit() {
+                let start = lx.at;
+                while lx.at < lx.text.len() && lx.text[lx.at].is_ascii_digit() {
+                    lx.bump();
+                }
+                let digits = String::from_utf8_lossy(&lx.text[start..lx.at]).into_owned();
+                let n = digits
+                    .parse()
+                    .map_err(|_| syntax(file, pos, format!("the number {digits} is too large")))?;
+                out.push((Tok::Number(n), pos));
+            } else if let Some(s) = SYMBOLS.iter().chain(&MORE_SYMBOLS).find(|s| lx.starts(s)) {
+                for _ in 0..s.len() {
+                    lx.bump();
+                }
+                out.push((Tok::Sym(s), pos));
+            } else {
+                return Err(syntax(
+                    file,
+                    pos,
+                    format!("the character `{}` is not Alloy", c as char),
+                ));
+            }
+        }
+    }
+}
+
+/// A term: an expression or a formula, decided later.
+#[derive(Clone, Debug)]
+pub enum Term {
+    Name(String),
+    Number(u64),
+    None,
+    Univ,
+    Iden,
+    /// `~ ^ * ' !`, the temporal prefixes, and `no some one lone` on an
+    /// expression.
+    Prefix(&'static str, Box<Node>),
+    Prime(Box<Node>),
+    /// `. -> + - & ++ <: :> in = != !in && || => <=> until releases since
+    /// triggered`
+    Infix(&'static str, Box<Node>, Box<Node>),
+    /// `F => G else H`
+    IfElse(Box<Node>, Box<Node>, Box<Node>),
+    /// `e[a, b]`
+    Box(Box<Node>, Vec<Node>),
+    /// `all some no one lone`, with declarations and a body.
+    Quant(&'static str, Vec<DeclT>, Box<Node>),
+    /// `{x: e | F}`
+    Comprehension(Vec<DeclT>, Box<Node>),
+    /// `{ F G ... }`
+    Block(Vec<Node>),
+    /// `let x = e, y = f | F`
+    Let(Vec<(String, Node)>, Box<Node>),
+    /// `#e`, kept to be reported as unsupported.
+    Cardinality,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub term: Term,
+    pub pos: Pos,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeclT {
+    pub disj: bool,
+    pub names: Vec<(String, Pos)>,
+    /// `one`, `lone`, `some`, `set`, or `None` for the default.
+    pub mult: Option<&'static str>,
+    pub expr: Node,
+    pub var: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SigT {
+    pub names: Vec<(String, Pos)>,
+    pub is_abstract: bool,
+    pub mult: Option<&'static str>,
+    pub var: bool,
+    pub extends: Option<(String, Pos)>,
+    pub inside: Option<(String, Pos)>,
+    pub fields: Vec<DeclT>,
+    pub fact: Option<Node>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamsT {
+    pub name: String,
+    pub pos: Pos,
+    pub params: Vec<DeclT>,
+    pub body: Node,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopeT {
+    pub default: Option<u64>,
+    pub sets: Vec<(String, u64, bool, Pos)>,
+    pub steps: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandT {
+    pub label: Option<String>,
+    pub check: bool,
+    pub target: Result<(String, Pos), Node>,
+    pub scope: ScopeT,
+    pub expect: Option<u64>,
+    pub pos: Pos,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileT {
+    pub sigs: Vec<SigT>,
+    pub facts: Vec<Node>,
+    pub preds: Vec<ParamsT>,
+    pub funs: Vec<ParamsT>,
+    pub asserts: Vec<(String, Pos, Node)>,
+    pub commands: Vec<CommandT>,
+    pub unsupported: Vec<(String, Pos)>,
+}
+
+pub struct Parser<'f> {
+    file: &'f str,
+    toks: Vec<(Tok, Pos)>,
+    at: usize,
+}
+
+type P<T> = Result<T, Error>;
+
+const QUANTS: [&str; 5] = ["all", "some", "no", "one", "lone"];
+const TEMPORAL_PREFIX: [&str; 6] = [
+    "always",
+    "eventually",
+    "after",
+    "before",
+    "historically",
+    "once",
+];
+
+impl<'f> Parser<'f> {
+    pub fn new(file: &'f str, toks: Vec<(Tok, Pos)>) -> Parser<'f> {
+        Parser { file, toks, at: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.at].0
+    }
+
+    fn peek_at(&self, k: usize) -> &Tok {
+        &self.toks[(self.at + k).min(self.toks.len() - 1)].0
+    }
+
+    fn pos(&self) -> Pos {
+        self.toks[self.at].1
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.at].0.clone();
+        if self.at + 1 < self.toks.len() {
+            self.at += 1;
+        }
+        t
+    }
+
+    fn is_sym(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Sym(x) if *x == s)
+    }
+
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Tok::Name(x) if x == w)
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if self.is_sym(s) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_word(&mut self, w: &str) -> bool {
+        if self.is_word(w) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn found(&self) -> String {
+        match self.peek() {
+            Tok::Name(n) => format!("`{n}`"),
+            Tok::Number(n) => format!("`{n}`"),
+            Tok::Sym(s) => format!("`{s}`"),
+            Tok::End => "the end of the file".to_string(),
+        }
+    }
+
+    fn error<T>(&self, expected: &str) -> P<T> {
+        Err(syntax(
+            self.file,
+            self.pos(),
+            format!("expected {expected}, found {}", self.found()),
+        ))
+    }
+
+    fn expect_sym(&mut self, s: &str) -> P<()> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            self.error(&format!("`{s}`"))
+        }
+    }
+
+    fn name(&mut self) -> P<(String, Pos)> {
+        let pos = self.pos();
+        match self.peek().clone() {
+            Tok::Name(n) if !is_keyword(&n) => {
+                self.next();
+                // A qualified name: `this/A` reads as `A`.
+                if self.is_sym("/") {
+                    self.next();
+                    return self.name();
+                }
+                Ok((n, pos))
+            }
+            _ => self.error("a name"),
+        }
+    }
+
+    /// Fails unless every token was read.
+    pub fn at_end(&self) -> P<()> {
+        if matches!(self.peek(), Tok::End) {
+            Ok(())
+        } else {
+            self.error("the end of the expression")
+        }
+    }
+
+    /// The whole file.
+    pub fn file(&mut self) -> P<FileT> {
+        let mut f = FileT::default();
+        loop {
+            let pos = self.pos();
+            match self.peek().clone() {
+                Tok::End => return Ok(f),
+                Tok::Name(w) => match w.as_str() {
+                    "module" => {
+                        self.next();
+                        self.name()?;
+                        while self.eat_sym("/") {
+                            self.name()?;
+                        }
+                        if self.eat_sym("[") {
+                            while !self.eat_sym("]") {
+                                self.next();
+                            }
+                        }
+                    }
+                    "open" => {
+                        self.next();
+                        let mut name = self.name()?.0;
+                        while self.eat_sym("/") {
+                            name = format!("{name}/{}", self.name()?.0);
+                        }
+                        f.unsupported.push((format!("`open {name}`"), pos));
+                        if self.eat_sym("[") {
+                            while !self.eat_sym("]") {
+                                self.next();
+                            }
+                        }
+                        if self.eat_word("as") {
+                            self.name()?;
+                        }
+                    }
+                    "fact" => {
+                        self.next();
+                        if !self.is_sym("{") {
+                            self.name()?;
+                        }
+                        f.facts.push(self.block()?);
+                    }
+                    "assert" => {
+                        self.next();
+                        let (name, npos) = self.name()?;
+                        f.asserts.push((name, npos, self.block()?));
+                    }
+                    "pred" | "fun" => {
+                        self.next();
+                        let p = self.params(w == "fun")?;
+                        if w == "fun" {
+                            f.funs.push(p);
+                        } else {
+                            f.preds.push(p);
+                        }
+                    }
+                    "run" | "check" => f.commands.push(self.command(None)?),
+                    "enum" => {
+                        self.next();
+                        let (name, npos) = self.name()?;
+                        self.expect_sym("{")?;
+                        let mut names = Vec::new();
+                        loop {
+                            names.push(self.name()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym("}")?;
+                        f.sigs.push(SigT {
+                            names: vec![(name.clone(), npos)],
+                            is_abstract: true,
+                            mult: None,
+                            var: false,
+                            extends: None,
+                            inside: None,
+                            fields: Vec::new(),
+                            fact: None,
+                        });
+                        for n in names {
+                            f.sigs.push(SigT {
+                                names: vec![n],
+                                is_abstract: false,
+                                mult: Some("one"),
+                                var: false,
+                                extends: Some((name.clone(), npos)),
+                                inside: None,
+                                fields: Vec::new(),
+                                fact: None,
+                            });
+                        }
+                    }
+                    "sig" | "abstract" | "one" | "lone" | "some" | "var" | "private" => {
+                        f.sigs.push(self.sig()?);
+                    }
+                    _ => {
+                        // A labelled command: `name: run ...`.
+                        if matches!(self.peek_at(1), Tok::Sym(":"))
+                            && matches!(self.peek_at(2), Tok::Name(x) if x == "run" || x == "check")
+                        {
+                            let (label, _) = self.name()?;
+                            self.next();
+                            f.commands.push(self.command(Some(label))?);
+                        } else {
+                            return self
+                                .error("a paragraph: sig, fact, pred, fun, assert, run, or check");
+                        }
+                    }
+                },
+                _ => return self.error("a paragraph: sig, fact, pred, fun, assert, run, or check"),
+            }
+        }
+    }
+
+    fn sig(&mut self) -> P<SigT> {
+        let mut s = SigT {
+            names: Vec::new(),
+            is_abstract: false,
+            mult: None,
+            var: false,
+            extends: None,
+            inside: None,
+            fields: Vec::new(),
+            fact: None,
+        };
+        loop {
+            if self.eat_word("abstract") {
+                s.is_abstract = true;
+            } else if self.eat_word("var") {
+                s.var = true;
+            } else if self.eat_word("private") {
+            } else if let Some(m) = ["one", "lone", "some"]
+                .into_iter()
+                .find(|m| self.is_word(m))
+            {
+                self.next();
+                s.mult = Some(m);
+            } else {
+                break;
+            }
+        }
+        if !self.eat_word("sig") {
+            return self.error("`sig`");
+        }
+        loop {
+            s.names.push(self.name()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        if self.eat_word("extends") {
+            s.extends = Some(self.name()?);
+        } else if self.eat_word("in") {
+            s.inside = Some(self.name()?);
+            if self.eat_sym("+") {
+                let (n, p) = self.name()?;
+                return Err(Error::with_fix(
+                    "als.unsupported",
+                    format!("a subset of a union of signatures (`+ {n}`)"),
+                    "declare the subset of one signature",
+                )
+                .at(Place::new(self.file, p.line, p.column)));
+            }
+        }
+        self.expect_sym("{")?;
+        while !self.eat_sym("}") {
+            s.fields.push(self.decl(true)?);
+            if !self.eat_sym(",") {
+                self.expect_sym("}")?;
+                break;
+            }
+        }
+        if self.is_sym("{") {
+            s.fact = Some(self.block()?);
+        }
+        Ok(s)
+    }
+
+    /// `[var] [disj] x, y: [m] e`
+    fn decl(&mut self, field: bool) -> P<DeclT> {
+        let var = field && self.eat_word("var");
+        let disj = self.eat_word("disj");
+        let mut names = Vec::new();
+        loop {
+            names.push(self.name()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(":")?;
+        self.eat_word("disj");
+        let mult = ["one", "lone", "some", "set"]
+            .into_iter()
+            .find(|m| self.is_word(m));
+        if mult.is_some() {
+            self.next();
+        }
+        let expr = self.expr(0)?;
+        Ok(DeclT {
+            disj,
+            names,
+            mult,
+            expr,
+            var,
+        })
+    }
+
+    fn params(&mut self, fun: bool) -> P<ParamsT> {
+        let (mut name, mut pos) = self.name()?;
+        // `pred A.p[...]`: a receiver of type A is the first parameter.
+        let mut params = Vec::new();
+        if self.eat_sym(".") {
+            let receiver = Node {
+                term: Term::Name(name),
+                pos,
+            };
+            let (n, p) = self.name()?;
+            params.push(DeclT {
+                disj: false,
+                names: vec![("this".to_string(), pos)],
+                mult: None,
+                expr: receiver,
+                var: false,
+            });
+            name = n;
+            pos = p;
+        }
+        if self.eat_sym("[") || self.eat_sym("(") {
+            while !(self.eat_sym("]") || self.eat_sym(")")) {
+                params.push(self.decl(false)?);
+                if !self.eat_sym(",") {
+                    if self.eat_sym("]") || self.eat_sym(")") {
+                        break;
+                    }
+                    return self.error("`,` or `]`");
+                }
+            }
+        }
+        if fun {
+            self.expect_sym(":")?;
+            for m in ["one", "lone", "some", "set"] {
+                if self.eat_word(m) {
+                    break;
+                }
+            }
+            self.expr(0)?;
+        }
+        let body = self.block()?;
+        Ok(ParamsT {
+            name,
+            pos,
+            params,
+            body,
+        })
+    }
+
+    fn command(&mut self, label: Option<String>) -> P<CommandT> {
+        let pos = self.pos();
+        let check = self.is_word("check");
+        self.next();
+        let target = if self.is_sym("{") {
+            Err(self.block()?)
+        } else {
+            Ok(self.name()?)
+        };
+        let mut scope = ScopeT {
+            default: None,
+            sets: Vec::new(),
+            steps: None,
+        };
+        if self.eat_word("for") {
+            let first_pos = self.pos();
+            if let Tok::Number(n) = self.peek().clone() {
+                // `for 3 A` and `for 1..5 steps` start with an item; `for 3`,
+                // `for 3 but ...`, and `for 3 expect 1` with a default. A name
+                // followed by `:` labels the next command.
+                let item = matches!(self.peek_at(1), Tok::Sym(".."))
+                    || (matches!(self.peek_at(1), Tok::Name(x) if !is_keyword(x))
+                        && !matches!(self.peek_at(2), Tok::Sym(":")));
+                if !item {
+                    self.next();
+                    scope.default = Some(n);
+                    if self.eat_word("but") {
+                        self.scope_items(&mut scope)?;
+                    }
+                } else {
+                    self.scope_items(&mut scope)?;
+                }
+            } else if self.is_word("exactly") {
+                self.scope_items(&mut scope)?;
+            } else {
+                return Err(syntax(
+                    self.file,
+                    first_pos,
+                    "expected a scope after `for`".to_string(),
+                ));
+            }
+        }
+        let mut expect = None;
+        if self.eat_word("expect") {
+            match self.next() {
+                Tok::Number(n) => expect = Some(n),
+                _ => return self.error("a number after `expect`"),
+            }
+        }
+        Ok(CommandT {
+            label,
+            check,
+            target,
+            scope,
+            expect,
+            pos,
+        })
+    }
+
+    fn scope_items(&mut self, scope: &mut ScopeT) -> P<()> {
+        loop {
+            let pos = self.pos();
+            let exact = self.eat_word("exactly");
+            let n = match self.next() {
+                Tok::Number(n) => n,
+                _ => {
+                    return Err(syntax(
+                        self.file,
+                        pos,
+                        "expected a number in a scope".to_string(),
+                    ));
+                }
+            };
+            let mut max = n;
+            if self.eat_sym("..") {
+                match self.next() {
+                    Tok::Number(m) => max = m,
+                    _ => {
+                        return Err(Error::with_fix(
+                            "als.unsupported",
+                            "an unbounded number of steps (`1..`)",
+                            "give a limit on steps, such as `1..10 steps`",
+                        )
+                        .at(Place::new(self.file, pos.line, pos.column)));
+                    }
+                }
+            }
+            let (what, wpos) = self.name_or_keyword()?;
+            if what == "steps" {
+                scope.steps = Some(max);
+            } else {
+                scope.sets.push((what, n, exact, wpos));
+            }
+            if !self.eat_sym(",") {
+                return Ok(());
+            }
+        }
+    }
+
+    fn name_or_keyword(&mut self) -> P<(String, Pos)> {
+        let pos = self.pos();
+        match self.next() {
+            Tok::Name(n) => Ok((n, pos)),
+            _ => Err(syntax(self.file, pos, "expected a name".to_string())),
+        }
+    }
+
+    /// `{ F G ... }`
+    fn block(&mut self) -> P<Node> {
+        let pos = self.pos();
+        self.expect_sym("{")?;
+        let mut items = Vec::new();
+        while !self.eat_sym("}") {
+            if matches!(self.peek(), Tok::End) {
+                return self.error("`}`");
+            }
+            items.push(self.expr(0)?);
+            if self.eat_sym(";") {
+                return Err(Error::with_fix(
+                    "als.unsupported",
+                    "`;` between formulas",
+                    "write the formulas on their own lines, or join them with `and`",
+                )
+                .at(Place::new(self.file, pos.line, pos.column)));
+            }
+        }
+        Ok(Node {
+            term: Term::Block(items),
+            pos,
+        })
+    }
+
+    /// Whether `name (, name)* :` comes next: declarations.
+    fn decls_ahead(&self) -> bool {
+        let mut k = 0;
+        if matches!(self.peek_at(k), Tok::Name(x) if x == "disj") {
+            k += 1;
+        }
+        loop {
+            if !matches!(self.peek_at(k), Tok::Name(n) if !is_keyword(n)) {
+                return false;
+            }
+            k += 1;
+            match self.peek_at(k) {
+                Tok::Sym(":") => return true,
+                Tok::Sym(",") => k += 1,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The body of a quantifier or `let`: `| F` or a block.
+    fn body(&mut self) -> P<Node> {
+        if self.eat_sym("|") {
+            self.expr(0)
+        } else if self.is_sym("{") {
+            self.block()
+        } else {
+            self.error("`|` or `{`")
+        }
+    }
+
+    /// An expression or a formula, by Alloy's precedence, from loosest
+    /// (`level` 0) to tightest.
+    pub fn expr(&mut self, level: u8) -> P<Node> {
+        let pos = self.pos();
+        // Quantifiers and let reach as far right as they can.
+        if level <= 1 {
+            if let Some(q) = QUANTS.iter().find(|q| self.is_word(q)) {
+                let save = self.at;
+                self.next();
+                if self.decls_ahead() {
+                    let mut decls = vec![self.decl(false)?];
+                    while self.eat_sym(",") {
+                        decls.push(self.decl(false)?);
+                    }
+                    let body = self.body()?;
+                    return Ok(Node {
+                        term: Term::Quant(q, decls, Box::new(body)),
+                        pos,
+                    });
+                }
+                self.at = save;
+            }
+            if self.eat_word("let") {
+                let mut binds = Vec::new();
+                loop {
+                    let (n, _) = self.name()?;
+                    self.expect_sym("=")?;
+                    binds.push((n, self.expr(2)?));
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                let body = self.body()?;
+                return Ok(Node {
+                    term: Term::Let(binds, Box::new(body)),
+                    pos,
+                });
+            }
+        }
+        match level {
+            // or
+            0 | 1 => self.left(level, &[("||", "||"), ("or", "||")], 2),
+            // iff
+            2 => self.left(level, &[("<=>", "<=>"), ("iff", "<=>")], 3),
+            // implies, right to left, with else
+            3 => {
+                let a = self.expr(4)?;
+                if self.eat_sym("=>") || self.eat_word("implies") {
+                    let b = self.expr(3)?;
+                    if self.eat_word("else") {
+                        let c = self.expr(3)?;
+                        return Ok(Node {
+                            term: Term::IfElse(Box::new(a), Box::new(b), Box::new(c)),
+                            pos,
+                        });
+                    }
+                    return Ok(Node {
+                        term: Term::Infix("=>", Box::new(a), Box::new(b)),
+                        pos,
+                    });
+                }
+                Ok(a)
+            }
+            // and
+            4 => self.left(level, &[("&&", "&&"), ("and", "&&")], 5),
+            // binary temporal
+            5 => self.left(
+                level,
+                &[
+                    ("until", "until"),
+                    ("releases", "releases"),
+                    ("since", "since"),
+                    ("triggered", "triggered"),
+                ],
+                6,
+            ),
+            // not and unary temporal
+            6 => {
+                if self.eat_sym("!") || self.eat_word("not") {
+                    let a = self.prefix_operand()?;
+                    return Ok(Node {
+                        term: Term::Prefix("!", Box::new(a)),
+                        pos,
+                    });
+                }
+                if let Some(t) = TEMPORAL_PREFIX.iter().find(|t| self.is_word(t)) {
+                    self.next();
+                    let a = self.prefix_operand()?;
+                    return Ok(Node {
+                        term: Term::Prefix(t, Box::new(a)),
+                        pos,
+                    });
+                }
+                self.expr(7)
+            }
+            // comparison
+            7 => {
+                let a = self.expr(8)?;
+                let op = if self.eat_sym("=") {
+                    Some("=")
+                } else if self.eat_sym("!=") {
+                    Some("!=")
+                } else if self.eat_sym("!in") {
+                    Some("!in")
+                } else if self.eat_word("in") {
+                    Some("in")
+                } else if (self.is_word("not") || self.is_sym("!"))
+                    && matches!(self.peek_at(1), Tok::Name(x) if x == "in")
+                {
+                    self.next();
+                    self.next();
+                    Some("!in")
+                } else {
+                    None
+                };
+                match op {
+                    Some(op) => {
+                        let b = self.expr(8)?;
+                        Ok(Node {
+                            term: Term::Infix(op, Box::new(a), Box::new(b)),
+                            pos,
+                        })
+                    }
+                    None => Ok(a),
+                }
+            }
+            // multiplicity of an expression
+            8 => {
+                if let Some(m) = ["no", "some", "one", "lone"]
+                    .into_iter()
+                    .find(|m| self.is_word(m))
+                {
+                    self.next();
+                    let a = self.expr(9)?;
+                    return Ok(Node {
+                        term: Term::Prefix(m, Box::new(a)),
+                        pos,
+                    });
+                }
+                self.expr(9)
+            }
+            9 => self.left(level, &[("+", "+"), ("-", "-")], 10),
+            10 => {
+                if self.eat_sym("#") {
+                    self.expr(10)?;
+                    return Ok(Node {
+                        term: Term::Cardinality,
+                        pos,
+                    });
+                }
+                self.expr(11)
+            }
+            11 => self.left(level, &[("++", "++")], 12),
+            12 => self.left(level, &[("&", "&")], 13),
+            13 => self.arrow(),
+            14 => self.left(level, &[("<:", "<:")], 15),
+            15 => self.left(level, &[(":>", ":>")], 16),
+            _ => self.postfix(),
+        }
+    }
+
+    /// The operand of `!` or a temporal prefix: a quantifier or `let`
+    /// there reaches as far right as it can, as in `always all x: A | F`.
+    fn prefix_operand(&mut self) -> P<Node> {
+        let save = self.at;
+        if self.is_word("let") {
+            return self.expr(0);
+        }
+        if QUANTS.iter().any(|q| self.is_word(q)) {
+            self.next();
+            let decls = self.decls_ahead();
+            self.at = save;
+            if decls {
+                return self.expr(0);
+            }
+        }
+        self.expr(6)
+    }
+
+    fn left(&mut self, level: u8, ops: &[(&str, &'static str)], next: u8) -> P<Node> {
+        let pos = self.pos();
+        let mut a = self.expr(next)?;
+        loop {
+            let op = ops
+                .iter()
+                .find(|(text, _)| self.is_sym(text) || self.is_word(text));
+            let Some(&(_, op)) = op else {
+                return Ok(a);
+            };
+            self.next();
+            let b = self.expr(next)?;
+            a = Node {
+                term: Term::Infix(op, Box::new(a), Box::new(b)),
+                pos,
+            };
+            let _ = level;
+        }
+    }
+
+    /// `A -> B`, with the multiplicities a field may write around the arrow
+    /// (`A lone -> some B`), kept as `->m,n`.
+    fn arrow(&mut self) -> P<Node> {
+        let pos = self.pos();
+        let mut a = self.expr(14)?;
+        loop {
+            let save = self.at;
+            let left = ["one", "lone", "some", "set"]
+                .into_iter()
+                .find(|m| self.is_word(m));
+            if left.is_some() {
+                self.next();
+            }
+            if !self.eat_sym("->") {
+                self.at = save;
+                return Ok(a);
+            }
+            let right = ["one", "lone", "some", "set"]
+                .into_iter()
+                .find(|m| self.is_word(m));
+            if right.is_some() {
+                self.next();
+            }
+            let b = self.expr(14)?;
+            let op: &'static str = match (left, right) {
+                (None | Some("set"), None | Some("set")) => "->",
+                (None | Some("set"), Some("one")) => "->one",
+                (None | Some("set"), Some("lone")) => "->lone",
+                (None | Some("set"), Some("some")) => "->some",
+                (Some("one"), None | Some("set")) => "one->",
+                (Some("lone"), None | Some("set")) => "lone->",
+                (Some("some"), None | Some("set")) => "some->",
+                _ => {
+                    return Err(Error::with_fix(
+                        "als.unsupported",
+                        "multiplicities on both sides of an arrow",
+                        "keep one multiplicity, and state the other as a fact",
+                    )
+                    .at(Place::new(self.file, pos.line, pos.column)));
+                }
+            };
+            a = Node {
+                term: Term::Infix(op, Box::new(a), Box::new(b)),
+                pos,
+            };
+        }
+    }
+
+    /// Joins, boxes, primes, and the unary operators.
+    fn postfix(&mut self) -> P<Node> {
+        let pos = self.pos();
+        let mut a = self.unary()?;
+        loop {
+            if self.eat_sym(".") {
+                let b = self.unary()?;
+                a = Node {
+                    term: Term::Infix(".", Box::new(a), Box::new(b)),
+                    pos,
+                };
+            } else if self.eat_sym("[") {
+                let mut args = Vec::new();
+                if !self.eat_sym("]") {
+                    loop {
+                        args.push(self.expr(0)?);
+                        if self.eat_sym("]") {
+                            break;
+                        }
+                        self.expect_sym(",")?;
+                    }
+                }
+                a = Node {
+                    term: Term::Box(Box::new(a), args),
+                    pos,
+                };
+            } else if self.eat_sym("'") {
+                a = Node {
+                    term: Term::Prime(Box::new(a)),
+                    pos,
+                };
+            } else {
+                return Ok(a);
+            }
+        }
+    }
+
+    fn unary(&mut self) -> P<Node> {
+        let pos = self.pos();
+        for op in ["~", "^", "*"] {
+            if self.eat_sym(op) {
+                let a = self.unary()?;
+                let a = self.primes(a)?;
+                return Ok(Node {
+                    term: Term::Prefix(op, Box::new(a)),
+                    pos,
+                });
+            }
+        }
+        let a = self.atom()?;
+        self.primes(a)
+    }
+
+    fn primes(&mut self, mut a: Node) -> P<Node> {
+        while self.is_sym("'") {
+            let pos = a.pos;
+            self.next();
+            a = Node {
+                term: Term::Prime(Box::new(a)),
+                pos,
+            };
+        }
+        Ok(a)
+    }
+
+    fn atom(&mut self) -> P<Node> {
+        let pos = self.pos();
+        let term = match self.peek().clone() {
+            Tok::Sym("(") => {
+                self.next();
+                let e = self.expr(0)?;
+                self.expect_sym(")")?;
+                return Ok(e);
+            }
+            Tok::Sym("{") => {
+                self.next();
+                if self.decls_ahead() {
+                    let mut decls = vec![self.decl(false)?];
+                    while self.eat_sym(",") {
+                        decls.push(self.decl(false)?);
+                    }
+                    let body = self.body()?;
+                    self.expect_sym("}")?;
+                    Term::Comprehension(decls, Box::new(body))
+                } else {
+                    self.at -= 1;
+                    return self.block();
+                }
+            }
+            Tok::Sym("@") => {
+                self.next();
+                return self.atom();
+            }
+            Tok::Number(n) => {
+                self.next();
+                Term::Number(n)
+            }
+            Tok::Name(n) => match n.as_str() {
+                "none" => {
+                    self.next();
+                    Term::None
+                }
+                "univ" => {
+                    self.next();
+                    Term::Univ
+                }
+                "iden" => {
+                    self.next();
+                    Term::Iden
+                }
+                "this" => {
+                    self.next();
+                    Term::Name("this".to_string())
+                }
+                _ => Term::Name(self.name()?.0),
+            },
+            _ => return self.error("an expression or a formula"),
+        };
+        Ok(Node { term, pos })
+    }
+}
+
+fn is_keyword(n: &str) -> bool {
+    matches!(
+        n,
+        "all"
+            | "some"
+            | "no"
+            | "one"
+            | "lone"
+            | "set"
+            | "sig"
+            | "abstract"
+            | "extends"
+            | "in"
+            | "and"
+            | "or"
+            | "not"
+            | "implies"
+            | "iff"
+            | "else"
+            | "let"
+            | "fact"
+            | "pred"
+            | "fun"
+            | "assert"
+            | "run"
+            | "check"
+            | "for"
+            | "but"
+            | "exactly"
+            | "expect"
+            | "none"
+            | "univ"
+            | "iden"
+            | "disj"
+            | "var"
+            | "always"
+            | "eventually"
+            | "after"
+            | "before"
+            | "historically"
+            | "once"
+            | "until"
+            | "releases"
+            | "since"
+            | "triggered"
+            | "module"
+            | "open"
+            | "enum"
+    )
+}
