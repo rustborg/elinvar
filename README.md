@@ -59,7 +59,11 @@ cargo install --path crates/elinvar-cli
 
 elinvar check corpus/holes/sharing.als            every check in the file, as stories
 elinvar check corpus/holes/sharing.als --json     the same, as data
+elinvar check corpus/holes/sharing.als --explain  minimal unsat-core facts on holds/vacuous
 elinvar eval corpus/holes/sharing.als result.json 'Item.canOpen' --state 2
+elinvar diff old.als new.als --json               compare two design revisions
+elinvar import schema.sql                         turn SQL DDL into an Alloy 6 model
+elinvar render result.json --mermaid              render an instance or trace as Mermaid or dot
 elinvar explain arity.mismatch                    an error code, in full
 elinvar serve --mcp                               the same verbs as MCP tools
 ```

@@ -649,8 +649,12 @@ arguments (AGENTS.md law 32):
 ```
 elinvar check sharing.als                    every check in the file
 elinvar check sharing.als NotesNeedAccess    one of them
+elinvar check sharing.als --explain          with minimal unsat-core facts on holds/vacuous
 elinvar run sharing.als show --scope 4       find an instance of a predicate
 elinvar eval sharing.als result.json 'Item.shared' --state 2
+elinvar diff old.als new.als --json          compare two design revisions
+elinvar import schema.sql                    turn SQL DDL into an Alloy 6 model
+elinvar render result.json --mermaid         render an instance or trace as Mermaid or Graphviz dot
 elinvar explain arity.mismatch               an error code, in full
 elinvar explain schema:result                a schema
 elinvar serve --mcp                          the same verbs as MCP tools
@@ -722,12 +726,14 @@ repetition is what R22's helper removes in the Rust form, and a matching
 form for text is an extension to consider once the subset works
 ([section 13](#13-decisions-and-open-questions)).
 
-What the subset leaves out at first: sequences and strings. Integers came
-later ([LOGIC.md section 16](LOGIC.md#16-integers)). A model that uses one of them gets
-an error with a code that names the construct and the line, never a wrong
-answer. Reading text needs what the core does not have: name resolution,
-Alloy's types, signature hierarchies turned into bounds, and scopes. That
-is why it is its own crate and its own phase.
+What the subset leaves out: strings, unbounded `1.. steps`, `sum disj`, and
+recursive predicates or functions. Bounded integers
+([LOGIC.md section 16](LOGIC.md#16-integers)) and sequences (`seq T`,
+`seq/Int`, `for N seq`, `util/sequniv`) are read. A model that uses an
+unsupported construct gets an error with a code that names the construct
+and the line, never a wrong answer. Reading text needs what the core does
+not have: name resolution, Alloy's types, signature hierarchies turned into
+bounds, and scopes. That is why it is its own crate and its own phase.
 
 One fact from the source shapes this. Alloy puts 16 integer atoms in the
 universe of every command, whether the model uses integers or not
@@ -773,8 +779,10 @@ uses the same numbers, so "broken at step 3" is `"broken_at": 3`. Errors and
 warnings are entries with a code, a place, a message, and a fix. Atom names
 come from the set they belong to and a number, as Alloy's do.
 
-Graphviz `dot` output for an instance comes later, as a rendering of the
-same data (REQUIREMENTS.md section 3).
+Graphviz `dot` and Mermaid `flowchart` renderings of an instance or trace
+are produced directly from the same result data (`render_instance`,
+`render_trace`, `render_report`, and `elinvar render`; REQUIREMENTS.md
+section 3).
 
 ### 9.6 Stories and shrinking
 
@@ -822,10 +830,10 @@ shrunk to.
 ### 9.7 MCP
 
 `elinvar serve --mcp` offers the verbs of [section 9.3](#93-the-command-line) as tools over stdio:
-`check`, `run`, `eval`, `explain`. Each tool takes model text and options
-and returns the result JSON. It is an adapter: it holds no state, and it
-can do nothing the command line cannot. If another agent protocol replaces
-MCP, the adapter is replaced and nothing else changes.
+`check`, `run`, `eval`, `diff`, `import_sql`, `render`, `explain`. Each tool takes model text
+or result JSON and options and returns the result JSON. It is an adapter: it holds no state,
+and it can do nothing the command line cannot. If another agent protocol replaces MCP, the
+adapter is replaced and nothing else changes.
 
 A guide for agents, `skills/elinvar/SKILL.md`, ships in the release archive:
 when to reach for Elinvar, how to turn a design into rules and a promise,
@@ -835,15 +843,18 @@ how to read a verdict, and what `holds` does and does not mean.
 
 "Agents first" is measured, not asserted. The agent suite is a set of tasks,
 each a design described in prose with a hole planted in it (the planted
-holes of [CORPUS.md section 5](CORPUS.md#5-planted-holes), told as stories). An agent gets the prose,
-the `elinvar` binary, and `SKILL.md`. It passes a task when the trace it
-reports is a real counterexample: the evaluator replays it against the
-task's reference model. A second kind of task has no hole, and the agent
-passes by not inventing one.
+holes of [CORPUS.md section 5](CORPUS.md#5-planted-holes), told as stories),
+a task with no hole, or a vacuous-rules trap where contradictory rules must
+be reported as `vacuous` rather than `holds`. An agent gets the prose, the
+`elinvar` binary, and `SKILL.md`. It passes a hole task when the trace or
+instance it reports is a real counterexample: the evaluator replays it
+against the task's reference model. It passes a no-hole or vacuity task by
+reporting the matching verdict without inventing a hole or altering the
+rules.
 
-`cargo x agents --agent CMD` runs the suite and records a baseline per
-agent; `--replay` re-scores the outputs it saved. The first baseline,
-Claude Code on 2026-11-28, passed all four tasks
+`cargo x agents --agent CMD` runs the suite (7 tasks) and records a
+baseline per agent; `--replay` re-scores the outputs it saved. The first
+baseline, Claude Code on 2026-11-28, passed all four initial tasks
 (`agents/baselines/claude-code.md`). A change to the command line, the result format, the error messages,
 or `SKILL.md` is judged by what it does to that baseline.
 

@@ -14,8 +14,8 @@ affiliated with none.
 | Kodkod | relational logic with bounds, turned into a boolean circuit, then clauses for a SAT solver | the core, rebuilt in Rust after its design ([DESIGN.md sections 6](../DESIGN.md#6-the-relational-core) and [7](../DESIGN.md#7-finding)) |
 | symmetry breaking | skips cases that differ only by renaming | the same method ([DESIGN.md section 7.5](../DESIGN.md#75-symmetry-breaking)) |
 | time, from Pardinus | changing relations, `always`, `eventually`, traces that loop | bounded lasso traces ([DESIGN.md section 8](../DESIGN.md#8-time)) |
-| the visualizer | draws an instance | text, as a story; Graphviz output later |
-| integers | bounded, wrapping arithmetic | supported with configurable bitwidth ([LOGIC.md section 16](../LOGIC.md#16-integers)) |
+| the visualizer | draws an instance | text stories, plus Graphviz `dot` and Mermaid (`elinvar render`) |
+| integers and sequences | bounded, wrapping arithmetic and `seq` | supported with configurable bitwidth ([LOGIC.md section 16](../LOGIC.md#16-integers)) and `util/sequniv` |
 
 ## The same, on purpose
 

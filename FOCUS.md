@@ -25,12 +25,23 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Not now
 
-- A visualizer, unbounded checking (REQUIREMENTS.md section 6).
-- The ideas past Alloy in REQUIREMENTS.md section 8: a database schema as a model,
-  explaining "no counterexample", checking as you type, comparing two designs.
+- An interactive theme visualizer, unbounded checking (REQUIREMENTS.md section 6), and
+  check-as-you-type incremental IDE support (REQUIREMENTS.md section 8).
 
 ## Done lately
 
+- 2026-11-29: post-roadmap enhancements landed: gated SIMD `bitslice` (`macerator`) behind
+  an optional feature so default `elinvar` depends only on `elinvar-logic` and `serde`,
+  added crates.io publish metadata, and fixed mdbook subpath redirects; extended
+  `Command::report_with` so shrinking uses a plugged-in `Solver`; extended variable-loop
+  unrolling to temporal formulas with past operators; added assumption unsat-core
+  extraction (`Solver::unsat_core`, `Command::explain_holds`, `check --explain`); added
+  Alloy sequences (`seq T`, `seq/Int`, `for N seq`, `util/sequniv`) and the remaining
+  `util/integer` helpers (`max`, `min`, `next`, `prev`, `prevs`, `nexts`); added design
+  diff (`diff_models`, `elinvar diff`, MCP `diff`), SQL DDL schema import (`import_sql`,
+  `elinvar import`, MCP `import_sql`), and Graphviz `dot` / Mermaid rendering
+  (`render_report`, `elinvar render`, MCP `render`); expanded the agent suite to 7 tasks
+  (adding integers, `util/ordering`, and a vacuity trap) and updated `SKILL.md`.
 - 2026-11-29: every bounded Alloy corpus command agrees (212 of 212, 0 unsettled,
   `handshake` P16 solved in ~2 s) through tight exact bounds on disjoint extensions,
   balanced-tree integer adders with native `Xor` and `Maj` gates, and declaration-order

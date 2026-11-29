@@ -33,7 +33,7 @@ the code exists and again each time the design changes.
 | symmetry breaking | skips cases that differ only by renaming atoms | phase 2 |
 | SAT solvers (SAT4J, MiniSat, Glucose) | solve the clauses | Elinvar's own pure-Rust CDCL solver behind a pluggable `Solver` trait |
 | time, from Alloy 6 (Pardinus) | changing relations, `always`, `eventually`, steps | phase 3 |
-| the visualizer | draws an instance | text output, and Graphviz `dot` later |
+| the visualizer | draws an instance | text stories, plus Graphviz `dot` and Mermaid (`elinvar render`) |
 | the unbounded backend (nuXmv) | proves a temporal property with no step limit | out of scope |
 
 ## 4. Requirements
@@ -172,25 +172,23 @@ decisions below are now settled.
    suite usable as the corpus with no hand translation, at the cost of a parser and a type
    checker.
 5. **Time: which translation.** Settled 2026-11-28 (and refined 2026-11-29): bounded
-   unrolling in the circuit, with variable loop targets when a formula has no past
-   operators and fixed `(L, j)` shapes unrolled by past depth when it does.
+   unrolling in the circuit with variable loop targets, extended to past operators by
+   unrolling `(past_depth + 1) * L` positions so a single solve covers every loop target.
 6. **One crate or several.** Decided 2026-11-28: `elinvar-logic` and `elinvar`, split so
    that the evaluator cannot depend on the solver, with `elinvar-als` and `elinvar-cli` in
    phase 5.
 
 ## 8. Where Elinvar goes past Alloy
 
-Already requirements above: models in Rust (R23), the smallest counterexample (R25),
-checks inside `cargo test` (R26), a helper for what a step leaves unchanged (R22).
+Already built: models in Rust (R23), the smallest counterexample (R25), checks inside
+`cargo test` (R26), a helper for what a step leaves unchanged (R22), reading a SQL DDL
+database schema (`elinvar import`), explaining `holds` and `vacuous` via minimal
+unsatisfiable cores (`check --explain`), comparing two revisions of a design
+(`elinvar diff`), and Graphviz `dot` / Mermaid rendering (`elinvar render`).
 
-Not requirements yet. Kept so they are not lost.
+Kept for later:
 
-- **Read a database schema.** Tables become sets, foreign keys become relations, checks
-  become rules, so the model cannot drift from the real schema.
-- **Explain "no counterexample".** Which rules did the work, from the solver's unsatisfiable
-  core, so an accidentally over-strict model is noticed.
 - **Check as you type.** Incremental solving, so a changed rule re-checks in milliseconds.
-- **Compare two versions of a design.** Show a case one allows and the other does not.
 
 ## 9. References
 
