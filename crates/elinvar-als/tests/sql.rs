@@ -473,3 +473,198 @@ CREATE INDEX idx_users_email ON users (email);
     assert!(imp.skipped.is_empty(), "skipped: {:?}", imp.skipped);
     assert_eq!(imp.ignored.len(), 3, "ignored: {:?}", imp.ignored);
 }
+
+#[test]
+fn n10_extended_trigger_forms_and_stop_position() {
+    // 1. Multi-table JOIN, self-join, comma join, scalar subquery, IN (SELECT),
+    //    ORDER BY DESC LIMIT 1, max(col), ifnull, CASE WHEN, summed conditions.
+    let sql = r#"
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('school', 'family', 'pupil')),
+    sponsor_id TEXT REFERENCES accounts(id)
+);
+
+CREATE TABLE groups (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES accounts(id)
+);
+
+CREATE TABLE memberships (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    member_id TEXT NOT NULL REFERENCES accounts(id)
+);
+
+CREATE TABLE history (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    at INTEGER NOT NULL,
+    policy TEXT NOT NULL CHECK (policy IN ('open', 'closed'))
+);
+
+CREATE TABLE events (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    at INTEGER NOT NULL,
+    a TEXT,
+    b TEXT,
+    c TEXT,
+    tag TEXT
+);
+
+-- Form 1: JOIN + self-join + comma join in EXISTS
+CREATE TRIGGER tr_join_guard BEFORE INSERT ON events
+WHEN EXISTS (
+    SELECT 1 FROM memberships m1
+    JOIN groups g ON g.id = m1.group_id
+    WHERE m1.member_id = NEW.account_id AND g.owner_id = NEW.account_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'owner cannot be member');
+END;
+
+CREATE TRIGGER tr_self_and_comma BEFORE INSERT ON memberships
+WHEN EXISTS (
+    SELECT 1 FROM memberships m1, memberships m2
+    WHERE m1.group_id = m2.group_id AND m1.member_id = NEW.member_id AND m2.member_id = NEW.member_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'duplicate');
+END;
+
+-- Form 2: scalar subquery in comparison
+CREATE TRIGGER tr_scalar BEFORE UPDATE OF sponsor_id ON accounts
+WHEN OLD.sponsor_id IS NOT NULL
+ AND (SELECT role FROM accounts WHERE id = OLD.sponsor_id) <> 'school'
+BEGIN
+    SELECT RAISE(ABORT, 'non-school sponsor cannot change');
+END;
+
+-- Form 3: IN (SELECT ...)
+CREATE TRIGGER tr_in_subquery BEFORE INSERT ON events
+WHEN NEW.account_id NOT IN (SELECT id FROM accounts WHERE role = 'pupil')
+BEGIN
+    SELECT RAISE(ABORT, 'must be pupil');
+END;
+
+-- Form 4: ORDER BY ... DESC LIMIT 1 and max(at)
+CREATE TRIGGER tr_latest_policy BEFORE INSERT ON events
+WHEN (SELECT h.policy FROM history h WHERE h.account_id = NEW.account_id AND h.at <= NEW.at ORDER BY h.at DESC LIMIT 1) = 'closed'
+BEGIN
+    SELECT RAISE(ABORT, 'policy closed');
+END;
+
+CREATE TRIGGER tr_monotonic_history BEFORE INSERT ON history
+WHEN NEW.at < (SELECT max(h.at) FROM history h WHERE h.account_id = NEW.account_id)
+BEGIN
+    SELECT RAISE(ABORT, 'backdated');
+END;
+
+-- Form 5: ifnull and CASE WHEN
+CREATE TRIGGER tr_ifnull_case BEFORE INSERT ON events
+WHEN CASE WHEN ifnull(NEW.tag, 'none') = 'bad' THEN 1 ELSE 0 END = 1
+BEGIN
+    SELECT RAISE(ABORT, 'bad tag');
+END;
+
+-- Form 6: summed boolean conditions (exactly one of a, b, c is set)
+CREATE TRIGGER tr_exactly_one BEFORE INSERT ON events
+WHEN (NEW.a IS NOT NULL) + (NEW.b IS NOT NULL) + (NEW.c IS NOT NULL) <> 1
+BEGIN
+    SELECT RAISE(ABORT, 'exactly one');
+END;
+"#;
+    let opts = elinvar_als::SqlImportOptions::new().temporal(true);
+    let imp = elinvar_als::import_sql_with("n10.sql", sql, &opts).unwrap();
+    assert!(
+        imp.skipped.is_empty(),
+        "expected all N10 trigger forms to be read, skipped: {:?}",
+        imp.skipped
+    );
+
+    let run_cmd = |src: &str, name: &str| {
+        let m = elinvar_als::read("t.als", src).unwrap();
+        let spec = m.commands.iter().find(|c| c.name == name).unwrap();
+        m.command(spec).report()
+    };
+
+    // The generated model must parse and solve cleanly, and enforce Form 6
+    // (after inserting an event, at least one of a, b, c is set).
+    let mut full = imp.model.clone();
+    full.push_str(
+        "\nfact StartEmpty { no accounts and no groups and no memberships and no history and no events }\n\
+         assert EventsHaveOne { always (all e: events | some e.a or some e.b or some e.c) }\n\
+         check EventsHaveOne for 2 but 3 steps\n",
+    );
+    let r = run_cmd(&full, "EventsHaveOne");
+    assert_eq!(r.verdict, Some(Verdict::Holds), "story:\n{}", r.story);
+
+    // Exact stop position when an unsupported function appears in WHEN.
+    let bad = r#"
+CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
+CREATE TRIGGER tr_bad BEFORE INSERT ON t
+WHEN substr(NEW.name, 1, 1) = 'x'
+BEGIN
+    SELECT RAISE(ABORT, 'no x');
+END;
+"#;
+    let imp_bad = elinvar_als::import_sql_with("bad.sql", bad, &opts).unwrap();
+    assert_eq!(imp_bad.skipped.len(), 1);
+    let reason = &imp_bad.skipped[0].reason;
+    assert!(
+        reason.contains("line 4") && reason.contains("substr"),
+        "expected exact line and token in skipped reason, got: {reason}"
+    );
+}
+
+#[test]
+fn n15_same_table_helpers_and_cone_of_influence() {
+    let sql = r#"
+CREATE TABLE a (id INT PRIMARY KEY, val INT NOT NULL CHECK (val >= 0));
+CREATE TABLE b (id INT PRIMARY KEY, note TEXT);
+CREATE TABLE c (id INT PRIMARY KEY, note TEXT);
+CREATE TABLE d (id INT PRIMARY KEY, note TEXT);
+"#;
+    let opts = elinvar_als::SqlImportOptions::new().temporal(true);
+    let imp = elinvar_als::import_sql_with("n15.sql", sql, &opts).unwrap();
+    assert!(imp.model.contains("pred same_a"), "model:\n{}", imp.model);
+    assert!(imp.model.contains("pred same_b"), "model:\n{}", imp.model);
+    assert!(imp.model.contains("pred same_c"), "model:\n{}", imp.model);
+    assert!(imp.model.contains("pred same_d"), "model:\n{}", imp.model);
+
+    let run_cmd = |src: &str, name: &str| {
+        let m = elinvar_als::read("t.als", src).unwrap();
+        let spec = m.commands.iter().find(|c| c.name == name).unwrap();
+        m.command(spec).report()
+    };
+
+    // Check a promise touching only table `a` (triggers COI to drop b, c, d).
+    let mut holds_model = imp.model.clone();
+    holds_model.push_str(
+        "\nassert ANonNeg { always (all x: a | int[x.val] >= 0) }\n\
+         check ANonNeg for 2 but 3 steps\n\
+         assert AAlwaysEmpty { always no a }\n\
+         check AAlwaysEmpty for 2 but 3 steps\n",
+    );
+    let r1 = run_cmd(&holds_model, "ANonNeg");
+    assert_eq!(r1.verdict, Some(Verdict::Holds), "story:\n{}", r1.story);
+    let r2 = run_cmd(&holds_model, "AAlwaysEmpty");
+    assert_eq!(
+        r2.verdict,
+        Some(Verdict::Counterexample),
+        "story:\n{}",
+        r2.story
+    );
+
+    // Soundness: if an unrelated table `d` has a contradictory fact, COI must
+    // NOT mask `Vacuous` as `Holds`!
+    let mut vac_model = imp.model.clone();
+    vac_model.push_str(
+        "\nfact BrokenD { some d and no d }\n\
+         assert ANonNeg { always (all x: a | int[x.val] >= 0) }\n\
+         check ANonNeg for 2 but 3 steps\n",
+    );
+    let r3 = run_cmd(&vac_model, "ANonNeg");
+    assert_eq!(r3.verdict, Some(Verdict::Vacuous), "story:\n{}", r3.story);
+}

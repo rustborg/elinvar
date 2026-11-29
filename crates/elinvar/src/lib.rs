@@ -26,6 +26,7 @@
 #[cfg(feature = "bitslice")]
 mod bitslice;
 mod circuit;
+mod coi;
 mod diff;
 mod model;
 pub mod prelude;

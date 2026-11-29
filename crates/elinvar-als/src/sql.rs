@@ -419,6 +419,95 @@ enum SqlLit {
 }
 
 #[derive(Clone, Debug)]
+struct SqlFromItem {
+    table: String,
+    alias: Option<String>,
+    on: Option<SqlExpr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlAggFunc {
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug)]
+enum SqlSelectProj {
+    Any,
+    Expr(Box<SqlExpr>),
+    Agg {
+        func: SqlAggFunc,
+        expr: Box<SqlExpr>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SqlSelect {
+    proj: SqlSelectProj,
+    from: Vec<SqlFromItem>,
+    filter: Option<Box<SqlExpr>>,
+    order_by: Option<(Box<SqlExpr>, bool)>,
+    limit: Option<i64>,
+}
+
+impl SqlSelect {
+    fn collect_qualified_new_old(&self, out: &mut BTreeSet<String>) {
+        match &self.proj {
+            SqlSelectProj::Any => {}
+            SqlSelectProj::Expr(e) | SqlSelectProj::Agg { expr: e, .. } => {
+                e.collect_qualified_new_old(out);
+            }
+        }
+        for item in &self.from {
+            if let Some(on) = &item.on {
+                on.collect_qualified_new_old(out);
+            }
+        }
+        if let Some(f) = &self.filter {
+            f.collect_qualified_new_old(out);
+        }
+        if let Some((ord, _)) = &self.order_by {
+            ord.collect_qualified_new_old(out);
+        }
+    }
+
+    fn collect_table_cols(&self, out: &mut BTreeMap<String, BTreeSet<String>>) {
+        let mut alias_to_table: BTreeMap<String, String> = BTreeMap::new();
+        for item in &self.from {
+            let tkey = item.table.to_ascii_lowercase();
+            alias_to_table.insert(tkey.clone(), tkey.clone());
+            if let Some(a) = &item.alias {
+                alias_to_table.insert(a.to_ascii_lowercase(), tkey);
+            }
+        }
+        let default_table = if self.from.len() == 1 {
+            Some(self.from[0].table.to_ascii_lowercase())
+        } else {
+            None
+        };
+        let mut visit = |e: &SqlExpr| {
+            collect_select_expr_cols(e, default_table.as_deref(), &alias_to_table, out);
+            e.collect_exists_table_cols(out);
+        };
+        match &self.proj {
+            SqlSelectProj::Any => {}
+            SqlSelectProj::Expr(e) | SqlSelectProj::Agg { expr: e, .. } => visit(e),
+        }
+        for item in &self.from {
+            if let Some(on) = &item.on {
+                visit(on);
+            }
+        }
+        if let Some(f) = &self.filter {
+            visit(f);
+        }
+        if let Some((ord, _)) = &self.order_by {
+            visit(ord);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum SqlExpr {
     And(Box<SqlExpr>, Box<SqlExpr>),
     Or(Box<SqlExpr>, Box<SqlExpr>),
@@ -430,6 +519,11 @@ enum SqlExpr {
         list: Vec<SqlLit>,
         negated: bool,
     },
+    InSubquery {
+        expr: Box<SqlExpr>,
+        select: Box<SqlSelect>,
+        negated: bool,
+    },
     Between {
         expr: Box<SqlExpr>,
         lo: Box<SqlExpr>,
@@ -437,11 +531,14 @@ enum SqlExpr {
         negated: bool,
     },
     Cmp(Box<SqlExpr>, String, Box<SqlExpr>),
-    Exists {
-        table: String,
-        alias: Option<String>,
-        filter: Option<Box<SqlExpr>>,
+    Exists(Box<SqlSelect>),
+    ScalarSubquery(Box<SqlSelect>),
+    Coalesce(Vec<SqlExpr>),
+    Case {
+        whens: Vec<(SqlExpr, SqlExpr)>,
+        else_expr: Option<Box<SqlExpr>>,
     },
+    Add(Vec<SqlExpr>),
     Col {
         qual: Option<String>,
         name: String,
@@ -459,9 +556,10 @@ impl SqlExpr {
                 | SqlExpr::IsNull(_, _)
                 | SqlExpr::Is(_, _, _)
                 | SqlExpr::InList { .. }
+                | SqlExpr::InSubquery { .. }
                 | SqlExpr::Between { .. }
                 | SqlExpr::Cmp(_, _, _)
-                | SqlExpr::Exists { .. }
+                | SqlExpr::Exists(_)
                 | SqlExpr::Lit(SqlLit::Bool(_))
         )
     }
@@ -478,10 +576,28 @@ impl SqlExpr {
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
                 a.collect_cols(out);
             }
+            SqlExpr::InSubquery { expr, select, .. } => {
+                expr.collect_cols(out);
+                select.collect_qualified_new_old(out);
+            }
             SqlExpr::Between { expr, lo, hi, .. } => {
                 expr.collect_cols(out);
                 lo.collect_cols(out);
                 hi.collect_cols(out);
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    a.collect_cols(out);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    w.collect_cols(out);
+                    t.collect_cols(out);
+                }
+                if let Some(e) = else_expr {
+                    e.collect_cols(out);
+                }
             }
             SqlExpr::Col { qual: None, name } => {
                 out.insert(name.to_ascii_lowercase());
@@ -492,13 +608,10 @@ impl SqlExpr {
             } if q.eq_ignore_ascii_case("new") || q.eq_ignore_ascii_case("old") => {
                 out.insert(name.to_ascii_lowercase());
             }
-            SqlExpr::Exists {
-                filter: Some(f), ..
-            } => {
-                // Only collect NEW/OLD qualified columns for the outer trigger table.
-                f.collect_qualified_new_old(out);
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                sel.collect_qualified_new_old(out);
             }
-            SqlExpr::Exists { filter: None, .. } | SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+            SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
         }
     }
 
@@ -514,10 +627,28 @@ impl SqlExpr {
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
                 a.collect_qualified_new_old(out);
             }
+            SqlExpr::InSubquery { expr, select, .. } => {
+                expr.collect_qualified_new_old(out);
+                select.collect_qualified_new_old(out);
+            }
             SqlExpr::Between { expr, lo, hi, .. } => {
                 expr.collect_qualified_new_old(out);
                 lo.collect_qualified_new_old(out);
                 hi.collect_qualified_new_old(out);
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    a.collect_qualified_new_old(out);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    w.collect_qualified_new_old(out);
+                    t.collect_qualified_new_old(out);
+                }
+                if let Some(e) = else_expr {
+                    e.collect_qualified_new_old(out);
+                }
             }
             SqlExpr::Col {
                 qual: Some(q),
@@ -525,9 +656,9 @@ impl SqlExpr {
             } if q.eq_ignore_ascii_case("new") || q.eq_ignore_ascii_case("old") => {
                 out.insert(name.to_ascii_lowercase());
             }
-            SqlExpr::Exists {
-                filter: Some(f), ..
-            } => f.collect_qualified_new_old(out),
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                sel.collect_qualified_new_old(out);
+            }
             _ => {}
         }
     }
@@ -544,55 +675,89 @@ impl SqlExpr {
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
                 a.collect_exists_table_cols(out);
             }
+            SqlExpr::InSubquery { expr, select, .. } => {
+                expr.collect_exists_table_cols(out);
+                select.collect_table_cols(out);
+            }
             SqlExpr::Between { expr, lo, hi, .. } => {
                 expr.collect_exists_table_cols(out);
                 lo.collect_exists_table_cols(out);
                 hi.collect_exists_table_cols(out);
             }
-            SqlExpr::Exists {
-                table,
-                alias,
-                filter: Some(f),
-            } => {
-                let mut cols = BTreeSet::new();
-                collect_subquery_cols(f, table, alias.as_deref(), &mut cols);
-                out.entry(table.to_ascii_lowercase())
-                    .or_default()
-                    .extend(cols);
-                f.collect_exists_table_cols(out);
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    a.collect_exists_table_cols(out);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    w.collect_exists_table_cols(out);
+                    t.collect_exists_table_cols(out);
+                }
+                if let Some(e) = else_expr {
+                    e.collect_exists_table_cols(out);
+                }
+            }
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                sel.collect_table_cols(out);
             }
             _ => {}
         }
     }
 }
 
-fn collect_subquery_cols(
+fn collect_select_expr_cols(
     expr: &SqlExpr,
-    table: &str,
-    alias: Option<&str>,
-    out: &mut BTreeSet<String>,
+    default_table: Option<&str>,
+    alias_to_table: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     match expr {
         SqlExpr::And(a, b) | SqlExpr::Or(a, b) | SqlExpr::Is(a, b, _) | SqlExpr::Cmp(a, _, b) => {
-            collect_subquery_cols(a, table, alias, out);
-            collect_subquery_cols(b, table, alias, out);
+            collect_select_expr_cols(a, default_table, alias_to_table, out);
+            collect_select_expr_cols(b, default_table, alias_to_table, out);
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
-            collect_subquery_cols(a, table, alias, out);
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a, _)
+        | SqlExpr::InList { expr: a, .. }
+        | SqlExpr::InSubquery { expr: a, .. } => {
+            collect_select_expr_cols(a, default_table, alias_to_table, out);
         }
         SqlExpr::Between { expr, lo, hi, .. } => {
-            collect_subquery_cols(expr, table, alias, out);
-            collect_subquery_cols(lo, table, alias, out);
-            collect_subquery_cols(hi, table, alias, out);
+            collect_select_expr_cols(expr, default_table, alias_to_table, out);
+            collect_select_expr_cols(lo, default_table, alias_to_table, out);
+            collect_select_expr_cols(hi, default_table, alias_to_table, out);
+        }
+        SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+            for a in args {
+                collect_select_expr_cols(a, default_table, alias_to_table, out);
+            }
+        }
+        SqlExpr::Case { whens, else_expr } => {
+            for (w, t) in whens {
+                collect_select_expr_cols(w, default_table, alias_to_table, out);
+                collect_select_expr_cols(t, default_table, alias_to_table, out);
+            }
+            if let Some(e) = else_expr {
+                collect_select_expr_cols(e, default_table, alias_to_table, out);
+            }
         }
         SqlExpr::Col { qual: None, name } => {
-            out.insert(name.to_ascii_lowercase());
+            if let Some(t) = default_table {
+                out.entry(t.to_string())
+                    .or_default()
+                    .insert(name.to_ascii_lowercase());
+            }
         }
         SqlExpr::Col {
             qual: Some(q),
             name,
-        } if q.eq_ignore_ascii_case(table) || alias.is_some_and(|a| q.eq_ignore_ascii_case(a)) => {
-            out.insert(name.to_ascii_lowercase());
+        } => {
+            if let Some(t) = alias_to_table.get(&q.to_ascii_lowercase()) {
+                out.entry(t.clone())
+                    .or_default()
+                    .insert(name.to_ascii_lowercase());
+            }
         }
         _ => {}
     }
@@ -609,12 +774,40 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Spanned>,
     pos: usize,
+    furthest_pos: usize,
     temporal: bool,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
 }
 
 impl<'a> Parser<'a> {
+    fn bump(&mut self) {
+        self.pos += 1;
+        if self.pos > self.furthest_pos {
+            self.furthest_pos = self.pos;
+        }
+    }
+
+    fn reset_furthest(&mut self) {
+        self.furthest_pos = self.pos;
+    }
+
+    fn stop_detail(&self, from: usize) -> String {
+        let idx = self.furthest_pos.max(from);
+        match self.toks.get(idx) {
+            Some(t) => {
+                let text = match &t.tok {
+                    Tok::Word(w) => w.clone(),
+                    Tok::Str(s) => format!("'{s}'"),
+                    Tok::Num(n) => n.to_string(),
+                    Tok::Sym(s) => s.clone(),
+                };
+                format!("stopped at line {}, col {} near `{text}`", t.line, t.col)
+            }
+            None => "stopped at end of input".to_string(),
+        }
+    }
+
     fn peek(&self) -> Option<&Spanned> {
         self.toks.get(self.pos)
     }
@@ -633,7 +826,7 @@ impl<'a> Parser<'a> {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
-            self.pos += 1;
+            self.bump();
             true
         } else {
             false
@@ -642,7 +835,7 @@ impl<'a> Parser<'a> {
 
     fn eat_sym(&mut self, s: &str) -> bool {
         if self.is_sym(s) {
-            self.pos += 1;
+            self.bump();
             true
         } else {
             false
@@ -684,7 +877,7 @@ impl<'a> Parser<'a> {
             Some(Spanned {
                 tok: Tok::Word(w), ..
             }) => {
-                self.pos += 1;
+                self.bump();
                 Ok(w)
             }
             _ => Err(self.err("expected an identifier in SQL")),
@@ -761,13 +954,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Option<SqlExpr> {
-        let lhs = self.parse_primary()?;
+        let lhs = self.parse_add()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
                 return Some(SqlExpr::IsNull(Box::new(lhs), !negated));
             }
-            let rhs = self.parse_primary()?;
+            let rhs = self.parse_add()?;
             return Some(SqlExpr::Is(Box::new(lhs), Box::new(rhs), !negated));
         }
         let not_prefix = if self.is_kw("NOT")
@@ -776,7 +969,7 @@ impl<'a> Parser<'a> {
                 Some(Spanned { tok: Tok::Word(w), .. })
                     if w.eq_ignore_ascii_case("IN") || w.eq_ignore_ascii_case("BETWEEN")
             ) {
-            self.pos += 1;
+            self.bump();
             true
         } else {
             false
@@ -784,6 +977,17 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IN") {
             if !self.eat_sym("(") {
                 return None;
+            }
+            if self.eat_kw("SELECT") {
+                let select = self.parse_select(false)?;
+                if !self.eat_sym(")") {
+                    return None;
+                }
+                return Some(SqlExpr::InSubquery {
+                    expr: Box::new(lhs),
+                    select: Box::new(select),
+                    negated: not_prefix,
+                });
             }
             let mut list = Vec::new();
             while !self.is_sym(")") && self.pos < self.toks.len() {
@@ -802,11 +1006,11 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("BETWEEN") {
-            let lo = self.parse_primary()?;
+            let lo = self.parse_add()?;
             if !self.eat_kw("AND") {
                 return None;
             }
-            let hi = self.parse_primary()?;
+            let hi = self.parse_add()?;
             return Some(SqlExpr::Between {
                 expr: Box::new(lhs),
                 lo: Box::new(lo),
@@ -821,13 +1025,25 @@ impl<'a> Parser<'a> {
             Some(Spanned {
                 tok: Tok::Sym(s), ..
             }) if matches!(s.as_str(), "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=") => {
-                self.pos += 1;
+                self.bump();
                 s
             }
             _ => return Some(lhs),
         };
-        let rhs = self.parse_primary()?;
+        let rhs = self.parse_add()?;
         Some(SqlExpr::Cmp(Box::new(lhs), op, Box::new(rhs)))
+    }
+
+    fn parse_add(&mut self) -> Option<SqlExpr> {
+        let first = self.parse_primary()?;
+        if !self.is_sym("+") {
+            return Some(first);
+        }
+        let mut terms = vec![first];
+        while self.eat_sym("+") {
+            terms.push(self.parse_primary()?);
+        }
+        Some(SqlExpr::Add(terms))
     }
 
     fn parse_lit(&mut self) -> Option<SqlLit> {
@@ -835,35 +1051,209 @@ impl<'a> Parser<'a> {
             Spanned {
                 tok: Tok::Num(n), ..
             } => {
-                self.pos += 1;
+                self.bump();
                 Some(SqlLit::Num(n))
             }
             Spanned {
                 tok: Tok::Str(s), ..
             } => {
-                self.pos += 1;
+                self.bump();
                 Some(SqlLit::Str(s))
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("TRUE") => {
-                self.pos += 1;
+                self.bump();
                 Some(SqlLit::Bool(true))
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("FALSE") => {
-                self.pos += 1;
+                self.bump();
                 Some(SqlLit::Bool(false))
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("NULL") => {
-                self.pos += 1;
+                self.bump();
                 Some(SqlLit::Null)
             }
             _ => None,
         }
+    }
+
+    fn is_clause_kw(&self) -> bool {
+        let Some(Spanned {
+            tok: Tok::Word(w), ..
+        }) = self.peek()
+        else {
+            return false;
+        };
+        matches!(
+            w.to_ascii_uppercase().as_str(),
+            "WHERE"
+                | "JOIN"
+                | "INNER"
+                | "LEFT"
+                | "RIGHT"
+                | "FULL"
+                | "CROSS"
+                | "OUTER"
+                | "ON"
+                | "ORDER"
+                | "GROUP"
+                | "HAVING"
+                | "LIMIT"
+                | "UNION"
+                | "EXCEPT"
+                | "INTERSECT"
+                | "AND"
+                | "OR"
+                | "END"
+                | "THEN"
+                | "ELSE"
+                | "WHEN"
+                | "BEGIN"
+        )
+    }
+
+    fn parse_alias_opt(&mut self) -> Option<String> {
+        if self.eat_kw("AS") {
+            return self.word().ok();
+        }
+        if !self.is_clause_kw()
+            && matches!(
+                self.peek(),
+                Some(Spanned {
+                    tok: Tok::Word(_),
+                    ..
+                })
+            )
+        {
+            return self.word().ok();
+        }
+        None
+    }
+
+    /// Parses the body of a `SELECT ...` after `SELECT` has already been consumed.
+    fn parse_select(&mut self, for_exists: bool) -> Option<SqlSelect> {
+        let proj = if for_exists {
+            let mut paren_depth = 0usize;
+            while self.pos < self.toks.len() {
+                if paren_depth == 0 && (self.is_kw("FROM") || self.is_sym(")")) {
+                    break;
+                }
+                if self.is_sym("(") {
+                    paren_depth += 1;
+                } else if self.is_sym(")") {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                self.bump();
+            }
+            SqlSelectProj::Any
+        } else if (self.is_kw("MIN") || self.is_kw("MAX"))
+            && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
+        {
+            let func = if self.eat_kw("MIN") {
+                SqlAggFunc::Min
+            } else {
+                let _ = self.eat_kw("MAX");
+                SqlAggFunc::Max
+            };
+            let _ = self.eat_sym("(");
+            let inner = self.parse_expr()?;
+            if !self.eat_sym(")") {
+                return None;
+            }
+            SqlSelectProj::Agg {
+                func,
+                expr: Box::new(inner),
+            }
+        } else {
+            let e = self.parse_expr()?;
+            SqlSelectProj::Expr(Box::new(e))
+        };
+
+        if !self.eat_kw("FROM") {
+            return None;
+        }
+        let first_table = self.table_name().ok()?;
+        let first_alias = self.parse_alias_opt();
+        let mut from = vec![SqlFromItem {
+            table: first_table,
+            alias: first_alias,
+            on: None,
+        }];
+
+        loop {
+            if self.eat_sym(",") {
+                let t = self.table_name().ok()?;
+                let a = self.parse_alias_opt();
+                from.push(SqlFromItem {
+                    table: t,
+                    alias: a,
+                    on: None,
+                });
+                continue;
+            }
+            let is_join = self.eat_kw("JOIN")
+                || ((self.eat_kw("INNER") || self.eat_kw("CROSS")) && self.eat_kw("JOIN"));
+            if is_join {
+                let t = self.table_name().ok()?;
+                let a = self.parse_alias_opt();
+                let on = if self.eat_kw("ON") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                from.push(SqlFromItem {
+                    table: t,
+                    alias: a,
+                    on,
+                });
+                continue;
+            }
+            break;
+        }
+
+        let filter = if self.eat_kw("WHERE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+
+        let order_by = if self.eat_kw("ORDER") {
+            if !self.eat_kw("BY") {
+                return None;
+            }
+            let ord_expr = self.parse_add()?;
+            let desc = if self.eat_kw("DESC") {
+                true
+            } else {
+                let _ = self.eat_kw("ASC");
+                false
+            };
+            Some((Box::new(ord_expr), desc))
+        } else {
+            None
+        };
+
+        let limit = if self.eat_kw("LIMIT") {
+            match self.parse_lit()? {
+                SqlLit::Num(n) => Some(n),
+                _ => return None,
+            }
+        } else {
+            None
+        };
+
+        Some(SqlSelect {
+            proj,
+            from,
+            filter,
+            order_by,
+            limit,
+        })
     }
 
     fn parse_primary(&mut self) -> Option<SqlExpr> {
@@ -871,43 +1261,53 @@ impl<'a> Parser<'a> {
             if !self.eat_sym("(") || !self.eat_kw("SELECT") {
                 return None;
             }
-            // Skip projection list up to FROM (e.g. `1`, `*`, `id`).
-            while self.pos < self.toks.len() && !self.is_kw("FROM") && !self.is_sym(")") {
-                self.pos += 1;
-            }
-            if !self.eat_kw("FROM") {
+            let sel = self.parse_select(true)?;
+            if !self.eat_sym(")") {
                 return None;
             }
-            let table = self.table_name().ok()?;
-            let alias = if self.eat_kw("AS")
-                || (!self.is_kw("WHERE")
-                    && !self.is_sym(")")
-                    && matches!(
-                        self.peek(),
-                        Some(Spanned {
-                            tok: Tok::Word(_),
-                            ..
-                        })
-                    )) {
-                Some(self.word().ok()?)
+            return Some(SqlExpr::Exists(Box::new(sel)));
+        }
+        if self.eat_kw("CASE") {
+            let subject = if !self.is_kw("WHEN") {
+                Some(self.parse_add()?)
             } else {
                 None
             };
-            let filter = if self.eat_kw("WHERE") {
+            let mut whens = Vec::new();
+            while self.eat_kw("WHEN") {
+                let cond = if let Some(subj) = &subject {
+                    let val = self.parse_add()?;
+                    SqlExpr::Cmp(Box::new(subj.clone()), "=".to_string(), Box::new(val))
+                } else {
+                    self.parse_expr()?
+                };
+                if !self.eat_kw("THEN") {
+                    return None;
+                }
+                let then_expr = self.parse_expr()?;
+                whens.push((cond, then_expr));
+            }
+            if whens.is_empty() {
+                return None;
+            }
+            let else_expr = if self.eat_kw("ELSE") {
                 Some(Box::new(self.parse_expr()?))
             } else {
                 None
             };
-            if !self.eat_sym(")") {
+            if !self.eat_kw("END") {
                 return None;
             }
-            return Some(SqlExpr::Exists {
-                table,
-                alias,
-                filter,
-            });
+            return Some(SqlExpr::Case { whens, else_expr });
         }
         if self.eat_sym("(") {
+            if self.eat_kw("SELECT") {
+                let sel = self.parse_select(false)?;
+                if !self.eat_sym(")") {
+                    return None;
+                }
+                return Some(SqlExpr::ScalarSubquery(Box::new(sel)));
+            }
             let inner = self.parse_expr()?;
             if !self.eat_sym(")") {
                 return None;
@@ -922,8 +1322,9 @@ impl<'a> Parser<'a> {
                 tok: Tok::Word(w), ..
             } => {
                 // Reject SQL keywords that should not be mistaken for column names.
+                let upper = w.to_ascii_uppercase();
                 if matches!(
-                    w.to_ascii_uppercase().as_str(),
+                    upper.as_str(),
                     "AND"
                         | "OR"
                         | "NOT"
@@ -932,6 +1333,9 @@ impl<'a> Parser<'a> {
                         | "BETWEEN"
                         | "CASE"
                         | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "END"
                         | "SELECT"
                         | "EXISTS"
                         | "GLOB"
@@ -941,17 +1345,39 @@ impl<'a> Parser<'a> {
                 ) {
                     return None;
                 }
-                self.pos += 1;
-                // Function calls like `length(code)` are outside the subset.
-                if self.is_sym("(") {
+                // Supported scalar functions: IFNULL(a, b) and COALESCE(a, b, ...).
+                if matches!(upper.as_str(), "IFNULL" | "COALESCE")
+                    && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
+                {
+                    self.bump();
+                    let _ = self.eat_sym("(");
+                    let mut args = Vec::new();
+                    while !self.is_sym(")") && self.pos < self.toks.len() {
+                        args.push(self.parse_expr()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    if !self.eat_sym(")") || args.len() < 2 {
+                        return None;
+                    }
+                    if upper == "IFNULL" && args.len() != 2 {
+                        return None;
+                    }
+                    return Some(SqlExpr::Coalesce(args));
+                }
+                // Reject unsupported function calls like `length(code)` before advancing
+                // so `furthest_pos` points at the function name.
+                if matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(") {
                     return None;
                 }
+                self.bump();
                 if self.eat_sym(".") {
                     let col = match self.peek().cloned()? {
                         Spanned {
                             tok: Tok::Word(c), ..
                         } => {
-                            self.pos += 1;
+                            self.bump();
                             c
                         }
                         _ => return None,
@@ -982,20 +1408,21 @@ impl<'a> Parser<'a> {
         }
         let saved = self.pos;
         self.pos += 1;
+        self.reset_furthest();
         if let Some(expr) = self.parse_expr()
             && self.eat_sym(")")
         {
             let sql = self.slice_sql(check_start, self.pos);
             return Ok(ParsedCheck { expr, place, sql });
         }
+        let detail = self.stop_detail(saved + 1);
         self.pos = saved;
         self.skip_parens();
         let sql = self.slice_sql(check_start, self.pos);
         Err(SqlSkipped {
             place,
             sql,
-            reason: "unsupported CHECK expression (function, operator, or syntax outside subset)"
-                .to_string(),
+            reason: format!("unsupported CHECK expression ({detail})"),
         })
     }
 
@@ -1317,16 +1744,18 @@ impl<'a> Parser<'a> {
         }
         let filter = if self.eat_kw("WHERE") {
             let saved = self.pos;
+            self.reset_furthest();
             if let Some(expr) = self.parse_expr()
                 && (self.is_sym(";") || self.pos >= self.toks.len())
             {
                 Some(expr)
             } else {
+                let detail = self.stop_detail(saved);
                 self.pos = saved;
                 return Err(self.skip_stmt_rest(
                     stmt_start,
                     place,
-                    "unsupported WHERE expression in CREATE UNIQUE INDEX",
+                    &format!("unsupported WHERE expression in CREATE UNIQUE INDEX ({detail})"),
                 ));
             }
         } else {
@@ -1356,23 +1785,36 @@ impl<'a> Parser<'a> {
     }
 
     /// Advances past the current SQL statement, respecting `BEGIN ... END;`
-    /// blocks inside `CREATE TRIGGER`.
+    /// blocks inside `CREATE TRIGGER` and nested `CASE ... END` expressions.
     fn advance_past_stmt(&mut self) {
         let mut begin_depth = 0usize;
+        let mut case_depth = 0usize;
         while self.pos < self.toks.len() {
             if self.is_kw("BEGIN") {
                 begin_depth += 1;
                 self.pos += 1;
                 continue;
             }
-            if self.is_kw("END") && begin_depth > 0 {
-                begin_depth -= 1;
+            if self.is_kw("CASE") && begin_depth > 0 {
+                case_depth += 1;
                 self.pos += 1;
-                if begin_depth == 0 {
-                    let _ = self.eat_sym(";");
-                    break;
-                }
                 continue;
+            }
+            if self.is_kw("END") {
+                if case_depth > 0 {
+                    case_depth -= 1;
+                    self.pos += 1;
+                    continue;
+                }
+                if begin_depth > 0 {
+                    begin_depth -= 1;
+                    self.pos += 1;
+                    if begin_depth == 0 {
+                        let _ = self.eat_sym(";");
+                        break;
+                    }
+                    continue;
+                }
             }
             if begin_depth == 0 && self.eat_sym(";") {
                 break;
@@ -1445,18 +1887,20 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("EACH");
             let _ = self.eat_kw("ROW");
         }
-        let when = if self.eat_kw("WHEN") {
+        let mut when = if self.eat_kw("WHEN") {
             let saved = self.pos;
+            self.reset_furthest();
             if let Some(expr) = self.parse_expr()
                 && self.is_kw("BEGIN")
             {
                 Some(expr)
             } else {
+                let detail = self.stop_detail(saved);
                 self.pos = saved;
                 return Err(self.skip_stmt_rest(
                     stmt_start,
                     place,
-                    "unsupported WHEN expression in CREATE TRIGGER",
+                    &format!("unsupported WHEN expression in CREATE TRIGGER ({detail})"),
                 ));
             }
         } else {
@@ -1484,7 +1928,34 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
-            if !self.eat_sym(")") || !self.eat_sym(";") || !self.eat_kw("END") {
+            if !self.eat_sym(")") {
+                return Err(self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    "malformed SELECT RAISE(...) in trigger body",
+                ));
+            }
+            if self.eat_kw("WHERE") {
+                let saved = self.pos;
+                self.reset_furthest();
+                if let Some(cond) = self.parse_expr()
+                    && self.is_sym(";")
+                {
+                    when = Some(match when {
+                        Some(w) => SqlExpr::And(Box::new(w), Box::new(cond)),
+                        None => cond,
+                    });
+                } else {
+                    let detail = self.stop_detail(saved);
+                    self.pos = saved;
+                    return Err(self.skip_stmt_rest(
+                        stmt_start,
+                        place,
+                        &format!("unsupported WHERE expression in SELECT RAISE ({detail})"),
+                    ));
+                }
+            }
+            if !self.eat_sym(";") || !self.eat_kw("END") {
                 return Err(self.skip_stmt_rest(
                     stmt_start,
                     place,
@@ -2133,6 +2604,12 @@ impl<'a> EmitCtx<'a> {
                 f: AlloyF::False,
             }),
             SqlExpr::IsNull(inner, is_null) => {
+                if is_complex_value(inner) {
+                    let flag = *is_null;
+                    return self.emit_with_value(inner, &mut |ctx, val| {
+                        ctx.emit_tv(&SqlExpr::IsNull(Box::new(val.clone()), flag))
+                    });
+                }
                 let null_f = match inner.as_ref() {
                     SqlExpr::Col { qual, name } => {
                         let cr = self.resolve_col(qual, name)?;
@@ -2179,6 +2656,23 @@ impl<'a> EmitCtx<'a> {
                 list,
                 negated,
             } => {
+                if is_complex_value(expr) {
+                    let list_c = list.clone();
+                    let neg = *negated;
+                    return self.emit_with_value(expr, &mut |ctx, val| {
+                        ctx.emit_tv(&SqlExpr::InList {
+                            expr: Box::new(val.clone()),
+                            list: list_c.clone(),
+                            negated: neg,
+                        })
+                    });
+                }
+                if matches!(expr.as_ref(), SqlExpr::Lit(SqlLit::Null)) {
+                    return Ok(Tv {
+                        t: AlloyF::False,
+                        f: AlloyF::False,
+                    });
+                }
                 let SqlExpr::Col { qual, name } = expr.as_ref() else {
                     return Err("IN requires a column on the left-hand side".to_string());
                 };
@@ -2313,7 +2807,85 @@ impl<'a> EmitCtx<'a> {
                     Ok(Tv { t, f })
                 }
             }
+            SqlExpr::InSubquery {
+                expr,
+                select,
+                negated,
+            } => {
+                if !self.allow_exists {
+                    return Err(
+                        "IN (SELECT ...) subqueries are only supported in triggers".to_string()
+                    );
+                }
+                if is_complex_value(expr) {
+                    let sel_c = select.clone();
+                    let neg = *negated;
+                    return self.emit_with_value(expr, &mut |ctx, val| {
+                        ctx.emit_tv(&SqlExpr::InSubquery {
+                            expr: Box::new(val.clone()),
+                            select: sel_c.clone(),
+                            negated: neg,
+                        })
+                    });
+                }
+                let SqlSelectProj::Expr(proj_expr) = &select.proj else {
+                    return Err(
+                        "IN (SELECT ...) requires a column projection in SELECT".to_string()
+                    );
+                };
+                let (decls, match_cond, mut sub_ctx) = self.build_select_scope(select)?;
+                let cmp_tv = sub_ctx.emit_tv(&SqlExpr::Cmp(
+                    expr.clone(),
+                    "=".to_string(),
+                    proj_expr.clone(),
+                ))?;
+                let proj_null = sub_ctx
+                    .emit_tv(&SqlExpr::IsNull(proj_expr.clone(), true))?
+                    .t;
+                self.sub_counter = sub_ctx.sub_counter;
+                self.int_lits.extend(sub_ctx.int_lits);
+                let decl_str = decls.join(", ");
+                let empty_sub = AlloyF::atom(
+                    format!("(no {decl_str} | {})", match_cond.render()),
+                    Some(format!("(some {decl_str} | {})", match_cond.render())),
+                );
+                let match_eq = match_cond.clone().and(cmp_tv.t.clone());
+                let some_eq = AlloyF::atom(
+                    format!("(some {decl_str} | {})", match_eq.render()),
+                    Some(format!("(no {decl_str} | {})", match_eq.render())),
+                );
+                let match_eq_or_null = match_cond.and(cmp_tv.t.or(proj_null));
+                let no_eq_or_null = AlloyF::atom(
+                    format!("(no {decl_str} | {})", match_eq_or_null.render()),
+                    Some(format!("(some {decl_str} | {})", match_eq_or_null.render())),
+                );
+                let lhs_nn = self.emit_tv(&SqlExpr::IsNull(expr.clone(), false))?.t;
+                // SQL 3-valued IN semantics:
+                // TRUE  iff some row matches and equals lhs;
+                // FALSE iff subquery is empty OR (lhs is non-null and no matching row equals lhs or is NULL).
+                let t = some_eq;
+                let f = empty_sub.or(lhs_nn.and(no_eq_or_null));
+                if *negated {
+                    Ok(Tv { t: f, f: t })
+                } else {
+                    Ok(Tv { t, f })
+                }
+            }
             SqlExpr::Is(a, b, positive) => {
+                if is_complex_value(a) {
+                    let b_c = b.clone();
+                    let pos = *positive;
+                    return self.emit_with_value(a, &mut |ctx, va| {
+                        ctx.emit_tv(&SqlExpr::Is(Box::new(va.clone()), b_c.clone(), pos))
+                    });
+                }
+                if is_complex_value(b) {
+                    let a_c = a.clone();
+                    let pos = *positive;
+                    return self.emit_with_value(b, &mut |ctx, vb| {
+                        ctx.emit_tv(&SqlExpr::Is(a_c.clone(), Box::new(vb.clone()), pos))
+                    });
+                }
                 let eq_f = if a.is_boolean_expr() || b.is_boolean_expr() {
                     let ta = self.emit_bool_operand(a)?;
                     let tb = self.emit_bool_operand(b)?;
@@ -2321,6 +2893,10 @@ impl<'a> EmitCtx<'a> {
                     let both_f = ta.f.clone().and(tb.f.clone());
                     let both_u = ta.t.not().and(ta.f.not()).and(tb.t.not()).and(tb.f.not());
                     both_t.or(both_f).or(both_u)
+                } else if matches!(a.as_ref(), SqlExpr::Lit(SqlLit::Null)) {
+                    self.emit_tv(&SqlExpr::IsNull(b.clone(), true))?.t
+                } else if matches!(b.as_ref(), SqlExpr::Lit(SqlLit::Null)) {
+                    self.emit_tv(&SqlExpr::IsNull(a.clone(), true))?.t
                 } else {
                     let (nn_a, nn_b, eq_atom, _) = self.emit_value_cmp(a, "=", b)?;
                     let both_null = nn_a.clone().not().and(nn_b.clone().not());
@@ -2340,6 +2916,28 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             SqlExpr::Cmp(a, op, b) => {
+                if is_complex_value(a) {
+                    let op_c = op.clone();
+                    let b_c = b.clone();
+                    return self.emit_with_value(a, &mut |ctx, va| {
+                        ctx.emit_tv(&SqlExpr::Cmp(
+                            Box::new(va.clone()),
+                            op_c.clone(),
+                            b_c.clone(),
+                        ))
+                    });
+                }
+                if is_complex_value(b) {
+                    let a_c = a.clone();
+                    let op_c = op.clone();
+                    return self.emit_with_value(b, &mut |ctx, vb| {
+                        ctx.emit_tv(&SqlExpr::Cmp(
+                            a_c.clone(),
+                            op_c.clone(),
+                            Box::new(vb.clone()),
+                        ))
+                    });
+                }
                 if matches!(a.as_ref(), SqlExpr::Lit(SqlLit::Null))
                     || matches!(b.as_ref(), SqlExpr::Lit(SqlLit::Null))
                 {
@@ -2347,6 +2945,17 @@ impl<'a> EmitCtx<'a> {
                         t: AlloyF::False,
                         f: AlloyF::False,
                     });
+                }
+                if let (SqlExpr::Add(terms), SqlExpr::Lit(SqlLit::Num(k))) =
+                    (a.as_ref(), b.as_ref())
+                {
+                    return self.emit_bool_sum_cmp(terms, op, *k);
+                }
+                if let (SqlExpr::Lit(SqlLit::Num(k)), SqlExpr::Add(terms)) =
+                    (a.as_ref(), b.as_ref())
+                {
+                    let norm = if op == "<>" { "!=" } else { op.as_str() };
+                    return self.emit_bool_sum_cmp(terms, flip_op(norm), *k);
                 }
                 if a.is_boolean_expr() || b.is_boolean_expr() {
                     let ta = self.emit_bool_operand(a)?;
@@ -2360,61 +2969,32 @@ impl<'a> EmitCtx<'a> {
                     f: both.and(cmp_f),
                 })
             }
-            SqlExpr::Exists {
-                table,
-                alias,
-                filter,
-            } => {
+            SqlExpr::Exists(sel) => {
                 if !self.allow_exists {
                     return Err("EXISTS subqueries are only supported in triggers".to_string());
                 }
-                let Some(&sub_ti) = self.table_by_lower.get(&table.to_ascii_lowercase()) else {
-                    return Err(format!("EXISTS references unknown table `{table}`"));
-                };
-                self.sub_counter += 1;
-                let qvar = format!("q{}", self.sub_counter);
-                let sub_t = &self.tables[sub_ti];
-                let sub_bind = RowBinding {
-                    table_idx: sub_ti,
-                    row_var: Some(qvar.clone()),
-                    primed: false,
-                };
-                let mut sub_quals = self.quals.clone();
-                sub_quals.insert(sub_t.sql_name.to_ascii_lowercase(), sub_bind.clone());
-                if let Some(a) = alias {
-                    sub_quals.insert(a.to_ascii_lowercase(), sub_bind.clone());
-                }
-                let mut sub_ctx = EmitCtx {
-                    tables: self.tables,
-                    table_by_lower: self.table_by_lower,
-                    ordered: self.ordered,
-                    default: Some(sub_bind),
-                    quals: sub_quals,
-                    allow_exists: true,
-                    sub_counter: self.sub_counter,
-                    int_lits: Vec::new(),
-                };
-                let body = match filter {
-                    Some(f) => sub_ctx.emit_tv(f)?.t,
-                    None => AlloyF::True,
-                };
+                let (decls, body, sub_ctx) = self.build_select_scope(sel)?;
                 self.sub_counter = sub_ctx.sub_counter;
                 self.int_lits.extend(sub_ctx.int_lits);
-                let pos = if body == AlloyF::True {
-                    format!("some {}", sub_t.alloy_name)
+                let decl_str = decls.join(", ");
+                let (pos, neg) = if decls.len() == 1 && body == AlloyF::True {
+                    let tname = decls[0].split(": ").nth(1).unwrap_or("");
+                    (format!("some {tname}"), format!("no {tname}"))
                 } else {
-                    format!("(some {qvar}: {} | {})", sub_t.alloy_name, body.render())
-                };
-                let neg = if body == AlloyF::True {
-                    format!("no {}", sub_t.alloy_name)
-                } else {
-                    format!("(no {qvar}: {} | {})", sub_t.alloy_name, body.render())
+                    (
+                        format!("(some {decl_str} | {})", body.render()),
+                        format!("(no {decl_str} | {})", body.render()),
+                    )
                 };
                 Ok(Tv {
                     t: AlloyF::atom(pos.clone(), Some(neg.clone())),
                     f: AlloyF::atom(neg, Some(pos)),
                 })
             }
+            SqlExpr::ScalarSubquery(_) | SqlExpr::Coalesce(_) | SqlExpr::Case { .. } => {
+                self.emit_with_value(expr, &mut |ctx, val| ctx.emit_tv(val))
+            }
+            SqlExpr::Add(_) => Err("sum expression must be compared with a number".to_string()),
             SqlExpr::Col { qual, name } => {
                 let cr = self.resolve_col(qual, name)?;
                 let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
@@ -2449,6 +3029,301 @@ impl<'a> EmitCtx<'a> {
                 Err("string literal cannot be used directly as a condition".to_string())
             }
         }
+    }
+
+    /// Builds quantifier declarations, combined `ON`/`WHERE` condition, and a
+    /// child [`EmitCtx`] for a `SELECT ... FROM ... [JOIN ...] [WHERE ...]`.
+    fn build_select_scope(
+        &mut self,
+        sel: &SqlSelect,
+    ) -> Result<(Vec<String>, AlloyF, EmitCtx<'a>), String> {
+        let mut sub_quals = self.quals.clone();
+        let mut decls = Vec::new();
+        let mut first_bind: Option<RowBinding> = None;
+        let mut seen_tables: BTreeSet<String> = BTreeSet::new();
+
+        for item in &sel.from {
+            let tkey = item.table.to_ascii_lowercase();
+            let Some(&sub_ti) = self.table_by_lower.get(&tkey) else {
+                return Err(format!(
+                    "subquery references unknown table `{}`",
+                    item.table
+                ));
+            };
+            self.sub_counter += 1;
+            let qvar = format!("q{}", self.sub_counter);
+            let sub_t = &self.tables[sub_ti];
+            let bind = RowBinding {
+                table_idx: sub_ti,
+                row_var: Some(qvar.clone()),
+                primed: false,
+            };
+            if first_bind.is_none() {
+                first_bind = Some(bind.clone());
+            }
+            if seen_tables.insert(tkey.clone()) {
+                sub_quals.insert(tkey, bind.clone());
+            }
+            if let Some(a) = &item.alias {
+                sub_quals.insert(a.to_ascii_lowercase(), bind.clone());
+            }
+            decls.push(format!("{qvar}: {}", sub_t.alloy_name));
+        }
+
+        let default = if sel.from.len() == 1 {
+            first_bind
+        } else {
+            None
+        };
+        let mut sub_ctx = EmitCtx {
+            tables: self.tables,
+            table_by_lower: self.table_by_lower,
+            ordered: self.ordered,
+            default,
+            quals: sub_quals,
+            allow_exists: true,
+            sub_counter: self.sub_counter,
+            int_lits: Vec::new(),
+        };
+
+        let mut cond = AlloyF::True;
+        for item in &sel.from {
+            if let Some(on) = &item.on {
+                cond = cond.and(sub_ctx.emit_tv(on)?.t);
+            }
+        }
+        if let Some(f) = &sel.filter {
+            cond = cond.and(sub_ctx.emit_tv(f)?.t);
+        }
+        Ok((decls, cond, sub_ctx))
+    }
+
+    /// Evaluates a complex scalar value expression (`ScalarSubquery`,
+    /// `Coalesce`/`ifnull`, `Case`) in continuation-passing style so it works
+    /// uniformly inside comparisons, `IS [NOT] NULL`, `IN`, and nested calls.
+    fn emit_with_value(
+        &mut self,
+        expr: &SqlExpr,
+        cont: &mut dyn FnMut(&mut EmitCtx<'a>, &SqlExpr) -> Result<Tv, String>,
+    ) -> Result<Tv, String> {
+        match expr {
+            SqlExpr::Coalesce(args) => {
+                if args.is_empty() {
+                    return cont(self, &SqlExpr::Lit(SqlLit::Null));
+                }
+                if args.len() == 1 {
+                    return cont(self, &args[0]);
+                }
+                let first = &args[0];
+                let rest = if args.len() == 2 {
+                    args[1].clone()
+                } else {
+                    SqlExpr::Coalesce(args[1..].to_vec())
+                };
+                let first_nn = self
+                    .emit_tv(&SqlExpr::IsNull(Box::new(first.clone()), false))?
+                    .t;
+                let tv_first = cont(self, first)?;
+                let tv_rest = cont(self, &rest)?;
+                let not_nn = first_nn.clone().not();
+                Ok(Tv {
+                    t: first_nn
+                        .clone()
+                        .and(tv_first.t)
+                        .or(not_nn.clone().and(tv_rest.t)),
+                    f: first_nn.and(tv_first.f).or(not_nn.and(tv_rest.f)),
+                })
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                let mut prev_none = AlloyF::True;
+                let mut out_t = AlloyF::False;
+                let mut out_f = AlloyF::False;
+                for (w, then_e) in whens {
+                    let wt = self.emit_tv(w)?.t;
+                    let branch = prev_none.clone().and(wt.clone());
+                    let tv = cont(self, then_e)?;
+                    out_t = out_t.or(branch.clone().and(tv.t));
+                    out_f = out_f.or(branch.and(tv.f));
+                    prev_none = prev_none.and(wt.not());
+                }
+                let else_val = else_expr
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or(SqlExpr::Lit(SqlLit::Null));
+                let tv_else = cont(self, &else_val)?;
+                out_t = out_t.or(prev_none.clone().and(tv_else.t));
+                out_f = out_f.or(prev_none.and(tv_else.f));
+                Ok(Tv { t: out_t, f: out_f })
+            }
+            SqlExpr::ScalarSubquery(sel) => {
+                if !self.allow_exists {
+                    return Err("scalar subqueries are only supported in triggers".to_string());
+                }
+                if let Some(lim) = sel.limit
+                    && lim != 1
+                {
+                    return Err(format!(
+                        "scalar subquery LIMIT {lim} is not supported (only LIMIT 1)"
+                    ));
+                }
+                let (proj_expr, extra_nonnull, eff_order) = match &sel.proj {
+                    SqlSelectProj::Expr(e) => (e.as_ref().clone(), false, sel.order_by.clone()),
+                    SqlSelectProj::Agg { func, expr: e } => (
+                        e.as_ref().clone(),
+                        true,
+                        Some((e.clone(), *func == SqlAggFunc::Max)),
+                    ),
+                    SqlSelectProj::Any => {
+                        return Err(
+                            "scalar subquery requires a single column projection".to_string()
+                        );
+                    }
+                };
+
+                let (decls1, mut match1, mut sub1) = self.build_select_scope(sel)?;
+                if extra_nonnull {
+                    let nn = sub1
+                        .emit_tv(&SqlExpr::IsNull(Box::new(proj_expr.clone()), false))?
+                        .t;
+                    match1 = match1.and(nn);
+                }
+
+                // For ORDER BY ... DESC/ASC LIMIT 1 and min()/max(): keep only
+                // rows for which no strictly greater (or smaller) matching row exists.
+                if let Some((ord_expr, desc)) = eff_order {
+                    let SqlExpr::Col {
+                        qual: ord_q,
+                        name: ord_name,
+                    } = ord_expr.as_ref()
+                    else {
+                        return Err(
+                            "ORDER BY / min / max in scalar subquery requires a column".to_string()
+                        );
+                    };
+                    let cr1 = sub1.resolve_col(ord_q, ord_name)?;
+                    let acc1 = cr1.binding.col_access(self.tables, cr1.col_idx);
+                    let (eff1, kind1) = sub1.effective_col_expr(&cr1, &acc1);
+
+                    // Build a second independent copy of the SELECT scope for comparison.
+                    self.sub_counter = sub1.sub_counter;
+                    let (decls2, mut match2, mut sub2) = self.build_select_scope(sel)?;
+                    if extra_nonnull {
+                        let nn2 = sub2
+                            .emit_tv(&SqlExpr::IsNull(Box::new(proj_expr.clone()), false))?
+                            .t;
+                        match2 = match2.and(nn2);
+                    }
+                    let cr2 = sub2.resolve_col(ord_q, ord_name)?;
+                    let nn2 = cr2.binding.col_nonnull(self.tables, cr2.col_idx);
+                    let acc2 = cr2.binding.col_access(self.tables, cr2.col_idx);
+                    let (eff2, kind2) = sub2.effective_col_expr(&cr2, &acc2);
+                    let cmp_op = if desc { ">" } else { "<" };
+                    let (better_t, _) = sub2.compare_typed(&eff2, &kind2, cmp_op, &eff1, &kind1)?;
+                    sub1.sub_counter = sub2.sub_counter;
+                    sub1.int_lits.extend(sub2.int_lits);
+
+                    let better_body = match2.and(nn2).and(better_t);
+                    let decl2_str = decls2.join(", ");
+                    let extremum = AlloyF::atom(
+                        format!("(no {decl2_str} | {})", better_body.render()),
+                        Some(format!("(some {decl2_str} | {})", better_body.render())),
+                    );
+                    match1 = match1.and(extremum);
+                }
+
+                let inner_tv = cont(&mut sub1, &proj_expr)?;
+                self.sub_counter = sub1.sub_counter;
+                self.int_lits.extend(sub1.int_lits);
+
+                let null_tv = cont(self, &SqlExpr::Lit(SqlLit::Null))?;
+                let decl1_str = decls1.join(", ");
+                let empty_sub = AlloyF::atom(
+                    format!("(no {decl1_str} | {})", match1.render()),
+                    Some(format!("(some {decl1_str} | {})", match1.render())),
+                );
+                let some_t = if inner_tv.t == AlloyF::False {
+                    AlloyF::False
+                } else {
+                    let body_t = match1.clone().and(inner_tv.t);
+                    AlloyF::atom(
+                        format!("(some {decl1_str} | {})", body_t.render()),
+                        Some(format!("(no {decl1_str} | {})", body_t.render())),
+                    )
+                };
+                let some_f = if inner_tv.f == AlloyF::False {
+                    AlloyF::False
+                } else {
+                    let body_f = match1.and(inner_tv.f);
+                    AlloyF::atom(
+                        format!("(some {decl1_str} | {})", body_f.render()),
+                        Some(format!("(no {decl1_str} | {})", body_f.render())),
+                    )
+                };
+                Ok(Tv {
+                    t: some_t.or(empty_sub.clone().and(null_tv.t)),
+                    f: some_f.or(empty_sub.and(null_tv.f)),
+                })
+            }
+            other => cont(self, other),
+        }
+    }
+
+    /// Translates `(cond1) + (cond2) + ... op k` (N10 form 6) via exact dynamic
+    /// programming over the count of true conditions.
+    fn emit_bool_sum_cmp(&mut self, terms: &[SqlExpr], op: &str, k: i64) -> Result<Tv, String> {
+        let n = terms.len();
+        if n == 0 || n > 8 {
+            return Err(format!(
+                "boolean sum with {n} terms is outside supported size (1..=8)"
+            ));
+        }
+        let mut tvs = Vec::with_capacity(n);
+        let mut all_known = AlloyF::True;
+        for term in terms {
+            let tv = self.emit_bool_operand(term)?;
+            all_known = all_known.and(tv.t.clone().or(tv.f.clone()));
+            tvs.push(tv);
+        }
+        // dp[c] = exact formula that `c` of the processed terms are TRUE and the rest FALSE.
+        let mut dp = vec![AlloyF::False; n + 1];
+        dp[0] = AlloyF::True;
+        for (i, tv) in tvs.iter().enumerate() {
+            let mut next = vec![AlloyF::False; n + 1];
+            for c in 0..=(i + 1) {
+                let from_false = dp[c].clone().and(tv.f.clone());
+                let from_true = if c > 0 {
+                    dp[c - 1].clone().and(tv.t.clone())
+                } else {
+                    AlloyF::False
+                };
+                next[c] = from_false.or(from_true);
+            }
+            dp = next;
+        }
+        let norm = if op == "<>" { "!=" } else { op };
+        let mut t = AlloyF::False;
+        let mut f = AlloyF::False;
+        for (c, form) in dp.into_iter().enumerate() {
+            let ci = c as i64;
+            let holds = match norm {
+                "=" => ci == k,
+                "!=" => ci != k,
+                "<" => ci < k,
+                "<=" => ci <= k,
+                ">" => ci > k,
+                ">=" => ci >= k,
+                _ => return Err(format!("unsupported comparison operator `{op}` on sum")),
+            };
+            if holds {
+                t = t.or(form);
+            } else {
+                f = f.or(form);
+            }
+        }
+        Ok(Tv {
+            t: all_known.clone().and(t),
+            f: all_known.and(f),
+        })
     }
 
     fn emit_bool_operand(&mut self, expr: &SqlExpr) -> Result<Tv, String> {
@@ -2594,6 +3469,34 @@ impl<'a> EmitCtx<'a> {
                 ">=" => x >= y,
                 _ => return Err(format!("unsupported comparison operator `{norm_op}`")),
             };
+            let (ct, cf) = if holds {
+                (AlloyF::True, AlloyF::False)
+            } else {
+                (AlloyF::False, AlloyF::True)
+            };
+            return Ok((AlloyF::True, AlloyF::True, ct, cf));
+        }
+        if let (SqlExpr::Lit(SqlLit::Str(x)), SqlExpr::Lit(SqlLit::Str(y))) = (a, b) {
+            let holds = match norm_op {
+                "=" => x == y,
+                "!=" => x != y,
+                "<" => x < y,
+                "<=" => x <= y,
+                ">" => x > y,
+                ">=" => x >= y,
+                _ => return Err(format!("unsupported comparison operator `{norm_op}`")),
+            };
+            let (ct, cf) = if holds {
+                (AlloyF::True, AlloyF::False)
+            } else {
+                (AlloyF::False, AlloyF::True)
+            };
+            return Ok((AlloyF::True, AlloyF::True, ct, cf));
+        }
+        if let (SqlExpr::Lit(SqlLit::Bool(x)), SqlExpr::Lit(SqlLit::Bool(y))) = (a, b)
+            && is_eq_op
+        {
+            let holds = if norm_op == "=" { x == y } else { x != y };
             let (ct, cf) = if holds {
                 (AlloyF::True, AlloyF::False)
             } else {
@@ -2818,198 +3721,293 @@ fn ordered_cmp_atoms(alias: &str, a: &str, op: &str, b: &str) -> Result<(AlloyF,
     }
 }
 
-/// Scans an expression to record column-to-column comparisons, integer
-/// literals against columns, ordering comparisons, and string literals on
-/// domain columns.
-fn scan_expr_usage(
-    expr: &SqlExpr,
-    table_idx: usize,
-    col_by_lower: &BTreeMap<String, usize>,
-    uf: &mut UnionFind,
-    ord_compared: &mut BTreeSet<(usize, usize)>,
-    has_int_lit: &mut BTreeSet<(usize, usize)>,
-    str_lits: &mut BTreeMap<(usize, usize), BTreeSet<String>>,
-) {
-    match expr {
-        SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            scan_expr_usage(
-                a,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-            scan_expr_usage(
-                b,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a, _) => {
-            scan_expr_usage(
-                a,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-        }
-        SqlExpr::Between {
-            expr: e, lo, hi, ..
-        } => {
-            let ge = SqlExpr::Cmp(e.clone(), ">=".to_string(), lo.clone());
-            let le = SqlExpr::Cmp(e.clone(), "<=".to_string(), hi.clone());
-            scan_expr_usage(
-                &ge,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-            scan_expr_usage(
-                &le,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-        }
-        SqlExpr::InList { expr: e, list, .. } => {
-            if let SqlExpr::Col { qual: None, name } = e.as_ref()
-                && let Some(&ci) = col_by_lower.get(&name.to_ascii_lowercase())
-            {
-                for lit in list {
-                    match lit {
-                        SqlLit::Num(_) => {
-                            has_int_lit.insert((table_idx, ci));
-                        }
-                        SqlLit::Str(s) => {
-                            str_lits
-                                .entry((table_idx, ci))
-                                .or_default()
-                                .insert(s.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        SqlExpr::Is(a, b, _) => {
-            scan_pair(
-                a,
-                "=",
-                b,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-        }
-        SqlExpr::Cmp(a, op, b) => {
-            scan_pair(
-                a,
-                op,
-                b,
-                table_idx,
-                col_by_lower,
-                uf,
-                ord_compared,
-                has_int_lit,
-                str_lits,
-            );
-        }
-        SqlExpr::Exists { .. } | SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
-    }
+fn is_complex_value(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::ScalarSubquery(_) | SqlExpr::Coalesce(_) | SqlExpr::Case { .. }
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_pair(
-    a: &SqlExpr,
-    op: &str,
-    b: &SqlExpr,
-    table_idx: usize,
-    col_by_lower: &BTreeMap<String, usize>,
-    uf: &mut UnionFind,
-    ord_compared: &mut BTreeSet<(usize, usize)>,
-    has_int_lit: &mut BTreeSet<(usize, usize)>,
-    str_lits: &mut BTreeMap<(usize, usize), BTreeSet<String>>,
-) {
-    if a.is_boolean_expr() || b.is_boolean_expr() {
-        scan_expr_usage(
-            a,
-            table_idx,
-            col_by_lower,
-            uf,
-            ord_compared,
-            has_int_lit,
-            str_lits,
-        );
-        scan_expr_usage(
-            b,
-            table_idx,
-            col_by_lower,
-            uf,
-            ord_compared,
-            has_int_lit,
-            str_lits,
-        );
-        return;
+struct ScanCtx<'a> {
+    table_by_lower: &'a BTreeMap<String, usize>,
+    col_maps: &'a [BTreeMap<String, usize>],
+    uf: &'a mut UnionFind,
+    ord_compared: &'a mut BTreeSet<(usize, usize)>,
+    has_int_lit: &'a mut BTreeSet<(usize, usize)>,
+    str_lits: &'a mut BTreeMap<(usize, usize), BTreeSet<String>>,
+}
+
+impl ScanCtx<'_> {
+    fn resolve_col(
+        &self,
+        qual: &Option<String>,
+        name: &str,
+        default_ti: Option<usize>,
+        quals: &BTreeMap<String, usize>,
+    ) -> Option<(usize, usize)> {
+        let ti = match qual {
+            Some(q) => *quals.get(&q.to_ascii_lowercase())?,
+            None => default_ti?,
+        };
+        let ci = *self.col_maps[ti].get(&name.to_ascii_lowercase())?;
+        Some((ti, ci))
     }
-    let is_ord = matches!(op, "<" | "<=" | ">" | ">=");
-    match (a, b) {
-        (
-            SqlExpr::Col {
-                qual: None,
-                name: na,
-            },
-            SqlExpr::Col {
-                qual: None,
-                name: nb,
-            },
-        ) => {
-            if let (Some(&ca), Some(&cb)) = (
-                col_by_lower.get(&na.to_ascii_lowercase()),
-                col_by_lower.get(&nb.to_ascii_lowercase()),
-            ) {
-                uf.union((table_idx, ca), (table_idx, cb));
-                if is_ord {
-                    ord_compared.insert((table_idx, ca));
-                    ord_compared.insert((table_idx, cb));
+
+    /// Collects all `(table_idx, col_idx)` values that a value expression can
+    /// produce (traversing `Coalesce`, `Case`, and `ScalarSubquery`).
+    fn collect_value_cols(
+        &mut self,
+        expr: &SqlExpr,
+        default_ti: Option<usize>,
+        quals: &BTreeMap<String, usize>,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        match expr {
+            SqlExpr::Col { qual, name } => {
+                if let Some(tc) = self.resolve_col(qual, name, default_ti, quals) {
+                    out.push(tc);
+                }
+            }
+            SqlExpr::Coalesce(args) => {
+                for a in args {
+                    self.collect_value_cols(a, default_ti, quals, out);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    self.scan_expr(w, default_ti, quals);
+                    self.collect_value_cols(t, default_ti, quals, out);
+                }
+                if let Some(e) = else_expr {
+                    self.collect_value_cols(e, default_ti, quals, out);
+                }
+            }
+            SqlExpr::ScalarSubquery(sel) => {
+                if let Some(tc) = self.scan_select(sel, quals) {
+                    out.push(tc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_select(
+        &mut self,
+        sel: &SqlSelect,
+        outer_quals: &BTreeMap<String, usize>,
+    ) -> Option<(usize, usize)> {
+        let mut sub_quals = outer_quals.clone();
+        let mut first_ti = None;
+        for item in &sel.from {
+            let tkey = item.table.to_ascii_lowercase();
+            if let Some(&ti) = self.table_by_lower.get(&tkey) {
+                if first_ti.is_none() {
+                    first_ti = Some(ti);
+                }
+                sub_quals.entry(tkey).or_insert(ti);
+                if let Some(a) = &item.alias {
+                    sub_quals.insert(a.to_ascii_lowercase(), ti);
                 }
             }
         }
-        (SqlExpr::Col { qual: None, name }, SqlExpr::Lit(lit))
-        | (SqlExpr::Lit(lit), SqlExpr::Col { qual: None, name }) => {
-            if let Some(&ci) = col_by_lower.get(&name.to_ascii_lowercase()) {
+        let sub_default = if sel.from.len() == 1 { first_ti } else { None };
+        for item in &sel.from {
+            if let Some(on) = &item.on {
+                self.scan_expr(on, sub_default, &sub_quals);
+            }
+        }
+        if let Some(f) = &sel.filter {
+            self.scan_expr(f, sub_default, &sub_quals);
+        }
+        if let Some((ord, _)) = &sel.order_by {
+            let mut cols = Vec::new();
+            self.collect_value_cols(ord, sub_default, &sub_quals, &mut cols);
+            for tc in cols {
+                self.ord_compared.insert(tc);
+            }
+        }
+        match &sel.proj {
+            SqlSelectProj::Any => None,
+            SqlSelectProj::Expr(e) => {
+                let mut cols = Vec::new();
+                self.collect_value_cols(e, sub_default, &sub_quals, &mut cols);
+                cols.into_iter().next()
+            }
+            SqlSelectProj::Agg { expr: e, .. } => {
+                let mut cols = Vec::new();
+                self.collect_value_cols(e, sub_default, &sub_quals, &mut cols);
+                for &tc in &cols {
+                    self.ord_compared.insert(tc);
+                }
+                cols.into_iter().next()
+            }
+        }
+    }
+
+    fn scan_expr(
+        &mut self,
+        expr: &SqlExpr,
+        default_ti: Option<usize>,
+        quals: &BTreeMap<String, usize>,
+    ) {
+        match expr {
+            SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+                self.scan_expr(a, default_ti, quals);
+                self.scan_expr(b, default_ti, quals);
+            }
+            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) => {
+                self.scan_expr(a, default_ti, quals);
+            }
+            SqlExpr::Between {
+                expr: e, lo, hi, ..
+            } => {
+                self.scan_pair(e, ">=", lo, default_ti, quals);
+                self.scan_pair(e, "<=", hi, default_ti, quals);
+            }
+            SqlExpr::InList { expr: e, list, .. } => {
+                let mut cols = Vec::new();
+                self.collect_value_cols(e, default_ti, quals, &mut cols);
+                for tc in cols {
+                    for lit in list {
+                        match lit {
+                            SqlLit::Num(_) => {
+                                self.has_int_lit.insert(tc);
+                            }
+                            SqlLit::Str(s) => {
+                                self.str_lits.entry(tc).or_default().insert(s.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            SqlExpr::InSubquery {
+                expr: e, select, ..
+            } => {
+                let mut lhs_cols = Vec::new();
+                self.collect_value_cols(e, default_ti, quals, &mut lhs_cols);
+                if let Some(rhs_tc) = self.scan_select(select, quals) {
+                    for ltc in lhs_cols {
+                        self.uf.union(ltc, rhs_tc);
+                    }
+                }
+            }
+            SqlExpr::Is(a, b, _) => {
+                self.scan_pair(a, "=", b, default_ti, quals);
+            }
+            SqlExpr::Cmp(a, op, b) => {
+                self.scan_pair(a, op, b, default_ti, quals);
+            }
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                let _ = self.scan_select(sel, quals);
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    self.scan_expr(a, default_ti, quals);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    self.scan_expr(w, default_ti, quals);
+                    self.scan_expr(t, default_ti, quals);
+                }
+                if let Some(e) = else_expr {
+                    self.scan_expr(e, default_ti, quals);
+                }
+            }
+            SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+        }
+    }
+
+    fn scan_pair(
+        &mut self,
+        a: &SqlExpr,
+        op: &str,
+        b: &SqlExpr,
+        default_ti: Option<usize>,
+        quals: &BTreeMap<String, usize>,
+    ) {
+        if matches!(a, SqlExpr::Add(_)) || matches!(b, SqlExpr::Add(_)) {
+            self.scan_expr(a, default_ti, quals);
+            self.scan_expr(b, default_ti, quals);
+            return;
+        }
+        if a.is_boolean_expr() || b.is_boolean_expr() {
+            self.scan_expr(a, default_ti, quals);
+            self.scan_expr(b, default_ti, quals);
+            return;
+        }
+        let is_ord = matches!(op, "<" | "<=" | ">" | ">=");
+        let mut a_cols = Vec::new();
+        let mut b_cols = Vec::new();
+        self.collect_value_cols(a, default_ti, quals, &mut a_cols);
+        self.collect_value_cols(b, default_ti, quals, &mut b_cols);
+
+        if !a_cols.is_empty() && !b_cols.is_empty() {
+            for &ca in &a_cols {
+                for &cb in &b_cols {
+                    self.uf.union(ca, cb);
+                    if is_ord {
+                        self.ord_compared.insert(ca);
+                        self.ord_compared.insert(cb);
+                    }
+                }
+            }
+            return;
+        }
+        let collect_lits = |e: &SqlExpr, out: &mut Vec<SqlLit>| match e {
+            SqlExpr::Lit(l) => out.push(l.clone()),
+            SqlExpr::Coalesce(args) => {
+                for x in args {
+                    if let SqlExpr::Lit(l) = x {
+                        out.push(l.clone());
+                    }
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (_, t) in whens {
+                    if let SqlExpr::Lit(l) = t {
+                        out.push(l.clone());
+                    }
+                }
+                if let Some(el) = else_expr
+                    && let SqlExpr::Lit(l) = el.as_ref()
+                {
+                    out.push(l.clone());
+                }
+            }
+            _ => {}
+        };
+        let mut a_lits = Vec::new();
+        let mut b_lits = Vec::new();
+        collect_lits(a, &mut a_lits);
+        collect_lits(b, &mut b_lits);
+        for &tc in &a_cols {
+            for lit in &b_lits {
                 match lit {
                     SqlLit::Num(_) => {
-                        has_int_lit.insert((table_idx, ci));
+                        self.has_int_lit.insert(tc);
                     }
                     SqlLit::Str(s) => {
-                        str_lits
-                            .entry((table_idx, ci))
-                            .or_default()
-                            .insert(s.clone());
+                        self.str_lits.entry(tc).or_default().insert(s.clone());
                     }
                     _ => {}
                 }
             }
         }
-        _ => {}
+        for &tc in &b_cols {
+            for lit in &a_lits {
+                match lit {
+                    SqlLit::Num(_) => {
+                        self.has_int_lit.insert(tc);
+                    }
+                    SqlLit::Str(s) => {
+                        self.str_lits.entry(tc).or_default().insert(s.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -3046,6 +4044,7 @@ pub fn import_sql_with(
         src: sql,
         toks,
         pos: 0,
+        furthest_pos: 0,
         temporal: opts.temporal,
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
@@ -3398,60 +4397,67 @@ pub fn import_sql_with(
     let mut has_int_lit: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut str_lits: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
 
-    for (ti, t) in raw_tables.iter().enumerate() {
-        for chk in &t.checks {
-            scan_expr_usage(
-                &chk.expr,
-                ti,
-                &col_maps[ti],
-                &mut uf,
-                &mut ord_compared,
-                &mut has_int_lit,
-                &mut str_lits,
-            );
-        }
-        for cfk in &composite_fks[ti] {
-            for (&sc, &tc) in cfk.cols.iter().zip(&cfk.target_cols) {
-                uf.union((ti, sc), (cfk.target_table, tc));
+    {
+        let mut scanner = ScanCtx {
+            table_by_lower: &table_by_lower,
+            col_maps: &col_maps,
+            uf: &mut uf,
+            ord_compared: &mut ord_compared,
+            has_int_lit: &mut has_int_lit,
+            str_lits: &mut str_lits,
+        };
+        for (ti, t) in raw_tables.iter().enumerate() {
+            let mut quals = BTreeMap::new();
+            quals.insert(t.name.to_ascii_lowercase(), ti);
+            for chk in &t.checks {
+                scanner.scan_expr(&chk.expr, Some(ti), &quals);
+            }
+            for cfk in &composite_fks[ti] {
+                for (&sc, &tc) in cfk.cols.iter().zip(&cfk.target_cols) {
+                    scanner.uf.union((ti, sc), (cfk.target_table, tc));
+                }
             }
         }
-    }
-    for idx in &raw_indexes {
-        if let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase())
-            && let Some(filter) = &idx.filter
-        {
-            scan_expr_usage(
-                filter,
-                ti,
-                &col_maps[ti],
-                &mut uf,
-                &mut ord_compared,
-                &mut has_int_lit,
-                &mut str_lits,
-            );
+        for idx in &raw_indexes {
+            if let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase())
+                && let Some(filter) = &idx.filter
+            {
+                let mut quals = BTreeMap::new();
+                quals.insert(raw_tables[ti].name.to_ascii_lowercase(), ti);
+                scanner.scan_expr(filter, Some(ti), &quals);
+            }
         }
-    }
-    for tr in &raw_triggers {
-        if let Some(&ti) = table_by_lower.get(&tr.table.to_ascii_lowercase())
-            && let TriggerAction::Insert {
-                target_table,
-                cols,
-                values,
-            } = &tr.action
-            && let Some(&target_ti) = table_by_lower.get(&target_table.to_ascii_lowercase())
-        {
-            let target_cis: Vec<usize> = if cols.is_empty() {
-                (0..raw_tables[target_ti].columns.len()).collect()
-            } else {
-                cols.iter()
-                    .filter_map(|c| col_maps[target_ti].get(&c.to_ascii_lowercase()).copied())
-                    .collect()
-            };
-            for (&tci, v) in target_cis.iter().zip(values) {
-                if let SqlExpr::Col { name, .. } = v
-                    && let Some(&sci) = col_maps[ti].get(&name.to_ascii_lowercase())
+        for tr in &raw_triggers {
+            if let Some(&ti) = table_by_lower.get(&tr.table.to_ascii_lowercase()) {
+                if let Some(when) = &tr.when {
+                    let mut quals = BTreeMap::new();
+                    quals.insert("new".to_string(), ti);
+                    quals.insert("old".to_string(), ti);
+                    scanner.scan_expr(when, None, &quals);
+                }
+                if let TriggerAction::Insert {
+                    target_table,
+                    cols,
+                    values,
+                } = &tr.action
+                    && let Some(&target_ti) = table_by_lower.get(&target_table.to_ascii_lowercase())
                 {
-                    uf.union((ti, sci), (target_ti, tci));
+                    let target_cis: Vec<usize> = if cols.is_empty() {
+                        (0..raw_tables[target_ti].columns.len()).collect()
+                    } else {
+                        cols.iter()
+                            .filter_map(|c| {
+                                col_maps[target_ti].get(&c.to_ascii_lowercase()).copied()
+                            })
+                            .collect()
+                    };
+                    for (&tci, v) in target_cis.iter().zip(values) {
+                        if let SqlExpr::Col { name, .. } = v
+                            && let Some(&sci) = col_maps[ti].get(&name.to_ascii_lowercase())
+                        {
+                            scanner.uf.union((ti, sci), (target_ti, tci));
+                        }
+                    }
                 }
             }
         }
@@ -4377,11 +5383,19 @@ fn emit_temporal_steps(
     }
 
     let mut preds = Vec::new();
+    // N15: one `same_T` frame predicate per table so steps do not repeat every
+    // untouched table's column frame inline.
+    let same_names: Vec<String> = tables
+        .iter()
+        .map(|t| alloc_unique(&format!("same_{}", t.alloy_name), used_names))
+        .collect();
+    for (t, sname) in tables.iter().zip(&same_names) {
+        preds.push(format!("pred {sname} {{\n  {}\n}}", frame_table(t)));
+    }
     let nothing_name = alloc_unique("nothing", used_names);
-    let all_frames: Vec<String> = tables.iter().map(frame_table).collect();
     preds.push(format!(
         "pred {nothing_name} {{\n  {}\n}}",
-        all_frames.join("\n  ")
+        same_names.join(" and ")
     ));
 
     let mut trace_arms = vec![nothing_name];
@@ -4675,9 +5689,9 @@ fn emit_temporal_steps(
                             if fire == AlloyF::True {
                                 lines.push(do_insert);
                             } else {
-                                let no_change = frame_table(target);
+                                let no_change = &same_names[target_ti];
                                 lines.push(format!(
-                                    "(({}) implies {do_insert}) and (({}) implies ({no_change}))",
+                                    "(({}) implies {do_insert}) and (({}) implies {no_change})",
                                     fire.render(),
                                     fire.not().render()
                                 ));
@@ -4687,11 +5701,15 @@ fn emit_temporal_steps(
                 }
             }
 
-            // Frame every table untouched by this step and its triggers.
-            for (ui, u) in tables.iter().enumerate() {
-                if !modified_tables.contains(&ui) {
-                    lines.push(frame_table(u));
-                }
+            // Frame every table untouched by this step and its triggers via `same_T` (N15).
+            let untouched: Vec<&str> = tables
+                .iter()
+                .enumerate()
+                .filter(|(ui, _)| !modified_tables.contains(ui))
+                .map(|(ui, _)| same_names[ui].as_str())
+                .collect();
+            if !untouched.is_empty() {
+                lines.push(untouched.join(" and "));
             }
 
             preds.push(format!(

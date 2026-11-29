@@ -1507,7 +1507,7 @@ impl<'m> Command<'m> {
         opts
     }
 
-    pub fn solve_with<S, F>(&self, make_solver: F) -> Result<Outcome, Vec<Error>>
+    pub fn solve_with<S, F>(&self, mut make_solver: F) -> Result<Outcome, Vec<Error>>
     where
         S: crate::sat::Solver + 'static,
         F: FnMut() -> S,
@@ -1516,7 +1516,13 @@ impl<'m> Command<'m> {
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
         let mut out = if self.is_check {
-            check_with_solver(&bounds, &facts, &self.formula, &opts, make_solver)?
+            if let Some(coi_out) =
+                crate::coi::try_check_coi(&bounds, &facts, &self.formula, &opts, &mut make_solver)?
+            {
+                coi_out
+            } else {
+                check_with_solver(&bounds, &facts, &self.formula, &opts, make_solver)?
+            }
         } else {
             run_with_solver(&bounds, &facts.and(&self.formula), &opts, make_solver)?
         };
