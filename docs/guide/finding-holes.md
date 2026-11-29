@@ -40,8 +40,9 @@ check NotesNeedAccess: FAILS in 3 steps, with 2 people and 1 item
   broken at step 3: Person0 notes Item0, but Item0.canOpen is {Person1}.
 ```
 
-That output is the design's target, not something that runs today
-([DESIGN.md section 9.6](../DESIGN.md#96-stories-and-shrinking)).
+The sharing model runs in [corpus/holes/sharing.als](../../corpus/holes/sharing.als)
+and [crates/elinvar/tests/readme.rs](../../crates/elinvar/tests/readme.rs), producing
+a shrunk story of the same shape ([DESIGN.md section 9.6](../DESIGN.md#96-stories-and-shrinking)).
 
 ## Why small cases are enough to be useful
 
@@ -80,5 +81,4 @@ which is a counterexample, or shows there are none
 ## What it does not do
 
 - It does not check code. It checks the design that was described.
-- It does not prove a promise for every size.
-- It does not handle arithmetic yet ([REQUIREMENTS.md](../../REQUIREMENTS.md) section 6).
+- It does not prove a promise for every size or for unbounded traces ([REQUIREMENTS.md](../../REQUIREMENTS.md) section 6).

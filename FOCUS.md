@@ -5,38 +5,41 @@ the same commit as any change of focus. The reasons and the full record are in
 [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); the plan by phase is in
 [section 11](docs/DESIGN.md#11-roadmap).
 
-Updated 2026-11-28.
+Updated 2026-11-29.
 
 ## Now
 
-Every phase of the roadmap is built. What remains is owed work, below, and the first
-release: CI green on three platforms, then a minimum Rust version and crates published
-(AGENTS.md law 9).
+Every phase of the roadmap is built, plus bounded integers and a pluggable `Solver`
+API. What remains is CI green on three platforms, then publishing the crates with
+MSRV 1.94 (AGENTS.md law 9).
 
 ## Owed
 
 - CI has never run: GitHub refuses the jobs for a billing reason. `cargo x verify` has
   passed on macOS only, so Linux, Windows, and the golden first instances on three
   platforms are unchecked.
-- `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
-  unmodified; the other models that open it use constructs not yet read
-  ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
-- Every corpus file is read, integers included (LOGIC.md section 16): 211 commands agree with
-  Alloy ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)). `handshake` P16 runs out of its comparison budget, and
-  P10 to P14 take seconds where Alloy takes under one.
-- The buffer checks take about 5 s in a release build; every other corpus command is under 1 s.
 
 ## Next, in order
 
-1. CI green, then the owed items above in their order.
+1. CI green on Linux, macOS, and Windows, then the first release.
 
 ## Not now
 
-- Integers, a visualizer, unbounded checking (REQUIREMENTS.md section 6).
+- A visualizer, unbounded checking (REQUIREMENTS.md section 6).
 - The ideas past Alloy in REQUIREMENTS.md section 8: a database schema as a model,
   explaining "no counterexample", checking as you type, comparing two designs.
 
 ## Done lately
+
+- 2026-11-29: every bounded Alloy corpus command agrees (212 of 212, 0 unsettled,
+  `handshake` P16 solved in ~2 s) through tight exact bounds on disjoint extensions,
+  balanced-tree integer adders with native `Xor` and `Maj` gates, and declaration-order
+  symmetry breaking. Future-only temporal formulas unroll with variable loop targets,
+  cutting `buffer` and `trash` checks well below Alloy 6.2.0. Exposed pluggable `Solver`
+  factories (`Finder::with_solver`, `run_with_solver`, `check_with_solver`,
+  `count_with_solver`, `Command::solve_with`), added Alloy times and deltas to
+  `cargo x bench corpus`, enforced exact path casing in `cargo x doc` anchor checks, and
+  added compiled doctests to `elinvar`.
 
 - 2026-11-28: the first agent baseline, Claude Code, 4 of 4 tasks
   ([agents/baselines/claude-code.md](agents/baselines/claude-code.md)). The minimum supported Rust version is 1.94.

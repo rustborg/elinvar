@@ -1,8 +1,10 @@
 # The corpus
 
-Status: phase 3, 2026-11-28. Twelve models are translated and agree with
-their expected answers ([section 6](#6-the-first-ten)), two of them temporal; three planted
-holes are found, the README's sharing example among them.
+Status: phases 1 to 5 built, 2026-11-29. Every file of Alloy's example corpus
+is read and all 212 bounded commands agree with Alloy 6.2.0
+([section 4](#4-expected-answers)); twelve models are also translated in Rust
+([section 6](#6-the-first-ten)), two of them temporal; three planted holes are
+found, the README's sharing example among them.
 
 Elinvar never runs Alloy to build or test ([AGENTS.md](../AGENTS.md) law 2), so part of
 its evidence is a corpus of models with answers that Alloy gave once and
@@ -44,7 +46,7 @@ wrong.
 | static, no integers, opens no module | 33 | translate, phase 2 |
 | static, no integers, opens a module | 23 | translate, phase 2 after the first group; a model that opens `util/ordering` is translated with the order fixed by exact bounds, as Alloy fixes it ([DESIGN.md section 7.5](DESIGN.md#75-symmetry-breaking)) |
 | changing relations and temporal formulas | 4 | translate, phase 3 |
-| integers | 17 | skip while integers are out of scope (REQUIREMENTS.md section 6) |
+| integers | 17 | read and compared once bounded integers were added ([LOGIC.md section 16](LOGIC.md#16-integers)) |
 | no command | 6 | skip: nothing to compare. Two are modules that other models open |
 
 Static, no integers, opens no module (33):
@@ -142,42 +144,34 @@ pinned SHA-256) on every model of `extra/models/` and every planted hole,
 one command at a time, and writes each command's answer to
 `corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
 none. It first ran on 2026-11-28, with a JDK unpacked under
-`target/oracle/`, and answered 214 commands. `cargo x corpus` compares
-every command of every model Elinvar reads with those answers
-(`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them
-with Alloy's 16 integer atoms in every universe, a model's own modules
-read beside it, and a budget of 2,000,000 conflicts per command: 211
-commands agree and none disagrees. Every file is read. One command runs
-out of its budget, the fourth of `puzzles/handshake` (Alloy: 0.8 s); and
-two commands of `temporal/trash` ask for unbounded steps, which
-REQUIREMENTS.md section 6 leaves out.
+`target/oracle/`, and answered 214 commands (two of which error in Alloy
+itself). `cargo x corpus` compares every bounded command of every model
+with those answers (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`),
+reading them with Alloy's 16 integer atoms in every universe, a model's own
+modules read beside it, and a budget of 2,000,000 conflicts per command: all
+212 bounded commands agree, none disagrees, and none runs out of budget. Every
+file is read; two commands of `temporal/trash` ask for unbounded steps
+(`for 1.. steps`), which REQUIREMENTS.md section 6 leaves out.
 
 The Rust translations of `corpus.rs` also say where their expected answers
 came from, before the oracle ran: the model's own `expect` line, its
 authors' comment, or reasoning written beside it. Every one agrees with the
 oracle.
 
-What the oracle does not write yet:
+`corpus/expected.txt` is tab-separated, one row per command: file, 0-based
+command index, label, answer (`SAT`, `UNSAT`, or `ERROR`), and Alloy's time
+in milliseconds (JVM startup included):
 
-- with symmetry breaking off, the number of instances, when enumeration
-  ends within a cap. Alloy's `exec` writes each solution as a file, which
-  makes large counts slow to gather; counts are compared with brute force
-  instead (DESIGN.md section 10);
-- Alloy's run time for `cargo x bench corpus` (R29): `expected.txt` records
-  it, with the JVM's start, and the bench does not read it yet.
-
-A sketch of the file:
-
-```toml
-alloy = "6.2.0"
-commit = "59ba203"
-
-[[command]]
-text = "check NoSelfFather"
-verdict = "none"
-instances = 0
-alloy_ms = 38
+```text
+book/chapter4/grandpa1.als	0	NoSelfFather	UNSAT	275
+examples/toys/ceilingsAndFloors.als	4	BelowToo""	UNSAT	2823
 ```
+
+`cargo x bench corpus` reads those Alloy times and prints them beside
+Elinvar's times and the local baseline (R29). What the oracle does not write
+is instance counts with symmetry breaking off: Alloy's `exec` writes each
+solution as a file, which makes large counts slow to gather; counts are
+compared with brute force instead ([DESIGN.md section 10](DESIGN.md#10-verification)).
 
 The oracle needs Java and the Alloy release, fetched by the verb and
 checked against a pinned hash. It is the one place Java runs (AGENTS.md
@@ -241,25 +235,25 @@ The agent suite retells these as prose ([DESIGN.md section 9.8](DESIGN.md#98-mea
 
 ## 6. The first ten
 
-The phase 2 corpus, by file under `org.alloytools.alloy.extra/extra/models/`,
-with the source of each expected answer. Every command agrees; times are
-from `cargo x corpus` on an Apple M-series laptop on 2026-11-28, release
-build.
+The phase 2 and 3 Rust translations, by file under
+`org.alloytools.alloy.extra/extra/models/`, with the source of each expected
+answer. Every command agrees; times are from `cargo x bench corpus` on an
+Apple M-series laptop on 2026-11-29, release build.
 
 | Model | Commands | Expected answers from | Slowest |
 |---|---|---|---|
-| `book/chapter4/grandpa1` | 3 | comments in the file | 1 ms |
+| `book/chapter4/grandpa1` | 3 | comments in the file | under 1 ms |
 | `book/chapter4/grandpa2` | 2 | comments in the file | under 1 ms |
-| `book/chapter4/grandpa3` | 3 | comments in the file | 2 ms |
+| `book/chapter4/grandpa3` | 3 | comments in the file | under 1 ms |
 | `book/chapter4/filesystem` | 3 | comments in the file | under 1 ms |
 | `book/chapter5/sets1` | 1 | reasoning in `corpus.rs` | under 1 ms |
-| `book/chapter5/sets2` | 1 | reasoning in `corpus.rs` | 0.2 s |
-| `book/chapter5/lists` | 1 | reasoning in `corpus.rs`; `vacuous`, where Alloy says only "no counterexample" | 1 ms |
-| `examples/toys/ceilingsAndFloors` | 5 | `expect` lines | 75 s at scope 10, 28 ms at 6 |
+| `book/chapter5/sets2` | 1 | reasoning in `corpus.rs` | 0.1 s |
+| `book/chapter5/lists` | 1 | reasoning in `corpus.rs`; `vacuous`, where Alloy says only "no counterexample" | under 1 ms |
+| `examples/toys/ceilingsAndFloors` | 5 | `expect` lines | 0.8 s at scope 10, 3 ms at 6 |
 | `book/chapter2/addressBook1a` | 1 | an empty predicate: any case | under 1 ms |
-| `examples/systems/marksweepgc` | 3 | `expect` lines | 2 ms |
-| `examples/temporal/trash` | 8 | reasoning in `corpus.rs`; its two `for 1.. steps` commands, which ask for unbounded traces, are run with 10 steps | 0.6 s |
-| `examples/temporal/buffer` | 5 | reasoning in `corpus.rs` | 10 s |
+| `examples/systems/marksweepgc` | 3 | `expect` lines | 1 ms |
+| `examples/temporal/trash` | 8 | reasoning in `corpus.rs`; its two `for 1.. steps` commands, which ask for unbounded traces, are run with 10 steps | 0.2 s |
+| `examples/temporal/buffer` | 5 | reasoning in `corpus.rs` | 3.8 s |
 
 Read as text only, unmodified, since `util/ordering` is read (LOGIC.md
 section 15.1), in `crates/elinvar-als/tests/text.rs`:
@@ -293,19 +287,12 @@ each a constraint the text says and the reader dropped:
   a dropped constraint is a real counterexample to the weaker model, which
   is why the referee could not catch it; the oracle could.
 
-The other models that open `util/ordering` still do not read: `hotel1` to
-`hotel4` and the appendix E hotels declare a field whose type names another
-field, or overload a field name; `addressBook3a` to `3d` declare a field
-whose type names another field; `ringElection1` and `2` call `first`
-unqualified with two orderings open; `firewire` declares a variable over a
-relation. Each is reported as an error with its line.
+All remaining models that open `util/ordering`, `util/graph`, `util/boolean`,
+`util/relation`, or local modules (`hotel1` to `hotel4`, the appendix E hotels,
+`addressBook3a` to `3d`, `ringElection1` and `2`, `firewire`, and the 17
+integer models) now read unmodified and agree with Alloy in `agrees_with_alloy`.
 
-One command is slow. `check BelowToo'' for 10` of `ceilingsAndFloors` is a
-counting argument in disguise: injective floors and ceilings among as many
-men as platforms. Its proof by clause learning grows like the pigeonhole
-principle's. Elinvar's solver takes 1.4 s at scope 8, 3 to 20 s at 9, and
-75 to 150 s at 10 on that machine, the spread from run to run being the
-machine's load, not the answer, which is the same every time. It is marked
-slow, so `cargo x test` skips it and `cargo x corpus` runs it. Stronger
-symmetry breaking is the known remedy and is not done. The three checks of
-`buffer`, 3 to 10 s each, are marked slow too.
+The three checks of `buffer` (0.5 to 3.8 s each in a release build; Alloy
+takes 11 to 73 s) are marked slow, so `cargo x test` skips them and
+`cargo x corpus` runs them. `ceilingsAndFloors` at scope 10 runs in under
+1 s and is part of `cargo x test`.

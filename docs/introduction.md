@@ -10,9 +10,9 @@ It is a relational model finder in Rust, inspired by
 command, a verdict as data, and a short story when a promise breaks.
 
 Every phase is built: the relational core, finding with a SAT solver, time,
-answers as data and stories, Alloy text, the command line, and MCP. It is not
+integers, answers as data and stories, Alloy text, the command line, and MCP. It is not
 released yet.
-The rest of this book is the plan.
+The rest of this book explains how to use Elinvar and specifies how it works.
 
 ## Reading this book
 

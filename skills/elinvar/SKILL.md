@@ -70,13 +70,16 @@ check NoLeak for 3 but 6 steps
   `elinvar check model.als NAME`.
 
 The subset: signatures (`abstract`, `one`, `lone`, `some`, `extends`, `in`, `var`,
-`enum`), fields with multiplicities and arrows, facts, predicates and functions,
-assertions, `run` and `check` with scopes, steps, and `expect`; the operators of
-relational logic (`. -> + - & ++ <: :> ~ ^ * []`), quantifiers, `let`, comprehension,
-and the temporal operators (`always eventually after before historically once until
-releases since triggered` and `'`). Not read: integers and `#`, `open` and
-`util/ordering`, sequences, strings, field overloading. Each is an `als.unsupported`
-error with its line, never a wrong answer.
+`enum`), fields with multiplicities, arrows, and type-resolved overloading, facts,
+predicates and functions, assertions, `run` and `check` with scopes, bitwidths (`for 5 Int`),
+steps, and `expect`; the operators of relational logic (`. -> + - & ++ <: :> ~ ^ * []`),
+bounded wrapping integers (`#`, `Int`, `int`, `sum`, comparisons, and `util/integer`),
+quantifiers, `let`, comprehension, `open` (`util/ordering`, `util/relation`, `util/graph`,
+`util/boolean`, and local `.als` modules beside the file), and the temporal operators
+(`always eventually after before historically once until releases since triggered` and `'`).
+Not read: sequences, strings, unbounded `1.. steps`, `sum disj`, recursive predicates or
+functions, and other `util/` library modules. Each is an `als.unsupported` error with its
+line, never a wrong answer.
 
 ## What not to claim
 

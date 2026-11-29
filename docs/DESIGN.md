@@ -141,7 +141,7 @@ REQUIREMENTS.md.
 | Crate | Role | From phase |
 |---|---|---|
 | `elinvar-logic` | the relational core: universe, relations, bounds, the syntax tree, instances, traces, the evaluator, and brute-force enumeration | 1 |
-| `elinvar` | the engine and the facade: the model builder, translation, the solver trait and the default solver, symmetry breaking, `run` and `check`, time, shrinking, stories. It re-exports `elinvar-logic` by name | 2 |
+| `elinvar` | the engine and the facade: the model builder, translation, the solver trait and the default solver, symmetry breaking, `run` and `check`, time, shrinking, stories. It re-exports `elinvar-logic` as `elinvar::logic` and its common items in `elinvar::prelude` | 2 |
 | `elinvar-als` | reads Alloy text into a model: parser, name resolution, the type and arity check, scopes | 5 |
 | `elinvar-cli` | the `elinvar` binary: `check`, `run`, `eval`, `explain`, `serve --mcp` | 5 |
 | `elinvar-macros` | a macro or derive for models, only if the builder turns out noisy (R23) | 4, if needed |
@@ -158,17 +158,19 @@ Public paths and source layout:
 - A crate's public API is the `pub use` list in its `lib.rs`. Source
   directories are private modules, so moving code between them never changes
   a public path.
-- `elinvar` re-exports every public item of `elinvar-logic` by name, never
-  by glob, so a user needs one crate.
+- `elinvar` re-exports `elinvar-logic` as `elinvar::logic` (and its common
+  building types in `elinvar::prelude`), so a user needs one crate.
 - White-box tests stay inline in their module. Spec tests that drive a crate
-  live in `src/tests/`, and corpus models in `corpus/` at the workspace root
+  live in `tests/`, and corpus models in `corpus/` at the workspace root
   ([CORPUS.md section 3](CORPUS.md#3-layout)).
 
 ### 5.3 Dependencies
 
 - `elinvar-logic` depends on `serde` and on no other Elinvar crate.
-- `elinvar` depends on `elinvar-logic`, `serde`, and the default solver. The
-  solver is pre-1.0 and pinned exactly, behind one internal module.
+- `elinvar` depends on `elinvar-logic`, `serde`, and `macerator` (pinned
+  exactly, pre-1.0, behind one internal module `bitslice`). The default
+  solver (`Cdcl`) is written inside `elinvar` with no external solver
+  dependency.
 - `elinvar-als` depends on `elinvar`. `elinvar-cli` depends on both.
 - The libraries do no I/O. Only `elinvar-cli` reads files and stdin, and
   nothing touches the network.
@@ -317,10 +319,10 @@ Elinvar has none is open ([section 13](#13-decisions-and-open-questions)).
 
 ### 7.3 From circuit to clauses
 
-Each gate gets a variable, and clauses say the variable equals the gate
-(Tseitin's encoding). The plain form comes first because it is easy to see
-correct. Leaving out the half of each definition the gate's polarity does
-not need is a later optimization, taken only with a measurement.
+Each gate gets a variable, and clauses relate the variable to the gate using
+polarity-aware Plaisted-Greenbaum encoding ([LOGIC.md section 12.4](LOGIC.md#124-clauses)):
+monotone gates (`and`, `or`, `maj`) emit only the polarity directions their
+callers need, while `ite` and `xor` emit both polarities where needed.
 
 ### 7.4 The solver
 
@@ -358,18 +360,14 @@ decision 3, as crates.io shows them on 2026-11-28:
 | `varisat` | 0.2.2, 2020-09-09 | MIT or Apache-2.0 | no release in six years |
 | `rustsat` | 0.7.5, 2026-01-30 | MIT | a common interface and encodings, not a solver; its pure Rust backend, `rustsat-batsat`, wraps `batsat`, and its MiniSat and CaDiCaL backends compile C++ |
 
-Decided on 2026-11-28: Elinvar's own solver, behind the trait, and not
-`batsat`; the table is kept as the record of what was considered.
-What follows was the case for `batsat`, used directly behind Elinvar's trait.
+Decided on 2026-11-28: Elinvar's own solver (`sat::Cdcl`), behind the trait,
+and not `batsat`; the table is kept as the record of what was considered.
 `rustsat` is not the public interface, since that would put a pre-1.0
-third-party trait in Elinvar's signatures ([principle 8](#3-principles)). The choice is
-confirmed in phase 2 by four checks that are not made yet: assumptions and
-a conflict budget are available; a solve stopped by its budget leaves the
-solver usable, for more clauses and another solve; and the same clauses give
-the same model on Linux, macOS, and Windows. The last includes reading how
-the solver uses floating point: activity scores from addition and
-multiplication repeat exactly across processors, a call into the platform's
-math library need not.
+third-party trait in Elinvar's signatures ([principle 8](#3-principles)). The
+in-tree solver supports assumptions and conflict/time budgets, stays usable
+after a budget stop (tested in `sat::tests`), and uses only deterministic
+arithmetic with ties broken by lowest variable index so the same clauses give
+the same model across platforms.
 
 A faster solver written in C is plugged in from outside the workspace: a
 crate that implements `Solver`, which may well go through `rustsat`. The
@@ -915,9 +913,8 @@ and nothing in a later phase delays them (AGENTS.md law 35).
 
 Agent-first does not mean the agent door is built first. The laws under
 "Agents first" in AGENTS.md hold from phase 1: codes, places, data before
-text, no panic, no hang. Phase 5 then has little to add but a parser and a
-thin binary. Whether phase 5 should come before phase 4's polish of the
-Rust front is open ([section 13](#13-decisions-and-open-questions)).
+text, no panic, no hang. Phase 4 ran before phase 5 so stories and shrinking
+were ready for the command line and MCP; both phases are now built.
 
 ## 12. Risks
 
@@ -927,9 +924,9 @@ Rust front is open ([section 13](#13-decisions-and-open-questions)).
   it ranges over; nested quantifiers over a scope of 6 or 7 can already be
   large. Speed is not a first goal (R29), but a check an agent waits a
   minute for is not used. Measured from phase 2 on the corpus.
-- The default solver. `batsat` is small, pre-1.0, and last released in
-  January 2025. It sits behind the trait and one module, and MiniSat's
-  algorithm is small enough to maintain a fork of, or to rewrite.
+- The default solver. Elinvar's own CDCL solver (`sat::Cdcl`) is small and
+  in-tree, and sits behind the `Solver` trait so callers can plug in a faster
+  external solver when needed.
 - The size of Alloy's language. Signatures, multiplicities, modules,
   `util/ordering`, and the type system are a large surface, and agreement
   with Alloy depends on details such as the integer atoms in every universe.
@@ -1029,12 +1026,9 @@ Open:
    selector variables (ruling out all `L` loop targets in one solve when
    unsatisfiable, then picking the earliest `j` under assumptions); with
    past operators, one problem per `(L, j)` unrolls positions by past depth.
-4. Whether phase 5, the agent door, should come before phase 4. For: it is
-   the first door, and reading `.als` early would let the corpus run without
-   hand translation. Against: R16 wants the corpus twice, and stories and
-   shrinking are what make the agent door worth using. Asked on 2026-11-28
-   and left open. Phases 1 to 3 are the same either way, so it needs no
-   answer before phase 3 closes.
+4. Whether phase 5, the agent door, should come before phase 4. Settled on
+   2026-11-28: phase 4 ran first so stories and shrinking were ready for the
+   command line and MCP, and both phases are built.
 5. Compile-time checks beyond the split between expressions and formulas
    ([section 6.4](#64-errors-at-build-time)).
 6. A frame helper in model text, to match R22's in Rust ([section 9.4](#94-model-text)). It

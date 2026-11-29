@@ -1,6 +1,7 @@
 # Requirements
 
-Status: first draft, 2026-11-28. Nothing is built. Items marked **open** are not decided.
+Status: phases 1 to 5 and bounded integers are built, 2026-11-29. Decisions
+are recorded in [docs/DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions).
 
 Facts about Alloy here come from its documentation and from memory. Check each against the
 source before relying on it.
@@ -27,10 +28,10 @@ the code exists and again each time the design changes.
 
 | part of Alloy | what it does | in Elinvar |
 |---|---|---|
-| the language (`.als` files) | signatures, fields, facts, predicates, assertions, `run` and `check` | not at first: models are Rust. Reading `.als` is phase 5 |
+| the language (`.als` files) | signatures, fields, facts, predicates, assertions, `run` and `check` | models are written in Rust or in a documented subset of Alloy 6 (`elinvar-als`) |
 | Kodkod | relational logic with bounds, translated to a boolean circuit, then to clauses for a SAT solver | phases 1 and 2: the core, rebuilt in Rust after its design |
 | symmetry breaking | skips cases that differ only by renaming atoms | phase 2 |
-| SAT solvers (SAT4J, MiniSat, Glucose) | solve the clauses | an existing solver behind a trait |
+| SAT solvers (SAT4J, MiniSat, Glucose) | solve the clauses | Elinvar's own pure-Rust CDCL solver behind a pluggable `Solver` trait |
 | time, from Alloy 6 (Pardinus) | changing relations, `always`, `eventually`, steps | phase 3 |
 | the visualizer | draws an instance | text output, and Graphviz `dot` later |
 | the unbounded backend (nuXmv) | proves a temporal property with no step limit | out of scope |
@@ -153,8 +154,8 @@ Added 2026-11-28.
 ## 7. Open decisions
 
 Decisions and their reasons are recorded in
-[docs/DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions). 3 and 5 have a recommended answer there and are
-still open.
+[docs/DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions). All six initial
+decisions below are now settled.
 
 1. **Licence.** Decided 2026-11-28: MIT OR Apache-2.0. Alloy's repository says its code is
    under the MIT licence for now, and Kodkod and Pardinus are MIT. Code that follows their
@@ -163,14 +164,16 @@ still open.
    and Kodkod and tested against Alloy, not a class-by-class translation. Open within
    that: how much of Kodkod's source is read. Code that follows it keeps its notices
    (open 1).
-3. **The default solver.** Pure Rust candidates to compare: `splr`, `varisat`, `batsat`,
-   and `rustsat` as the common interface. Names from memory; check each is maintained.
+3. **The default solver.** Decided 2026-11-28: Elinvar's own pure-Rust CDCL solver
+   (`sat::Cdcl`), behind the pluggable `Solver` trait, rather than an external pre-1.0
+   crate.
 4. **Whether to read `.als` at all** (phase 5). Decided 2026-11-28: yes, a documented
    subset of Alloy 6, as the text form of a model. It makes Alloy's whole example and test
    suite usable as the corpus with no hand translation, at the cost of a parser and a type
    checker.
-5. **Time: which translation.** Alloy 6 unrolls a trace to a bounded number of steps. Start
-   there.
+5. **Time: which translation.** Settled 2026-11-28 (and refined 2026-11-29): bounded
+   unrolling in the circuit, with variable loop targets when a formula has no past
+   operators and fixed `(L, j)` shapes unrolled by past depth when it does.
 6. **One crate or several.** Decided 2026-11-28: `elinvar-logic` and `elinvar`, split so
    that the evaluator cannot depend on the solver, with `elinvar-als` and `elinvar-cli` in
    phase 5.
