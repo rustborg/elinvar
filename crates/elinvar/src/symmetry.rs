@@ -58,13 +58,20 @@ pub fn predicate(
 ) -> Bool {
     let n = bounds.universe().size() as u64;
     let relations: Vec<_> = bounds.relations().cloned().collect();
+    // LOGIC.md 12.5: relations by arity, then name, as Kodkod orders them
+    // (SymmetryBreaker.relParts at 6e80244); within one, in number order.
+    let mut order: Vec<&Primary> = primaries.iter().collect();
+    order.sort_by(|p, q| {
+        let (r, s) = (&relations[p.relation], &relations[q.relation]);
+        (r.arity(), r.name()).cmp(&(s.arity(), s.name()))
+    });
     let mut parts_out = Vec::new();
     for part in partition(bounds) {
         for pair in part.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let mut xs = Vec::new();
             let mut ys = Vec::new();
-            for p in primaries {
+            for p in order.iter().copied() {
                 if xs.len() == length {
                     break;
                 }
@@ -79,6 +86,16 @@ pub fn predicate(
                     .get(&image)
                     .copied()
                     .unwrap_or(Bool::FALSE);
+                // A pair already compared the other way round adds nothing:
+                // it matters only once the two are equal (Kodkod's
+                // atSameIndex).
+                if xs
+                    .iter()
+                    .zip(&ys)
+                    .any(|(&x0, &y0)| x0 == y && y0 == p.value)
+                {
+                    continue;
+                }
                 xs.push(p.value);
                 ys.push(y);
             }

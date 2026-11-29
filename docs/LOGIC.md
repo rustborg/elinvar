@@ -514,10 +514,15 @@ and upper bound to itself. This is an equivalence relation; its classes,
 each listed in atom order, are the parts of the universe.
 
 For each part and each pair of neighbouring atoms `(a, b)` in it, the
-predicate compares two vectors: the primary variables, in number order,
-whose tuple the swap moves, and the variables of the tuples they are moved
-to. It asks that the first be no greater than the second in lexicographic
-order, false before true, comparing at most 20 entries. The predicate is
+predicate compares two vectors: the primary variables whose tuple the swap
+moves, and the variables of the tuples they are moved to. The primary
+variables are taken relation by relation, in order of arity and then
+name, and within a relation in number order, as Kodkod takes them
+(`SymmetryBreaker.relParts` at `6e80244`). A pair of entries `(y, x)`
+after the pair `(x, y)` is left out: it can only matter once `x` and `y`
+are equal, as Kodkod's `atSameIndex` has it. The predicate asks that the
+first vector be no greater than the second in lexicographic order, false
+before true, comparing at most 20 entries. The predicate is
 on by default and can be turned off. With it on, instances that differ only
 by a renaming of atoms may be left out; a count of instances is meant with
 it off.

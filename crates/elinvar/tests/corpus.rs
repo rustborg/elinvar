@@ -388,7 +388,6 @@ fn ceilings_and_floors() {
 /// (CORPUS.md section 6). `cargo x corpus` runs it; `cargo x test` does
 /// not.
 #[test]
-#[ignore = "slow: one to two minutes in a release build; run by `cargo x corpus`"]
 fn ceilings_and_floors_scope_10() {
     let mut m = Model::new();
     let platform = m.set("Platform");
