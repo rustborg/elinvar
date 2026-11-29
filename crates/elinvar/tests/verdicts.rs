@@ -388,10 +388,24 @@ fn pluggable_solver_runs_checks_and_counts() {
     let mut m = Model::new();
     let p = m.set("Person");
     let k = m.field("knows", &p, &p);
+    let no_self_model = k.intersection(&Expr::iden()).no();
     let out = m
-        .check(&k.intersection(&Expr::iden()).no())
+        .check(&no_self_model)
         .scope(2)
         .solve_with(TinyDpll::default)
         .unwrap();
     assert_eq!(out.verdict, Verdict::Counterexample);
+
+    let report = m
+        .check(&no_self_model)
+        .named("NoSelf")
+        .scope(3)
+        .report_with(TinyDpll::default);
+    assert_eq!(report.verdict, Some(Verdict::Counterexample));
+    assert!(report.fully_shrunk);
+    assert_eq!(
+        report.shrunk_to.as_ref().unwrap().0,
+        vec![("Person".to_string(), 1)]
+    );
+    assert!(report.story.contains("COUNTEREXAMPLE"));
 }

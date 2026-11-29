@@ -715,6 +715,7 @@ pub(crate) fn shrink_tuples(
     states: usize,
     loop_to: usize,
     budget: u64,
+    solver: Box<dyn Solver>,
 ) -> Option<(Next, u64, bool)> {
     let sk = skolemize(formula, bounds);
     let temporal = bounds.relations().any(Relation::is_changing);
@@ -725,7 +726,7 @@ pub(crate) fn shrink_tuples(
         Shape::single(depth)
     };
     let off = Options::default().symmetry_breaking(false);
-    let mut search = Search::new(&sk.bounds, &sk.formula, shape, &off, Box::new(Cdcl::new()));
+    let mut search = Search::new(&sk.bounds, &sk.formula, shape, &off, solver);
     let wrap = |(fixed, states): (Instance, Vec<Instance>)| {
         if temporal {
             let trace = Trace::new(fixed, states, loop_to)

@@ -2,7 +2,7 @@
 //! section 14, R24 to R26, R31).
 
 use crate::model::Command;
-use crate::sat::Budget;
+use crate::sat::{Budget, Cdcl, Solver};
 use crate::solve::{Next, Outcome, Stats, StepLabel, Verdict, shrink_tuples};
 use elinvar_logic::{
     Error, Formula, FormulaKind, Instance, TemporalOp, Trace, TupleSet, evaluate_trace_at,
@@ -366,8 +366,20 @@ impl Command<'_> {
         Sizes(sizes)
     }
 
-    /// Runs the command and returns its result, errors included as data.
+    /// Runs the command with the default solver and returns its result,
+    /// errors included as data.
     pub fn report(&self) -> Report {
+        self.report_with(Cdcl::new)
+    }
+
+    /// Runs the command and shrinks any counterexample using a solver built
+    /// by `make_solver` (R9, DESIGN.md section 7.4). Every instance or trace
+    /// returned is still refereed by `elinvar-logic`.
+    pub fn report_with<S, F>(&self, mut make_solver: F) -> Report
+    where
+        S: Solver + 'static,
+        F: FnMut() -> S,
+    {
         let mut report = Report {
             elinvar: RESULT_VERSION,
             command: if self.is_check { "check" } else { "run" },
@@ -384,11 +396,11 @@ impl Command<'_> {
             stats: Stats::default(),
             story: String::new(),
         };
-        match self.solve() {
+        match self.solve_with(&mut make_solver) {
             Err(errors) => report.errors = errors,
             Ok(out) => {
                 let out = if out.verdict == Verdict::Counterexample {
-                    let (out, shrunk_to, fully) = self.shrink(out);
+                    let (out, shrunk_to, fully) = self.shrink_with(out, &mut make_solver);
                     report.shrunk_to = Some(shrunk_to);
                     report.fully_shrunk = fully;
                     out
@@ -412,7 +424,11 @@ impl Command<'_> {
     }
 
     /// LOGIC.md 14.3: fewer atoms, then fewer tuples.
-    fn shrink(&self, found: Outcome) -> (Outcome, Sizes, bool) {
+    fn shrink_with<S, F>(&self, found: Outcome, make_solver: &mut F) -> (Outcome, Sizes, bool)
+    where
+        S: Solver + 'static,
+        F: FnMut() -> S,
+    {
         let mut best = found;
         let mut cmd = self.clone();
         let mut spent = 0u64;
@@ -427,7 +443,7 @@ impl Command<'_> {
             while k > 0 {
                 let mut trial = cmd.with_scope(&set, k - 1);
                 trial.options = trial.options.budget(left(spent));
-                match trial.solve() {
+                match trial.solve_with(&mut *make_solver) {
                     Ok(out) => {
                         spent += out.stats.conflicts;
                         match out.verdict {
@@ -458,9 +474,14 @@ impl Command<'_> {
                 .as_ref()
                 .map_or((1, 0), |t| (t.states().len(), t.loop_to()));
             let budget = SHRINK_CONFLICTS.saturating_sub(spent);
-            if let Some((next, used, finished)) =
-                shrink_tuples(&bounds, &negated, states, loop_to, budget)
-            {
+            if let Some((next, used, finished)) = shrink_tuples(
+                &bounds,
+                &negated,
+                states,
+                loop_to,
+                budget,
+                Box::new(make_solver()),
+            ) {
                 spent += used;
                 fully = finished;
                 match next {

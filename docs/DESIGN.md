@@ -346,9 +346,9 @@ Assumptions are in the trait from the start because three things need them:
 the next instance (R13), shrinking (R25), and later the explanation of "no
 counterexample" from an unsatisfiable core. Callers plug in an external
 `Solver` through `Finder::with_solver`, `run_with_solver`,
-`check_with_solver`, `count_with_solver`, and `Command::solve_with`; every
-instance or trace returned through a plugged-in solver is still refereed by
-`elinvar-logic` (R15).
+`check_with_solver`, `count_with_solver`, `Command::solve_with`, and
+`Command::report_with`; every instance or trace returned through a plugged-in
+solver is still refereed by `elinvar-logic` (R15).
 
 The default must be pure Rust (R9, R28), deterministic (R14), and under a
 license `cargo deny` accepts. The candidates of REQUIREMENTS.md open
