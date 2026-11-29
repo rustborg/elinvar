@@ -5,7 +5,7 @@
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
 use elinvar::{DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance};
-use elinvar_als::Evaluable;
+use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
 
 /// What a verb produced.
@@ -57,6 +57,25 @@ fn error_output(verb: &'static str, errors: Vec<Error>) -> Output {
     from_reports(vec![Report::of_errors(verb, "", errors)])
 }
 
+/// An error of `code`, with the fix its table gives.
+fn coded(code: &'static str, message: String) -> Error {
+    let fix = all_codes()
+        .into_iter()
+        .find(|c| c.code == code)
+        .map(|c| c.fix)
+        .expect("every code the command line gives is listed");
+    Error::with_fix(code, message, fix)
+}
+
+/// Reads model text, finding the model's own modules beside it as Alloy
+/// finds them; errors become `verb`'s result.
+fn read_model(verb: &'static str, file: &str, text: &str) -> Result<AlsModel, Output> {
+    let loader =
+        |module: &str| std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok();
+    elinvar_als::read_with_loader(file, text, Default::default(), &loader)
+        .map_err(|errors| error_output(verb, errors))
+}
+
 /// `check` and `run`: every command of that kind in the text, or the one
 /// named.
 pub fn solve(
@@ -66,12 +85,9 @@ pub fn solve(
     name: Option<&str>,
     over: Overrides,
 ) -> Output {
-    // The model's own modules, found beside it as Alloy finds them.
-    let loader =
-        |module: &str| std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok();
-    let model = match elinvar_als::read_with_loader(file, text, Default::default(), &loader) {
+    let model = match read_model(verb, file, text) {
         Ok(m) => m,
-        Err(errors) => return error_output(verb, errors),
+        Err(out) => return out,
     };
     let check = verb == "check";
     let chosen: Vec<_> = model
@@ -84,12 +100,7 @@ pub fn solve(
             Some(n) => format!("the file has no {verb} command named `{n}`"),
             None => format!("the file has no {verb} command"),
         };
-        let e = Error::with_fix(
-            "als.no_command",
-            what,
-            "name a command of the file, or give none to run them all",
-        );
-        return error_output(verb, vec![e]);
+        return error_output(verb, vec![coded("als.no_command", what)]);
     }
     // Each command is solved on its own thread; its report depends on it
     // alone, and the reports come back in the file's order (AGENTS.md law 16).
@@ -118,11 +129,7 @@ pub fn solve(
 }
 
 fn eval_error(message: String) -> Output {
-    let fix = elinvar_als::ALS_CODES
-        .iter()
-        .find(|c| c.code == "eval.result")
-        .map_or("", |c| c.fix);
-    let e = Error::with_fix("eval.result", message, fix);
+    let e = coded("eval.result", message);
     Output {
         json: json!({ "errors": [e] }),
         text: format!("error[{}]: {}\n  fix: {}\n", e.code, e.message, e.fix),
@@ -130,18 +137,25 @@ fn eval_error(message: String) -> Output {
     }
 }
 
-/// Rebuilds an instance from its JSON, matching relations by name; names
-/// the model does not have, such as witnesses, are left out.
-fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance, String> {
-    let mut i = Instance::new(u);
+/// The atom names of a JSON array; `missing` when it is not one.
+fn atom_names<'v>(v: &'v Value, missing: &str) -> Result<Vec<&'v str>, String> {
+    Ok(v.as_array()
+        .ok_or(missing)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect())
+}
+
+/// Each relation of an instance's JSON with its name and its tuples, as
+/// atom names.
+#[allow(clippy::type_complexity)]
+fn relation_rows(v: &Value) -> Result<Vec<(&Value, &str, Vec<Vec<&str>>)>, String> {
+    let mut out = Vec::new();
     for r in v["relations"]
         .as_array()
         .ok_or("an instance without relations")?
     {
         let name = r["name"].as_str().ok_or("a relation without a name")?;
-        let Some(rel) = relations.iter().find(|x| x.name() == name) else {
-            continue;
-        };
         let tuples: Vec<Vec<&str>> = r["tuples"]
             .as_array()
             .ok_or("a relation without tuples")?
@@ -152,6 +166,19 @@ fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance,
                     .unwrap_or_default()
             })
             .collect();
+        out.push((r, name, tuples));
+    }
+    Ok(out)
+}
+
+/// Rebuilds an instance from its JSON, matching relations by name; names
+/// the model does not have, such as witnesses, are left out.
+fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance, String> {
+    let mut i = Instance::new(u);
+    for (_, name, tuples) in relation_rows(v)? {
+        let Some(rel) = relations.iter().find(|x| x.name() == name) else {
+            continue;
+        };
         let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
         let set = u
             .tuple_set(rel.arity(), &refs)
@@ -178,12 +205,7 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
     } else {
         return Err("the result has no instance and no trace".to_string());
     };
-    let atoms: Vec<&str> = atoms_of
-        .as_array()
-        .ok_or("the result has no atoms")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let atoms = atom_names(atoms_of, "the result has no atoms")?;
     let mut u = Universe::new(atoms).map_err(|e| e.message)?;
     // LOGIC.md 16.1: a result with integer atoms names their integers.
     if let Some(map) = fixed_v.get("ints").and_then(Value::as_object) {
@@ -269,22 +291,14 @@ pub fn diff(
     new_text: &str,
     over: Overrides,
 ) -> Output {
-    let old_loader = |module: &str| {
-        std::fs::read_to_string(elinvar_als::module_file(old_file, old_text, module)).ok()
+    let old_model = match read_model("diff", old_file, old_text) {
+        Ok(m) => m,
+        Err(out) => return out,
     };
-    let old_model =
-        match elinvar_als::read_with_loader(old_file, old_text, Default::default(), &old_loader) {
-            Ok(m) => m,
-            Err(errors) => return error_output("diff", errors),
-        };
-    let new_loader = |module: &str| {
-        std::fs::read_to_string(elinvar_als::module_file(new_file, new_text, module)).ok()
+    let new_model = match read_model("diff", new_file, new_text) {
+        Ok(m) => m,
+        Err(out) => return out,
     };
-    let new_model =
-        match elinvar_als::read_with_loader(new_file, new_text, Default::default(), &new_loader) {
-            Ok(m) => m,
-            Err(errors) => return error_output("diff", errors),
-        };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
     if let Some(n) = over.steps {
@@ -332,31 +346,12 @@ pub fn import_sql(file: &str, sql: &str) -> Output {
 /// Rebuilds an `Instance` from JSON without needing the model file, using the
 /// relation names and arities recorded in the JSON.
 fn instance_from_json(v: &Value) -> Result<Instance, String> {
-    let atoms: Vec<&str> = v["atoms"]
-        .as_array()
-        .ok_or("an instance without atoms")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let atoms = atom_names(&v["atoms"], "an instance without atoms")?;
     let u = Universe::new(atoms).map_err(|e| e.message)?;
     let mut inst = Instance::new(&u);
-    for r in v["relations"]
-        .as_array()
-        .ok_or("an instance without relations")?
-    {
-        let name = r["name"].as_str().ok_or("a relation without a name")?;
+    for (r, name, tuples) in relation_rows(v)? {
         let arity = r["arity"].as_u64().ok_or("a relation without arity")? as usize;
         let rel = Relation::new(name, arity);
-        let tuples: Vec<Vec<&str>> = r["tuples"]
-            .as_array()
-            .ok_or("a relation without tuples")?
-            .iter()
-            .map(|t| {
-                t.as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default()
-            })
-            .collect();
         let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
         let set = u.tuple_set(arity, &refs).map_err(|e| e.message)?;
         inst.set(&rel, set).map_err(|e| e.message)?;
@@ -364,14 +359,45 @@ fn instance_from_json(v: &Value) -> Result<Instance, String> {
     Ok(inst)
 }
 
+/// `fixed` with the relations of one state of its trace added, over
+/// `fixed`'s universe.
+fn with_state(fixed: &Instance, state: &Instance) -> Result<Instance, String> {
+    let mut combined = fixed.clone();
+    for (r, ts) in state.entries() {
+        let tuples: Vec<_> = ts.iter().collect();
+        let names: Vec<Vec<&str>> = tuples.iter().map(|t| t.names()).collect();
+        let rows: Vec<&[&str]> = names.iter().map(Vec::as_slice).collect();
+        let set = combined
+            .universe()
+            .tuple_set(r.arity(), &rows)
+            .map_err(|e| e.message)?;
+        combined
+            .set(&Relation::new(r.name(), r.arity()), set)
+            .map_err(|e| e.message)?;
+    }
+    Ok(combined)
+}
+
+/// A diagram format by its name, as `--format` and the MCP `render` tool
+/// take it.
+pub fn diagram_format(name: &str) -> Option<DiagramFormat> {
+    match name {
+        "dot" => Some(DiagramFormat::Dot),
+        "mermaid" => Some(DiagramFormat::Mermaid),
+        _ => None,
+    }
+}
+
+fn format_name(format: DiagramFormat) -> &'static str {
+    match format {
+        DiagramFormat::Mermaid => "mermaid",
+        _ => "dot",
+    }
+}
+
 /// `render`: turns a result JSON's instance or trace into Graphviz DOT or
 /// Mermaid (REQUIREMENTS.md section 3).
 pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Output {
-    let fmt_name = match format {
-        DiagramFormat::Dot => "dot",
-        DiagramFormat::Mermaid => "mermaid",
-        _ => "dot",
-    };
     let rendered = if result["instance"].is_object() {
         instance_from_json(&result["instance"]).map(|i| render_instance(&i, format))
     } else if result["trace"].is_object() {
@@ -393,27 +419,7 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
                 }
                 let mut out = String::new();
                 if let Some(k) = state {
-                    // Merge fixed and state k into one instance over fixed's universe.
-                    let mut combined = fixed.clone();
-                    for (r, ts) in states[k].entries() {
-                        let tuples: Vec<Vec<String>> = ts
-                            .iter()
-                            .map(|tup| tup.names().iter().map(|s| (*s).to_string()).collect())
-                            .collect();
-                        let refs: Vec<Vec<&str>> = tuples
-                            .iter()
-                            .map(|row| row.iter().map(String::as_str).collect())
-                            .collect();
-                        let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
-                        let set = combined
-                            .universe()
-                            .tuple_set(r.arity(), &slices)
-                            .map_err(|e| e.message)?;
-                        combined
-                            .set(&Relation::new(r.name(), r.arity()), set)
-                            .map_err(|e| e.message)?;
-                    }
-                    out = render_instance(&combined, format);
+                    out = render_instance(&with_state(&fixed, &states[k])?, format);
                 } else {
                     match format {
                         DiagramFormat::Dot => {
@@ -423,26 +429,7 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
                         _ => out.push_str("digraph elinvar {\n"),
                     }
                     for (k, st) in states.iter().enumerate() {
-                        let mut combined = fixed.clone();
-                        for (r, ts) in st.entries() {
-                            let tuples: Vec<Vec<String>> = ts
-                                .iter()
-                                .map(|tup| tup.names().iter().map(|s| (*s).to_string()).collect())
-                                .collect();
-                            let refs: Vec<Vec<&str>> = tuples
-                                .iter()
-                                .map(|row| row.iter().map(String::as_str).collect())
-                                .collect();
-                            let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
-                            let set = combined
-                                .universe()
-                                .tuple_set(r.arity(), &slices)
-                                .map_err(|e| e.message)?;
-                            combined
-                                .set(&Relation::new(r.name(), r.arity()), set)
-                                .map_err(|e| e.message)?;
-                        }
-                        let sub = render_instance(&combined, format);
+                        let sub = render_instance(&with_state(&fixed, st)?, format);
                         match format {
                             DiagramFormat::Dot => {
                                 out.push_str(&format!(
@@ -488,7 +475,7 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
         Ok(diagram) => Output {
             json: json!({
                 "elinvar": 1,
-                "format": fmt_name,
+                "format": format_name(format),
                 "state": state,
                 "diagram": diagram,
             }),

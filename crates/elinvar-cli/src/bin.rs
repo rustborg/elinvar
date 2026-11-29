@@ -173,14 +173,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--mcp" => a.mcp = true,
             "--dot" => a.format = elinvar::DiagramFormat::Dot,
             "--mermaid" => a.format = elinvar::DiagramFormat::Mermaid,
-            "--format" => match it.next().map(String::as_str) {
-                Some("dot") => a.format = elinvar::DiagramFormat::Dot,
-                Some("mermaid") => a.format = elinvar::DiagramFormat::Mermaid,
-                Some(other) => {
-                    return Err(format!("unknown format `{other}` (use `dot` or `mermaid`)"));
-                }
-                None => return Err("--format needs `dot` or `mermaid`".to_string()),
-            },
+            "--format" => {
+                let name = it.next().ok_or("--format needs `dot` or `mermaid`")?;
+                a.format = verbs::diagram_format(name)
+                    .ok_or_else(|| format!("unknown format `{name}` (use `dot` or `mermaid`)"))?;
+            }
             "--scope" => a.over.scope = Some(number("--scope")?),
             "--steps" => a.over.steps = Some(number("--steps")?),
             "--budget" => a.over.budget = Some(number("--budget")? as u64),
@@ -202,6 +199,26 @@ fn read(path: &str) -> Result<String, String> {
     } else {
         std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
     }
+}
+
+/// The JSON of a result read from `path`.
+fn parse_json(text: &str, path: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(text).map_err(|e| format!("`{}` is not JSON: {e}", display_path(path)))
+}
+
+/// The help of a verb, or `None` for one that has none of its own.
+fn verb_help(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "check" => CHECK_HELP,
+        "run" => RUN_HELP,
+        "diff" => DIFF_HELP,
+        "import" => IMPORT_HELP,
+        "render" => RENDER_HELP,
+        "eval" => EVAL_HELP,
+        "explain" => EXPLAIN_HELP,
+        "serve" => SERVE_HELP,
+        _ => return None,
+    })
 }
 
 fn display_path(path: &str) -> &str {
@@ -274,6 +291,11 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(m) => return usage(&m, HELP, wants_json),
     };
+    let help = verb_help(verb).unwrap_or(HELP);
+    if a.help && verb_help(verb).is_some() {
+        println!("{help}");
+        return ExitCode::SUCCESS;
+    }
     let p: Vec<&str> = a.positional.iter().map(String::as_str).collect();
     match verb.as_str() {
         "--help" | "-h" | "help" => {
@@ -281,15 +303,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "check" | "run" => {
-            let help = if verb == "check" {
-                CHECK_HELP
-            } else {
-                RUN_HELP
-            };
-            if a.help {
-                println!("{help}");
-                return ExitCode::SUCCESS;
-            }
             let (file, name) = match p[..] {
                 [f] => (f, None),
                 [f, n] => (f, Some(n)),
@@ -306,16 +319,12 @@ fn main() -> ExitCode {
             )
         }
         "diff" => {
-            if a.help {
-                println!("{DIFF_HELP}");
-                return ExitCode::SUCCESS;
-            }
             let [old_file, new_file] = p[..] else {
-                return usage("expected OLD and NEW model files", DIFF_HELP, a.json);
+                return usage("expected OLD and NEW model files", help, a.json);
             };
             let (old_text, new_text) = match read_pair(old_file, new_file) {
                 Ok(pair) => pair,
-                Err(m) => return usage(&m, DIFF_HELP, a.json),
+                Err(m) => return usage(&m, help, a.json),
             };
             print(
                 &verbs::diff(
@@ -329,64 +338,40 @@ fn main() -> ExitCode {
             )
         }
         "import" => {
-            if a.help {
-                println!("{IMPORT_HELP}");
-                return ExitCode::SUCCESS;
-            }
             let [file] = p[..] else {
-                return usage("expected FILE (a SQL DDL schema)", IMPORT_HELP, a.json);
+                return usage("expected FILE (a SQL DDL schema)", help, a.json);
             };
             let sql = match read(file) {
                 Ok(t) => t,
-                Err(m) => return usage(&m, IMPORT_HELP, a.json),
+                Err(m) => return usage(&m, help, a.json),
             };
             print(&verbs::import_sql(display_path(file), &sql), a.json)
         }
         "render" => {
-            if a.help {
-                println!("{RENDER_HELP}");
-                return ExitCode::SUCCESS;
-            }
             let [result] = p[..] else {
-                return usage("expected RESULT (a result JSON file)", RENDER_HELP, a.json);
+                return usage("expected RESULT (a result JSON file)", help, a.json);
             };
             let result_text = match read(result) {
                 Ok(r) => r,
-                Err(m) => return usage(&m, RENDER_HELP, a.json),
+                Err(m) => return usage(&m, help, a.json),
             };
-            let value: serde_json::Value = match serde_json::from_str(&result_text) {
+            let value = match parse_json(&result_text, result) {
                 Ok(v) => v,
-                Err(e) => {
-                    return usage(
-                        &format!("`{}` is not JSON: {e}", display_path(result)),
-                        RENDER_HELP,
-                        a.json,
-                    );
-                }
+                Err(m) => return usage(&m, help, a.json),
             };
             print(&verbs::render(&value, a.format, a.state), a.json)
         }
         "eval" => {
-            if a.help {
-                println!("{EVAL_HELP}");
-                return ExitCode::SUCCESS;
-            }
             let [file, result, expr] = p[..] else {
-                return usage("expected FILE, RESULT, and EXPR", EVAL_HELP, a.json);
+                return usage("expected FILE, RESULT, and EXPR", help, a.json);
             };
             let (text, result_text) = match read_pair(file, result) {
                 Ok(pair) => pair,
-                Err(m) => return usage(&m, EVAL_HELP, a.json),
+                Err(m) => return usage(&m, help, a.json),
             };
-            let value: serde_json::Value = match serde_json::from_str(&result_text) {
+            let value = match parse_json(&result_text, result) {
                 Ok(v) => v,
-                Err(e) => {
-                    return usage(
-                        &format!("`{}` is not JSON: {e}", display_path(result)),
-                        EVAL_HELP,
-                        a.json,
-                    );
-                }
+                Err(m) => return usage(&m, help, a.json),
             };
             print(
                 &verbs::eval(
@@ -399,21 +384,11 @@ fn main() -> ExitCode {
                 a.json,
             )
         }
-        "explain" => {
-            if a.help {
-                println!("{EXPLAIN_HELP}");
-                return ExitCode::SUCCESS;
-            }
-            print(&verbs::explain(p.first().copied()), a.json)
-        }
+        "explain" => print(&verbs::explain(p.first().copied()), a.json),
         "serve" => {
-            if a.help || !a.mcp {
+            if !a.mcp {
                 println!("{SERVE_HELP}");
-                return if a.help {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(3)
-                };
+                return ExitCode::from(3);
             }
             mcp::serve();
             ExitCode::SUCCESS

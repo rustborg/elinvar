@@ -183,9 +183,10 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         }
         "render" => {
             let format = match args["format"].as_str() {
-                None | Some("dot") => elinvar::DiagramFormat::Dot,
-                Some("mermaid") => elinvar::DiagramFormat::Mermaid,
-                Some(other) => return Err(format!("unknown format `{other}`")),
+                None => elinvar::DiagramFormat::Dot,
+                Some(name) => {
+                    verbs::diagram_format(name).ok_or_else(|| format!("unknown format `{name}`"))?
+                }
             };
             let state = args["state"].as_u64().map(|n| n as usize);
             Ok(verbs::render(&args["result"], format, state))
@@ -265,11 +266,10 @@ pub fn serve() {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => handle(&msg),
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32700, "message": format!("not JSON: {e}") }
-            })),
+            Err(e) => Some(respond(
+                &Value::Null,
+                Err((-32700, format!("not JSON: {e}"))),
+            )),
         };
         if let Some(r) = reply {
             let _ = writeln!(stdout, "{r}");
