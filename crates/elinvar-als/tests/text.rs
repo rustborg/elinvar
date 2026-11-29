@@ -41,8 +41,15 @@ fn agrees(v: Verdict, expect: u64) -> bool {
     }
 }
 
+fn in_workspace() -> bool {
+    root().join("Cargo.toml").exists()
+}
+
 #[test]
 fn planted_holes_as_text() {
+    if !in_workspace() {
+        return;
+    }
     for file in ["hierarchy.als", "access.als", "sharing.als"] {
         let results = run_all(&root().join("corpus/holes").join(file));
         assert!(!results.is_empty(), "{file}");
@@ -161,6 +168,9 @@ fn errors_have_codes_and_places_in_the_text() {
 /// LOGIC.md 15.3: the reader's codes are those of the spec's table.
 #[test]
 fn codes_match_the_spec() {
+    if !in_workspace() {
+        return;
+    }
     let spec = std::fs::read_to_string(root().join("docs/LOGIC.md")).unwrap();
     let mut in_spec: Vec<&str> = spec
         .lines()
@@ -518,6 +528,59 @@ fn scopes_on_extensions() {
     );
 }
 
+/// LOGIC.md 12.9: a scope of at least the atoms of the set's upper bound
+/// adds nothing. With `exactly 2 B` taking two of `A`'s four atoms, `C`'s
+/// upper bound has two, so `2 C` builds the same circuit as `4 C`.
+#[test]
+fn a_scope_that_covers_the_upper_bound_adds_nothing() {
+    let m = elinvar_als::read(
+        "t.als",
+        "abstract sig A {} sig B extends A {} sig C extends A {}
+         run { some C } for 4 A, exactly 2 B, 2 C
+         run { some C } for 4 A, exactly 2 B, 4 C",
+    )
+    .unwrap();
+    let [two, four] = [0, 1].map(|i| m.command(&m.commands[i]).report());
+    assert_eq!(two.verdict, Some(Verdict::Found));
+    assert_eq!(four.verdict, Some(Verdict::Found));
+    assert_eq!(two.stats.gates, four.stats.gates);
+    assert_eq!(two.stats.primary_variables, four.stats.primary_variables);
+}
+
+/// LOGIC.md 15.1: which function a call means. A qualified `seq/` or
+/// `int/` name is the builtin, called as `f[a, b]` or `a.f[b]` alike; `add`
+/// on integers is util/integer's, not the sequence's; with util/ordering
+/// open, `last` of a sequence is the sequence's and `max` of integers is
+/// util/integer's; and a model's own function means the same called either
+/// way.
+#[test]
+fn calls_resolve_to_the_right_function() {
+    let text = "open util/ordering[Elem]
+        sig Elem {}
+        one sig Box { items: seq Elem }
+        fun pair[a, b: Elem]: set Elem { a + b }
+        check QualifiedSeq {
+            all e: Elem | #Box.items < 3 =>
+                seq/add[Box.items, e] = Box.items.add[e] and
+                Box.items.seq/add[e] = add[Box.items, e]
+        } for 3 Elem, 3 seq
+        check QualifiedInt {
+            int[int/plus[1, 2]] = 3 and int[integer/plus[1, 2]] = 3
+        } for 1 Elem, 4 Int
+        check IntegerAdd { int[add[1, 2]] = 3 and int[1.add[2]] = 3 } for 1 Elem, 4 Int
+        check SequenceLast {
+            #Box.items = 1 => last[Box.items] = Box.items[0]
+        } for 3 Elem, 3 seq
+        check IntegerMax { int[max[Int[1] + Int[3]]] = 3 } for 1 Elem, 4 Int
+        check OwnFunction { all x, y: Elem | x.pair[y] = pair[x, y] } for 3 Elem";
+    let m = elinvar_als::read("calls.als", text).unwrap();
+    for c in &m.commands {
+        let r = m.command(c).report();
+        assert_eq!(r.verdict, Some(Verdict::Holds), "{}: {}", c.name, r.story);
+    }
+    assert_eq!(m.commands.len(), 6);
+}
+
 /// LOGIC.md 15.1: sequences (`seq T`, `seq/Int`, `for N seq`, `util/sequniv`)
 /// and the remaining `util/integer` helpers (`max`, `min`, `next`, `prev`,
 /// `prevs`, `nexts`).
@@ -585,5 +648,29 @@ fn sequences_and_int_helpers() {
             ("AppendLen".to_string(), Some(Verdict::Holds)),
             ("IntHelpers".to_string(), Some(Verdict::Holds)),
         ]
+    );
+}
+
+#[test]
+fn module_file_supports_windows_and_unix_paths() {
+    assert_eq!(
+        elinvar_als::module_file("a/b/main.als", "sig A {}", "helper"),
+        "a/b/helper.als"
+    );
+    assert_eq!(
+        elinvar_als::module_file("a/b/main.als", "module b/main\nsig A {}", "sub/helper"),
+        "a/sub/helper.als"
+    );
+    assert_eq!(
+        elinvar_als::module_file(r"C:\work\dir\main.als", "sig A {}", "helper"),
+        r"C:\work\dir\helper.als"
+    );
+    assert_eq!(
+        elinvar_als::module_file(
+            r"C:\work\b\main.als",
+            "module b/main\nsig A {}",
+            "sub/helper"
+        ),
+        r"C:\work\sub\helper.als"
     );
 }

@@ -485,4 +485,66 @@ fn unsat_core_explains_holds_and_vacuous() {
             .story
             .contains("conflicting rules: NonEmpty, Empty")
     );
+
+    // Vacuous model where `!assertion` implies `NonEmpty`: the vacuous core
+    // must still include `NonEmpty`, not drop it via `!assertion`.
+    let mut vac2 = Model::new();
+    let task = vac2.set("Task");
+    let deps = vac2.field("depends", &task, &task);
+    let t = Variable::new("t");
+    let te = Expr::variable(&t);
+    vac2.fact_named("NonEmpty", task.some());
+    vac2.fact_named(
+        "EveryTaskDepends",
+        Formula::all(vec![Decl::new(&t, &task)], &te.join(&deps).some()),
+    );
+    vac2.fact_named(
+        "Acyclic",
+        Formula::no(
+            vec![Decl::new(&t, &task)],
+            &te.is_in(&te.join(&deps.closure())),
+        ),
+    );
+    let one_dep = Formula::all(vec![Decl::new(&t, &task)], &te.join(&deps).one());
+    let vac2_report = vac2
+        .check(&one_dep)
+        .named("OneDep")
+        .scope(3)
+        .report_explained();
+    assert_eq!(vac2_report.verdict, Some(Verdict::Vacuous));
+    let vac2_core = vac2_report.core.as_ref().expect("vacuous core");
+    assert!(
+        vac2_core.used.contains(&"NonEmpty".to_string()),
+        "NonEmpty must be in conflicting rules: {:?}",
+        vac2_core.used
+    );
+    assert!(vac2_core.used.contains(&"EveryTaskDepends".to_string()));
+    assert!(vac2_core.used.contains(&"Acyclic".to_string()));
+}
+
+#[test]
+fn render_dot_newline_and_mermaid_n_underscore_names() {
+    use elinvar::logic::Instance;
+    use elinvar::{DiagramFormat, render_instance, render_states};
+
+    let u = Universe::new(["person_1", "in_stock"]).unwrap();
+    let p = Relation::unary("person_set");
+    let rel = Relation::binary("in_stock");
+    let mut inst = Instance::new(&u);
+    inst.set(&p, u.tuple_set(1, &[&["person_1"]]).unwrap())
+        .unwrap();
+    inst.set(&rel, u.tuple_set(2, &[&["person_1", "in_stock"]]).unwrap())
+        .unwrap();
+
+    // DOT label newline must be `\n`, not double-escaped `\\n`.
+    let dot = render_instance(&inst, DiagramFormat::Dot);
+    assert!(dot.contains("person_1\\n(person_set)"), "{dot}");
+    assert!(!dot.contains("person_1\\\\n"), "{dot}");
+
+    // Mermaid trace rendering must not corrupt `n_` inside atom or relation names.
+    let mmd = render_states(&inst, &[inst.clone()], None, DiagramFormat::Mermaid);
+    assert!(mmd.contains("person_1"), "{mmd}");
+    assert!(mmd.contains("in_stock"), "{mmd}");
+    assert!(!mmd.contains("persos0_1"), "{mmd}");
+    assert!(!mmd.contains("is0_stock"), "{mmd}");
 }

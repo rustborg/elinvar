@@ -303,7 +303,7 @@ impl Model {
         if let Some(s) = self.sets.last_mut() {
             s.one = true;
         }
-        self.fact(e.one());
+        self.fact_named(format!("sig {name}"), e.one());
         e
     }
 
@@ -1014,8 +1014,14 @@ impl<'m> Command<'m> {
             {
                 continue;
             }
-            // A bound no smaller than the parent's atoms says nothing.
-            let room = self.size_of(m.top(i)).map_or(0, |(n, _)| n);
+            // LOGIC.md 12.9: a scope no smaller than the set's upper bound
+            // says nothing, as Alloy's BoundsComputer adds no fact when
+            // `upper.size() <= n`. Without bounds, the top-level set's atoms,
+            // which hold that upper bound, stand in for it.
+            let room = match bounds.and_then(|b| b.upper(&m.sets[i].relation)) {
+                Some(upper) => upper.len(),
+                None => self.size_of(m.top(i)).map_or(0, |(n, _)| n),
+            };
             if !*exact && *k >= room {
                 continue;
             }
@@ -1431,7 +1437,32 @@ impl<'m> Command<'m> {
     /// by extracting a minimal unsatisfiable core of the model's named rules
     /// (REQUIREMENTS.md section 8). Returns `Ok(None)` if a counterexample
     /// exists, if this is a `run` command, or if the budget runs out.
+    ///
+    /// When the rules alone are unsatisfiable (`vacuous`), explains why the
+    /// rules contradict each other without conjoining `!assertion`.
     pub fn explain_holds(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
+        if !self.is_check {
+            return Ok(None);
+        }
+        if let Some(core) = self.explain_vacuous()? {
+            return Ok(Some(core));
+        }
+        self.explain_assertion()
+    }
+
+    pub(crate) fn explain_vacuous(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
+        if !self.is_check {
+            return Ok(None);
+        }
+        let bounds = self.bounds()?;
+        let mut rules = self.model.named_facts();
+        rules.extend(self.scope_facts(Some(&bounds)));
+        rules.extend(self.extra_facts.iter().cloned());
+        // `!falsity == truth`, so `explain_core` minimizes the conflicting rules alone.
+        explain_core(&bounds, &rules, &Formula::falsity(), &self.options)
+    }
+
+    pub(crate) fn explain_assertion(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
         if !self.is_check {
             return Ok(None);
         }

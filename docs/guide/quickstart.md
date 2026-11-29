@@ -7,9 +7,11 @@ This page takes you from zero to finding and fixing your first design bug in a f
 Elinvar is a single Rust binary with no Java, Python, or C runtime required.
 
 ```sh
-cargo install --path crates/elinvar-cli
+cargo install elinvar-cli
 elinvar --version
 ```
+
+(Or from a local checkout: `cargo install --path crates/elinvar-cli`.)
 
 Check that it runs cleanly. You can get help for any command with `elinvar --help` or
 `elinvar <verb> --help`.
@@ -125,7 +127,7 @@ Output (exit code `0`):
 check EveryoneHasATop: holds
   searched every case up to Employee: 4; a larger case might still break it.
   used rules: field manager, fact Acyclic
-  unused rules: fact 1, fact Redundant
+  unused rules: fact Redundant
 ```
 
 Not only does the promise now hold up to 4 employees, `--explain` also spots that

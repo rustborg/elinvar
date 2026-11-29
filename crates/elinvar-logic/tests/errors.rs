@@ -221,8 +221,13 @@ fn errors_serialize_with_code_fix_and_place() {
 /// the text reader, is in `CODES`, and every code in `CODES` is in a table.
 #[test]
 fn codes_match_the_spec() {
-    let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/LOGIC.md"))
-        .unwrap();
+    let spec_path =
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/LOGIC.md"));
+    if !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml")).exists() {
+        // Unpacked crate tarball without the workspace's docs/ directory.
+        return;
+    }
+    let spec = std::fs::read_to_string(spec_path).unwrap();
     let is_code = |c: &&str| {
         c.split_once('.').is_some_and(|(a, b)| {
             !a.is_empty()

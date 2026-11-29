@@ -438,10 +438,13 @@ impl Command<'_> {
     /// established it (REQUIREMENTS.md section 8).
     pub fn report_explained(&self) -> Report {
         let mut report = self.report();
-        if matches!(report.verdict, Some(Verdict::Holds | Verdict::Vacuous))
-            && let Ok(core) = self.explain_holds()
-        {
-            report.core = core;
+        let explained = match report.verdict {
+            Some(Verdict::Vacuous) => self.explain_vacuous().ok().flatten(),
+            Some(Verdict::Holds) => self.explain_assertion().ok().flatten(),
+            _ => None,
+        };
+        if let Some(core) = explained {
+            report.core = Some(core);
             report.story = story(&report);
         }
         report
@@ -498,7 +501,7 @@ impl Command<'_> {
                 .as_ref()
                 .map_or((1, 0), |t| (t.states().len(), t.loop_to()));
             let budget = SHRINK_CONFLICTS.saturating_sub(spent);
-            if let Some((next, used, finished)) = shrink_tuples(
+            match shrink_tuples(
                 &bounds,
                 &negated,
                 states,
@@ -506,16 +509,22 @@ impl Command<'_> {
                 budget,
                 Box::new(make_solver()),
             ) {
-                spent += used;
-                fully = finished;
-                match next {
-                    Next::Instance(i) => best.instance = Some(i),
-                    Next::Trace(t) => {
-                        best.labels = self.model.labels(&t);
-                        best.trace = Some(t);
+                Some((next, used, finished)) => {
+                    spent += used;
+                    fully = finished;
+                    match next {
+                        Next::Instance(i) => best.instance = Some(i),
+                        Next::Trace(t) => {
+                            best.labels = self.model.labels(&t);
+                            best.trace = Some(t);
+                        }
+                        Next::Done | Next::Unknown => {}
                     }
-                    Next::Done | Next::Unknown => {}
                 }
+                // `best` is an instance of these bounds, so no instance at
+                // all means the budget ran out before the first one: the
+                // tuples were not shrunk (AGENTS.md law 14).
+                None => fully = false,
             }
         }
         best.stats.conflicts += spent;

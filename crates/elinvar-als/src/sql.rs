@@ -9,11 +9,18 @@ use std::fmt::Write as _;
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[must_use]
 pub struct SqlImport {
     /// Generated Alloy 6 model text.
     pub model: String,
     /// Table names imported, in declaration order.
     pub tables: Vec<String>,
+}
+
+impl std::fmt::Display for SqlImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.model)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

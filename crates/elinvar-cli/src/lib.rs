@@ -1,6 +1,11 @@
-//! The verbs of the `elinvar` command line and its MCP server, as a library
-//! the binary and the agent suite share (DESIGN.md sections 9.3, 9.7, and
-//! 9.8).
+//! The `elinvar` command-line binary and its MCP server (DESIGN.md sections
+//! 9.3, 9.7, and 9.8).
+//!
+//! This crate is distributed primarily for the `elinvar` executable. Its
+//! library modules are internal to the workspace (`xtask` and integration
+//! tests) and are not part of the stable public Rust API.
 
+#[doc(hidden)]
 pub mod mcp;
+#[doc(hidden)]
 pub mod verbs;

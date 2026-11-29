@@ -105,16 +105,15 @@ fn emit_dot_body(out: &mut String, snap: &Snapshot, prefix: &str, indent: &str) 
     for (atom, labels) in &snap.tags {
         let id = format!("{prefix}{atom}");
         let shown = if labels.is_empty() {
-            atom.clone()
+            dot_escape(atom)
         } else {
-            format!("{atom}\\n({})", labels.join(", "))
+            format!(
+                "{}\\n({})",
+                dot_escape(atom),
+                dot_escape(&labels.join(", "))
+            )
         };
-        let _ = writeln!(
-            out,
-            "{indent}\"{}\" [label=\"{}\"];",
-            dot_escape(&id),
-            dot_escape(&shown)
-        );
+        let _ = writeln!(out, "{indent}\"{}\" [label=\"{shown}\"];", dot_escape(&id),);
     }
     for (from, to, label) in &snap.edges {
         let _ = writeln!(
@@ -167,14 +166,29 @@ pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
     out
 }
 
-/// Renders a [`TraceReport`] (one state if `state` is `Some`, or every state
-/// as a subgraph with step labels if `state` is `None`).
+/// Renders a sequence of trace `states` sharing `fixed` relations (one state if
+/// `state` is `Some`, or every state as a subgraph if `state` is `None`).
 #[must_use]
-pub fn render_trace(trace: &TraceReport, state: Option<usize>, format: DiagramFormat) -> String {
+pub fn render_states(
+    fixed: &Instance,
+    states: &[Instance],
+    state: Option<usize>,
+    format: DiagramFormat,
+) -> String {
+    render_states_with_notes(fixed, states, &[], state, format)
+}
+
+fn render_states_with_notes(
+    fixed: &Instance,
+    states: &[Instance],
+    notes: &[String],
+    state: Option<usize>,
+    format: DiagramFormat,
+) -> String {
     let mut out = String::new();
     if let Some(k) = state {
-        let mut list = vec![&trace.fixed];
-        if let Some(s) = trace.states.get(k) {
+        let mut list = vec![fixed];
+        if let Some(s) = states.get(k) {
             list.push(s);
         }
         let snap = snapshot_of(&list);
@@ -199,21 +213,13 @@ pub fn render_trace(trace: &TraceReport, state: Option<usize>, format: DiagramFo
     match format {
         DiagramFormat::Dot => {
             out.push_str("digraph elinvar {\n  rankdir=LR;\n  node [shape=box];\n");
-            for (k, s) in trace.states.iter().enumerate() {
-                let snap = snapshot_of(&[&trace.fixed, s]);
-                let step_note = trace
-                    .steps
-                    .get(k)
-                    .and_then(|st| {
-                        st.action
-                            .as_ref()
-                            .map(|a| format!("{a}({})", st.args.join(", ")))
-                    })
-                    .map_or_else(String::new, |a| format!(" - next: {a}"));
+            for (k, s) in states.iter().enumerate() {
+                let snap = snapshot_of(&[fixed, s]);
+                let step_note = notes.get(k).map(String::as_str).unwrap_or("");
                 let _ = writeln!(
                     out,
                     "  subgraph cluster_state_{k} {{\n    label=\"state {k}{}\";",
-                    dot_escape(&step_note)
+                    dot_escape(step_note)
                 );
                 emit_dot_body(&mut out, &snap, &format!("s{k}_"), "    ");
                 out.push_str("  }\n");
@@ -222,8 +228,8 @@ pub fn render_trace(trace: &TraceReport, state: Option<usize>, format: DiagramFo
         }
         DiagramFormat::Mermaid => {
             out.push_str("flowchart LR\n");
-            for (k, s) in trace.states.iter().enumerate() {
-                let snap = snapshot_of(&[&trace.fixed, s]);
+            for (k, s) in states.iter().enumerate() {
+                let snap = snapshot_of(&[fixed, s]);
                 let _ = writeln!(out, "  subgraph state_{k}[\"state {k}\"]");
                 emit_mermaid_body(&mut out, &snap, &format!("s{k}_"), "    ");
                 out.push_str("  end\n");
@@ -231,6 +237,26 @@ pub fn render_trace(trace: &TraceReport, state: Option<usize>, format: DiagramFo
         }
     }
     out
+}
+
+/// Renders a [`TraceReport`] (one state if `state` is `Some`, or every state
+/// as a subgraph with step labels if `state` is `None`).
+#[must_use]
+pub fn render_trace(trace: &TraceReport, state: Option<usize>, format: DiagramFormat) -> String {
+    let notes: Vec<String> = (0..trace.states.len())
+        .map(|k| {
+            trace
+                .steps
+                .get(k)
+                .and_then(|st| {
+                    st.action
+                        .as_ref()
+                        .map(|a| format!(" - next: {a}({})", st.args.join(", ")))
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    render_states_with_notes(&trace.fixed, &trace.states, &notes, state, format)
 }
 
 /// Renders a [`Report`]'s instance or trace as Graphviz DOT or Mermaid.

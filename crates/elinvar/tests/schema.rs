@@ -139,6 +139,14 @@ fn every_kind_of_result_validates() {
 
 #[test]
 fn model_codes_match_the_spec_and_every_code_is_explained() {
+    for c in elinvar::codes() {
+        assert_eq!(elinvar::explain(c.code).unwrap().code, c.code);
+        assert!(!c.fix.is_empty() && !c.when.is_empty(), "{}", c.code);
+    }
+    if !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml")).exists() {
+        // Unpacked crate tarball without the workspace's docs/ directory.
+        return;
+    }
     let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/LOGIC.md"))
         .unwrap();
     let mut in_spec: Vec<&str> = spec
@@ -153,8 +161,4 @@ fn model_codes_match_the_spec_and_every_code_is_explained() {
     in_spec.sort_unstable();
     in_code.sort_unstable();
     assert_eq!(in_spec, in_code);
-    for c in elinvar::codes() {
-        assert_eq!(elinvar::explain(c.code).unwrap().code, c.code);
-        assert!(!c.fix.is_empty() && !c.when.is_empty(), "{}", c.code);
-    }
 }

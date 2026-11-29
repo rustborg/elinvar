@@ -62,6 +62,7 @@ pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Er
 
 /// One command of the file, ready to run.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CommandSpec {
     /// Its label, or the predicate or assertion it names, or `run$k`.
     pub name: String,
@@ -84,6 +85,7 @@ pub struct CommandSpec {
 
 /// A model read from text, with its commands.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AlsModel {
     /// The model.
     pub model: Model,
@@ -259,6 +261,7 @@ struct Reader<'t> {
 
 /// An expression or a formula read in a model's context.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Evaluable {
     /// An expression.
     Expr(Expr),
@@ -269,18 +272,29 @@ pub enum Evaluable {
 }
 
 /// Reads model text and then `expression` in its context, as `elinvar
+/// eval` does, using `loader` for local modules.
+pub fn read_with_expression_loader(
+    file: &str,
+    text: &str,
+    expression: &str,
+    loader: Loader<'_>,
+) -> Result<(AlsModel, Evaluable), Vec<Error>> {
+    let tokens = crate::parse::Lexer::tokens("expression", expression).map_err(|e| vec![e])?;
+    let mut parser = crate::parse::Parser::new("expression", tokens);
+    let node = parser.expr(0).map_err(|e| vec![e])?;
+    parser.at_end().map_err(|e| vec![e])?;
+    read_inner(file, text, Some(&node), ReadOptions::default(), loader)
+        .map(|(m, t)| (m, t.expect("an expression was given")))
+}
+
+/// Reads model text and then `expression` in its context, as `elinvar
 /// eval` does.
 pub fn read_with_expression(
     file: &str,
     text: &str,
     expression: &str,
 ) -> Result<(AlsModel, Evaluable), Vec<Error>> {
-    let tokens = crate::parse::Lexer::tokens("expression", expression).map_err(|e| vec![e])?;
-    let mut parser = crate::parse::Parser::new("expression", tokens);
-    let node = parser.expr(0).map_err(|e| vec![e])?;
-    parser.at_end().map_err(|e| vec![e])?;
-    read_inner(file, text, Some(&node), ReadOptions::default(), &no_modules)
-        .map(|(m, t)| (m, t.expect("an expression was given")))
+    read_with_expression_loader(file, text, expression, &no_modules)
 }
 
 /// The modules Elinvar reads besides `util/ordering` (LOGIC.md 15.1), in
@@ -509,18 +523,29 @@ pub fn module_file(opening_file: &str, opening_text: &str, module: &str) -> Stri
         .and_then(|l| l.strip_prefix("module "))
         .and_then(|l| l.split_whitespace().next())
         .map(|m| m.split('[').next().unwrap_or(m).to_string());
-    let mut dir: Vec<&str> = opening_file.split('/').collect();
+    let sep = if opening_file.contains('\\') && !opening_file.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut dir: Vec<&str> = opening_file.split(['/', '\\']).collect();
     dir.pop();
     if let Some(m) = declared {
         for _ in 1..m.split('/').count() {
             dir.pop();
         }
     }
-    let mut path = dir.join("/");
+    let sep_s = sep.to_string();
+    let mut path = dir.join(&sep_s);
     if !path.is_empty() {
-        path.push('/');
+        path.push(sep);
     }
-    format!("{path}{module}.als")
+    let module_path = if sep == '\\' {
+        module.replace('/', "\\")
+    } else {
+        module.to_string()
+    };
+    format!("{path}{module_path}.als")
 }
 
 /// The parameters of the main module become signatures when nothing
@@ -915,7 +940,8 @@ impl<'t> Reader<'t> {
                 match s.mult {
                     Some(m) if !top_one => {
                         let f = e.apply_multiplicity(mult(m));
-                        self.m.fact(if s.var { f.always() } else { f });
+                        self.m
+                            .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
                     }
                     _ => {}
                 }
@@ -950,7 +976,8 @@ impl<'t> Reader<'t> {
                 .collect();
             if let Some(first) = children.first() {
                 let union = children[1..].iter().fold(first.clone(), |a, b| a.union(b));
-                self.m.fact(parent.equals(&union));
+                self.m
+                    .fact_named(format!("sig {name}"), parent.equals(&union));
             }
         }
     }
@@ -1052,7 +1079,9 @@ impl<'t> Reader<'t> {
                 }
                 Some(t)
             }
-            K::None | K::Univ | K::Iden | K::IntToSet(_) => None,
+            // An integer as a set is its atom, of `Int` (LOGIC.md 15.1).
+            K::IntToSet(_) => Some(vec![vec!["Int".to_string()]]),
+            K::None | K::Univ | K::Iden => None,
         }
     }
 
@@ -1233,7 +1262,10 @@ impl<'t> Reader<'t> {
                         };
                         let f =
                             Formula::all(vec![Decl::new(&this, &owner)], &Formula::and_all(facts));
-                        self.m.fact(if d.var { f.always() } else { f });
+                        self.m.fact_named(
+                            format!("field {fname}"),
+                            if d.var { f.always() } else { f },
+                        );
                         declared_here.push(rel.clone());
                         self.fields.push((fname.clone(), rel, sig_name.clone()));
                     }
@@ -1253,7 +1285,10 @@ impl<'t> Reader<'t> {
                         }
                         let f =
                             Formula::all(vec![Decl::new(&this, &owner)], &Formula::and_all(parts));
-                        self.m.fact(if d.var { f.always() } else { f });
+                        self.m.fact_named(
+                            format!("sig {sig_name} disj fields"),
+                            if d.var { f.always() } else { f },
+                        );
                     }
                 }
             }
@@ -2579,7 +2614,10 @@ impl<'t> Reader<'t> {
                         }
                     }
                     // `f[x]` calls `f` when it has parameters; a function with
-                    // none is a relation, and `f[x]` joins it: `x.f`.
+                    // none is a relation, and `f[x]` joins it: `x.f`. Only the
+                    // bracket form's arguments go through `argument`, which
+                    // picks the ordering of `first` or `last` by the parameter
+                    // (LOGIC.md 15.1); a receiver is read as it stands.
                     if self.param_count(f).is_some_and(|k| k > 0) {
                         let vals = match recv {
                             None => args

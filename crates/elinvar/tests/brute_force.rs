@@ -38,6 +38,7 @@ fn solver_set(b: &Bounds, f: &Formula) -> BTreeSet<String> {
             Next::Done => return out,
             Next::Trace(_) => panic!("these problems have no changing relation"),
             Next::Unknown => panic!("unlimited budget ran out"),
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 }
@@ -313,6 +314,7 @@ fn random_formulas_agree_with_brute_force() {
 /// The bit-sliced counter (DESIGN.md section 10) against the plain one:
 /// the same count on the known counts of LOGIC.md section 8, at four atoms,
 /// and on every random problem.
+#[cfg(feature = "bitslice")]
 #[test]
 fn bitsliced_counts_agree_with_the_plain_counter() {
     use elinvar::count_bitsliced;
@@ -355,6 +357,7 @@ fn bitsliced_counts_agree_with_the_plain_counter() {
 /// R18 at five atoms, 2^25 instances of one binary relation, which only
 /// the bit-sliced counter enumerates in reasonable time: the solver, with
 /// symmetry breaking off, and brute force agree with the known counts.
+#[cfg(feature = "bitslice")]
 #[test]
 fn five_atoms_against_known_counts() {
     use elinvar::count_bitsliced;

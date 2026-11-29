@@ -10,8 +10,10 @@ same JSON.
 Install the binary once:
 
 ```sh
-cargo install --path crates/elinvar-cli
+cargo install elinvar-cli
 ```
+
+(Or from a local checkout: `cargo install --path crates/elinvar-cli`.)
 
 Add Elinvar to your MCP client configuration (Claude Code, Claude Desktop, Cursor, etc.):
 

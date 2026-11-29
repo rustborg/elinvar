@@ -42,7 +42,7 @@ pub use bitslice::count_bitsliced;
 pub use diff::{DiffReport, DiffVerdict, diff_models};
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};
-pub use render::{DiagramFormat, render_instance, render_report, render_trace};
+pub use render::{DiagramFormat, render_instance, render_report, render_states, render_trace};
 pub use report::{
     Change, RESULT_SCHEMA, RESULT_VERSION, Report, SHRINK_CONFLICTS, Sizes, StepReport,
     TraceReport, story,

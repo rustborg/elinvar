@@ -145,6 +145,44 @@ fn tools() -> Value {
     ])
 }
 
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+    }
+}
+
+fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    match opt_u64(args, key)? {
+        None => Ok(None),
+        Some(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| format!("`{key}` is out of range")),
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("`{key}` must be a boolean")),
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a string")),
+    }
+}
+
 fn call(name: &str, args: &Value) -> Result<Output, String> {
     let model = || {
         args["model"]
@@ -152,19 +190,19 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             .ok_or_else(|| "`model` must be the model's text".to_string())
     };
     let over = Overrides {
-        scope: args["scope"].as_u64().map(|n| n as usize),
-        steps: args["steps"].as_u64().map(|n| n as usize),
-        budget: args["budget"].as_u64(),
-        explain: args["explain"].as_bool().unwrap_or(false),
+        scope: opt_usize(args, "scope")?,
+        steps: opt_usize(args, "steps")?,
+        budget: opt_u64(args, "budget")?,
+        explain: opt_bool(args, "explain")?,
     };
     match name {
         "check" | "run" => {
             let verb = if name == "check" { "check" } else { "run" };
-            Ok(verbs::solve(
+            Ok(verbs::solve_inline(
                 verb,
                 "model.als",
                 model()?,
-                args["command"].as_str(),
+                opt_str(args, "command")?,
                 over,
             ))
         }
@@ -175,28 +213,28 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let new = args["new_model"]
                 .as_str()
                 .ok_or("`new_model` must be the new model's text")?;
-            Ok(verbs::diff("old.als", old, "new.als", new, over))
+            Ok(verbs::diff_inline("old.als", old, "new.als", new, over))
         }
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
             Ok(verbs::import_sql("schema.sql", sql))
         }
         "render" => {
-            let format = match args["format"].as_str() {
+            let format = match opt_str(args, "format")? {
                 None => elinvar::DiagramFormat::Dot,
                 Some(name) => {
                     verbs::diagram_format(name).ok_or_else(|| format!("unknown format `{name}`"))?
                 }
             };
-            let state = args["state"].as_u64().map(|n| n as usize);
+            let state = opt_usize(args, "state")?;
             Ok(verbs::render(&args["result"], format, state))
         }
         "eval" => {
             let expr = args["expression"]
                 .as_str()
                 .ok_or("`expression` must be text")?;
-            let state = args["state"].as_u64().unwrap_or(0) as usize;
-            Ok(verbs::eval(
+            let state = opt_usize(args, "state")?.unwrap_or(0);
+            Ok(verbs::eval_inline(
                 "model.als",
                 model()?,
                 &args["result"],
@@ -204,7 +242,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 state,
             ))
         }
-        "explain" => Ok(verbs::explain(args["code"].as_str())),
+        "explain" => Ok(verbs::explain(opt_str(args, "code")?)),
         other => Err(format!("no tool `{other}`")),
     }
 }
@@ -242,7 +280,7 @@ pub fn handle(msg: &Value) -> Option<Value> {
                 Ok(out) => Ok(json!({
                     "content": [{ "type": "text", "text": out.json.to_string() }],
                     "structuredContent": if out.json.is_object() { out.json.clone() } else { json!({ "results": out.json }) },
-                    "isError": false
+                    "isError": out.status == 3
                 })),
                 Err(m) => Ok(json!({
                     "content": [{ "type": "text", "text": m }],

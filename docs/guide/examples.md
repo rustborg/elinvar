@@ -260,7 +260,7 @@ Output (exit code `2`):
 ```text
 check OneDep: VACUOUS
   the rules allow no case at all up to Task: 3, so nothing can break the promise.
-  conflicting rules: field depends, fact EveryTaskDepends, fact Acyclic
+  conflicting rules: field depends, fact NonEmpty, fact EveryTaskDepends, fact Acyclic
 ```
 
 Elinvar refuses to report `holds`, exits with status `2`, and points straight at the

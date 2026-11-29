@@ -147,6 +147,7 @@ struct Args {
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
+    format_set: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -158,6 +159,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
+        format_set: false,
     };
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -171,22 +173,60 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--explain" => a.over.explain = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
-            "--dot" => a.format = elinvar::DiagramFormat::Dot,
-            "--mermaid" => a.format = elinvar::DiagramFormat::Mermaid,
+            "--dot" => {
+                a.format = elinvar::DiagramFormat::Dot;
+                a.format_set = true;
+            }
+            "--mermaid" => {
+                a.format = elinvar::DiagramFormat::Mermaid;
+                a.format_set = true;
+            }
             "--format" => {
                 let name = it.next().ok_or("--format needs `dot` or `mermaid`")?;
                 a.format = verbs::diagram_format(name)
                     .ok_or_else(|| format!("unknown format `{name}` (use `dot` or `mermaid`)"))?;
+                a.format_set = true;
             }
             "--scope" => a.over.scope = Some(number("--scope")?),
             "--steps" => a.over.steps = Some(number("--steps")?),
             "--budget" => a.over.budget = Some(number("--budget")? as u64),
             "--state" => a.state = Some(number("--state")?),
-            f if f.starts_with("--") => return Err(format!("unknown flag `{f}`")),
+            f if f.starts_with('-') && f.len() > 1 => return Err(format!("unknown flag `{f}`")),
             _ => a.positional.push(x.clone()),
         }
     }
     Ok(a)
+}
+
+/// Rejects flags that do not apply to `verb` (AGENTS.md law 20: nothing fails
+/// silently).
+fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
+    if a.over.explain && verb != "check" {
+        return Err(format!(
+            "`--explain` is only valid for `check`, not `{verb}`"
+        ));
+    }
+    if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())
+        && !matches!(verb, "check" | "run" | "diff")
+    {
+        return Err(format!(
+            "`--scope`, `--steps`, and `--budget` are not valid for `{verb}`"
+        ));
+    }
+    if a.format_set && verb != "render" {
+        return Err(format!(
+            "`--format`, `--dot`, and `--mermaid` are only valid for `render`, not `{verb}`"
+        ));
+    }
+    if a.state.is_some() && !matches!(verb, "eval" | "render") {
+        return Err(format!(
+            "`--state` is only valid for `eval` and `render`, not `{verb}`"
+        ));
+    }
+    if a.mcp && verb != "serve" {
+        return Err(format!("`--mcp` is only valid for `serve`, not `{verb}`"));
+    }
+    Ok(())
 }
 
 fn read(path: &str) -> Result<String, String> {
@@ -201,7 +241,7 @@ fn read(path: &str) -> Result<String, String> {
     }
 }
 
-/// The JSON of a result read from `path`.
+/// `text`, read from `path`, parsed as JSON; an error names `path`.
 fn parse_json(text: &str, path: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(text).map_err(|e| format!("`{}` is not JSON: {e}", display_path(path)))
 }
@@ -296,6 +336,11 @@ fn main() -> ExitCode {
         println!("{help}");
         return ExitCode::SUCCESS;
     }
+    if verb_help(verb).is_some()
+        && let Err(m) = validate_flags(verb, &a)
+    {
+        return usage(&m, help, a.json);
+    }
     let p: Vec<&str> = a.positional.iter().map(String::as_str).collect();
     match verb.as_str() {
         "--help" | "-h" | "help" => {
@@ -313,10 +358,12 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
-            print(
-                &verbs::solve(verb, display_path(file), &text, name, a.over),
-                a.json,
-            )
+            let out = if file == "-" {
+                verbs::solve_inline(verb, display_path(file), &text, name, a.over)
+            } else {
+                verbs::solve(verb, display_path(file), &text, name, a.over)
+            };
+            print(&out, a.json)
         }
         "diff" => {
             let [old_file, new_file] = p[..] else {
@@ -327,11 +374,13 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             print(
-                &verbs::diff(
+                &verbs::diff_with_modules(
                     display_path(old_file),
                     &old_text,
+                    old_file != "-",
                     display_path(new_file),
                     &new_text,
+                    new_file != "-",
                     a.over,
                 ),
                 a.json,
@@ -373,18 +422,35 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(m) => return usage(&m, help, a.json),
             };
-            print(
-                &verbs::eval(
+            let out = if file == "-" {
+                verbs::eval_inline(
                     display_path(file),
                     &text,
                     &value,
                     expr,
                     a.state.unwrap_or(0),
-                ),
-                a.json,
-            )
+                )
+            } else {
+                verbs::eval(
+                    display_path(file),
+                    &text,
+                    &value,
+                    expr,
+                    a.state.unwrap_or(0),
+                )
+            };
+            print(&out, a.json)
         }
-        "explain" => print(&verbs::explain(p.first().copied()), a.json),
+        "explain" => {
+            if p.len() > 1 {
+                return usage(
+                    "expected at most one subject (CODE, schema:result, or skill)",
+                    help,
+                    a.json,
+                );
+            }
+            print(&verbs::explain(p.first().copied()), a.json)
+        }
         "serve" => {
             if !a.mcp {
                 println!("{SERVE_HELP}");

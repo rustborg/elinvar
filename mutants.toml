@@ -1,0 +1,15 @@
+# cargo-mutants configuration for Elinvar (`cargo x mutants`).
+# Exclude workspace tooling (`xtask`) and test harnesses so mutations focus on
+# production crates.
+
+exclude_globs = [
+    "xtask/**",
+    "proofs/**",
+]
+
+# Skip pure formatting / Display glue where mutations rarely affect verdicts.
+exclude_re = [
+    "impl.*Display for",
+]
+
+timeout_multiplier = 3.0

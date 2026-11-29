@@ -2,8 +2,13 @@
 
 mod agents;
 mod anchors;
+mod bench;
+mod coverage;
+mod crap;
 mod fetch;
+mod mutants;
 mod oracle;
+mod verus;
 
 use std::env;
 use std::ffi::OsString;
@@ -25,22 +30,33 @@ verbs:
   verify   everything CI runs
   corpus   every corpus command and planted hole in a release build, slow
            ones included, with each command's time
-  bench corpus [--save]
-           the corpus's times beside the local baseline; --save stores them
-           as the baseline in target/bench/
+  bench corpus [--save] | micro [--save] | profile FILE
+           the corpus's times beside Alloy and baseline, microbenchmarks, or
+           per-command profiling; --save stores the baseline in target/bench/
   oracle   run Alloy 6.2.0 on every corpus model and write corpus/expected.txt
            (needs Java: $JAVA, a JDK in target/oracle/jdk, or java on PATH)
   generate [--check]
-           write the generated files: the result's JSON Schema and the table
-           of error codes; --check fails if they are out of date
+           write the generated files: the result's JSON Schema, the table
+           of error codes, embedded SKILL.md, and crate license copies;
+           --check fails if they are out of date
   agents --agent CMD | --check | --replay
            the agent suite: run CMD on each task in agents/tasks/ and replay
            its answer against the task's reference model; --check validates
            the tasks, as verify does; --replay re-scores the outputs saved in
            target/agents/
   msrv     the workspace's tests on the minimum supported Rust version (1.94)
-  dist     build the release binary and package it with the licenses and
-           SKILL.md into target/dist/
+  package  verify crates.io packaging and feature matrix for all publishable
+           crates
+  coverage [--html]
+           run cargo-llvm-cov across the workspace into target/coverage/
+  crap [--max N]
+           compute Change Risk Anti-Patterns (CRAP) score per function from
+           target/coverage/lcov.info
+  mutants [--package CRATE] [--in-diff]
+           run cargo-mutants using mutants.toml into target/mutants/
+  verus    run the optional Verus verifier over proofs/
+  dist     build the release binary and package it with the licenses,
+           archive, and SHA-256 checksum into target/dist/
   bless <format>
            rewrite one format's golden files after an intended change;
            formats: instances, results";
@@ -57,7 +73,7 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     if !matches!(
         verb.as_str(),
-        "docs" | "bench" | "bless" | "generate" | "agents"
+        "docs" | "bench" | "bless" | "generate" | "agents" | "coverage" | "crap" | "mutants"
     ) && !rest.is_empty()
     {
         eprintln!("cargo x {verb}: unexpected arguments {rest:?}\n\n{USAGE}");
@@ -82,6 +98,34 @@ fn main() -> ExitCode {
         "corpus" => corpus(&root).map(|_| ()),
         "dist" => dist(&root),
         "msrv" => msrv(&root),
+        "package" => package(&root),
+        "coverage" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => coverage::coverage(&root, false),
+            ["--html"] => coverage::coverage(&root, true),
+            _ => {
+                eprintln!("cargo x coverage: expected no arguments or `--html`\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
+        "crap" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => crap::run_crap(&root, None),
+            ["--max", n] => match n.parse::<f64>() {
+                Ok(v) => crap::run_crap(&root, Some(v)),
+                Err(_) => {
+                    eprintln!("cargo x crap: `--max` needs a number\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("cargo x crap: expected no arguments or `--max N`\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
+        "mutants" => {
+            let borrowed: Vec<&str> = rest.iter().map(String::as_str).collect();
+            mutants::run_mutants(&root, &borrowed)
+        }
+        "verus" => verus::run_verus(&root),
         "agents" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["--check"] => agents::check(&root),
             ["--replay"] => agents::replay(&root),
@@ -101,10 +145,15 @@ fn main() -> ExitCode {
         },
         "oracle" => oracle::oracle(&root),
         "bench" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["corpus"] => bench(&root, false),
-            ["corpus", "--save"] => bench(&root, true),
+            ["corpus"] => bench::bench_corpus(&root, false),
+            ["corpus", "--save"] => bench::bench_corpus(&root, true),
+            ["micro"] => bench::bench_micro(&root, false),
+            ["micro", "--save"] => bench::bench_micro(&root, true),
+            ["profile", file] => bench::bench_profile(&root, file),
             _ => {
-                eprintln!("cargo x bench: expected `corpus` or `corpus --save`\n\n{USAGE}");
+                eprintln!(
+                    "cargo x bench: expected `corpus [--save]`, `micro [--save]`, or `profile FILE`\n\n{USAGE}"
+                );
                 return ExitCode::FAILURE;
             }
         },
@@ -252,7 +301,7 @@ fn verify(root: &Path) -> Outcome {
 /// Runs the corpus and the planted holes in a release build, slow commands
 /// included (CORPUS.md section 3), and returns the lines that report each
 /// command.
-fn corpus(root: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn corpus(root: &Path) -> Result<Vec<String>, String> {
     let mut cmd = cargo(root);
     cmd.args([
         "test",
@@ -302,137 +351,49 @@ fn corpus(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Maps a Rust-translated corpus command name to its `(file, index)` in
-/// `corpus/expected.txt`, so `cargo x bench corpus` can show Alloy's recorded
-/// time beside Elinvar's (R29).
-fn alloy_key(name: &str) -> Option<(&'static str, usize)> {
-    Some(match name {
-        "addressBook1a run show for 3 but 1 Book" => ("book/chapter2/addressBook1a.als", 0),
-        "buffer run" => ("examples/temporal/buffer.als", 0),
-        "buffer check everyReceivedValueWasSent for 4" => ("examples/temporal/buffer.als", 1),
-        "buffer check orderIsPreserved for 3" => ("examples/temporal/buffer.als", 2),
-        "buffer run receiveWeakFairness" => ("examples/temporal/buffer.als", 3),
-        "buffer check everySentValueWillBeReceived for 3" => ("examples/temporal/buffer.als", 4),
-        "ceilingsAndFloors check BelowToo for 2 expect 1" => {
-            ("examples/toys/ceilingsAndFloors.als", 0)
-        }
-        "ceilingsAndFloors check BelowToo' for 2 expect 0" => {
-            ("examples/toys/ceilingsAndFloors.als", 1)
-        }
-        "ceilingsAndFloors check BelowToo' for 3 expect 1" => {
-            ("examples/toys/ceilingsAndFloors.als", 2)
-        }
-        "ceilingsAndFloors check BelowToo'' for 6 expect 0" => {
-            ("examples/toys/ceilingsAndFloors.als", 3)
-        }
-        "ceilingsAndFloors check BelowToo'' for 10 expect 0" => {
-            ("examples/toys/ceilingsAndFloors.als", 4)
-        }
-        "filesystem check SomeDir" => ("book/chapter4/filesystem.als", 0),
-        "filesystem check RootTop" => ("book/chapter4/filesystem.als", 1),
-        "filesystem check FileInDir" => ("book/chapter4/filesystem.als", 2),
-        "grandpa1 check NoSelfFather" => ("book/chapter4/grandpa1.als", 0),
-        "grandpa1 run ownGrandpa for 4 Person" => ("book/chapter4/grandpa1.als", 1),
-        "grandpa1 check NoSelfGrandpa for 4 Person" => ("book/chapter4/grandpa1.als", 2),
-        "grandpa2 check NoSelfFather" => ("book/chapter4/grandpa2.als", 0),
-        "grandpa2 run ownGrandpa for 4 Person" => ("book/chapter4/grandpa2.als", 1),
-        "grandpa3 check NoSelfFather" => ("book/chapter4/grandpa3.als", 0),
-        "grandpa3 run ownGrandpa for 4 Person" => ("book/chapter4/grandpa3.als", 1),
-        "grandpa3 check Same" => ("book/chapter4/grandpa3.als", 2),
-        "lists check FalseAssertion" => ("book/chapter5/lists.als", 0),
-        "marksweepgc check Soundness1 for 3 expect 0" => ("examples/systems/marksweepgc.als", 0),
-        "marksweepgc check Soundness2 for 3 expect 0" => ("examples/systems/marksweepgc.als", 1),
-        "marksweepgc check Completeness for 3 expect 0" => ("examples/systems/marksweepgc.als", 2),
-        "sets1 check Closed" => ("book/chapter5/sets1.als", 0),
-        "sets2 check Closed for 4 Element, 16 Set" => ("book/chapter5/sets2.als", 0),
-        "trash run example" => ("examples/temporal/trash.als", 0),
-        "trash check restoreAfterDelete for 10 steps" => ("examples/temporal/trash.als", 1),
-        _ => return None,
-    })
-}
-
-/// Alloy's recorded run times from `corpus/expected.txt` (ms, JVM startup
-/// included), keyed by `(file, command index)`.
-fn alloy_times(root: &Path) -> std::collections::BTreeMap<(String, usize), u128> {
-    let mut out = std::collections::BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(root.join("corpus/expected.txt")) else {
-        return out;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 5
-            && let (Ok(idx), Ok(ms)) = (cols[1].parse::<usize>(), cols[4].parse::<u128>())
-        {
-            out.insert((cols[0].to_string(), idx), ms);
-        }
-    }
-    out
-}
-
-/// R29: each corpus command's time beside Alloy's recorded time in
-/// `corpus/expected.txt` and the stored local baseline. Fails only if the
-/// corpus fails.
-fn bench(root: &Path, save: bool) -> Outcome {
-    let lines = corpus(root)?;
-    let times: Vec<(String, u128)> = lines
-        .iter()
-        .filter_map(|l| {
-            let (name, rest) = l.strip_prefix("corpus ")?.split_once(": ")?;
-            let ms = rest
-                .split(" in ")
-                .nth(1)?
-                .split(" ms")
-                .next()?
-                .parse()
-                .ok()?;
-            Some((name.to_string(), ms))
-        })
-        .collect();
-    let alloy = alloy_times(root);
-    let dir = root.join("target/bench");
-    let path = dir.join("corpus.txt");
-    let baseline: Vec<(String, u128)> = std::fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let (ms, name) = l.split_once(' ')?;
-            Some((name.to_string(), ms.parse().ok()?))
-        })
-        .collect();
-    println!(
-        "\n{:>9} {:>9} {:>9} {:>9}  command",
-        "ms", "alloy_ms", "baseline", "delta"
-    );
-    for (name, ms) in &times {
-        let alloy_col = alloy_key(name)
-            .and_then(|(f, i)| alloy.get(&(f.to_string(), i)).copied())
-            .map_or_else(|| "-".to_string(), |a| a.to_string());
-        let (base_col, delta_col) = match baseline.iter().find(|(n, _)| n == name) {
-            Some((_, b)) => {
-                let d = *ms as i128 - *b as i128;
-                let delta = if d > 0 {
-                    format!("+{d}")
-                } else {
-                    d.to_string()
-                };
-                (b.to_string(), delta)
-            }
-            None => ("-".to_string(), "-".to_string()),
-        };
-        println!("{ms:>9} {alloy_col:>9} {base_col:>9} {delta_col:>9}  {name}");
-    }
-    println!("alloy_ms is from corpus/expected.txt (includes JVM startup).");
-    if save {
-        let text: String = times.iter().map(|(n, ms)| format!("{ms} {n}\n")).collect();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("bench: {e}"))?;
-        std::fs::write(&path, text).map_err(|e| format!("bench: {e}"))?;
-        println!("saved the baseline in {}", path.display());
-    }
-    Ok(())
+/// Verifies crates.io packaging and feature combinations (`--no-default-features`
+/// and `--all-features`) for all publishable crates.
+fn package(root: &Path) -> Outcome {
+    run(
+        "check --no-default-features",
+        cargo(root).args([
+            "check",
+            "--package",
+            "elinvar",
+            "--no-default-features",
+            "--locked",
+        ]),
+    )?;
+    run(
+        "clippy --all-features",
+        cargo(root).args([
+            "clippy",
+            "--workspace",
+            "--all-features",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+    )?;
+    // Verify packaging in a fresh target directory so stale tmp-registry
+    // artifacts from an earlier uncommitted run cannot mask edits.
+    let pkg_target = root.join("target/package-verify");
+    let _ = std::fs::remove_dir_all(&pkg_target);
+    run(
+        "package",
+        cargo(root)
+            .args([
+                "package",
+                "--workspace",
+                "--exclude",
+                "xtask",
+                "--locked",
+                "--allow-dirty",
+            ])
+            .env("CARGO_TARGET_DIR", &pkg_target),
+    )
 }
 
 /// AGENTS.md law 30: golden files change only through this verb.
@@ -460,6 +421,10 @@ fn generated(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
     }
     let skill = std::fs::read_to_string(root.join("skills/elinvar/SKILL.md"))
         .map_err(|e| format!("generate: skills/elinvar/SKILL.md: {e}"))?;
+    let license_mit = std::fs::read_to_string(root.join("LICENSE-MIT"))
+        .map_err(|e| format!("generate: LICENSE-MIT: {e}"))?;
+    let license_apache = std::fs::read_to_string(root.join("LICENSE-APACHE"))
+        .map_err(|e| format!("generate: LICENSE-APACHE: {e}"))?;
     Ok(vec![
         (
             "docs/schema/result-v1.json",
@@ -467,6 +432,17 @@ fn generated(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
         ),
         ("docs/CODES.md", codes),
         ("crates/elinvar-cli/src/SKILL.md", skill),
+        ("crates/elinvar-logic/LICENSE-MIT", license_mit.clone()),
+        (
+            "crates/elinvar-logic/LICENSE-APACHE",
+            license_apache.clone(),
+        ),
+        ("crates/elinvar/LICENSE-MIT", license_mit.clone()),
+        ("crates/elinvar/LICENSE-APACHE", license_apache.clone()),
+        ("crates/elinvar-als/LICENSE-MIT", license_mit.clone()),
+        ("crates/elinvar-als/LICENSE-APACHE", license_apache.clone()),
+        ("crates/elinvar-cli/LICENSE-MIT", license_mit),
+        ("crates/elinvar-cli/LICENSE-APACHE", license_apache),
     ])
 }
 
@@ -502,15 +478,32 @@ fn generate(root: &Path, check: bool) -> Outcome {
     }
 }
 
-/// Builds the release binary and packages it with the licenses, the
-/// notices, the README, and `SKILL.md` (DESIGN.md section 9.7).
+/// Host target triple as reported by `rustc -vV`, falling back to OS/arch.
+fn host_target() -> String {
+    if let Ok(out) = Command::new("rustc").arg("-vV").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(host) = line.strip_prefix("host: ") {
+                return host.trim().to_string();
+            }
+        }
+    }
+    format!("{}-{}", env::consts::ARCH, env::consts::OS)
+}
+
+/// Builds the release binary and packages it with the licenses, notices,
+/// README, `SKILL.md`, a `.tar.gz` or `.zip` archive, and a `.sha256`
+/// checksum (DESIGN.md section 9.7).
 fn dist(root: &Path) -> Outcome {
     run(
         "dist",
         cargo(root).args(["build", "--release", "--locked", "--package", "elinvar-cli"]),
     )?;
     let version = env!("CARGO_PKG_VERSION");
-    let dir = root.join(format!("target/dist/elinvar-{version}"));
+    let target = host_target();
+    let stem = format!("elinvar-{version}-{target}");
+    let dist_root = root.join("target/dist");
+    let dir = dist_root.join(&stem);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("skills/elinvar")).map_err(|e| format!("dist: {e}"))?;
     let exe = if cfg!(windows) {
@@ -533,6 +526,33 @@ fn dist(root: &Path) -> Outcome {
         println!("$ copy {from} {}", dir.join(&to).display());
         std::fs::copy(root.join(&from), dir.join(&to)).map_err(|e| format!("dist: {from}: {e}"))?;
     }
+    let archive_name = if cfg!(windows) {
+        format!("{stem}.zip")
+    } else {
+        format!("{stem}.tar.gz")
+    };
+    let archive = dist_root.join(&archive_name);
+    let _ = std::fs::remove_file(&archive);
+    if cfg!(windows) {
+        let mut cmd = Command::new("powershell");
+        cmd.current_dir(&dist_root).args([
+            "-NoProfile",
+            "-Command",
+            &format!("Compress-Archive -Path '{stem}' -DestinationPath '{archive_name}'"),
+        ]);
+        run("dist archive", &mut cmd)?;
+    } else {
+        let mut cmd = Command::new("tar");
+        cmd.current_dir(&dist_root)
+            .args(["-czf", &archive_name, &stem]);
+        run("dist archive", &mut cmd)?;
+    }
+    let bytes = std::fs::read(&archive).map_err(|e| format!("dist sha256: {e}"))?;
+    let digest = oracle::sha256_hex(&bytes);
+    let sha_path = dist_root.join(format!("{archive_name}.sha256"));
+    std::fs::write(&sha_path, format!("{digest}  {archive_name}\n"))
+        .map_err(|e| format!("dist sha256: {e}"))?;
+    println!("wrote {} and {}", archive.display(), sha_path.display());
     Ok(())
 }
 

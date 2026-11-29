@@ -28,3 +28,18 @@ serde_json = "1.0.149"
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[bench]]
+name = "sat"
+harness = false
+
+[[bench]]
+name = "translate"
+harness = false
+
+[[bench]]
+name = "temporal"
+harness = false

@@ -189,12 +189,17 @@ Agents are Elinvar's first users ([DESIGN.md section 9.1](docs/DESIGN.md#91-what
     | `cargo x verify` | everything CI runs: formatting check, `lint`, `test`, `doc`, `cargo deny`, and, through `test`, the corpus but its commands marked slow; from their phases, generated files up to date and the agent suite's tasks valid | 0 |
     | `cargo x corpus` | every corpus command and planted hole in a release build, slow ones included, compared with its expected answer, with each command's time ([CORPUS.md](docs/CORPUS.md)) | 2 |
     | `cargo x oracle` | run the pinned Alloy release, checked against its SHA-256, on every corpus model, one command at a time, and rewrite `corpus/expected.txt`. Needs Java: `$JAVA`, a JDK in `target/oracle/jdk`, or `java` on `PATH`; CI does not run it ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)) | 2 |
-    | `cargo x bench corpus` | run times of the corpus beside Alloy's, compared with the local baseline that `--save` stores (R29) | 2 |
+    | `cargo x bench corpus` | run times of the corpus beside Alloy's, compared with the local baseline that `--save` stores (R29); `micro` runs microbenchmarks and `profile FILE` prints per-command phase timings | 2 |
     | `cargo x bless <format>` | rewrite one format's golden files after an intended change; `instances` is the first instances of DESIGN.md section 7.8, `results` the README example's result | 2 |
-    | `cargo x generate` | regenerate generated files: the result's JSON Schema and the table of error codes in `docs/CODES.md`; `--check` fails if they are out of date, as `verify` does | 4 |
+    | `cargo x generate` | regenerate generated files: the result's JSON Schema, the table of error codes in `docs/CODES.md`, embedded `SKILL.md`, and crate license copies; `--check` fails if they are out of date, as `verify` does | 4 |
     | `cargo x agents --agent CMD` | the agent suite ([DESIGN.md section 9.8](docs/DESIGN.md#98-measuring-it)); `--check` validates its tasks, as `verify` does | 5 |
-    | `cargo x msrv` | the workspace's tests on the minimum supported Rust version, 1.94, in `target/msrv/`. Needs that toolchain (`rustup toolchain install 1.94.0`); CI does not run it | 5 |
-| `cargo x dist` | build the release binary and package it with the licenses and `SKILL.md` into `target/dist/` | 5 |
+    | `cargo x msrv` | the workspace's tests on the minimum supported Rust version, 1.94, in `target/msrv/`. Needs that toolchain (`rustup toolchain install 1.94.0`) | 5 |
+    | `cargo x package` | check `--no-default-features`, `--all-features` clippy, and `cargo package --workspace --exclude xtask` | 5 |
+    | `cargo x coverage` | workspace coverage reports via `cargo-llvm-cov` into `target/coverage/` (`--html` adds HTML) | 5 |
+    | `cargo x crap` | Change Risk Anti-Patterns score per function from `target/coverage/lcov.info` (`--max N` enforces a threshold) | 5 |
+    | `cargo x mutants` | mutation testing via `cargo-mutants` using `mutants.toml` into `target/mutants/` | 5 |
+    | `cargo x verus` | optional formal verification with Verus over `proofs/` (requires `verus` on `PATH`) | 5 |
+    | `cargo x dist` | build the release binary and package it with licenses, `SKILL.md`, archive, and SHA-256 checksum into `target/dist/` | 5 |
 
     `cargo x` is an alias in `.cargo/config.toml` for
     `run --quiet --package xtask --`. `xtask` is a workspace crate that is

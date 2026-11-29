@@ -27,3 +27,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # AGENTS.md law 31: CI calls the verb and nothing else.
       - run: cargo x verify
+
+  msrv:
+    name: msrv (1.94.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo x msrv
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo x package

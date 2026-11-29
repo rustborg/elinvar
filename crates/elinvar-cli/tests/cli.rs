@@ -9,8 +9,18 @@ use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_elinvar");
 
-fn hole(name: &str) -> String {
-    format!("{}/../../corpus/holes/{name}", env!("CARGO_MANIFEST_DIR"))
+fn hole(name: &str) -> Option<String> {
+    let path = format!("{}/../../corpus/holes/{name}", env!("CARGO_MANIFEST_DIR"));
+    if std::path::Path::new(&path).exists() {
+        Some(path)
+    } else if !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+        .exists()
+    {
+        // Unpacked crate tarball without the workspace's corpus/ directory.
+        None
+    } else {
+        panic!("missing workspace hole file `{path}`");
+    }
 }
 
 fn elinvar(args: &[&str]) -> (i32, String) {
@@ -44,7 +54,9 @@ fn elinvar_stdin(args: &[&str], input: &str) -> (i32, String) {
 
 #[test]
 fn check_exit_statuses_and_json() {
-    let file = hole("hierarchy.als");
+    let Some(file) = hole("hierarchy.als") else {
+        return;
+    };
     let (code, text) = elinvar(&["check", &file, "EveryoneHasATop"]);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("COUNTEREXAMPLE"));
@@ -68,8 +80,10 @@ fn errors_exit_3_with_codes() {
     let v: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["errors"][0]["code"], "als.unknown_name");
     assert_eq!(v["errors"][0]["place"]["line"], 2);
-    let (code, _) = elinvar(&["check", &hole("hierarchy.als"), "NoSuch"]);
-    assert_eq!(code, 3);
+    if let Some(h) = hole("hierarchy.als") {
+        let (code, _) = elinvar(&["check", &h, "NoSuch"]);
+        assert_eq!(code, 3);
+    }
 }
 
 #[test]
@@ -89,7 +103,9 @@ fn vacuous_exits_2() {
 
 #[test]
 fn eval_on_a_result() {
-    let file = hole("sharing.als");
+    let Some(file) = hole("sharing.als") else {
+        return;
+    };
     let (_, json) = elinvar(&["check", &file, "NotesNeedAccess", "--json"]);
     let dir = std::env::temp_dir().join(format!("elinvar-cli-e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -101,6 +117,41 @@ fn eval_on_a_result() {
     assert_eq!(text.trim(), "{Person1}");
     let (code, text) = elinvar(&["eval", &file, r, "some notes", "--state", "3"]);
     assert_eq!((code, text.trim()), (0, "true"));
+}
+
+/// DESIGN.md 9.3: `eval` leaves out a relation of the result that the model
+/// does not have, such as a witness, whatever it holds; and a result it
+/// cannot read is an `eval.result` error, never quietly read in part
+/// (AGENTS.md law 20).
+#[test]
+fn eval_reads_results_strictly_but_leaves_out_unknown_relations() {
+    let Some(file) = hole("sharing.als") else {
+        return;
+    };
+    let (_, json) = elinvar(&["check", &file, "NotesNeedAccess", "--json"]);
+    let mut v: Value = serde_json::from_str(&json).unwrap();
+    v["trace"]["fixed"]["relations"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "name": "$w", "arity": 1 }));
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-w-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let result = dir.join("witness.json");
+    std::fs::write(&result, v.to_string()).unwrap();
+    let (code, text) = elinvar(&["eval", &file, result.to_str().unwrap(), "some notes"]);
+    assert_eq!(code, 0, "{text}");
+
+    let mut bad: Value = serde_json::from_str(&json).unwrap();
+    bad["trace"]["fixed"]["atoms"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(7));
+    let result = dir.join("bad_atom.json");
+    std::fs::write(&result, bad.to_string()).unwrap();
+    let (code, out) = elinvar(&["eval", &file, result.to_str().unwrap(), "univ", "--json"]);
+    assert_eq!(code, 3, "{out}");
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["errors"][0]["code"], "eval.result");
 }
 
 #[test]
@@ -131,13 +182,16 @@ fn explain_and_help() {
 
 #[test]
 fn mcp_session() {
+    let Some(access) = hole("access.als") else {
+        return;
+    };
     let mut child = Command::new(BIN)
         .args(["serve", "--mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let model = std::fs::read_to_string(hole("access.als")).unwrap();
+    let model = std::fs::read_to_string(access).unwrap();
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": { "name": "check", "arguments": { "model": model, "command": "check$1" } }
@@ -308,7 +362,10 @@ fn render_dot_and_mermaid_for_instance_and_trace() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // Static instance (hierarchy counterexample).
-    let (_, json) = elinvar(&["check", &hole("hierarchy.als"), "EveryoneHasATop", "--json"]);
+    let Some(hierarchy) = hole("hierarchy.als") else {
+        return;
+    };
+    let (_, json) = elinvar(&["check", &hierarchy, "EveryoneHasATop", "--json"]);
     let inst_res = dir.join("hierarchy.json");
     std::fs::write(&inst_res, json).unwrap();
     let (code, dot) = elinvar(&["render", inst_res.to_str().unwrap(), "--dot"]);
@@ -321,7 +378,10 @@ fn render_dot_and_mermaid_for_instance_and_trace() {
     assert!(mmd.contains("manager"));
 
     // Temporal trace (sharing counterexample), full and single state.
-    let (_, json) = elinvar(&["check", &hole("sharing.als"), "NotesNeedAccess", "--json"]);
+    let Some(sharing) = hole("sharing.als") else {
+        return;
+    };
+    let (_, json) = elinvar(&["check", &sharing, "NotesNeedAccess", "--json"]);
     let trace_res = dir.join("sharing.json");
     std::fs::write(&trace_res, json).unwrap();
     let (code, dot) = elinvar(&["render", trace_res.to_str().unwrap(), "--dot"]);
@@ -403,4 +463,120 @@ fn stdin_version_explain_skill_and_json_cli_errors() {
         assert_eq!(v["elinvar"], 1);
         assert!(v["error"].as_str().is_some());
     }
+}
+
+#[test]
+fn render_trace_preserves_n_underscore_names_and_mcp_blocks_local_open() {
+    // Trace with `n_` in both sig/atom and field names renders without corruption.
+    let model = "sig Person_n { var in_stock: set Person_n }
+fact { no in_stock and always (in_stock' = Person_n -> Person_n) }
+assert NeverStocked { always no in_stock }
+check NeverStocked for 1 but 2 steps";
+    let (code, json) = elinvar_stdin(&["check", "-", "--json"], model);
+    assert_eq!(code, 1, "{json}");
+    let (code, mmd) = elinvar_stdin(&["render", "-", "--mermaid"], &json);
+    assert_eq!(code, 0, "{mmd}");
+    assert!(mmd.contains("in_stock"), "{mmd}");
+    assert!(mmd.contains("Person_n0"), "{mmd}");
+    assert!(!mmd.contains("is0_stock"), "{mmd}");
+
+    // Local module loading works for file-based `check` and `eval`, but NOT for
+    // inline MCP calls (sandboxing).
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-mod-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("local_helper.als");
+    let main_als = dir.join("main.als");
+    std::fs::write(&helper, "sig Helper {}").unwrap();
+    std::fs::write(
+        &main_als,
+        "open local_helper\nsig Box { h: one Helper }\nrun Show { some Box } for 2\n",
+    )
+    .unwrap();
+    let (code, run_json) = elinvar(&["run", main_als.to_str().unwrap(), "Show", "--json"]);
+    assert_eq!(code, 0, "{run_json}");
+    let res_path = dir.join("run.json");
+    std::fs::write(&res_path, &run_json).unwrap();
+    let (code, eval_out) = elinvar(&[
+        "eval",
+        main_als.to_str().unwrap(),
+        res_path.to_str().unwrap(),
+        "some Box.h",
+    ]);
+    assert_eq!((code, eval_out.trim()), (0, "true"));
+
+    // Running MCP from `dir` with `open local_helper` must NOT read `local_helper.als`.
+    let mut child = Command::new(BIN)
+        .current_dir(&dir)
+        .args(["serve", "--mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "run",
+            "arguments": {
+                "model": "open local_helper\nsig Box { h: one Helper }\nrun Show { some Box } for 2\n"
+            }
+        }
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{req}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    let reply: Value = serde_json::from_str(line.trim()).unwrap();
+    let content = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(content).unwrap();
+    assert!(
+        !body["errors"].as_array().unwrap().is_empty(),
+        "MCP must not load local_helper.als from disk: {body}"
+    );
+    assert_eq!(reply["result"]["isError"], true);
+}
+
+#[test]
+fn cli_and_mcp_reject_unknown_or_inapplicable_flags_and_bad_types() {
+    // Unknown single-dash flag, inapplicable flags, and extra explain arg exit 3.
+    for args in [
+        &["check", "-x", "--json"][..],
+        &["run", "-", "--explain", "--json"][..],
+        &["import", "-", "--scope", "3", "--json"][..],
+        &["check", "-", "--mermaid", "--json"][..],
+        &["explain", "a", "b", "--json"][..],
+    ] {
+        let (code, out) = elinvar_stdin(args, "");
+        assert_eq!(code, 3, "{args:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["elinvar"], 1);
+        assert!(v["error"].as_str().is_some());
+    }
+
+    // Wrong-typed MCP argument returns a tool error instead of being silently ignored.
+    let bad_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "check",
+            "arguments": {
+                "model": "sig A {} check { no A } for 2",
+                "scope": "three"
+            }
+        }
+    });
+    let reply = elinvar_cli::mcp::handle(&bad_req).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("scope")
+    );
 }

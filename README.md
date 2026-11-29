@@ -29,7 +29,13 @@ Every rule can look right on its own while the interaction between two rules hid
 
 ## Quick start
 
-Install the `elinvar` binary:
+Install the `elinvar` binary (published in the `elinvar-cli` crate):
+
+```sh
+cargo install elinvar-cli
+```
+
+Or build from a local checkout:
 
 ```sh
 cargo install --path crates/elinvar-cli

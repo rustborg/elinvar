@@ -1074,5 +1074,17 @@ mod tests {
         assert_eq!(s.solve(&dup, &Budget::unlimited()), Solved::Unsat);
         let core = s.unsat_core();
         assert_eq!(core, vec![Lit::positive(v[4]), Lit::negative(v[4])]);
+
+        // An assumption given twice is in the core once, in assumption order.
+        let twice = [
+            Lit::positive(v[0]),
+            Lit::positive(v[0]),
+            Lit::positive(v[2]),
+        ];
+        assert_eq!(s.solve(&twice, &Budget::unlimited()), Solved::Unsat);
+        assert_eq!(
+            s.unsat_core(),
+            vec![Lit::positive(v[0]), Lit::positive(v[2])]
+        );
     }
 }

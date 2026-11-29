@@ -174,7 +174,7 @@ struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     /// An evaluator of `trace` standing at `position`. Positions past the
-    /// evaluator's own range repeat its last period.
+    /// evaluator's own range repeat its last period (LOGIC.md 13.3).
     fn on_trace(trace: &'a Trace, past_depth: usize, position: usize) -> Evaluator<'a> {
         let mut ev = Evaluator::new(trace.fixed(), trace.states(), trace.loop_to(), past_depth);
         let mut p = position;

@@ -155,8 +155,19 @@ pub struct Outcome {
     pub stats: Stats,
 }
 
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.verdict)?;
+        if let Some(note) = &self.note {
+            write!(f, " ({note})")?;
+        }
+        Ok(())
+    }
+}
+
 /// What the next solve gave.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Next {
     /// An instance of a problem with no changing relation, refereed.
     Instance(Instance),
@@ -385,8 +396,9 @@ impl Search {
     }
 }
 
-/// The trace shapes a search tries in turn: one per loop length up to
-/// `steps` for a temporal problem, else a single state.
+/// The trace shapes a search tries in turn (LOGIC.md 13.4): for a temporal
+/// problem, one per number of states from 1 to `steps`, each with its loop
+/// target left to the solver; otherwise one state looping to itself.
 fn shapes(temporal: bool, steps: usize, depth: usize) -> Vec<Shape> {
     if temporal {
         (1..=steps.max(1))
@@ -408,7 +420,8 @@ struct Engine<'f> {
     next_shape: usize,
     current: Option<Search>,
     make_solver: Box<dyn FnMut() -> Box<dyn Solver> + 'f>,
-    /// The counts so far; `conflicts` covers finished searches only.
+    /// The size of the latest search, and the conflicts of the searches
+    /// already finished; `stats()` adds the current one's.
     stats: Stats,
 }
 
@@ -717,7 +730,8 @@ fn referee_trace(bounds: &Bounds, formula: &Formula, skolemized: &Formula, trace
 
 /// LOGIC.md 14.3, step 3: fewer tuples. Returns the smallest instance or
 /// trace found, the conflicts spent, and whether shrinking finished within
-/// `budget`. `None` if there is no instance of that shape at all.
+/// `budget`. `None` if there is no instance of that shape, or the first
+/// solve runs out of budget.
 pub(crate) fn shrink_tuples(
     bounds: &Bounds,
     formula: &Formula,
@@ -1009,6 +1023,16 @@ pub struct HoldsCore {
     pub unused: Vec<String>,
 }
 
+impl fmt::Display for HoldsCore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "used rules: {}", self.used.join(", "))?;
+        if !self.unused.is_empty() {
+            write!(f, "; unused rules: {}", self.unused.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 /// Extracts a minimal subset of `rules` that suffices to rule out any
 /// counterexample to `assertion` within `bounds` (REQUIREMENTS.md section 8).
 ///
@@ -1128,4 +1152,58 @@ pub fn tuples_named<'a>(instance: &'a Instance, name: &str) -> Option<&'a TupleS
         .entries()
         .find(|(r, _)| r.name() == name)
         .map(|(_, t)| t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elinvar_logic::{Expr, Universe};
+
+    /// LOGIC.md 13.6: the worked examples, translated on the fixed shape
+    /// shrinking uses, three states looping to state 1, with `s` pinned to
+    /// `{}`, `{A}`, `{}`. Each holds there exactly when its value is true.
+    #[test]
+    fn worked_examples_on_a_fixed_loop() {
+        let u = Universe::new(["A"]).expect("one atom is a universe");
+        let r = Relation::changing("s", 1);
+        let mut bounds = Bounds::new(&u);
+        bounds
+            .bound_upper(&r, u.all(1).expect("arity 1"))
+            .expect("s is new");
+        let s = Expr::relation(&r);
+        let (some, none) = (s.some(), s.no());
+        let pinned = none.and(&some.and(&none.after()).after());
+        let cases: Vec<(Formula, bool)> = vec![
+            (some.clone(), false),
+            (some.after(), true),
+            (some.eventually(), true),
+            (some.always(), false),
+            (some.eventually().always(), true),
+            (some.always().eventually(), false),
+            (none.until(&some), true),
+            (some.releases(&none), false),
+            (some.once(), false),
+            (some.once().after(), true),
+            (some.before().after().after(), true),
+            (none.historically().eventually(), true),
+            (some.implies(&none.before()).always(), true),
+            (none.since(&some).after(), true),
+            (some.triggered(&none), true),
+            (s.prime().equals(&s), false),
+            (s.prime().equals(&s).not().always(), true),
+        ];
+        for (f, want) in cases {
+            for (g, holds) in [(f.clone(), want), (f.not(), !want)] {
+                let found = shrink_tuples(
+                    &bounds,
+                    &pinned.and(&g),
+                    3,
+                    1,
+                    1_000_000,
+                    Box::new(Cdcl::new()),
+                );
+                assert_eq!(found.is_some(), holds, "{g}");
+            }
+        }
+    }
 }

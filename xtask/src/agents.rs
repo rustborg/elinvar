@@ -41,7 +41,9 @@ fn tasks(root: &Path) -> Result<Vec<Task>, String> {
     paths
         .into_iter()
         .map(|p| {
-            let text = std::fs::read_to_string(&p).map_err(|e| format!("agents: {e}"))?;
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("agents: {e}"))?
+                .replace("\r\n", "\n");
             let name = p
                 .file_stem()
                 .unwrap_or_default()
@@ -165,16 +167,29 @@ pub fn run(root: &Path, cmd: &str) -> Outcome {
         "agents",
         crate::cargo(root).args(["build", "--release", "--locked", "--package", "elinvar-cli"]),
     )?;
-    let exe = root.join("target/release/elinvar");
+    let exe = root.join(if cfg!(windows) {
+        "target/release/elinvar.exe"
+    } else {
+        "target/release/elinvar"
+    });
     let skill = root.join("skills/elinvar/SKILL.md");
     let mut passed = 0;
     let all = tasks(root)?;
     let mut lines = Vec::new();
     for t in &all {
         let prompt = format!("{INSTRUCTIONS}\n\n{}\n", t.prose);
-        println!("$ sh -c '{cmd}'  < task {}", t.name);
-        let mut child = Command::new("sh")
-            .args(["-c", cmd])
+        let mut child = if cfg!(windows) {
+            println!("$ cmd /C '{cmd}'  < task {}", t.name);
+            let mut c = Command::new("cmd");
+            c.args(["/C", cmd]);
+            c
+        } else {
+            println!("$ sh -c '{cmd}'  < task {}", t.name);
+            let mut c = Command::new("sh");
+            c.args(["-c", cmd]);
+            c
+        };
+        let mut child = child
             .env("ELINVAR", &exe)
             .env("ELINVAR_SKILL", &skill)
             .stdin(Stdio::piped())

@@ -622,9 +622,11 @@ builder turns them into bounds and facts (R11).
   that it has at most `k` atoms, or exactly `k`, stated as
   `BoundsComputer.size` states it: `no s or some v1, ..., vk: s | s = v1 + ... + vk`,
   with the `vi` disjoint for exactly `k`, `lone s` and `one s` for 1, and
-  `no s` for 0. A scope of at least the parent's atoms adds nothing, as
-  Alloy's does not. The atoms of the extensions with an exact scope must
-  fit in their top-level set, which grows to hold them; and an abstract
+  `no s` for 0. A scope of at least the atoms of the set's upper bound adds
+  nothing, as Alloy's `BoundsComputer` adds nothing when
+  `upper.size() <= n` (`BoundsComputer.java` at `59ba203`). The atoms of
+  the extensions with an exact scope must fit in their top-level set,
+  which grows to hold them; and an abstract
   top-level set without a scope of its own, each of whose extensions has a
   scope or is `one`, holds at most their sum; and of an abstract set with a
   scope, all of whose extensions but one have a scope or are `one`, the one

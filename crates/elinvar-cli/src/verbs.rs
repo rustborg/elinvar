@@ -4,7 +4,10 @@
 
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
-use elinvar::{DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance};
+use elinvar::{
+    DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance,
+    render_states,
+};
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
 
@@ -54,7 +57,23 @@ fn from_reports(reports: Vec<Report>) -> Output {
 }
 
 fn error_output(verb: &'static str, errors: Vec<Error>) -> Output {
-    from_reports(vec![Report::of_errors(verb, "", errors)])
+    if matches!(verb, "check" | "run") {
+        return from_reports(vec![Report::of_errors(verb, "", errors)]);
+    }
+    let text = errors
+        .iter()
+        .map(|e| format!("{e}\n  fix: {}\n", e.fix))
+        .collect::<String>();
+    Output {
+        json: json!({
+            "elinvar": 1,
+            "command": verb,
+            "errors": errors,
+            "story": text,
+        }),
+        text,
+        status: 3,
+    }
 }
 
 /// An error of `code`, with the fix its table gives.
@@ -67,17 +86,25 @@ fn coded(code: &'static str, message: String) -> Error {
     Error::with_fix(code, message, fix)
 }
 
-/// Reads model text, finding the model's own modules beside it as Alloy
-/// finds them; errors become `verb`'s result.
-fn read_model(verb: &'static str, file: &str, text: &str) -> Result<AlsModel, Output> {
+/// Reads model text, finding local modules beside `file` only when
+/// `allow_local_modules` is true (never for inline MCP or stdin inputs).
+fn read_model(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    allow_local_modules: bool,
+) -> Result<AlsModel, Output> {
+    if !allow_local_modules {
+        return elinvar_als::read(file, text).map_err(|errors| error_output(verb, errors));
+    }
     let loader =
         |module: &str| std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok();
     elinvar_als::read_with_loader(file, text, Default::default(), &loader)
         .map_err(|errors| error_output(verb, errors))
 }
 
-/// `check` and `run`: every command of that kind in the text, or the one
-/// named.
+/// `check` and `run`: every command of that kind in the file, or the one
+/// named. Loads local `.als` modules beside `file`.
 pub fn solve(
     verb: &'static str,
     file: &str,
@@ -85,7 +112,30 @@ pub fn solve(
     name: Option<&str>,
     over: Overrides,
 ) -> Output {
-    let model = match read_model(verb, file, text) {
+    solve_with_modules(verb, file, text, name, over, true)
+}
+
+/// `check` and `run` on inline model text (stdin or MCP), without reading
+/// local `.als` modules from disk.
+pub fn solve_inline(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    name: Option<&str>,
+    over: Overrides,
+) -> Output {
+    solve_with_modules(verb, file, text, name, over, false)
+}
+
+fn solve_with_modules(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    name: Option<&str>,
+    over: Overrides,
+    allow_local_modules: bool,
+) -> Output {
+    let model = match read_model(verb, file, text, allow_local_modules) {
         Ok(m) => m,
         Err(out) => return out,
     };
@@ -131,54 +181,58 @@ pub fn solve(
 fn eval_error(message: String) -> Output {
     let e = coded("eval.result", message);
     Output {
-        json: json!({ "errors": [e] }),
+        json: json!({ "elinvar": 1, "errors": [e] }),
         text: format!("error[{}]: {}\n  fix: {}\n", e.code, e.message, e.fix),
         status: 3,
     }
 }
 
-/// The atom names of a JSON array; `missing` when it is not one.
+/// The atom names of a JSON array; `missing` when it is not one. A name
+/// that is not a string is an error, never left out (AGENTS.md law 20).
 fn atom_names<'v>(v: &'v Value, missing: &str) -> Result<Vec<&'v str>, String> {
-    Ok(v.as_array()
+    v.as_array()
         .ok_or(missing)?
         .iter()
-        .filter_map(Value::as_str)
-        .collect())
+        .map(|a| {
+            a.as_str()
+                .ok_or_else(|| format!("an atom name that is not a string: {a}"))
+        })
+        .collect()
 }
 
-/// Each relation of an instance's JSON with its name and its tuples, as
-/// atom names.
-#[allow(clippy::type_complexity)]
-fn relation_rows(v: &Value) -> Result<Vec<(&Value, &str, Vec<Vec<&str>>)>, String> {
-    let mut out = Vec::new();
+/// The tuples of a relation's JSON, as atom names.
+fn tuple_rows(r: &Value) -> Result<Vec<Vec<&str>>, String> {
+    r["tuples"]
+        .as_array()
+        .ok_or("a relation without tuples")?
+        .iter()
+        .map(|t| {
+            t.as_array()
+                .ok_or_else(|| format!("a tuple that is not a list of atom names: {t}"))?
+                .iter()
+                .map(|a| {
+                    a.as_str()
+                        .ok_or_else(|| format!("a tuple that is not a list of atom names: {t}"))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Rebuilds an instance from its JSON, matching relations by name; names
+/// the model does not have, such as witnesses, are left out before their
+/// tuples are read.
+fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance, String> {
+    let mut i = Instance::new(u);
     for r in v["relations"]
         .as_array()
         .ok_or("an instance without relations")?
     {
         let name = r["name"].as_str().ok_or("a relation without a name")?;
-        let tuples: Vec<Vec<&str>> = r["tuples"]
-            .as_array()
-            .ok_or("a relation without tuples")?
-            .iter()
-            .map(|t| {
-                t.as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default()
-            })
-            .collect();
-        out.push((r, name, tuples));
-    }
-    Ok(out)
-}
-
-/// Rebuilds an instance from its JSON, matching relations by name; names
-/// the model does not have, such as witnesses, are left out.
-fn instance(u: &Universe, v: &Value, relations: &[Relation]) -> Result<Instance, String> {
-    let mut i = Instance::new(u);
-    for (_, name, tuples) in relation_rows(v)? {
         let Some(rel) = relations.iter().find(|x| x.name() == name) else {
             continue;
         };
+        let tuples = tuple_rows(r)?;
         let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
         let set = u
             .tuple_set(rel.arity(), &refs)
@@ -228,9 +282,41 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
 }
 
 /// `eval`: an expression or formula on a result's instance or trace, at a
-/// state, without solving again (DESIGN.md 9.1).
+/// state, without solving again (DESIGN.md 9.1). Loads local `.als` modules
+/// beside `file`.
 pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usize) -> Output {
-    let (model, term) = match elinvar_als::read_with_expression(file, text, expression) {
+    eval_with_modules(file, text, result, expression, state, true)
+}
+
+/// `eval` on inline model text (stdin or MCP), without reading local `.als`
+/// modules from disk.
+pub fn eval_inline(
+    file: &str,
+    text: &str,
+    result: &Value,
+    expression: &str,
+    state: usize,
+) -> Output {
+    eval_with_modules(file, text, result, expression, state, false)
+}
+
+fn eval_with_modules(
+    file: &str,
+    text: &str,
+    result: &Value,
+    expression: &str,
+    state: usize,
+    allow_local_modules: bool,
+) -> Output {
+    let parsed = if allow_local_modules {
+        let loader = |module: &str| {
+            std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok()
+        };
+        elinvar_als::read_with_expression_loader(file, text, expression, &loader)
+    } else {
+        elinvar_als::read_with_expression(file, text, expression)
+    };
+    let (model, term) = match parsed {
         Ok(x) => x,
         Err(errors) => return error_output("eval", errors),
     };
@@ -248,6 +334,7 @@ pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usi
         Evaluable::Int(n) => {
             elinvar::logic::evaluate_trace_int_at(&trace, n, state).map(|v| json!(v))
         }
+        _ => return eval_error("unsupported evaluable term".to_string()),
     };
     match value {
         Ok(v) => {
@@ -291,11 +378,36 @@ pub fn diff(
     new_text: &str,
     over: Overrides,
 ) -> Output {
-    let old_model = match read_model("diff", old_file, old_text) {
+    diff_with_modules(old_file, old_text, true, new_file, new_text, true, over)
+}
+
+/// `diff` on inline model text (MCP), without reading local `.als` modules
+/// from disk.
+pub fn diff_inline(
+    old_file: &str,
+    old_text: &str,
+    new_file: &str,
+    new_text: &str,
+    over: Overrides,
+) -> Output {
+    diff_with_modules(old_file, old_text, false, new_file, new_text, false, over)
+}
+
+/// `diff` where either side may come from stdin (`allow_local == false`).
+pub fn diff_with_modules(
+    old_file: &str,
+    old_text: &str,
+    old_local: bool,
+    new_file: &str,
+    new_text: &str,
+    new_local: bool,
+    over: Overrides,
+) -> Output {
+    let old_model = match read_model("diff", old_file, old_text, old_local) {
         Ok(m) => m,
         Err(out) => return out,
     };
-    let new_model = match read_model("diff", new_file, new_text) {
+    let new_model = match read_model("diff", new_file, new_text, new_local) {
         Ok(m) => m,
         Err(out) => return out,
     };
@@ -349,33 +461,19 @@ fn instance_from_json(v: &Value) -> Result<Instance, String> {
     let atoms = atom_names(&v["atoms"], "an instance without atoms")?;
     let u = Universe::new(atoms).map_err(|e| e.message)?;
     let mut inst = Instance::new(&u);
-    for (r, name, tuples) in relation_rows(v)? {
+    for r in v["relations"]
+        .as_array()
+        .ok_or("an instance without relations")?
+    {
+        let name = r["name"].as_str().ok_or("a relation without a name")?;
         let arity = r["arity"].as_u64().ok_or("a relation without arity")? as usize;
         let rel = Relation::new(name, arity);
+        let tuples = tuple_rows(r)?;
         let refs: Vec<&[&str]> = tuples.iter().map(Vec::as_slice).collect();
         let set = u.tuple_set(arity, &refs).map_err(|e| e.message)?;
         inst.set(&rel, set).map_err(|e| e.message)?;
     }
     Ok(inst)
-}
-
-/// `fixed` with the relations of one state of its trace added, over
-/// `fixed`'s universe.
-fn with_state(fixed: &Instance, state: &Instance) -> Result<Instance, String> {
-    let mut combined = fixed.clone();
-    for (r, ts) in state.entries() {
-        let tuples: Vec<_> = ts.iter().collect();
-        let names: Vec<Vec<&str>> = tuples.iter().map(|t| t.names()).collect();
-        let rows: Vec<&[&str]> = names.iter().map(Vec::as_slice).collect();
-        let set = combined
-            .universe()
-            .tuple_set(r.arity(), &rows)
-            .map_err(|e| e.message)?;
-        combined
-            .set(&Relation::new(r.name(), r.arity()), set)
-            .map_err(|e| e.message)?;
-    }
-    Ok(combined)
 }
 
 /// A diagram format by its name, as `--format` and the MCP `render` tool
@@ -417,55 +515,7 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
                 for s in &states_v {
                     states.push(instance_from_json(s)?);
                 }
-                let mut out = String::new();
-                if let Some(k) = state {
-                    out = render_instance(&with_state(&fixed, &states[k])?, format);
-                } else {
-                    match format {
-                        DiagramFormat::Dot => {
-                            out.push_str("digraph elinvar {\n  rankdir=LR;\n  node [shape=box];\n")
-                        }
-                        DiagramFormat::Mermaid => out.push_str("flowchart LR\n"),
-                        _ => out.push_str("digraph elinvar {\n"),
-                    }
-                    for (k, st) in states.iter().enumerate() {
-                        let sub = render_instance(&with_state(&fixed, st)?, format);
-                        match format {
-                            DiagramFormat::Dot => {
-                                out.push_str(&format!(
-                                    "  subgraph cluster_state_{k} {{\n    label=\"state {k}\";\n"
-                                ));
-                                for line in sub.lines().skip(3) {
-                                    if line.trim() == "}" {
-                                        continue;
-                                    }
-                                    // Prefix node ids with state index so subgraphs stay disjoint.
-                                    let prefixed = line.replacen('"', &format!("\"s{k}_"), 1);
-                                    let prefixed =
-                                        prefixed.replacen("-> \"", &format!("-> \"s{k}_"), 1);
-                                    out.push_str("  ");
-                                    out.push_str(&prefixed);
-                                    out.push('\n');
-                                }
-                                out.push_str("  }\n");
-                            }
-                            DiagramFormat::Mermaid => {
-                                out.push_str(&format!("  subgraph state_{k}[\"state {k}\"]\n"));
-                                for line in sub.lines().skip(1) {
-                                    out.push_str("  ");
-                                    out.push_str(&line.replace("n_", &format!("s{k}_")));
-                                    out.push('\n');
-                                }
-                                out.push_str("  end\n");
-                            }
-                            _ => {}
-                        }
-                    }
-                    if format == DiagramFormat::Dot {
-                        out.push_str("}\n");
-                    }
-                }
-                Ok(out)
+                Ok(render_states(&fixed, &states, state, format))
             })()
         }
     } else {
@@ -531,7 +581,7 @@ pub fn explain(subject: Option<&str>) -> Output {
                 status: 0,
             },
             None => Output {
-                json: json!({ "error": format!("no code or subject `{code}`") }),
+                json: json!({ "elinvar": 1, "error": format!("no code or subject `{code}`") }),
                 text: format!(
                     "no code or subject `{code}`; `elinvar explain` lists every code, \
                      `elinvar explain schema:result` prints the result's schema, and \

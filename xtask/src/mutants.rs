@@ -1,0 +1,26 @@
+//! `cargo x mutants`: mutation testing via `cargo-mutants`, configured by
+//! `mutants.toml` at the workspace root.
+
+use crate::{Outcome, run};
+use std::path::Path;
+use std::process::Command;
+
+/// Runs `cargo-mutants` into `target/mutants/`, forwarding any optional
+/// `--package <name>` or `--in-diff` flags.
+pub fn run_mutants(root: &Path, args: &[&str]) -> Outcome {
+    if Command::new("cargo")
+        .args(["mutants", "--version"])
+        .output()
+        .is_err()
+    {
+        eprintln!(
+            "mutants: cargo-mutants is not installed; install it with `cargo install cargo-mutants`"
+        );
+        return Err("mutants".to_string());
+    }
+    let out_dir = root.join("target/mutants");
+    let mut cmd = crate::cargo(root);
+    cmd.args(["mutants", "--output", &out_dir.to_string_lossy()]);
+    cmd.args(args);
+    run("mutants", &mut cmd)
+}
