@@ -47,6 +47,17 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "import_sql",
+            "description": "Import SQL DDL (CREATE TABLE, PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY / REFERENCES, CHECK) into an Alloy 6 model in Elinvar's subset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "SQL DDL schema text" }
+                },
+                "required": ["sql"]
+            }
+        },
+        {
             "name": "eval",
             "description": "Evaluate an expression or formula on the instance or trace of a result from check or run, at a state, without solving again.",
             "inputSchema": {
@@ -102,6 +113,10 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 .as_str()
                 .ok_or("`new_model` must be the new model's text")?;
             Ok(verbs::diff("old.als", old, "new.als", new, over))
+        }
+        "import_sql" => {
+            let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
+            Ok(verbs::import_sql("schema.sql", sql))
         }
         "eval" => {
             let expr = args["expression"]

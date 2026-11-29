@@ -312,6 +312,23 @@ pub fn diff(
     }
 }
 
+/// `import`: turns SQL DDL (`CREATE TABLE`, foreign keys, `UNIQUE`, `NOT NULL`,
+/// `CHECK`) into an Alloy 6 model in Elinvar's subset (REQUIREMENTS.md section 8).
+pub fn import_sql(file: &str, sql: &str) -> Output {
+    match elinvar_als::import_sql(file, sql) {
+        Ok(imp) => Output {
+            json: json!({
+                "elinvar": 1,
+                "tables": imp.tables,
+                "model": imp.model,
+            }),
+            text: imp.model,
+            status: 0,
+        },
+        Err(errors) => error_output("import", errors),
+    }
+}
+
 /// Every code: the logic's, the engine's, and the reader's.
 fn all_codes() -> Vec<&'static elinvar::logic::Code> {
     elinvar::codes().chain(elinvar_als::ALS_CODES).collect()

@@ -14,8 +14,10 @@
 
 mod parse;
 mod read;
+mod sql;
 
 pub use read::{
     ALS_CODES, AlsModel, CommandSpec, Evaluable, Loader, ReadOptions, module_file, read, read_with,
     read_with_expression, read_with_loader,
 };
+pub use sql::{SqlImport, import_sql};

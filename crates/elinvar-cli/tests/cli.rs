@@ -99,7 +99,7 @@ fn explain_and_help() {
     ] {
         assert!(text.contains(code), "{code}");
     }
-    for verb in ["check", "run", "diff", "eval", "explain", "serve"] {
+    for verb in ["check", "run", "diff", "import", "eval", "explain", "serve"] {
         let (code, text) = elinvar(&[verb, "--help"]);
         assert_eq!(code, 0, "{verb}");
         assert!(text.starts_with("elinvar"), "{verb}");
@@ -146,7 +146,10 @@ fn mcp_session() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["check", "run", "diff", "eval", "explain"]);
+    assert_eq!(
+        names,
+        ["check", "run", "diff", "import_sql", "eval", "explain"]
+    );
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let result: Value = serde_json::from_str(text).unwrap();
     assert_eq!(result["verdict"], "counterexample");
@@ -194,4 +197,46 @@ fn diff_finds_tightened_loosened_diverged_and_equivalent() {
     assert_eq!(code, 0);
     let val: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(val["verdict"], "equivalent");
+}
+
+#[test]
+fn import_sql_produces_runnable_alloy_model() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-sql-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sql = dir.join("schema.sql");
+    std::fs::write(
+        &sql,
+        "CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+            amount INTEGER NOT NULL CHECK (amount >= 0)
+        );",
+    )
+    .unwrap();
+    let (code, als) = elinvar(&["import", sql.to_str().unwrap()]);
+    assert_eq!(code, 0, "{als}");
+    assert!(als.contains("sig users"));
+    assert!(als.contains("sig orders"));
+    assert!(als.contains("user_id: one users"));
+
+    // The generated model runs cleanly and finds an instance, and enforces its
+    // CHECK and UNIQUE constraints.
+    let als_path = dir.join("schema.als");
+    let with_checks = format!(
+        "{als}\n\
+         assert NonNegativeAmount {{ all o: orders | int[o.amount] >= 0 }}\n\
+         check NonNegativeAmount for 3\n\
+         assert UniqueEmail {{ all disj u1, u2: users | u1.email != u2.email }}\n\
+         check UniqueEmail for 3\n"
+    );
+    std::fs::write(&als_path, with_checks).unwrap();
+    let (code, out) = elinvar(&["run", als_path.to_str().unwrap(), "Show"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = elinvar(&["check", als_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
 }

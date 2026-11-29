@@ -16,12 +16,13 @@ verbs:
   check FILE [NAME]        run every check command of an Alloy file, or the one named
   run FILE [NAME]          run every run command, or the one named
   diff OLD NEW             compare two Alloy models and show cases allowed by one only
+  import FILE              import SQL DDL (CREATE TABLE) into an Alloy 6 model
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
   explain [CODE|schema:result]
                            explain an error code, print the result's JSON Schema, or
                            list every code
-  serve --mcp              offer check, run, diff, eval, and explain as MCP tools over stdio
+  serve --mcp              offer check, run, diff, import_sql, eval, and explain as MCP tools over stdio
 
 `elinvar <verb> --help` explains each verb in full.
 
@@ -82,6 +83,17 @@ flags:
   --budget N    at most N solver conflicts per solve
 
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
+
+const IMPORT_HELP: &str = "elinvar import FILE [--json]
+
+Reads SQL DDL (CREATE TABLE statements with PRIMARY KEY, NOT NULL, UNIQUE,
+FOREIGN KEY / REFERENCES, and CHECK constraints) from FILE and emits an
+Alloy 6 model in Elinvar's subset.
+
+flags:
+  --json        print `{ elinvar, tables, model }` as JSON
+
+exit status: 0 imported; 3 errors.";
 
 const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--json]
 
@@ -225,6 +237,20 @@ fn main() -> ExitCode {
                 &verbs::diff(old_file, &old_text, new_file, &new_text, a.over),
                 a.json,
             )
+        }
+        "import" => {
+            if a.help {
+                println!("{IMPORT_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            let [file] = p[..] else {
+                return usage("expected FILE (a SQL DDL schema)", IMPORT_HELP);
+            };
+            let sql = match read(file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, IMPORT_HELP),
+            };
+            print(&verbs::import_sql(file, &sql), a.json)
         }
         "eval" => {
             if a.help {
