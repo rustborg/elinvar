@@ -65,7 +65,8 @@ fn model_props() -> Value {
         "scope": { "type": "integer", "minimum": 0, "description": "the scope of every top-level signature the command does not name" },
         "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
         "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
-        "explain": { "type": "boolean", "description": "on holds or vacuous checks, extract the minimal unsat core of rules that established the verdict" }
+        "explain": { "type": "boolean", "description": "on holds or vacuous checks, extract the minimal unsat core of rules that established the verdict" },
+        "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" }
     })
 }
 
@@ -198,6 +199,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         steps: opt_usize(args, "steps")?,
         budget: opt_u64(args, "budget")?,
         explain: opt_bool(args, "explain")?,
+        brief: opt_bool(args, "brief")?,
     };
     match name {
         "check" | "run" => {

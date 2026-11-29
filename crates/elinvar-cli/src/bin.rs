@@ -35,7 +35,7 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--json] [--explain] [--scope N] [--steps N] [--budget N]
+    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--scope N] [--steps N] [--budget N]
 
 Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
 section 15, or only the one named NAME (its label, or the assertion it checks).
@@ -53,13 +53,15 @@ flags:
                 one result is an object, several are an array
   --explain     on holds or vacuous checks, extract the minimal unsat core of rules
                 that established the verdict
+  --brief       omit empty relations and ordering helpers from text output
   --scope N     the scope of every top-level signature the command does not name
   --steps N     at most N states in a trace
   --budget N    at most N solver conflicts per solve (default 10000000)
 
 exit status: 0 all hold; 1 a counterexample; 2 unknown or vacuous; 3 errors.";
 
-const RUN_HELP: &str = "elinvar run FILE [NAME] [--json] [--scope N] [--steps N] [--budget N]
+const RUN_HELP: &str =
+    "elinvar run FILE [NAME] [--json] [--brief] [--scope N] [--steps N] [--budget N]
 
 Runs every `run` command of FILE, or only the one named NAME (its label, or the
 predicate it runs), and shows an instance of the facts and the predicate, or says
@@ -188,6 +190,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match x.as_str() {
             "--json" => a.json = true,
             "--explain" => a.over.explain = true,
+            "--brief" => a.over.brief = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -238,6 +241,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.over.explain && verb != "check" {
         return Err(format!(
             "`--explain` is only valid for `check`, not `{verb}`"
+        ));
+    }
+    if a.over.brief && !matches!(verb, "check" | "run") {
+        return Err(format!(
+            "`--brief` is only valid for `check` and `run`, not `{verb}`"
         ));
     }
     if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())

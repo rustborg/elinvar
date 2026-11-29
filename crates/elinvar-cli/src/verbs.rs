@@ -6,7 +6,7 @@ use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
 use elinvar::{
     DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models, render_instance,
-    render_states,
+    render_states, story_brief,
 };
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ pub struct Overrides {
     pub steps: Option<usize>,
     pub budget: Option<u64>,
     pub explain: bool,
+    pub brief: bool,
 }
 
 fn status_of(r: &Report) -> u8 {
@@ -41,11 +42,17 @@ fn status_of(r: &Report) -> u8 {
     }
 }
 
-fn from_reports(reports: Vec<Report>) -> Output {
+fn from_reports(reports: Vec<Report>, brief: bool) -> Output {
     let status = reports.iter().map(status_of).max().unwrap_or(0);
     let text = reports
         .iter()
-        .map(|r| r.story.clone())
+        .map(|r| {
+            if brief {
+                story_brief(r)
+            } else {
+                r.story.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let json = if reports.len() == 1 {
@@ -58,7 +65,7 @@ fn from_reports(reports: Vec<Report>) -> Output {
 
 fn error_output(verb: &'static str, errors: Vec<Error>) -> Output {
     if matches!(verb, "check" | "run") {
-        return from_reports(vec![Report::of_errors(verb, "", errors)]);
+        return from_reports(vec![Report::of_errors(verb, "", errors)], false);
     }
     let text = errors
         .iter()
@@ -175,7 +182,7 @@ fn solve_with_modules(
             }
         })
         .collect();
-    from_reports(reports)
+    from_reports(reports, over.brief)
 }
 
 fn eval_error(message: String) -> Output {

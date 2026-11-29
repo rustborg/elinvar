@@ -41,6 +41,7 @@ pub const RESULT_SCHEMA: &str = r##"{
     "broken_at": { "type": ["integer", "null"], "minimum": 0 },
     "note": { "type": ["string", "null"] },
     "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
+    "warnings": { "type": "array", "items": { "$ref": "#/$defs/error" } },
     "stats": {
       "type": "object",
       "required": ["primary_variables", "gates", "conflicts"],
@@ -259,6 +260,10 @@ pub struct Report {
     pub note: Option<String>,
     /// Every error.
     pub errors: Vec<Error>,
+    /// Non-fatal warnings about the model or command (such as wrapped integer
+    /// literals or step predicates leaving changing relations unconstrained).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Error>,
     /// Statistics.
     pub stats: Stats,
     /// When requested on a `holds` or `vacuous` check, which named rules
@@ -367,6 +372,7 @@ impl Report {
             broken_at: None,
             note: None,
             errors: Vec::new(),
+            warnings: Vec::new(),
             stats: Stats::default(),
             core: None,
             story: String::new(),
@@ -406,6 +412,7 @@ impl Command<'_> {
             self.name.clone(),
             self.scope_sizes(),
         );
+        report.warnings = self.warnings.clone();
         match self.solve_with(&mut make_solver) {
             Err(errors) => report.errors = errors,
             Ok(out) => {
@@ -553,14 +560,38 @@ fn tuples_text(t: &TupleSet) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
-fn instance_lines(out: &mut String, instance: &Instance, indent: &str) {
+fn is_ordering_relation(name: &str) -> bool {
+    name == "first" || name == "next" || name.ends_with("/first") || name.ends_with("/next")
+}
+
+fn instance_lines(out: &mut String, instance: &Instance, indent: &str, brief: bool) {
+    let mut empty_names: Vec<&str> = Vec::new();
+    let mut order_lines: Vec<(&str, &TupleSet)> = Vec::new();
     for (r, t) in instance.entries() {
         if let Some(name) = r.name().strip_prefix('$') {
             let atoms: Vec<String> = t.iter().map(|x| x.names().join(" -> ")).collect();
             let _ = writeln!(out, "{indent}witness {name} = {}", atoms.join(", "));
+        } else if is_ordering_relation(r.name()) {
+            if !brief && !t.is_empty() {
+                order_lines.push((r.name(), t));
+            }
+        } else if t.is_empty() {
+            if !brief {
+                empty_names.push(r.name());
+            }
         } else {
             let _ = writeln!(out, "{indent}{} = {}", r.name(), tuples_text(t));
         }
+    }
+    if !order_lines.is_empty() {
+        let parts: Vec<String> = order_lines
+            .into_iter()
+            .map(|(n, t)| format!("{n} = {}", tuples_text(t)))
+            .collect();
+        let _ = writeln!(out, "{indent}order: {}", parts.join("; "));
+    }
+    if !empty_names.is_empty() {
+        let _ = writeln!(out, "{indent}empty: {}", empty_names.join(", "));
     }
 }
 
@@ -575,6 +606,17 @@ fn sizes_text(sizes: &Sizes) -> String {
 
 /// LOGIC.md 14.2: the text of a result, made from its data.
 pub fn story(r: &Report) -> String {
+    format_story(r, false)
+}
+
+/// A brief version of [`story`] that omits empty relations and library
+/// ordering relations (`first`, `next`), showing only signatures and fields
+/// that hold atoms or tuples.
+pub fn story_brief(r: &Report) -> String {
+    format_story(r, true)
+}
+
+fn format_story(r: &Report, brief: bool) -> String {
     let mut out = String::new();
     let title = if r.name.is_empty() {
         r.command.to_string()
@@ -648,7 +690,7 @@ pub fn story(r: &Report) -> String {
                 None => {
                     let _ = writeln!(out, "{title}: {word} {prep} {}", sizes_text(size));
                     if let Some(i) = &r.instance {
-                        instance_lines(&mut out, i, "  ");
+                        instance_lines(&mut out, i, "  ", brief);
                     }
                 }
                 Some(t) => {
@@ -659,7 +701,7 @@ pub fn story(r: &Report) -> String {
                         sizes_text(size)
                     );
                     let _ = writeln!(out, "  start");
-                    instance_lines(&mut out, &t.fixed, "    ");
+                    instance_lines(&mut out, &t.fixed, "    ", brief);
                     if let Some(s0) = t.states.first() {
                         for (r, ts) in s0.entries().filter(|(_, ts)| !ts.is_empty()) {
                             let _ = writeln!(out, "    {} = {}", r.name(), tuples_text(ts));
@@ -669,6 +711,7 @@ pub fn story(r: &Report) -> String {
                         // A model without actions has no names for its steps;
                         // "nothing" is said only when nothing changes.
                         let action = match &s.action {
+                            Some(a) if s.args.is_empty() => format!("  {a}"),
                             Some(a) => format!("  {a}({})", s.args.join(", ")),
                             None if s.changes.is_empty() => "  nothing changes".to_string(),
                             None => String::new(),
@@ -723,6 +766,15 @@ pub fn story(r: &Report) -> String {
                 }
             }
         }
+    }
+    for w in &r.warnings {
+        let place = w
+            .place
+            .as_ref()
+            .map(|p| format!("{p}: "))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  {place}warning[{}]: {}", w.code, w.message);
+        let _ = writeln!(out, "    fix: {}", w.fix);
     }
     out
 }

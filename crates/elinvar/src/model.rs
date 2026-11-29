@@ -7,7 +7,7 @@ use crate::solve::{
 };
 use elinvar_logic::{
     Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Place, Relation, Trace,
-    TupleSet, Universe, Variable, evaluate_trace_at,
+    TupleSet, Universe, Variable, evaluate_trace_at, evaluate_trace_expr_at,
 };
 use std::collections::BTreeMap;
 
@@ -171,6 +171,10 @@ pub struct Model {
     relations: Vec<RelationDecl>,
     facts: Vec<(String, Formula)>,
     actions: Vec<Action>,
+    /// Named step predicates registered solely for labelling trace steps (for
+    /// example from Alloy text's `always (a[...] or b[...] or nothing)`),
+    /// without adding any transition fact.
+    step_labels: Vec<Action>,
     /// Orderings: the set, and its `first` and `next` (LOGIC.md 12.9).
     orderings: Vec<(usize, Relation, Relation)>,
     errors: Vec<Error>,
@@ -833,6 +837,23 @@ impl Model {
         Some(Formula::or_all(steps).always())
     }
 
+    /// Registers a named step predicate for labelling trace steps in stories
+    /// without adding a frame or transition fact to the model.
+    pub fn register_step_label(
+        &mut self,
+        name: impl Into<String>,
+        vars: Vec<Variable>,
+        ranges: Vec<Expr>,
+        formula: Formula,
+    ) {
+        self.step_labels.push(Action {
+            name: name.into(),
+            vars,
+            ranges,
+            formula,
+        });
+    }
+
     /// The top-level set a set's atoms come from.
     fn top(&self, mut i: usize) -> usize {
         while let SetKind::Sub { parent, .. } = self.sets[i].kind {
@@ -858,6 +879,9 @@ pub struct Command<'m> {
     /// Errors of this command alone, such as a scope a reader of model
     /// text could not give it.
     errors: Vec<Error>,
+    /// Non-fatal warnings attached to this command (such as wrapped integer
+    /// literals or unconstrained `var` relations).
+    pub(crate) warnings: Vec<Error>,
     /// Facts specific to this command (such as `seq/Int` bounds).
     extra_facts: Vec<(String, Formula)>,
 }
@@ -874,8 +898,15 @@ impl<'m> Command<'m> {
             scopes: Vec::new(),
             options: Options::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             extra_facts: Vec::new(),
         }
+    }
+
+    /// Attaches a non-fatal warning to this command's report.
+    pub fn with_warning(mut self, warning: Error) -> Command<'m> {
+        self.warnings.push(warning);
+        self
     }
 
     /// Adds a command-specific fact (used, for example, for `seq/Int` bounds).
@@ -1508,37 +1539,54 @@ impl<'m> Command<'m> {
 
 impl Model {
     /// LOGIC.md 13.5: each step of the trace, labelled with the first
-    /// action and arguments that happen at it.
+    /// action or registered step predicate and arguments that happen at it.
     pub(crate) fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
-        let n = trace.universe().size();
-        // Each action's arguments in range and its formula, built once.
-        let happens: Vec<Formula> = self
-            .actions
-            .iter()
-            .map(|a| {
-                let in_range = a
-                    .vars
-                    .iter()
-                    .zip(&a.ranges)
-                    .map(|(v, r)| Expr::variable(v).is_in(r));
-                Formula::and_all(in_range.chain([a.formula.clone()]))
-            })
-            .collect();
+        let candidates: Vec<&Action> = self.actions.iter().chain(&self.step_labels).collect();
+        if candidates.is_empty() {
+            return (0..trace.states().len())
+                .map(|_| StepLabel {
+                    action: None,
+                    args: Vec::new(),
+                })
+                .collect();
+        }
         (0..trace.states().len())
             .map(|k| {
-                for (a, f) in self.actions.iter().zip(&happens) {
-                    let arity = a.vars.len();
-                    let total = n.pow(arity as u32);
+                for a in &candidates {
+                    let mut domains: Vec<Vec<usize>> = Vec::with_capacity(a.vars.len());
+                    let mut empty = false;
+                    for r in &a.ranges {
+                        let atoms: Vec<usize> = match evaluate_trace_expr_at(trace, r, k) {
+                            Ok(ts) => ts.indices().map(|i| i as usize).collect(),
+                            Err(_) => Vec::new(),
+                        };
+                        if atoms.is_empty() {
+                            empty = true;
+                            break;
+                        }
+                        domains.push(atoms);
+                    }
+                    if empty {
+                        continue;
+                    }
+                    let total: usize = domains
+                        .iter()
+                        .try_fold(1usize, |acc, d| acc.checked_mul(d.len()))
+                        .unwrap_or(0);
+                    // Cap combinatorial enumeration per step so large scopes stay fast.
+                    if total == 0 || total > 1024 {
+                        continue;
+                    }
                     for code in 0..total {
-                        let mut atoms = vec![0; arity];
+                        let mut atoms = vec![0usize; domains.len()];
                         let mut c = code;
-                        for slot in atoms.iter_mut().rev() {
-                            *slot = c % n;
-                            c /= n;
+                        for (slot, dom) in atoms.iter_mut().zip(&domains).rev() {
+                            *slot = dom[c % dom.len()];
+                            c /= dom.len();
                         }
                         let bindings: Vec<(Variable, usize)> =
                             a.vars.iter().cloned().zip(atoms.iter().copied()).collect();
-                        if evaluate_trace_at(trace, f, k, &bindings) == Ok(true) {
+                        if evaluate_trace_at(trace, &a.formula, k, &bindings) == Ok(true) {
                             return StepLabel {
                                 action: Some(a.name.clone()),
                                 args: atoms

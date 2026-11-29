@@ -728,4 +728,68 @@ check A for 2 but 4 steps
         "{}",
         r.story
     );
+    // W1: step label `light(Lamp0)` is named in the Alloy-text trace story.
+    assert!(r.story.contains("light(Lamp0)"), "{}", r.story);
+}
+
+#[test]
+fn warnings_for_wrapped_int_and_unframed_var_and_brief_story() {
+    // B4 warning: integer literal 18 wraps at 4-bit Int.
+    let wrap_als = r#"
+sig Person { age: one Int } { int[age] >= 18 }
+run Adult { some Person } for 3
+run Adult6 { some Person } for 3 but 6 Int
+"#;
+    let m = elinvar_als::read("wrap.als", wrap_als).unwrap();
+    let r4 = m.command(m.find("Adult").unwrap()).report();
+    assert!(
+        r4.warnings.iter().any(|w| w.code == "als.int_wrap"),
+        "{:?}",
+        r4.warnings
+    );
+    assert!(r4.story.contains("warning[als.int_wrap]"), "{}", r4.story);
+    let r6 = m.command(m.find("Adult6").unwrap()).report();
+    assert!(
+        r6.warnings.iter().all(|w| w.code != "als.int_wrap"),
+        "{:?}",
+        r6.warnings
+    );
+
+    // W4 warning: step predicate updates `a` while leaving `b` completely unconstrained.
+    let unframed_als = r#"
+sig Node {
+  var a: lone Node,
+  var b: lone Node
+}
+pred step_a[n: Node] { a' = a + n->n }
+pred nothing { a' = a and b' = b }
+fact { always (nothing or some n: Node | step_a[n]) }
+run Show { some Node } for 2 but 3 steps
+"#;
+    let m = elinvar_als::read("unframed.als", unframed_als).unwrap();
+    let r = m.command(m.find("Show").unwrap()).report();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.code == "als.unframed_var" && w.message.contains('b')),
+        "{:?}",
+        r.warnings
+    );
+
+    // W5: ordering relations grouped and empty relations collapsed; brief omits both.
+    let ord_als = r#"
+open util/ordering[Tick] as T
+sig Tick {}
+sig Empty {}
+sig Full {}
+run Show { some Full and no Empty } for 2
+"#;
+    let m = elinvar_als::read("ord.als", ord_als).unwrap();
+    let r = m.command(m.find("Show").unwrap()).report();
+    assert!(r.story.contains("empty: Empty"), "{}", r.story);
+    assert!(r.story.contains("order: "), "{}", r.story);
+    let brief = elinvar::story_brief(&r);
+    assert!(!brief.contains("empty:"), "{brief}");
+    assert!(!brief.contains("order:"), "{brief}");
+    assert!(brief.contains("Full = {"), "{brief}");
 }

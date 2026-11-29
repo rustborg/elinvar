@@ -23,6 +23,7 @@
     "broken_at": { "type": ["integer", "null"], "minimum": 0 },
     "note": { "type": ["string", "null"] },
     "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
+    "warnings": { "type": "array", "items": { "$ref": "#/$defs/error" } },
     "stats": {
       "type": "object",
       "required": ["primary_variables", "gates", "conflicts"],
