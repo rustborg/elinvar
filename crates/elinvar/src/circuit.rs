@@ -47,8 +47,10 @@ pub struct Circuit {
     gates: Vec<Vec<Bool>>,
     /// Lookup only, never iterated (AGENTS.md law 16).
     shared: BTreeMap<Vec<Bool>, u32>,
-    /// Whether each gate's clauses are in the solver.
-    encoded: Vec<bool>,
+    /// Which of each gate's clauses are in the solver: bit 1 those that
+    /// hold where it occurs positively (the gate implies each input), bit 2
+    /// those for where it occurs negatively (the inputs imply the gate).
+    encoded: Vec<u8>,
     /// Solver variables made so far: one per node from 1.
     solver_vars: u32,
 }
@@ -105,7 +107,7 @@ impl Circuit {
                 }
                 let node = self.primary + 1 + self.gates.len() as u32;
                 self.gates.push(xs.clone());
-                self.encoded.push(false);
+                self.encoded.push(0);
                 self.shared.insert(xs, node);
                 Bool(node * 2)
             }
@@ -155,39 +157,60 @@ impl Circuit {
     }
 
     /// Makes sure the solver has a variable for every node so far, and the
-    /// clauses of every gate `root` reaches that it lacks, in gate order
-    /// (LOGIC.md 12.4). Does not assert `root`.
+    /// clauses `root` needs that it lacks, in gate order (LOGIC.md 12.4).
+    /// A gate gets the clauses of each polarity it occurs in under `root`,
+    /// as Kodkod's Bool2CNFTranslator does (Plaisted and Greenbaum): where
+    /// it occurs positively, that it implies each input; negatively, that
+    /// its inputs together imply it. Does not assert `root`.
     pub fn encode(&mut self, solver: &mut dyn Solver, root: Bool) {
+        const POSITIVE: u8 = 1;
+        const NEGATIVE: u8 = 2;
         let nodes = self.primary + self.gates.len() as u32;
         while self.solver_vars < nodes {
             solver.new_var();
             self.solver_vars += 1;
         }
-        let mut reached = Vec::new();
-        let mut stack = vec![root.node()];
-        while let Some(node) = stack.pop() {
-            if node <= self.primary {
+        let gate =
+            |b: Bool| (b.node() > self.primary).then(|| (b.node() - self.primary - 1) as usize);
+        let flip = |p: u8, b: Bool| {
+            if b.negated() {
+                (p & 1) << 1 | (p >> 1)
+            } else {
+                p
+            }
+        };
+        // A gate's inputs are numbered below it, so one pass from the top
+        // gives every gate its polarities.
+        let mut need = vec![0u8; self.gates.len()];
+        let Some(top) = gate(root) else { return };
+        need[top] = flip(POSITIVE, root);
+        for k in (0..=top).rev() {
+            if need[k] == 0 {
                 continue;
             }
-            let k = (node - self.primary - 1) as usize;
-            if self.encoded[k] {
-                continue;
-            }
-            self.encoded[k] = true;
-            reached.push(k);
-            stack.extend(self.gates[k].iter().map(|x| x.node()));
-        }
-        reached.sort_unstable();
-        for k in reached {
-            let g = Bool((self.primary + 1 + k as u32) * 2);
-            let g_lit = self.lit(g);
-            let mut long = vec![g_lit];
             for &x in &self.gates[k] {
-                let x_lit = self.lit(x);
-                solver.add_clause(&[!g_lit, x_lit]);
-                long.push(!x_lit);
+                if let Some(j) = gate(x) {
+                    need[j] |= flip(need[k], x);
+                }
             }
-            solver.add_clause(&long);
+        }
+        for (k, &wanted) in need.iter().enumerate().take(top + 1) {
+            let missing = wanted & !self.encoded[k];
+            if missing == 0 {
+                continue;
+            }
+            self.encoded[k] |= missing;
+            let g_lit = self.lit(Bool((self.primary + 1 + k as u32) * 2));
+            if missing & POSITIVE != 0 {
+                for &x in &self.gates[k] {
+                    solver.add_clause(&[!g_lit, self.lit(x)]);
+                }
+            }
+            if missing & NEGATIVE != 0 {
+                let mut long = vec![g_lit];
+                long.extend(self.gates[k].iter().map(|&x| !self.lit(x)));
+                solver.add_clause(&long);
+            }
         }
     }
 
@@ -224,5 +247,62 @@ mod tests {
         assert_eq!(c.and([b, a]), g);
         assert_eq!(c.gate_count(), 1);
         assert_eq!(c.or([a, !a]), Bool::TRUE);
+    }
+
+    /// Records the clauses it is given.
+    #[derive(Default)]
+    struct Clauses {
+        vars: u32,
+        clauses: Vec<Vec<Lit>>,
+    }
+
+    impl Solver for Clauses {
+        fn new_var(&mut self) -> Var {
+            self.vars += 1;
+            Var(self.vars - 1)
+        }
+        fn add_clause(&mut self, clause: &[Lit]) {
+            self.clauses.push(clause.to_vec());
+        }
+        fn solve(&mut self, _: &[Lit], _: &crate::sat::Budget) -> crate::sat::Solved {
+            unreachable!("only clauses are recorded")
+        }
+        fn value(&self, _: Var) -> bool {
+            false
+        }
+    }
+
+    /// LOGIC.md 12.4, by hand: root = and(g, not h), g = and(a, b),
+    /// h = and(a, c). The root and g occur positively, h negatively, so the
+    /// root gives two clauses, g two (not g or a, not g or b), and h one
+    /// (h or not a or not c); with the root's unit clause, six.
+    #[test]
+    fn clauses_follow_polarity() {
+        let mut c = Circuit::new();
+        let (a, b, x) = (c.new_var(), c.new_var(), c.new_var());
+        let g = c.and([a, b]);
+        let h = c.and([a, x]);
+        let root = c.and([g, !h]);
+        let mut s = Clauses::default();
+        assert!(c.assert(&mut s, root));
+        let (la, lb, lx, lg, lh, lr) = (
+            c.lit(a),
+            c.lit(b),
+            c.lit(x),
+            c.lit(g),
+            c.lit(h),
+            c.lit(root),
+        );
+        assert_eq!(
+            s.clauses,
+            vec![
+                vec![!lg, la],
+                vec![!lg, lb],
+                vec![lh, !la, !lx],
+                vec![!lr, lg],
+                vec![!lr, !lh],
+                vec![lr],
+            ]
+        );
     }
 }

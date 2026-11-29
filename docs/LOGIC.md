@@ -501,11 +501,17 @@ value, without being computed again (R8).
 
 ### 12.4 Clauses
 
-The root value is asserted. A gate `g = and(x1, ..., xm)` that the root
-reaches gives the clauses `(not g or xi)` for each `i`, then
-`(g or not x1 or ... or not xm)`, gates in number order. If the root is a
-constant, no clause is made: true is satisfied by every assignment of the
-primary variables, false by none.
+The root value is asserted. Each gate the root reaches has the
+polarities it occurs in: the root occurs positively, and an input of a
+gate occurs as the gate does, or the other way round when it is negated.
+A gate `g = and(x1, ..., xm)` that occurs positively gives the clauses
+`(not g or xi)` for each `i`; one that occurs negatively gives
+`(g or not x1 or ... or not xm)`; one that occurs both ways gives both,
+gates in number order. This is Plaisted and Greenbaum's encoding, as
+Kodkod's `Bool2CNFTranslator` makes it at `6e80244`. It has a model
+exactly when the root does, with the same primary variables, and only
+those are read. If the root is a constant, no clause is made: true is
+satisfied by every assignment of the primary variables, false by none.
 
 ### 12.5 Symmetry breaking
 

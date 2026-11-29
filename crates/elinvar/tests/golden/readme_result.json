@@ -266,7 +266,7 @@
   "stats": {
     "primary_variables": 37,
     "gates": 404,
-    "conflicts": 478
+    "conflicts": 844
   },
   "story": "check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1\n  start\n    Person = {Person0, Person1}\n    Item = {Item0}\n    owner = {Item0 -> Person1}\n    follows = {Person0 -> Person1}\n  step 1  share(Item0, Person0)  shared gains {Item0 -> Person0}\n  step 2  unfollow(Person0, Person1)  follows loses {Person0 -> Person1}\n  step 3  note(Item0, Person0)  notes gains {Item0 -> Person0}\n  step 4  note(Item0, Person0), back to state 3\n  broken at state 2, as step 3 begins\n  searched every case up to Person: 3, Item: 3, steps: 6.\n"
 }
