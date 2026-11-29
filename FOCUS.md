@@ -21,11 +21,9 @@ release: CI green on three platforms, then a minimum Rust version and crates pub
 - `util/ordering` is read, and `farmer`, `dijkstra`, `leader`, and `leader_events` run
   unmodified; the other models that open it use constructs not yet read
   ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
-- 17 of the 86 corpus files are not read: integers and `#`, mostly ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)). One readable command runs out
-  of its comparison budget.
-- The third command of `appendixE/p306-hotel` runs out of its 2,000,000-conflict comparison
-  budget (Alloy: 14 s). It is not symmetry: a predicate of length 200 searches as one of 20 does.
-  The buffer checks take about 7 s in a release build.
+- 17 of the 86 corpus files are not read: integers and `#`, mostly ([CORPUS.md section 4](docs/CORPUS.md#4-expected-answers)). Integers are
+  now in scope (the user, 2026-11-28) and are the next work.
+- The buffer checks take about 5 s in a release build; every other corpus command is under 1 s.
 
 ## Next, in order
 

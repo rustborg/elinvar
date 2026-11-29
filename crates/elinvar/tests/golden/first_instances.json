@@ -47,6 +47,15 @@
             "Object2"
           ]
         ]
+      },
+      {
+        "arity": 1,
+        "name": "$o",
+        "tuples": [
+          [
+            "Object2"
+          ]
+        ]
       }
     ]
   },

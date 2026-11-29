@@ -62,7 +62,8 @@ impl Skolemizer {
                 a.implies(&b)
             }
             FormulaKind::Quantified(q, decls, body)
-                if (*q == Quantifier::Some && !negated) || (*q == Quantifier::All && negated) =>
+                if (*q == Quantifier::Some && !negated)
+                    || (matches!(q, Quantifier::All | Quantifier::No) && negated) =>
             {
                 let mut map: Vec<(Variable, Expr)> = Vec::new();
                 let mut constraints = Vec::new();
@@ -81,8 +82,15 @@ impl Skolemizer {
                     map.push((d.var.clone(), ske));
                 }
                 let body = substitute_formula(body, &map, &mut BTreeMap::new());
-                let body = self.formula(&body, negated);
                 let guard = Formula::and_all(constraints);
+                if *q == Quantifier::No {
+                    // not (no x | B) is satisfied as `guard and B`, B
+                    // positive, so the formula under the negation is its
+                    // negation (LOGIC.md 12.2).
+                    let body = self.formula(&body, false);
+                    return guard.and(&body).not();
+                }
+                let body = self.formula(&body, negated);
                 if negated {
                     // not (all x | B) is satisfied as `guard and not B`,
                     // so the formula under the negation is `guard implies B`.

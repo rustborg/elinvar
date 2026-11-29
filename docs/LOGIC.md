@@ -437,8 +437,10 @@ A conjunction or disjunction of one formula is that formula. A quantifier
 is skolemized when it is an existential reached from the root through
 `and`, `not`, and the left side of a negated `implies` only, with
 no universal quantifier above it: a `some` with an even number of `not`
-above it, or an `all` with an odd number. `no`, `one`, and `lone` are never
-skolemized.
+above it, or an `all` or a `no` with an odd number, since `no x | F` is
+`all x | not F`, as Alloy writes it before Kodkod sees it
+(`TranslateAlloyToKodkod.visit_qt` at `59ba203`). `one` and `lone`
+are never skolemized.
 
 Each declaration `x: m e` of a skolemized quantifier becomes a fresh
 relation `$x` of `x`'s arity (`$x_2`, `$x_3`, and so on when the name is

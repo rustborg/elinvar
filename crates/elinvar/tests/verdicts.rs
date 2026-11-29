@@ -2,7 +2,9 @@
 
 #![allow(clippy::unwrap_used)] // test helpers, as clippy.toml allows in tests
 
-use elinvar::logic::{Bounds, Decl, Expr, Formula, Relation, TupleSet, Universe, Variable};
+use elinvar::logic::{
+    Bounds, Decl, Expr, Formula, Quantifier, Relation, TupleSet, Universe, Variable,
+};
 use elinvar::sat::Budget;
 use elinvar::{Options, Verdict, check, count, run, tuples_named};
 
@@ -187,4 +189,30 @@ fn declarations_over_relations_are_skolemized() {
     );
     let errors = run(&b, &nested, &Options::default()).unwrap_err();
     assert_eq!(errors[0].code, "logic.higher_order");
+}
+
+/// LOGIC.md 12.2: a `no` under an odd number of `not`s is an existential,
+/// as Alloy has it (`no x | F` is `all x | not F`), so it is skolemized.
+/// check: no r: Person -> Person | not (r.r in r). A relation that is not
+/// transitive breaks it, named `$r`; without skolemizing, the declaration
+/// over relations could not be solved at all.
+#[test]
+fn a_negated_no_is_skolemized() {
+    use elinvar::logic::DeclMult;
+    let (b, person, knows) = people(3);
+    let rules = knows.is_in(&person.product(&person));
+    let r = Variable::with_arity("r", 2);
+    let re = Expr::variable(&r);
+    let all_transitive = Formula::quantified(
+        Quantifier::No,
+        vec![Decl::with(&r, DeclMult::Set, &person.product(&person))],
+        &re.join(&re).is_in(&re).not(),
+    );
+    let out = check(&b, &rules, &all_transitive, &Options::default()).unwrap();
+    assert_eq!(out.verdict, Verdict::Counterexample);
+    assert!(
+        !tuples_named(out.instance.as_ref().unwrap(), "$r")
+            .unwrap()
+            .is_empty()
+    );
 }
