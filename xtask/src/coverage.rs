@@ -34,18 +34,14 @@ pub fn coverage(root: &Path, html: bool) -> Outcome {
         ]),
     )?;
     if html {
-        let html_dir = dir.join("html");
         run(
             "coverage --html",
             cargo(root).args([
                 "llvm-cov",
-                "--workspace",
-                "--all-features",
-                "--locked",
-                "--no-run",
+                "report",
                 "--html",
                 "--output-dir",
-                &html_dir.to_string_lossy(),
+                &dir.to_string_lossy(),
             ]),
         )?;
     }

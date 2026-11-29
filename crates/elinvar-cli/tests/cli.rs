@@ -580,3 +580,120 @@ fn cli_and_mcp_reject_unknown_or_inapplicable_flags_and_bad_types() {
             .contains("scope")
     );
 }
+
+#[test]
+fn mcp_all_tools_ping_unknown_method_and_replay() {
+    // 1. ping and unknown method.
+    let ping = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "ping"
+    }))
+    .unwrap();
+    assert!(ping["result"].is_object());
+
+    let bad_method = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "no/such"
+    }))
+    .unwrap();
+    assert_eq!(bad_method["error"]["code"], -32601);
+
+    // 2. Notification returns None.
+    assert!(
+        elinvar_cli::mcp::handle(&serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        }))
+        .is_none()
+    );
+
+    // 3. `run`, `eval`, `render`, `diff`, `import_sql`, `explain`, and unknown tool.
+    let model = "sig A { r: set A }\nrun Show { some r } for 2";
+    let run_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "run", "arguments": { "model": model, "command": "Show", "scope": 2 } }
+    }))
+    .unwrap();
+    assert_eq!(run_reply["result"]["isError"], false);
+    let result_obj = run_reply["result"]["structuredContent"].clone();
+    assert_eq!(result_obj["verdict"], "found");
+
+    let eval_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {
+            "name": "eval",
+            "arguments": { "model": model, "result": result_obj, "expression": "some r", "state": 0 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(eval_reply["result"]["isError"], false);
+    assert_eq!(eval_reply["result"]["structuredContent"]["value"], true);
+
+    let render_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": { "name": "render", "arguments": { "result": result_obj, "format": "mermaid" } }
+    }))
+    .unwrap();
+    assert_eq!(render_reply["result"]["isError"], false);
+    assert!(
+        render_reply["result"]["structuredContent"]["diagram"]
+            .as_str()
+            .unwrap()
+            .starts_with("flowchart LR")
+    );
+
+    let diff_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {
+            "name": "diff",
+            "arguments": {
+                "old_model": "sig A { r: set A }",
+                "new_model": "sig A { r: set A }\nfact { no r & iden }",
+                "scope": 2
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(diff_reply["result"]["isError"], false);
+    assert_eq!(
+        diff_reply["result"]["structuredContent"]["verdict"],
+        "tightened"
+    );
+
+    let sql_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {
+            "name": "import_sql",
+            "arguments": { "sql": "CREATE TABLE t (id INTEGER PRIMARY KEY);" }
+        }
+    }))
+    .unwrap();
+    assert_eq!(sql_reply["result"]["isError"], false);
+    assert_eq!(sql_reply["result"]["structuredContent"]["tables"][0], "t");
+
+    let explain_reply = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": { "name": "explain", "arguments": { "code": "arity.mismatch" } }
+    }))
+    .unwrap();
+    assert_eq!(explain_reply["result"]["isError"], false);
+    assert_eq!(
+        explain_reply["result"]["structuredContent"]["code"],
+        "arity.mismatch"
+    );
+
+    let unknown_tool = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "nope", "arguments": {} }
+    }))
+    .unwrap();
+    assert_eq!(unknown_tool["result"]["isError"], true);
+
+    // 4. `verbs::replay` verifies a matching counterexample and rejects non-witnesses.
+    assert_eq!(
+        elinvar_cli::verbs::replay("m.als", model, "Show", &result_obj),
+        Ok(true)
+    );
+    let holds_json = serde_json::json!({ "verdict": "holds" });
+    assert_eq!(
+        elinvar_cli::verbs::replay("m.als", model, "Show", &holds_json),
+        Ok(false)
+    );
+}

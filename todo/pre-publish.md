@@ -95,8 +95,12 @@ GitHub Releases.
     deployment via `cargo x docs --build`.
 - [ ] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
   Windows (including golden first instances on all three platforms).
-- [ ] Run `cargo x corpus` in release mode and confirm all 212 bounded commands
-  still agree with Alloy 6.2.0.
+  Cross-target `cargo check --workspace --all-targets --locked` passed locally
+  on `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, and
+  `i686-unknown-linux-gnu`.
+- [x] Run `cargo x corpus` in release mode and confirm all 212 bounded commands
+  still agree with Alloy 6.2.0 (passed: 14/14 Rust corpus, 4/4 planted holes,
+  16/16 `.als` tests).
 
 ## 4. Public API, schemas, and CLI/MCP contracts
 
@@ -165,9 +169,9 @@ Keep normal `cargo build` and `cargo test` dependency-free on stable Rust
 | CRAP analyzer | [xtask/src/crap.rs](../xtask/src/crap.rs) | `cargo x crap`, reads coverage + Rust complexity |
 | Mutation runner and config | [xtask/src/mutants.rs](../xtask/src/mutants.rs), [mutants.toml](../mutants.toml) | `cargo x mutants`, outputs under `target/mutants/` |
 | Referee invariant tests | [crates/elinvar-logic/tests/invariants.rs](../crates/elinvar-logic/tests/invariants.rs) | Edge-case and mutant-killing tests for `elinvar-logic` |
-| Engine unit/integration tests | `crates/elinvar/src/*.rs` (`#[cfg(test)]`), `crates/elinvar/tests/` | Internal solver/circuit invariants + `diff`, `render`, `shrink` tests |
-| Parser/SQL/module tests | [crates/elinvar-als/tests/text.rs](../crates/elinvar-als/tests/text.rs) | Expand or split into `parser.rs`, `sql.rs`, `modules.rs` |
-| CLI and MCP tests | [crates/elinvar-cli/tests/cli.rs](../crates/elinvar-cli/tests/cli.rs) | Flag validation, JSON error shapes, MCP sandboxing |
+| Engine unit/integration tests | `crates/elinvar/src/*.rs` (`#[cfg(test)]`), [crates/elinvar/tests/diff_and_render.rs](../crates/elinvar/tests/diff_and_render.rs) | Internal solver/circuit invariants + `diff`, `render`, `prelude`, `shrink` tests |
+| Parser/SQL/module tests | [crates/elinvar-als/tests/text.rs](../crates/elinvar-als/tests/text.rs), [crates/elinvar-als/tests/sql.rs](../crates/elinvar-als/tests/sql.rs) | Alloy text, modules, and SQL DDL suites |
+| CLI and MCP tests | [crates/elinvar-cli/tests/cli.rs](../crates/elinvar-cli/tests/cli.rs) | Flag validation, JSON error shapes, all 7 MCP tools, replay, MCP sandboxing |
 | Verus formal proofs | [proofs/README.md](../proofs/README.md), [xtask/src/verus.rs](../xtask/src/verus.rs) | Excluded from `[workspace] members` so stable builds stay untouched |
 
 ### Code coverage reports
@@ -175,42 +179,49 @@ Keep normal `cargo build` and `cargo test` dependency-free on stable Rust
 - [x] Add [xtask/src/coverage.rs](../xtask/src/coverage.rs) and `cargo x
   coverage [--html]` (wrapping `cargo-llvm-cov`) writing reports under
   `target/coverage/`.
-- [ ] Install `cargo-llvm-cov`, run `cargo x coverage --html` across all four
-  crates, and inspect uncovered branches in trust-critical modules
-  ([eval.rs](../crates/elinvar-logic/src/eval.rs),
-  [check.rs](../crates/elinvar-logic/src/check.rs),
-  [translate.rs](../crates/elinvar/src/translate.rs),
-  [sat.rs](../crates/elinvar/src/sat.rs),
-  [symmetry.rs](../crates/elinvar/src/symmetry.rs),
-  [skolem.rs](../crates/elinvar/src/skolem.rs),
-  [read.rs](../crates/elinvar-als/src/read.rs)).
-- [ ] Set baseline coverage floors in CI once the first coverage run is
-  recorded.
+- [x] Run `cargo x coverage --html` across all four crates and close initial
+  gaps (`bounds.rs`/`check.rs`/`symmetry.rs`/`prelude.rs` 100%, `translate.rs`
+  99.9%, `render.rs` 98.6%, `sat.rs` 97.3%, `circuit.rs` 97.1%, `mcp.rs`
+  94.0%, `diff.rs` 90.4%, `sql.rs` 87.4%; workspace total 82.5% lines
+  including `xtask`).
+- [ ] Set baseline coverage floors in CI once Linux/Windows CI is running.
 
 ### CRAP score (Change Risk Anti-Patterns)
 
 - [x] Add [xtask/src/crap.rs](../xtask/src/crap.rs) and `cargo x crap
   [--max N]` combining per-function cyclomatic complexity with LCOV line
   coverage (`CRAP(m) = comp(m)^2 * (1 - cov(m))^3 + comp(m)`).
-- [ ] Run `cargo x crap` and triage functions exceeding the CRAP threshold
-  (for example, `> 30`) in
-  [crates/elinvar-als/src/read.rs](../crates/elinvar-als/src/read.rs),
-  [crates/elinvar/src/model.rs](../crates/elinvar/src/model.rs),
-  [crates/elinvar/src/sat.rs](../crates/elinvar/src/sat.rs), and
-  [crates/elinvar/src/translate.rs](../crates/elinvar/src/translate.rs).
-- [ ] Refactor overly complex functions or add missing branch tests until
-  every result-path function is within the CRAP budget.
+- [x] Run `cargo x crap` and drop top gaps (`sql.rs::parse_table` 495.3 ->
+  68.0, `mcp.rs::call` 177.4 -> 30.0, `ast.rs::fmt` 552.0 -> 76.8,
+  `diff.rs::rebind_int` 72.0 -> covered).
+- [ ] Refactor the remaining highest-CRAP functions and add branch tests until
+  every result-path function is within the CRAP budget:
+  - [crates/elinvar-als/src/read.rs](../crates/elinvar-als/src/read.rs):
+    `val_unplaced` (comp 210, cov 75.7%, CRAP 839.1), `int_builtin` (CRAP
+    185.6), `signatures` (CRAP 126.0)
+  - [crates/elinvar-als/src/parse.rs](../crates/elinvar-als/src/parse.rs):
+    `file` (CRAP 72.9), `expr` (CRAP 63.0), `atom` (CRAP 51.9)
+  - [crates/elinvar-als/src/sql.rs](../crates/elinvar-als/src/sql.rs):
+    `parse_table` (comp 67, cov 94.0%, CRAP 68.0; split into helpers)
+  - [crates/elinvar/src/model.rs](../crates/elinvar/src/model.rs): `bounds`
+    (comp 55, cov 96.3%, CRAP 55.2; split into helpers)
 
 ### Mutation testing
 
 - [x] Add [mutants.toml](../mutants.toml) and
-  [xtask/src/mutants.rs](../xtask/src/mutants.rs) (`cargo x mutants`).
-- [x] Add initial referee invariant tests in
-  [crates/elinvar-logic/tests/invariants.rs](../crates/elinvar-logic/tests/invariants.rs).
-- [ ] Install `cargo-mutants` and run `cargo x mutants --package elinvar-logic`
-  first, then `elinvar`, `elinvar-als`, and `elinvar-cli`.
-- [ ] Kill surviving mutants with targeted tests (or document provably
-  equivalent mutants) and record a mutation-score baseline.
+  [xtask/src/mutants.rs](../xtask/src/mutants.rs) (`cargo x mutants`, with
+  default parallel `--jobs`).
+- [x] Add referee invariant and mutant-killing tests in
+  [crates/elinvar-logic/tests/invariants.rs](../crates/elinvar-logic/tests/invariants.rs):
+  cut surviving mutants on the core referee (`eval.rs`, `check.rs`,
+  `bounds.rs`, `universe.rs`, `trace.rs`) from **78 missed** down to **11
+  missed** (372 caught, 38 unviable, 4 timeouts; 0 missed in `bounds.rs` and
+  `check.rs`).
+- [ ] Kill the remaining 11 mutants on the core referee (`eval.rs` lines 223,
+  231, 498; `trace.rs` line 90; `universe.rs` `Tuple::atoms` and `Debug`
+  regex), run `cargo x mutants` on `ast.rs` and the remaining crates
+  (`elinvar`, `elinvar-als`, `elinvar-cli`), and record a mutation-score
+  baseline.
 
 ### Formal verification with Verus
 

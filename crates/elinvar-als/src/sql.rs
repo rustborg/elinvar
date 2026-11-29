@@ -85,6 +85,7 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
             i += 1;
             col += 1;
             let mut s = String::new();
+            let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
@@ -95,6 +96,7 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
                     }
                     i += 1;
                     col += 1;
+                    closed = true;
                     break;
                 }
                 if bytes[i] == b'\n' {
@@ -105,6 +107,14 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
                 }
                 s.push(bytes[i] as char);
                 i += 1;
+            }
+            if !closed {
+                return Err(Error::with_fix(
+                    "als.syntax",
+                    "unterminated SQL string literal",
+                    "close the single-quoted string literal",
+                )
+                .at(Place::new(file, sl, sc)));
             }
             out.push(Spanned {
                 tok: Tok::Str(s),
@@ -123,10 +133,16 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
                 i += 1;
                 col += 1;
             }
-            if i < bytes.len() {
-                i += 1;
-                col += 1;
+            if i >= bytes.len() {
+                return Err(Error::with_fix(
+                    "als.syntax",
+                    "unterminated quoted SQL identifier",
+                    "close the quoted identifier",
+                )
+                .at(Place::new(file, sl, sc)));
             }
+            i += 1;
+            col += 1;
             out.push(Spanned {
                 tok: Tok::Word(s),
                 line: sl,
