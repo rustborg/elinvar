@@ -135,9 +135,9 @@ the embedded agent guide (SKILL.md). With nothing, lists every code.";
 const SERVE_HELP: &str = "elinvar serve --mcp
 
 Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
-line. The tools are check, run, diff, import_sql, render, eval, and explain: each
-takes its inputs as data and returns the same JSON as `--json`. The server keeps no
-state between calls.";
+line. Exposes tools (check, run, diff, import_sql, render, eval, explain), server
+instructions on initialize, and resources (`skill://elinvar/SKILL.md` and
+`elinvar://schema/result-v1.json`). The server keeps no state between calls.";
 
 struct Args {
     positional: Vec<String>,

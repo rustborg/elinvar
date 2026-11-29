@@ -143,11 +143,15 @@ fn mcp_session() {
         "params": { "name": "check", "arguments": { "model": model, "command": "check$1" } }
     });
     let input = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        call
+        call,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"skill://elinvar/SKILL.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"elinvar://schema/result-v1.json"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"skill://elinvar/missing"}}"#,
     );
     child
         .stdin
@@ -161,8 +165,15 @@ fn mcp_session() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 3, "a notification gets no reply");
+    assert_eq!(lines.len(), 7, "a notification gets no reply");
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "elinvar");
+    assert!(lines[0]["result"]["capabilities"]["resources"].is_object());
+    assert!(
+        lines[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("skill://elinvar/SKILL.md")
+    );
     let names: Vec<&str> = lines[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -184,6 +195,25 @@ fn mcp_session() {
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let result: Value = serde_json::from_str(text).unwrap();
     assert_eq!(result["verdict"], "counterexample");
+
+    let uris: Vec<&str> = lines[3]["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "skill://elinvar/SKILL.md",
+            "elinvar://schema/result-v1.json"
+        ]
+    );
+    let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(skill_text.contains("# Elinvar"));
+    let schema_text = lines[5]["result"]["contents"][0]["text"].as_str().unwrap();
+    let _: Value = serde_json::from_str(schema_text).unwrap();
+    assert_eq!(lines[6]["error"]["code"], -32002);
 }
 
 #[test]

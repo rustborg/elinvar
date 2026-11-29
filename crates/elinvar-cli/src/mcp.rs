@@ -8,6 +8,56 @@ use std::io::{BufRead, Write};
 
 const PROTOCOL: &str = "2025-06-18";
 
+const SKILL_URI: &str = "skill://elinvar/SKILL.md";
+const SCHEMA_URI: &str = "elinvar://schema/result-v1.json";
+
+const INSTRUCTIONS: &str = "Elinvar checks designs written in its Alloy 6 subset by searching \
+every case up to a finite scope. Read the `skill://elinvar/SKILL.md` resource (or call \
+`explain` with `{\"code\": \"skill\"}`) before writing a model for the supported subset and \
+workflow. Verdicts: `holds` means no counterexample up to the scope searched (not an \
+unbounded proof); `vacuous` means the rules contradict each other and allow no case at all \
+(never report `vacuous` or `unknown` as `holds`); `counterexample` is refereed and shrunk. \
+In temporal models, every step predicate must state what stays unchanged.";
+
+fn resources() -> Value {
+    json!([
+        {
+            "uri": SKILL_URI,
+            "name": "elinvar-skill",
+            "title": "Elinvar Agent Skill Guide",
+            "description": "How to model designs in Elinvar's Alloy 6 subset, read verdicts, and iterate.",
+            "mimeType": "text/markdown"
+        },
+        {
+            "uri": SCHEMA_URI,
+            "name": "result-v1-schema",
+            "title": "Elinvar Result JSON Schema (v1)",
+            "description": "JSON Schema (draft 2020-12) for check and run results.",
+            "mimeType": "application/schema+json"
+        }
+    ])
+}
+
+fn read_resource(uri: &str) -> Result<Value, (i64, String)> {
+    match uri {
+        SKILL_URI => Ok(json!({
+            "contents": [{
+                "uri": SKILL_URI,
+                "mimeType": "text/markdown",
+                "text": verbs::SKILL
+            }]
+        })),
+        SCHEMA_URI => Ok(json!({
+            "contents": [{
+                "uri": SCHEMA_URI,
+                "mimeType": "application/schema+json",
+                "text": elinvar::RESULT_SCHEMA
+            }]
+        })),
+        other => Err((-32002, format!("no resource `{other}`"))),
+    }
+}
+
 fn model_props() -> Value {
     json!({
         "model": { "type": "string", "description": "the model, as Alloy 6 text in the subset of LOGIC.md section 15" },
@@ -174,10 +224,16 @@ pub fn handle(msg: &Value) -> Option<Value> {
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "elinvar", "version": env!("CARGO_PKG_VERSION") }
+            "capabilities": { "tools": {}, "resources": {} },
+            "serverInfo": { "name": "elinvar", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": INSTRUCTIONS
         })),
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(json!({ "resources": resources() })),
+        "resources/read" => {
+            let uri = msg["params"]["uri"].as_str().unwrap_or("");
+            read_resource(uri)
+        }
         "tools/list" => Ok(json!({ "tools": tools() })),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");

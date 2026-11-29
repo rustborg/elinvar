@@ -830,10 +830,12 @@ shrunk to.
 ### 9.7 MCP
 
 `elinvar serve --mcp` offers the verbs of [section 9.3](#93-the-command-line) as tools over stdio:
-`check`, `run`, `eval`, `diff`, `import_sql`, `render`, `explain`. Each tool takes model text
-or result JSON and options and returns the result JSON. It is an adapter: it holds no state,
-and it can do nothing the command line cannot. If another agent protocol replaces MCP, the
-adapter is replaced and nothing else changes.
+`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `explain`. On `initialize`, it returns
+concise `instructions` and advertises `resources` (`skill://elinvar/SKILL.md` and
+`elinvar://schema/result-v1.json`) served via `resources/list` and `resources/read` from the
+embedded copies in the binary. Each tool takes model text or result JSON and options and returns
+the result JSON. It is an adapter: it holds no state, and it can do nothing the command line
+cannot. If another agent protocol replaces MCP, the adapter is replaced and nothing else changes.
 
 A guide for agents, `skills/elinvar/SKILL.md`, ships in the release archive:
 when to reach for Elinvar, how to turn a design into rules and a promise,
