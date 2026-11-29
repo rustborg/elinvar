@@ -678,7 +678,7 @@ impl<'f> Parser<'f> {
             )
             .at(Place::new(self.file, pos.line, pos.column)));
         }
-        let mult = ["one", "lone", "some", "set"]
+        let mult = ["one", "lone", "some", "set", "seq"]
             .into_iter()
             .find(|m| self.is_word(m));
         if mult.is_some() {
@@ -727,7 +727,7 @@ impl<'f> Parser<'f> {
         }
         if fun {
             self.expect_sym(":")?;
-            for m in ["one", "lone", "some", "set"] {
+            for m in ["one", "lone", "some", "set", "seq"] {
                 if self.eat_word(m) {
                     break;
                 }
@@ -1079,7 +1079,7 @@ impl<'f> Parser<'f> {
                     });
                 }
                 // `int e`, the cast without brackets (LOGIC.md 15.1).
-                if self.is_word("int") && !matches!(self.peek_at(1), Tok::Sym("[")) {
+                if self.is_word("int") && !matches!(self.peek_at(1), Tok::Sym("[" | "/")) {
                     self.next();
                     let a = self.expr(10)?;
                     return Ok(Node {

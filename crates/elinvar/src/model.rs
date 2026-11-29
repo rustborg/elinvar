@@ -892,6 +892,8 @@ pub struct Command<'m> {
     /// Errors of this command alone, such as a scope a reader of model
     /// text could not give it.
     errors: Vec<Error>,
+    /// Facts specific to this command (such as `seq/Int` bounds).
+    extra_facts: Vec<(String, Formula)>,
 }
 
 impl<'m> Command<'m> {
@@ -906,7 +908,14 @@ impl<'m> Command<'m> {
             scopes: Vec::new(),
             options: Options::default(),
             errors: Vec::new(),
+            extra_facts: Vec::new(),
         }
+    }
+
+    /// Adds a command-specific fact (used, for example, for `seq/Int` bounds).
+    pub fn with_fact(mut self, name: impl Into<String>, f: Formula) -> Command<'m> {
+        self.extra_facts.push((name.into(), f));
+        self
     }
 
     /// The command's name, used in its result and story.
@@ -1086,6 +1095,7 @@ impl<'m> Command<'m> {
             }
             fs.push(size_fact(e, *k, *exact));
         }
+        fs.extend(self.extra_facts.iter().map(|(_, f)| f.clone()));
         Formula::and_all(fs)
     }
 
@@ -1540,6 +1550,7 @@ impl<'m> Command<'m> {
                 size_fact(e, *k, *exact),
             ));
         }
+        rules.extend(self.extra_facts.iter().cloned());
         explain_core(&bounds, &rules, &self.formula, &self.options)
     }
 }

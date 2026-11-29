@@ -517,3 +517,73 @@ fn scopes_on_extensions() {
         ]
     );
 }
+
+/// LOGIC.md 15.1: sequences (`seq T`, `seq/Int`, `for N seq`, `util/sequniv`)
+/// and the remaining `util/integer` helpers (`max`, `min`, `next`, `prev`,
+/// `prevs`, `nexts`).
+#[test]
+fn sequences_and_int_helpers() {
+    let text = "sig Elem {}
+        one sig Box { items: seq Elem }
+        -- Sequence indices are contiguous from 0 and capped by `for 3 seq`.
+        check SeqCap { #Box.items =< 3 } for 3 Elem, 3 seq
+        -- Adding an element when under capacity grows length by 1 and sets last.
+        check AddLast {
+            all e: Elem | #Box.items < 3 =>
+                (let s2 = Box.items.add[e] |
+                    #s2 = plus[#Box.items, 1] and s2.last = e and s2.butlast = Box.items)
+        } for 3 Elem, 3 seq
+        -- Deleting index 0 equals rest.
+        check DeleteZeroIsRest {
+            !Box.items.isEmpty => Box.items.delete[0] = Box.items.rest
+        } for 3 Elem, 3 seq
+        -- Inserting at 0 puts e first and shifts old items to rest (when under cap).
+        check InsertAtZero {
+            all e: Elem | #Box.items < 3 =>
+                (let s2 = Box.items.insert[0, e] |
+                    s2.first = e and s2.rest = Box.items)
+        } for 3 Elem, 3 seq
+        -- hasDups is satisfiable (same element twice).
+        run HasDups { Box.items.hasDups } for 2 Elem, 3 seq
+        -- subseq[0, 1] of a 3-element sequence has length 2.
+        check SubseqLen {
+            #Box.items = 3 => #Box.items.subseq[0, 1] = 2
+        } for 3 Elem, 3 seq
+        -- append of two 1-element sequences has length 2.
+        check AppendLen {
+            #Box.items = 1 => #Box.items.append[Box.items] = 2
+        } for 2 Elem, 3 seq
+        -- util/integer max, min, next, prev, prevs, nexts on bitwidth 4 (-8..7).
+        check IntHelpers {
+            int[int/max] = 7 and
+            int[int/min] = -8 and
+            int[0.(int/next)] = 1 and
+            int[1.(int/prev)] = 0 and
+            int[max[Int[1] + Int[3] + Int[2]]] = 3 and
+            int[min[Int[1] + Int[3] + Int[2]]] = 1 and
+            Int[0] in prevs[Int[2]] and
+            Int[3] in nexts[Int[2]]
+        } for 1 Elem, 4 Int";
+    let m = elinvar_als::read("seq.als", text).unwrap();
+    let verdicts: Vec<(String, Option<Verdict>)> = m
+        .commands
+        .iter()
+        .map(|c| {
+            let r = m.command(c).report();
+            (c.name.clone(), r.verdict)
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![
+            ("SeqCap".to_string(), Some(Verdict::Holds)),
+            ("AddLast".to_string(), Some(Verdict::Holds)),
+            ("DeleteZeroIsRest".to_string(), Some(Verdict::Holds)),
+            ("InsertAtZero".to_string(), Some(Verdict::Holds)),
+            ("HasDups".to_string(), Some(Verdict::Found)),
+            ("SubseqLen".to_string(), Some(Verdict::Holds)),
+            ("AppendLen".to_string(), Some(Verdict::Holds)),
+            ("IntHelpers".to_string(), Some(Verdict::Holds)),
+        ]
+    );
+}

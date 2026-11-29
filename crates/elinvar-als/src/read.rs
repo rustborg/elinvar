@@ -73,6 +73,8 @@ pub struct CommandSpec {
     steps: Option<usize>,
     /// `for 5 Int`: the bitwidth (LOGIC.md 16.1).
     bitwidth: Option<u32>,
+    /// `for 4 seq`: the length limit of `seq/Int` (LOGIC.md 15.1).
+    seq_scope: Option<usize>,
     /// The file's `expect` for it.
     pub expect: Option<u64>,
     /// Why the command cannot run, when the file asks for what Elinvar
@@ -87,6 +89,8 @@ pub struct AlsModel {
     pub model: Model,
     /// The commands, in the order of the file.
     pub commands: Vec<CommandSpec>,
+    /// `Int` and `seq/Int` when the model uses sequences.
+    seq_int: Option<(Expr, Expr)>,
 }
 
 impl AlsModel {
@@ -111,6 +115,19 @@ impl AlsModel {
         if let Some(w) = spec.bitwidth {
             cmd = cmd.bitwidth(w);
         }
+        if let Some((ints, seq_int)) = &self.seq_int {
+            let bw = spec.bitwidth.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+            let max_pos = (1i64 << (bw.max(1) - 1)) as usize;
+            let limit = spec.seq_scope.unwrap_or(4).min(max_pos) as i64;
+            let i = Variable::new("seq_i");
+            let ie = Expr::variable(&i);
+            let iv = ie.sum();
+            let in_range = iv
+                .gte(&IntExpr::constant(0))
+                .and(&iv.lt(&IntExpr::constant(limit)));
+            let def = Formula::all(vec![Decl::new(&i, ints)], &ie.is_in(seq_int).iff(&in_range));
+            cmd = cmd.with_fact("seq/Int", def);
+        }
         if let Some(e) = &spec.error {
             cmd = cmd.with_error(e.clone());
         }
@@ -127,7 +144,7 @@ impl AlsModel {
 /// parameters.
 /// The functions and predicates of util/integer read, with their number of
 /// parameters (LOGIC.md 15.1).
-const INT_BUILTINS: [(&str, usize); 21] = [
+const INT_BUILTINS: [(&str, usize); 25] = [
     ("add", 2),
     ("plus", 2),
     ("sub", 2),
@@ -149,6 +166,35 @@ const INT_BUILTINS: [(&str, usize); 21] = [
     ("signum", 1),
     ("larger", 2),
     ("smaller", 2),
+    ("max", 1),
+    ("min", 1),
+    ("prevs", 1),
+    ("nexts", 1),
+];
+
+/// Sequence functions and predicates (`util/sequniv.als` at `59ba203`,
+/// LOGIC.md 15.1), with their number of parameters.
+const SEQ_BUILTINS: [(&str, usize); 20] = [
+    ("isSeq", 1),
+    ("elems", 1),
+    ("first", 1),
+    ("last", 1),
+    ("rest", 1),
+    ("butlast", 1),
+    ("isEmpty", 1),
+    ("hasDups", 1),
+    ("inds", 1),
+    ("lastIdx", 1),
+    ("afterLastIdx", 1),
+    ("idxOf", 2),
+    ("lastIdxOf", 2),
+    ("indsOf", 2),
+    ("add", 2),
+    ("delete", 2),
+    ("append", 2),
+    ("setAt", 3),
+    ("insert", 3),
+    ("subseq", 3),
 ];
 
 const ORDERING_FNS: [(&str, usize); 14] = [
@@ -205,6 +251,8 @@ struct Reader<'t> {
     preds: Vec<&'t ParamsT>,
     funs: Vec<&'t ParamsT>,
     asserts: Vec<(&'t str, &'t Node)>,
+    /// `seq/Int` subset of `Int`, created lazily when a model uses `seq`.
+    seq_int: Option<Expr>,
     calls: Vec<String>,
     errors: Vec<Error>,
 }
@@ -646,6 +694,7 @@ fn read_inner(
             .iter()
             .map(|(n, _, b)| (n.as_str(), b))
             .collect(),
+        seq_int: None,
         calls: Vec::new(),
         errors: Vec::new(),
     };
@@ -704,6 +753,7 @@ fn read_inner(
             scopes: Vec::new(),
             steps: None,
             bitwidth: None,
+            seq_scope: None,
             expect: None,
             error: None,
         });
@@ -714,10 +764,15 @@ fn read_inner(
         Val::I(i) => Some(Evaluable::Int(i)),
     });
     if r.errors.is_empty() {
+        let seq_int = r.seq_int.clone().map(|si| {
+            let ints = r.sig("Int").expect("seq_int creates Int");
+            (ints, si)
+        });
         Ok((
             AlsModel {
                 model: r.m,
                 commands,
+                seq_int,
             },
             term,
         ))
@@ -1123,6 +1178,17 @@ impl<'t> Reader<'t> {
                         // Each column over the signatures of its type; a union
                         // of signatures has several.
                         let mut cols: Vec<Vec<Expr>> = vec![vec![owner.clone()]];
+                        if d.mult == Some("seq") {
+                            if ty.arity() != Some(1) {
+                                self.err(
+                                    "als.unsupported",
+                                    "`seq` requires a unary element type".to_string(),
+                                    *fpos,
+                                );
+                                continue;
+                            }
+                            cols.push(vec![self.ints()]);
+                        }
                         for column in &tops {
                             cols.push(column.iter().filter_map(|t| self.sig(t)).collect());
                         }
@@ -1140,26 +1206,31 @@ impl<'t> Reader<'t> {
                             cols.iter().map(|c| c.iter().collect()).collect();
                         let rel = self.m.relation_over_unions(&rel_name, &col_refs, d.var);
                         let tf = te.join(&rel);
-                        let mut facts = vec![tf.is_in(&ty)];
-                        if ty.arity() == Some(1) {
-                            match d.mult {
-                                None | Some("one") => facts.push(tf.one()),
-                                Some("lone") => facts.push(tf.lone()),
-                                Some("some") => facts.push(tf.some()),
-                                _ => {}
+                        let facts = if d.mult == Some("seq") {
+                            vec![self.is_seq_formula(&tf, &ty)]
+                        } else {
+                            let mut fs = vec![tf.is_in(&ty)];
+                            if ty.arity() == Some(1) {
+                                match d.mult {
+                                    None | Some("one") => fs.push(tf.one()),
+                                    Some("lone") => fs.push(tf.lone()),
+                                    Some("some") => fs.push(tf.some()),
+                                    _ => {}
+                                }
+                            } else if !matches!(d.mult, None | Some("set")) {
+                                self.err(
+                                    "als.unsupported",
+                                    "a multiplicity before a field's arrow type".to_string(),
+                                    *fpos,
+                                );
+                                continue;
                             }
-                        } else if !matches!(d.mult, None | Some("set")) {
-                            self.err(
-                                "als.unsupported",
-                                "a multiplicity before a field's arrow type".to_string(),
-                                *fpos,
-                            );
-                            continue;
-                        }
-                        let Some(more) = self.constrain(&tf, &d.expr, &env) else {
-                            continue;
+                            let Some(more) = self.constrain(&tf, &d.expr, &env) else {
+                                continue;
+                            };
+                            fs.extend(more);
+                            fs
                         };
-                        facts.extend(more);
                         let f =
                             Formula::all(vec![Decl::new(&this, &owner)], &Formula::and_all(facts));
                         self.m.fact(if d.var { f.always() } else { f });
@@ -1422,6 +1493,7 @@ impl<'t> Reader<'t> {
             };
             let mut scopes = Vec::new();
             let mut bitwidth = None;
+            let mut seq_scope = None;
             let mut unsupported = None;
             for (set, n, exact, pos) in &c.scope.sets {
                 // `for 5 Int` is the bitwidth (LOGIC.md 15.1).
@@ -1429,7 +1501,11 @@ impl<'t> Reader<'t> {
                     bitwidth = Some(*n as u32);
                     continue;
                 }
-                if matches!(set.as_str(), "seq" | "String") {
+                if set == "seq" {
+                    seq_scope = Some(*n as usize);
+                    continue;
+                }
+                if set == "String" {
                     self.err("als.unsupported", format!("a scope on `{set}`"), *pos);
                     continue;
                 }
@@ -1464,6 +1540,7 @@ impl<'t> Reader<'t> {
                     scopes,
                     steps: c.scope.steps.map(|s| s as usize),
                     bitwidth,
+                    seq_scope,
                     expect: c.expect,
                     error: c
                         .scope
@@ -1591,10 +1668,85 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// `seq/Int`, the valid sequence indices `{0, ..., k - 1}` (LOGIC.md 15.1).
+    fn seq_int(&mut self) -> Expr {
+        if let Some(e) = &self.seq_int {
+            return e.clone();
+        }
+        let ints = self.ints();
+        let si = self.m.subset("seq/Int", &ints);
+        self.sigs.push(("seq/Int".to_string(), si.clone()));
+        self.parents
+            .push(("seq/Int".to_string(), "Int".to_string()));
+        self.seq_int = Some(si.clone());
+        si
+    }
+
+    /// `int/next`: maps each integer atom (except max) to the integer after it.
+    fn int_next(&mut self) -> Expr {
+        let ints = self.ints();
+        let i = Variable::new("in_i");
+        let j = Variable::new("in_j");
+        let iv = Expr::variable(&i).sum();
+        let jv = Expr::variable(&j).sum();
+        let body = jv.equals(&iv.plus(&IntExpr::constant(1))).and(&iv.lt(&jv));
+        Expr::comprehension(vec![Decl::new(&i, &ints), Decl::new(&j, &ints)], &body)
+    }
+
+    fn int_prev(&mut self) -> Expr {
+        self.int_next().transpose()
+    }
+
+    fn int_max_const(&mut self) -> Expr {
+        let ints = self.ints();
+        let next = self.int_next();
+        let i = Variable::new("im_i");
+        let ie = Expr::variable(&i);
+        Expr::comprehension(vec![Decl::new(&i, &ints)], &ie.join(&next).no())
+    }
+
+    fn int_min_const(&mut self) -> Expr {
+        let ints = self.ints();
+        let next = self.int_next();
+        let i = Variable::new("im_i");
+        let ie = Expr::variable(&i);
+        Expr::comprehension(vec![Decl::new(&i, &ints)], &next.join(&ie).no())
+    }
+
+    /// `util/sequniv.als` `isSeq`: `s in seq/Int -> lone elem_ty` and its
+    /// indices form a contiguous prefix of `seq/Int` starting at `0`.
+    fn is_seq_formula(&mut self, s: &Expr, elem_ty: &Expr) -> Formula {
+        let si = self.seq_int();
+        let next = self.int_next();
+        let i = Variable::new("sq_i");
+        let ie = Expr::variable(&i);
+        let typed = s.is_in(&si.product(elem_ty));
+        let functional = Formula::all(vec![Decl::new(&i, &si)], &ie.join(s).lone());
+        let inds = s.join(elem_ty);
+        let zero = IntExpr::constant(0).to_set();
+        let contiguous = inds.difference(&inds.join(&next)).is_in(&zero);
+        Formula::and_all([typed, functional, contiguous])
+    }
+
     /// A function or predicate of util/integer (`util/integer.als` at
     /// `59ba203`), in Elinvar's own statement of it (LOGIC.md 15.1).
     fn int_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
+        let bare = name
+            .strip_prefix("int/")
+            .or_else(|| name.strip_prefix("integer/"))
+            .unwrap_or(name);
         self.ints();
+        if matches!(bare, "max" | "min" | "prevs" | "nexts") && args.len() == 1 {
+            let es = self.as_expr(args[0].clone(), pos)?;
+            let next = self.int_next();
+            let prev = next.transpose();
+            return Some(Val::E(match bare {
+                "max" => es.difference(&es.join(&prev.closure())),
+                "min" => es.difference(&es.join(&next.closure())),
+                "prevs" => es.join(&prev.closure()),
+                _ => es.join(&next.closure()),
+            }));
+        }
         let mut ns = Vec::new();
         for a in args {
             ns.push(self.as_int(a.clone(), pos)?);
@@ -1603,7 +1755,7 @@ impl<'t> Reader<'t> {
         let op = |o| Val::I(ns[0].apply(o, &ns[1]));
         let cmp = |c| Val::F(ns[0].compare_with(c, &ns[1]));
         let cmp0 = |c| Val::F(ns[0].compare_with(c, &zero));
-        Some(match name {
+        Some(match bare {
             "add" | "plus" => op(IntOp::Plus),
             "sub" | "minus" => op(IntOp::Minus),
             "mul" => op(IntOp::Times),
@@ -1632,7 +1784,7 @@ impl<'t> Reader<'t> {
             }
             "larger" | "smaller" => {
                 let less = ns[0].lt(&ns[1]);
-                let (a, b) = if name == "larger" {
+                let (a, b) = if bare == "larger" {
                     (&ns[1], &ns[0])
                 } else {
                     (&ns[0], &ns[1])
@@ -1640,6 +1792,101 @@ impl<'t> Reader<'t> {
                 Val::I(IntExpr::if_then_else(&less, a, b))
             }
             _ => unreachable!("only names of INT_BUILTINS are given"),
+        })
+    }
+
+    /// A sequence function or predicate (`util/sequniv.als` at `59ba203`,
+    /// LOGIC.md 15.1).
+    fn seq_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
+        let bare = name.strip_prefix("seq/").unwrap_or(name);
+        let si = self.seq_int();
+        let next = self.int_next();
+        let prev = next.transpose();
+        let univ = self.m.univ();
+        let s = self.as_expr(args[0].clone(), pos)?;
+        let inds = s.join(&univ);
+        let last_idx = inds.difference(&inds.join(&prev.closure()));
+        let after_last = {
+            let rem = si.difference(&inds);
+            rem.difference(&rem.join(&next.closure()))
+        };
+        Some(match bare {
+            "isSeq" => Val::F(self.is_seq_formula(&s, &univ)),
+            "elems" => Val::E(si.join(&s)),
+            "first" => Val::E(IntExpr::constant(0).to_set().join(&s)),
+            "last" => Val::E(last_idx.join(&s)),
+            "rest" => Val::E(si.domain_restriction(&next.join(&s))),
+            "butlast" => Val::E(si.difference(&last_idx).domain_restriction(&s)),
+            "isEmpty" => Val::F(s.no()),
+            "hasDups" => Val::F(si.join(&s).count().lt(&inds.count())),
+            "inds" => Val::E(inds),
+            "lastIdx" => Val::E(last_idx),
+            "afterLastIdx" => Val::E(after_last),
+            "indsOf" => {
+                let e = self.as_expr(args[1].clone(), pos)?;
+                Val::E(s.join(&e))
+            }
+            "idxOf" => {
+                let e = self.as_expr(args[1].clone(), pos)?;
+                let of = s.join(&e);
+                Val::E(of.difference(&of.join(&next.closure())))
+            }
+            "lastIdxOf" => {
+                let e = self.as_expr(args[1].clone(), pos)?;
+                let of = s.join(&e);
+                Val::E(of.difference(&of.join(&prev.closure())))
+            }
+            "add" => {
+                let e = self.as_expr(args[1].clone(), pos)?;
+                Val::E(s.override_with(&after_last.product(&e)))
+            }
+            "setAt" => {
+                let i = self.as_expr(args[1].clone(), pos)?;
+                let e = self.as_expr(args[2].clone(), pos)?;
+                Val::E(s.override_with(&i.product(&e)))
+            }
+            "insert" => {
+                let i = self.as_expr(args[1].clone(), pos)?;
+                let e = self.as_expr(args[2].clone(), pos)?;
+                let before = i.join(&prev.closure()).domain_restriction(&s);
+                let after = prev.join(&i.join(&next.closure()).union(&i).domain_restriction(&s));
+                Val::E(si.domain_restriction(&before.union(&i.product(&e)).union(&after)))
+            }
+            "delete" => {
+                let i = self.as_expr(args[1].clone(), pos)?;
+                let before = i.join(&prev.closure()).domain_restriction(&s);
+                let after = next.join(&i.join(&next.closure()).domain_restriction(&s));
+                Val::E(before.union(&after))
+            }
+            "append" => {
+                let s2 = self.as_expr(args[1].clone(), pos)?;
+                let i2 = Variable::new("ap_i2");
+                let i1 = Variable::new("ap_i1");
+                let v2 = Expr::variable(&i2).sum();
+                let v1 = Expr::variable(&i1).sum();
+                let off = last_idx.sum().plus(&IntExpr::constant(1));
+                let body = v2.equals(&v1.plus(&off)).and(&v2.gt(&v1));
+                let shift =
+                    Expr::comprehension(vec![Decl::new(&i2, &si), Decl::new(&i1, &si)], &body);
+                Val::E(Expr::if_then_else(&s.no(), &s2, &s.union(&shift.join(&s2))))
+            }
+            "subseq" => {
+                let from = self.as_expr(args[1].clone(), pos)?;
+                let to = self.as_expr(args[2].clone(), pos)?;
+                let i2 = Variable::new("sb_i2");
+                let i1 = Variable::new("sb_i1");
+                let v2 = Expr::variable(&i2).sum();
+                let v1 = Expr::variable(&i1).sum();
+                let fv = from.sum();
+                let body = v2.equals(&v1.minus(&fv)).and(&v1.gte(&fv));
+                let shift =
+                    Expr::comprehension(vec![Decl::new(&i2, &si), Decl::new(&i1, &si)], &body);
+                let capped = si
+                    .difference(&to.join(&next.closure()))
+                    .domain_restriction(&s);
+                Val::E(shift.join(&capped))
+            }
+            _ => unreachable!("only names of SEQ_BUILTINS are given"),
         })
     }
 
@@ -1889,6 +2136,24 @@ impl<'t> Reader<'t> {
         if name == "Int" {
             return Some(Val::E(self.ints()));
         }
+        if name == "seq/Int" {
+            return Some(Val::E(self.seq_int()));
+        }
+        match name {
+            "int/next" | "integer/next" => return Some(Val::E(self.int_next())),
+            "int/prev" | "integer/prev" => return Some(Val::E(self.int_prev())),
+            "int/max" | "integer/max" => return Some(Val::E(self.int_max_const())),
+            "int/min" | "integer/min" => return Some(Val::E(self.int_min_const())),
+            "next" | "prev" | "max" | "min" if self.orderings.is_empty() => {
+                return Some(Val::E(match name {
+                    "next" => self.int_next(),
+                    "prev" => self.int_prev(),
+                    "max" => self.int_max_const(),
+                    _ => self.int_min_const(),
+                }));
+            }
+            _ => {}
+        }
         if matches!(name, "int" | "String" | "seq") {
             self.err("als.unsupported", format!("`{name}` (LOGIC.md 15.2)"), pos);
             return None;
@@ -1897,10 +2162,50 @@ impl<'t> Reader<'t> {
         None
     }
 
+    fn is_int_builtin(name: &str, arity: usize) -> bool {
+        let bare = name
+            .strip_prefix("int/")
+            .or_else(|| name.strip_prefix("integer/"))
+            .unwrap_or(name);
+        INT_BUILTINS.iter().any(|(n, k)| *n == bare && *k == arity)
+    }
+
+    fn is_seq_builtin(name: &str, arity: usize) -> bool {
+        let bare = name.strip_prefix("seq/").unwrap_or(name);
+        SEQ_BUILTINS.iter().any(|(n, k)| *n == bare && *k == arity)
+    }
+
+    fn is_seq_val(&self, val: &Val) -> bool {
+        let Val::E(e) = val else { return false };
+        e.arity() == Some(2)
+            && self
+                .col_types(e)
+                .and_then(|c| c.first().cloned())
+                .is_some_and(|c| c.iter().any(|t| t == "Int"))
+    }
+
+    fn is_int_val(&self, val: &Val) -> bool {
+        match val {
+            Val::I(_) => true,
+            Val::E(e) => {
+                e.arity() == Some(1)
+                    && self
+                        .col_types(e)
+                        .and_then(|c| c.first().cloned())
+                        .is_some_and(|c| c.iter().any(|t| t == "Int"))
+            }
+            Val::F(_) => false,
+        }
+    }
+
     /// The range and multiplicity of a declaration (LOGIC.md 5): `x: e` is
     /// one atom when `e` has arity 1 and `set` otherwise, as in Alloy.
     fn declared(&mut self, d: &DeclT, env: &Env) -> Option<(Expr, DeclMult)> {
         let range = self.expr(&d.expr, env)?;
+        if d.mult == Some("seq") {
+            let si = self.seq_int();
+            return Some((si.product(&range), DeclMult::Set));
+        }
         let unary = range.arity() == Some(1);
         let mult = match d.mult {
             None if unary => DeclMult::One,
@@ -1929,15 +2234,24 @@ impl<'t> Reader<'t> {
         let mut distinct = Vec::new();
         for d in decls {
             let (range, mult) = self.declared(d, env)?;
+            let seq_elem = if d.mult == Some("seq") {
+                Some(self.expr(&d.expr, env)?)
+            } else {
+                None
+            };
             let mut these = Vec::new();
             for (n, _) in &d.names {
                 let v = Self::variable(n, &range, mult);
                 self.note_type(&v, &range);
-                distinct.extend(self.constrain(&Expr::variable(&v), &d.expr, env)?);
+                let ve = Expr::variable(&v);
+                if let Some(elem) = &seq_elem {
+                    distinct.push(self.is_seq_formula(&ve, elem));
+                } else {
+                    distinct.extend(self.constrain(&ve, &d.expr, env)?);
+                }
                 out.push(Decl::with(&v, mult, &range));
-                let e = Expr::variable(&v);
-                these.push(e.clone());
-                env.vars.push((n.clone(), Val::E(e)));
+                these.push(ve.clone());
+                env.vars.push((n.clone(), Val::E(ve)));
             }
             if d.disj {
                 for i in 0..these.len() {
@@ -2055,11 +2369,50 @@ impl<'t> Reader<'t> {
                         // `a.p` calls `p` with `a` when `p` has parameters; a
                         // function without parameters is joined, as a relation.
                         if let Term::Name(f) = &b.term
-                            && self.param_count(f).is_some_and(|k| k > 0)
                             && !env.vars.iter().any(|(n, _)| n == f)
                         {
-                            let recv = self.val(a, env)?;
-                            return self.call(f, vec![recv], b.pos);
+                            // Qualified `seq/...` or `int/...` / `integer/...`.
+                            if f.starts_with("seq/") && Self::is_seq_builtin(f, 1) {
+                                let recv = self.val(a, env)?;
+                                return self.seq_builtin(f, &[recv], b.pos);
+                            }
+                            if (f.starts_with("int/") || f.starts_with("integer/"))
+                                && Self::is_int_builtin(f, 1)
+                            {
+                                let recv = self.val(a, env)?;
+                                return self.int_builtin(f, &[recv], b.pos);
+                            }
+                            // Unqualified 1-arg seq/int helpers when the
+                            // receiver type matches and no field shadows them.
+                            let shadowed = self.fields.iter().any(|(n, _, _)| n == f);
+                            if !shadowed && Self::is_seq_builtin(f, 1) {
+                                let recv = self.val(a, env)?;
+                                if self.is_seq_val(&recv) {
+                                    return self.seq_builtin(f, &[recv], b.pos);
+                                }
+                            }
+                            if !shadowed
+                                && Self::is_int_builtin(f, 1)
+                                && self.param_count(f).is_none()
+                            {
+                                let recv = self.val(a, env)?;
+                                if self.is_int_val(&recv) {
+                                    return self.int_builtin(f, &[recv], b.pos);
+                                }
+                            }
+                            if self.param_count(f).is_some_and(|k| k > 0) {
+                                let recv = self.val(a, env)?;
+                                return self.call(f, vec![recv], b.pos);
+                            }
+                            if !shadowed
+                                && self.param_count(f).is_none()
+                                && Self::is_seq_builtin(f, 1)
+                            {
+                                let recv = self.val(a, env)?;
+                                if matches!(&recv, Val::E(e) if e.arity() == Some(2)) {
+                                    return self.seq_builtin(f, &[recv], b.pos);
+                                }
+                            }
                         }
                         Val::E(self.expr(a, env)?.join(&self.expr(b, env)?))
                     }
@@ -2187,32 +2540,109 @@ impl<'t> Reader<'t> {
                         Val::E(self.int(a, env)?.to_set())
                     });
                 }
-                // The functions of util/integer, which Alloy opens in every
-                // module, where the model declares none of the name.
+                // Qualified `seq/...` or `int/...` / `integer/...` builtins.
                 if let Term::Name(f) = &e.term
-                    && self.param_count(f).is_none()
-                    && INT_BUILTINS.iter().any(|(n, k)| n == f && *k == args.len())
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    if f.starts_with("seq/") && Self::is_seq_builtin(f, args.len()) {
+                        let mut vals = Vec::new();
+                        for a in args {
+                            vals.push(self.val(a, env)?);
+                        }
+                        return self.seq_builtin(f, &vals, e.pos);
+                    }
+                    if (f.starts_with("int/") || f.starts_with("integer/"))
+                        && Self::is_int_builtin(f, args.len())
+                    {
+                        let mut vals = Vec::new();
+                        for a in args {
+                            vals.push(self.val(a, env)?);
+                        }
+                        return self.int_builtin(f, &vals, e.pos);
+                    }
+                }
+                if let Term::Infix(".", recv, name) = &e.term
+                    && let Term::Name(f) = &name.term
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    if f.starts_with("seq/") && Self::is_seq_builtin(f, args.len() + 1) {
+                        let mut vals = vec![self.val(recv, env)?];
+                        for a in args {
+                            vals.push(self.val(a, env)?);
+                        }
+                        return self.seq_builtin(f, &vals, name.pos);
+                    }
+                    if (f.starts_with("int/") || f.starts_with("integer/"))
+                        && Self::is_int_builtin(f, args.len() + 1)
+                    {
+                        let mut vals = vec![self.val(recv, env)?];
+                        for a in args {
+                            vals.push(self.val(a, env)?);
+                        }
+                        return self.int_builtin(f, &vals, name.pos);
+                    }
+                }
+                // Sequence builtins when the first argument is a sequence (or
+                // no user pred/fun/ordering declares the name).
+                if let Term::Name(f) = &e.term
+                    && Self::is_seq_builtin(f, args.len())
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
                     let mut vals = Vec::new();
                     for a in args {
                         vals.push(self.val(a, env)?);
                     }
-                    return self.int_builtin(f, &vals, e.pos);
+                    if (self.param_count(f).is_none()
+                        || vals.first().is_some_and(|v| self.is_seq_val(v)))
+                        && !vals.first().is_some_and(|v| self.is_int_val(v))
+                    {
+                        return self.seq_builtin(f, &vals, e.pos);
+                    }
                 }
                 if let Term::Infix(".", recv, name) = &e.term
                     && let Term::Name(f) = &name.term
-                    && self.param_count(f).is_none()
-                    && INT_BUILTINS
-                        .iter()
-                        .any(|(n, k)| n == f && *k == args.len() + 1)
+                    && Self::is_seq_builtin(f, args.len() + 1)
                     && !env.vars.iter().any(|(n, _)| n == f)
                 {
                     let mut vals = vec![self.val(recv, env)?];
                     for a in args {
                         vals.push(self.val(a, env)?);
                     }
-                    return self.int_builtin(f, &vals, name.pos);
+                    if (self.param_count(f).is_none() || self.is_seq_val(&vals[0]))
+                        && !self.is_int_val(&vals[0])
+                    {
+                        return self.seq_builtin(f, &vals, name.pos);
+                    }
+                }
+                // The functions of util/integer, which Alloy opens in every
+                // module, where the model declares none of the name (or when
+                // the argument is an Int set for max/min/prevs/nexts).
+                if let Term::Name(f) = &e.term
+                    && Self::is_int_builtin(f, args.len())
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    let mut vals = Vec::new();
+                    for a in args {
+                        vals.push(self.val(a, env)?);
+                    }
+                    if self.param_count(f).is_none()
+                        || vals.first().is_some_and(|v| self.is_int_val(v))
+                    {
+                        return self.int_builtin(f, &vals, e.pos);
+                    }
+                }
+                if let Term::Infix(".", recv, name) = &e.term
+                    && let Term::Name(f) = &name.term
+                    && Self::is_int_builtin(f, args.len() + 1)
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    let mut vals = vec![self.val(recv, env)?];
+                    for a in args {
+                        vals.push(self.val(a, env)?);
+                    }
+                    if self.param_count(f).is_none() || self.is_int_val(&vals[0]) {
+                        return self.int_builtin(f, &vals, name.pos);
+                    }
                 }
                 // `f[x]` calls `f` when it has parameters; a function with
                 // none is a relation, and `f[x]` joins it: `x.f`.
