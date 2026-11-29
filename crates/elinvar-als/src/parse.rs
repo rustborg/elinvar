@@ -173,11 +173,12 @@ impl<'a> Lexer<'a> {
 #[derive(Clone, Debug)]
 pub enum Term {
     Name(String),
-    Number(u64),
+    /// A number; negative only where Alloy merges `- k` into one.
+    Number(i64),
     None,
     Univ,
     Iden,
-    /// `~ ^ * ' !`, the temporal prefixes, and `no some one lone` on an
+    /// `~ ^ * ' ! #`, the temporal prefixes, and `no some one lone` on an
     /// expression.
     Prefix(&'static str, Box<Node>),
     Prime(Box<Node>),
@@ -188,7 +189,7 @@ pub enum Term {
     IfElse(Box<Node>, Box<Node>, Box<Node>),
     /// `e[a, b]`
     Box(Box<Node>, Vec<Node>),
-    /// `all some no one lone`, with declarations and a body.
+    /// `all some no one lone sum`, with declarations and a body.
     Quant(&'static str, Vec<DeclT>, Box<Node>),
     /// `{x: e | F}`
     Comprehension(Vec<DeclT>, Box<Node>),
@@ -196,8 +197,6 @@ pub enum Term {
     Block(Vec<Node>),
     /// `let x = e, y = f | F`
     Let(Vec<(String, Node)>, Box<Node>),
-    /// `#e`, kept to be reported as unsupported.
-    Cardinality,
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +284,12 @@ pub struct Parser<'f> {
 
 type P<T> = Result<T, Error>;
 
-const QUANTS: [&str; 5] = ["all", "some", "no", "one", "lone"];
+/// The quantifiers, and `sum`, which binds as they do (LOGIC.md 16.2).
+const QUANTS: [&str; 6] = ["all", "some", "no", "one", "lone", "sum"];
+
+/// The comparisons of level 7: sets with `in`, `=`, and `!=`, integers with
+/// the others (LOGIC.md 16.3). `<=` and `=<` are the same, as in Alloy.
+const COMPARISONS: [&str; 8] = ["=", "!=", "<", ">", "=<", "<=", ">=", "!in"];
 const TEMPORAL_PREFIX: [&str; 6] = [
     "always",
     "eventually",
@@ -327,6 +331,26 @@ impl<'f> Parser<'f> {
             self.at += 1;
         }
         t
+    }
+
+    /// Whether the token before the current one can end an operand, so a
+    /// `-` here is a difference (CompFilter.java's list at 59ba203).
+    fn after_operand(&self) -> bool {
+        let Some((before, _)) = self.at.checked_sub(1).and_then(|i| self.toks.get(i)) else {
+            return false;
+        };
+        match before {
+            Tok::Sym(s) => matches!(*s, ")" | "]" | "}"),
+            Tok::Number(_) => true,
+            Tok::Name(n) => {
+                !is_keyword(n)
+                    || matches!(
+                        n.as_str(),
+                        "disj" | "int" | "sum" | "iden" | "this" | "univ" | "Int" | "none"
+                    )
+            }
+            _ => false,
+        }
     }
 
     fn is_sym(&self, s: &str) -> bool {
@@ -445,7 +469,18 @@ impl<'f> Parser<'f> {
                                 }
                                 match self.next() {
                                     Tok::Name(n) if n != "exactly" => {
-                                        args.push((n, self.toks[self.at - 1].1));
+                                        let at = self.toks[self.at - 1].1;
+                                        // A module's signature, `msg/Node`.
+                                        let mut n = n;
+                                        while self.is_sym("/")
+                                            && matches!(self.peek_at(1), Tok::Name(_))
+                                        {
+                                            self.next();
+                                            if let Tok::Name(rest) = self.next() {
+                                                n = format!("{n}/{rest}");
+                                            }
+                                        }
+                                        args.push((n, at));
                                     }
                                     _ => {}
                                 }
@@ -456,7 +491,10 @@ impl<'f> Parser<'f> {
                         } else {
                             name.rsplit('/').next().unwrap_or(&name).to_string()
                         };
-                        if name == "util/ordering" && args.len() == 1 {
+                        // Alloy opens util/integer in every module, so an open
+                        // of it adds nothing (LOGIC.md 15.1).
+                        if name == "util/integer" {
+                        } else if name == "util/ordering" && args.len() == 1 {
                             f.orderings.push((alias, args.remove(0)));
                         } else if matches!(name.as_str(), "util/relation" | "util/boolean")
                             || (name == "util/graph" && args.len() == 1)
@@ -809,9 +847,15 @@ impl<'f> Parser<'f> {
         }
     }
 
+    /// A name, a keyword such as `Int`, or a module's name as `m/Sig`.
     fn name_or_keyword(&mut self) -> P<(String, Pos)> {
         let pos = self.pos();
         match self.next() {
+            Tok::Name(n) if self.is_sym("/") => {
+                self.next();
+                let (rest, _) = self.name_or_keyword()?;
+                Ok((format!("{n}/{rest}"), pos))
+            }
             Tok::Name(n) => Ok((n, pos)),
             _ => Err(syntax(self.file, pos, "expected a name".to_string())),
         }
@@ -970,29 +1014,39 @@ impl<'f> Parser<'f> {
             // comparison
             7 => {
                 let a = self.expr(8)?;
-                let op = if self.eat_sym("=") {
-                    Some("=")
-                } else if self.eat_sym("!=") {
-                    Some("!=")
-                } else if self.eat_sym("!in") {
-                    Some("!in")
+                // `!` or `not` before a comparison negates it, as `a !< b`.
+                let negated = (self.is_word("not") || self.is_sym("!"))
+                    && match self.peek_at(1) {
+                        Tok::Name(x) => x == "in",
+                        Tok::Sym(s) => COMPARISONS[..7].contains(s),
+                        _ => false,
+                    };
+                if negated {
+                    self.next();
+                }
+                let op = if let Some(&s) = COMPARISONS.iter().find(|s| self.is_sym(s)) {
+                    self.next();
+                    Some(if s == "<=" { "=<" } else { s })
                 } else if self.eat_word("in") {
                     Some("in")
-                } else if (self.is_word("not") || self.is_sym("!"))
-                    && matches!(self.peek_at(1), Tok::Name(x) if x == "in")
-                {
-                    self.next();
-                    self.next();
-                    Some("!in")
                 } else {
                     None
                 };
                 match op {
                     Some(op) => {
-                        let b = self.expr(8)?;
-                        Ok(Node {
+                        // `a = sum x: e | n` reaches as far right as it can.
+                        let b = self.operand(8)?;
+                        let cmp = Node {
                             term: Term::Infix(op, Box::new(a), Box::new(b)),
                             pos,
+                        };
+                        Ok(if negated {
+                            Node {
+                                term: Term::Prefix("!", Box::new(cmp)),
+                                pos,
+                            }
+                        } else {
+                            cmp
                         })
                     }
                     None => Ok(a),
@@ -1016,9 +1070,18 @@ impl<'f> Parser<'f> {
             9 => self.left(level, &[("+", "+"), ("-", "-")], 10),
             10 => {
                 if self.eat_sym("#") {
-                    self.expr(10)?;
+                    let a = self.expr(10)?;
                     return Ok(Node {
-                        term: Term::Cardinality,
+                        term: Term::Prefix("#", Box::new(a)),
+                        pos,
+                    });
+                }
+                // `int e`, the cast without brackets (LOGIC.md 15.1).
+                if self.is_word("int") && !matches!(self.peek_at(1), Tok::Sym("[")) {
+                    self.next();
+                    let a = self.expr(10)?;
+                    return Ok(Node {
+                        term: Term::Prefix("int", Box::new(a)),
                         pos,
                     });
                 }
@@ -1218,7 +1281,17 @@ impl<'f> Parser<'f> {
             }
             Tok::Number(n) => {
                 self.next();
-                Term::Number(n)
+                Term::Number(n as i64)
+            }
+            // `-k` as one number, as Alloy reads it (CompFilter.java at
+            // 59ba203): where `-` cannot be a difference, since what comes
+            // before it cannot end an operand.
+            Tok::Sym("-") if matches!(self.peek_at(1), Tok::Number(_)) && !self.after_operand() => {
+                self.next();
+                let Tok::Number(n) = self.next() else {
+                    unreachable!("a number was seen next")
+                };
+                Term::Number(-(n as i64))
             }
             Tok::Name(n) => match n.as_str() {
                 "none" => {
@@ -1233,6 +1306,8 @@ impl<'f> Parser<'f> {
                     self.next();
                     Term::Iden
                 }
+                // `this/next`: the model's own declaration of the name.
+                "this" if matches!(self.peek_at(1), Tok::Sym("/")) => Term::Name(self.name()?.0),
                 "this" => {
                     self.next();
                     Term::Name("this".to_string())
@@ -1253,6 +1328,7 @@ fn is_keyword(n: &str) -> bool {
             | "no"
             | "one"
             | "lone"
+            | "sum"
             | "set"
             | "sig"
             | "abstract"

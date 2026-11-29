@@ -116,8 +116,12 @@ fn alloy_models_unmodified() {
 fn errors_have_codes_and_places_in_the_text() {
     let cases = [
         ("sig A { f: set A }\nfact { no B }", "als.unknown_name", 2),
-        ("sig A {}\nfact { #A = 2 }", "als.unsupported", 2),
-        ("open util/integer\nsig A {}", "als.unsupported", 1),
+        (
+            "sig A {}\nfact { (sum disj x, y: A | 1) = 2 }",
+            "als.unsupported",
+            2,
+        ),
+        ("open util/sequniv\nsig A {}", "als.unsupported", 1),
         (
             "sig A { f: set A }\nfact { A + f in A }\nrun {}",
             "arity.mismatch",
@@ -370,5 +374,80 @@ fn union_columns_and_fields_of_one_name() {
             Some(Verdict::Holds),
             Some(Verdict::Counterexample)
         ]
+    );
+}
+
+/// A fix that starts with a failing test (AGENTS.md law 28): util/graph
+/// opened over two sets is two modules, as in Alloy, which makes one
+/// instance for each list of arguments. Read as one, `vg/ring[next]` said
+/// every `P` has one `next`, and the run had no instance
+/// (examples/algorithms/stable_mutex_ring.als at 59ba203; Alloy: SAT).
+#[test]
+fn a_library_module_opened_twice_is_two_modules() {
+    let text = "open util/graph[P] as pg
+                open util/graph[V] as vg
+                sig P { right: P }
+                sig V { next: V }
+                fact { pg/ring[right] vg/ring[next] }
+                run { some P and some V } for 2 P, 3 V";
+    let model = elinvar_als::read("t.als", text).unwrap();
+    let r = model.command(&model.commands[0]).report();
+    assert_eq!(r.verdict, Some(Verdict::Found), "{}", r.story);
+}
+
+/// LOGIC.md 15.1: integers in model text, with answers worked by hand.
+#[test]
+fn integers_in_model_text() {
+    let verdicts = |text: &str| -> Vec<Option<Verdict>> {
+        let m = elinvar_als::read("t.als", text).unwrap();
+        m.commands
+            .iter()
+            .map(|c| m.command(c).report().verdict)
+            .collect()
+    };
+    // `#`, numbers, and comparisons; `plus` adds.
+    assert_eq!(
+        verdicts(
+            "sig A {} sig B {}
+             check { #A > 2 => some A } for 3
+             check { #A < 3 } for 3
+             check { plus[#A, #B] = #(A + B) } for 3
+             run { #A = 3 and #B = 2 } for 3"
+        ),
+        vec![
+            Some(Verdict::Holds),
+            Some(Verdict::Counterexample),
+            Some(Verdict::Holds),
+            Some(Verdict::Found),
+        ]
+    );
+    // `+` is union, also of integers, as in Alloy: `#A = #B + 1` says the
+    // set {#A} is the set {#B, 1}, so #B = #A = 1. With #B = 0 and #A = 1
+    // it is false, though 1 = 0 + 1.
+    assert_eq!(
+        verdicts(
+            "sig A {} sig B {}
+             run { #A = #B + 1 and no B } for 3
+             run { #A = #B + 1 and one B } for 3"
+        ),
+        vec![Some(Verdict::None), Some(Verdict::Found)]
+    );
+    // `for 3 Int` wraps at 3 bits: 3 + 1 is -4.
+    assert_eq!(
+        verdicts(
+            "sig A {}
+             check { plus[3, 1] = -4 } for 3 but 3 Int
+             check { plus[3, 1] = 4 } for 3"
+        ),
+        vec![Some(Verdict::Holds), Some(Verdict::Holds)]
+    );
+    // An integer field, `sum`, and `int`.
+    assert_eq!(
+        verdicts(
+            "sig A { w: one Int }
+             check { (sum a: A | a.w) = sum a: A | int a.w } for 3
+             run { some a: A | a.w > 2 } for 3"
+        ),
+        vec![Some(Verdict::Holds), Some(Verdict::Found)]
     );
 }

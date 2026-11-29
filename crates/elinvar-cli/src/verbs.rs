@@ -176,7 +176,16 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let u = Universe::new(atoms).map_err(|e| e.message)?;
+    let mut u = Universe::new(atoms).map_err(|e| e.message)?;
+    // LOGIC.md 16.1: a result with integer atoms names their integers.
+    if let Some(map) = fixed_v.get("ints").and_then(Value::as_object) {
+        let width = fixed_v["bitwidth"].as_u64().unwrap_or(4) as u32;
+        let pairs: Vec<(&str, i64)> = map
+            .iter()
+            .filter_map(|(k, v)| v.as_i64().map(|i| (k.as_str(), i)))
+            .collect();
+        u = u.with_ints(width, &pairs).map_err(|e| e.message)?;
+    }
     let fixed = instance(&u, fixed_v, relations)?;
     if states_v.is_empty() {
         return Ok(Trace::of_instance(&fixed));
@@ -205,6 +214,9 @@ pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usi
             .map(|t| serde_json::to_value(&t).unwrap_or(Value::Null)),
         Evaluable::Formula(f) => {
             elinvar::logic::evaluate_trace_at(&trace, f, state, &[]).map(Value::Bool)
+        }
+        Evaluable::Int(n) => {
+            elinvar::logic::evaluate_trace_int_at(&trace, n, state).map(|v| json!(v))
         }
     };
     match value {

@@ -251,8 +251,20 @@ impl Serialize for Instance {
                 tuples: t,
             })
             .collect();
-        let mut st = s.serialize_struct("Instance", 2)?;
+        // LOGIC.md 16.1: the bitwidth and the integer atoms, only where
+        // there are integer atoms.
+        let ints: std::collections::BTreeMap<&str, i64> = self
+            .universe
+            .int_atoms()
+            .filter_map(|(a, v)| self.universe.atom(a).map(|n| (n, v)))
+            .collect();
+        let fields = if ints.is_empty() { 2 } else { 4 };
+        let mut st = s.serialize_struct("Instance", fields)?;
         st.serialize_field("atoms", &self.universe)?;
+        if !ints.is_empty() {
+            st.serialize_field("bitwidth", &self.universe.bitwidth())?;
+            st.serialize_field("ints", &ints)?;
+        }
         st.serialize_field("relations", &relations)?;
         st.end()
     }

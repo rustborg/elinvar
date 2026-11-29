@@ -114,3 +114,24 @@ fn sums_over_bindings_and_the_set_of_an_integer() {
     let f = Formula::and_all([s.one(), t.one(), s.sum().plus(&t.sum()).to_set().equals(&u)]);
     assert_eq!(instances(&b, &f), 64);
 }
+
+/// LOGIC.md 12.9: `Int` holds one atom per integer of the bitwidth, from
+/// the least, and a bitwidth above 16 is an error.
+#[test]
+fn the_builders_int_set() {
+    let mut m = elinvar::Model::new();
+    let ints = m.ints();
+    // 16 atoms at the default bitwidth of 4, named -8 to 7.
+    let b = m.check(&Formula::truth()).bounds().unwrap();
+    let names: Vec<&str> = b.universe().atoms().collect();
+    assert_eq!(names.first(), Some(&"-8"));
+    assert_eq!(names.last(), Some(&"7"));
+    assert_eq!(b.universe().int_of(0), Some(-8));
+    let wide = m.check(&Formula::truth()).bitwidth(17);
+    let errors = wide.bounds().unwrap_err();
+    assert_eq!(errors[0].code, "model.bitwidth");
+    let narrow = m
+        .check(&ints.count().equals(&IntExpr::constant(0)))
+        .bitwidth(3);
+    assert_eq!(narrow.bounds().unwrap().universe().size(), 8);
+}

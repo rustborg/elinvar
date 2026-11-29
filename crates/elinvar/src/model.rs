@@ -12,6 +12,11 @@ use std::collections::BTreeMap;
 /// The engine's own error codes, beside those of the logic.
 pub const MODEL_CODES: &[Code] = &[
     Code::new(
+        "model.bitwidth",
+        "a command asks for a bitwidth above 16 in a model with integers, whose `Int` set would have 2^w atoms",
+        "give the command a bitwidth from 1 to 16 with `bitwidth`",
+    ),
+    Code::new(
         "model.no_scope",
         "a command leaves a top-level set without a scope",
         "give the set a scope with `scope`, `scope_of`, or `exactly`",
@@ -56,8 +61,9 @@ struct SetDecl {
     is_abstract: bool,
     /// A subset declared to hold exactly one atom.
     one: bool,
-    /// A top-level set of exactly this many atoms whatever the scope.
-    fixed: Option<usize>,
+    /// The set of integer atoms, `Int` (LOGIC.md 16.1): exactly the
+    /// integers of the command's bitwidth.
+    ints: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +214,7 @@ impl Model {
             kind,
             is_abstract,
             one: false,
-            fixed: None,
+            ints: false,
         });
         e
     }
@@ -231,13 +237,17 @@ impl Model {
         self.add_set_changing(name, SetKind::Top, false, true)
     }
 
-    /// A top-level set of exactly `k` atoms in every command, whatever its
-    /// scope says: the 16 integer atoms Alloy puts in every universe, for
-    /// a comparison with Alloy (LOGIC.md 15.1).
-    pub fn fixed_set(&mut self, name: &str, k: usize) -> Expr {
-        let e = self.add_set(name, SetKind::Top, false);
+    /// `Int`, the top-level set of integer atoms: in each command, exactly
+    /// one atom for each integer of its bitwidth, named by the integer, from
+    /// the least (LOGIC.md 12.9 and 16.1). The same set every time it is
+    /// asked for.
+    pub fn ints(&mut self) -> Expr {
+        if let Some(s) = self.sets.iter().find(|s| s.ints) {
+            return Expr::relation(&s.relation);
+        }
+        let e = self.add_set("Int", SetKind::Top, false);
         if let Some(s) = self.sets.last_mut() {
-            s.fixed = Some(k);
+            s.ints = true;
         }
         e
     }
@@ -762,6 +772,8 @@ pub struct Command<'m> {
     pub(crate) is_check: bool,
     pub(crate) name: String,
     default_scope: Option<usize>,
+    /// The bitwidth of the integers (LOGIC.md 16.1).
+    bitwidth: u32,
     scopes: Vec<(Expr, usize, bool)>,
     pub(crate) options: Options,
     /// Errors of this command alone, such as a scope a reader of model
@@ -777,6 +789,7 @@ impl<'m> Command<'m> {
             is_check,
             name: String::new(),
             default_scope: None,
+            bitwidth: elinvar_logic::DEFAULT_BITWIDTH,
             scopes: Vec::new(),
             options: Options::default(),
             errors: Vec::new(),
@@ -820,8 +833,8 @@ impl<'m> Command<'m> {
             })
             .collect();
         let all_one = !children.is_empty() && children.iter().all(|c| c.one);
-        if let Some(k) = s.fixed {
-            return Some((k, true));
+        if s.ints {
+            return Some((1usize << self.bitwidth.min(16), true));
         }
         let (k, exact) = match (&s.kind, own, self.default_scope) {
             (SetKind::One, _, _) => (1, true),
@@ -873,6 +886,12 @@ impl<'m> Command<'m> {
     /// Exactly `k` atoms in `set`.
     pub fn exactly(mut self, set: &Expr, k: usize) -> Command<'m> {
         self.scopes.push((set.clone(), k, true));
+        self
+    }
+
+    /// Integers of `w` bits (LOGIC.md 16.1); 4 by default, as in Alloy.
+    pub fn bitwidth(mut self, w: u32) -> Command<'m> {
+        self.bitwidth = w;
         self
     }
 
@@ -947,14 +966,33 @@ impl<'m> Command<'m> {
                 ));
             }
         }
+        let has_ints = m.sets.iter().any(|s| s.ints);
+        if has_ints && self.bitwidth > 16 {
+            errors.push(model_error(
+                "model.bitwidth",
+                format!(
+                    "a bitwidth of {} would give `Int` 2^{} atoms",
+                    self.bitwidth, self.bitwidth
+                ),
+            ));
+        }
         if !errors.is_empty() {
             return Err(errors);
         }
         let mut names = Vec::new();
         let mut ranges = Vec::new();
+        let mut ints: Vec<(String, i64)> = Vec::new();
         for (s, &(k, _)) in m.sets.iter().zip(&sizes) {
             let start = names.len() as u64;
-            if !matches!(s.kind, SetKind::Sub { .. }) {
+            if s.ints {
+                // LOGIC.md 16.1: one atom per integer, named by it.
+                let least = -(1i64 << (self.bitwidth.max(1) - 1));
+                for j in 0..k as i64 {
+                    let name = (least + j).to_string();
+                    ints.push((name.clone(), least + j));
+                    names.push(name);
+                }
+            } else if !matches!(s.kind, SetKind::Sub { .. }) {
                 for j in 0..k {
                     names.push(format!("{}{j}", s.relation.name()));
                 }
@@ -965,6 +1003,12 @@ impl<'m> Command<'m> {
             names.push("unused".to_string());
         }
         let u = Universe::new(names).map_err(|e| vec![e])?;
+        let u = if has_ints || self.bitwidth != elinvar_logic::DEFAULT_BITWIDTH {
+            let pairs: Vec<(&str, i64)> = ints.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            u.with_ints(self.bitwidth, &pairs).map_err(|e| vec![e])?
+        } else {
+            u
+        };
         let atoms_of = |i: usize| -> Result<TupleSet, Error> {
             let mut t = TupleSet::empty(&u, 1)?;
             for a in ranges[m.top(i)].clone() {

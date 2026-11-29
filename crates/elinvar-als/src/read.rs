@@ -2,8 +2,8 @@
 
 use crate::parse::{CommandT, DeclT, FileT, Node, ParamsT, Pos, SigT, Term};
 use elinvar::logic::{
-    BinaryOp, Decl, DeclMult, Error, Expr, Formula, Multiplicity, Place, Quantifier,
-    TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
+    BinaryOp, Decl, DeclMult, Error, Expr, Formula, IntComparison, IntExpr, IntOp, Multiplicity,
+    Place, Quantifier, TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
 };
 use elinvar::{Command, Model};
 
@@ -71,6 +71,8 @@ pub struct CommandSpec {
     default_scope: usize,
     scopes: Vec<(Expr, usize, bool)>,
     steps: Option<usize>,
+    /// `for 5 Int`: the bitwidth (LOGIC.md 16.1).
+    bitwidth: Option<u32>,
     /// The file's `expect` for it.
     pub expect: Option<u64>,
     /// Why the command cannot run, when the file asks for what Elinvar
@@ -106,6 +108,9 @@ impl AlsModel {
         if let Some(n) = spec.steps {
             cmd = cmd.steps(n);
         }
+        if let Some(w) = spec.bitwidth {
+            cmd = cmd.bitwidth(w);
+        }
         if let Some(e) = &spec.error {
             cmd = cmd.with_error(e.clone());
         }
@@ -120,6 +125,32 @@ impl AlsModel {
 
 /// The functions and predicates of `util/ordering`, with their numbers of
 /// parameters.
+/// The functions and predicates of util/integer read, with their number of
+/// parameters (LOGIC.md 15.1).
+const INT_BUILTINS: [(&str, usize); 21] = [
+    ("add", 2),
+    ("plus", 2),
+    ("sub", 2),
+    ("minus", 2),
+    ("mul", 2),
+    ("div", 2),
+    ("rem", 2),
+    ("negate", 1),
+    ("eq", 2),
+    ("gt", 2),
+    ("lt", 2),
+    ("gte", 2),
+    ("lte", 2),
+    ("zero", 1),
+    ("pos", 1),
+    ("neg", 1),
+    ("nonpos", 1),
+    ("nonneg", 1),
+    ("signum", 1),
+    ("larger", 2),
+    ("smaller", 2),
+];
+
 const ORDERING_FNS: [(&str, usize); 14] = [
     ("first", 0),
     ("last", 0),
@@ -141,6 +172,8 @@ const ORDERING_FNS: [(&str, usize); 14] = [
 enum Val {
     E(Expr),
     F(Formula),
+    /// An integer (LOGIC.md 16.2).
+    I(IntExpr),
 }
 
 #[derive(Clone, Default)]
@@ -181,6 +214,8 @@ pub enum Evaluable {
     Expr(Expr),
     /// A formula.
     Formula(Formula),
+    /// An integer expression.
+    Int(IntExpr),
 }
 
 /// Reads model text and then `expression` in its context, as `elinvar
@@ -217,7 +252,38 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
     let mut queue: Vec<(String, Vec<String>, String)> = tree.opens.clone();
     let mut done: Vec<(String, Vec<String>)> = Vec::new();
     let mut aliases: Vec<String> = Vec::new();
+    // A module opened with two lists of arguments is two modules, as Alloy
+    // makes one for each list (LOGIC.md 15.1): each copy's declarations are
+    // named `alias/name`, and `alias/name` is kept, not read as `name`.
+    let mut separate: Vec<String> = Vec::new();
+    for (name, args, _) in &tree.opens {
+        let other = tree.opens.iter().any(|(n, a, _)| n == name && a != args);
+        if other && !separate.contains(name) {
+            separate.push(name.clone());
+        }
+    }
     while let Some((name, args, alias)) = queue.pop() {
+        if separate.contains(&name) {
+            let (text, param) = module_text(&name).expect("the parser opens only modules it knows");
+            let header = match param {
+                Some(p) => format!("module {name} [{p}]\n{text}"),
+                None => format!("module {name}\n{text}"),
+            };
+            let module = load_module(&name, &header, &args, &alias).map_err(|mut e| e.remove(0))?;
+            tree.preds.extend(module.preds);
+            tree.funs.extend(module.funs);
+            let mut sigs = module.sigs;
+            sigs.append(&mut tree.sigs);
+            tree.sigs = sigs;
+            if name == "util/graph" {
+                queue.push((
+                    "util/relation".to_string(),
+                    Vec::new(),
+                    "relation".to_string(),
+                ));
+            }
+            continue;
+        }
         aliases.push(alias);
         if done.contains(&(name.clone(), args.clone())) {
             continue;
@@ -298,7 +364,7 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
                 }
                 unqualify(body, aliases);
             }
-            Term::Number(_) | Term::None | Term::Univ | Term::Iden | Term::Cardinality => {}
+            Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
         }
     }
     if aliases.is_empty() {
@@ -586,13 +652,19 @@ fn read_inner(
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
     if options.alloy_int_atoms {
-        // Alloy's default bitwidth of 4 gives 16 integers (ScopeComputer.java).
-        r.m.fixed_set("Int", 16);
+        // Alloy's integer atoms are in every universe (ScopeComputer.java).
+        r.ints();
     }
     for (alias, (elem, pos)) in &tree.orderings {
         match r.sig(elem) {
             Some(set) => {
-                let o = r.m.ordering(&set);
+                // One ordering per set: Alloy makes one instance of a module
+                // for each list of arguments, so two opens of
+                // util/ordering[S] share theirs (LOGIC.md 15.1).
+                let o = match r.orderings.iter().find(|(_, o)| o.set.same_node(&set)) {
+                    Some((_, o)) => o.clone(),
+                    None => r.m.ordering(&set),
+                };
                 r.orderings.push((alias.clone(), o));
             }
             None => r.err(
@@ -619,6 +691,7 @@ fn read_inner(
             default_scope: 3,
             scopes: Vec::new(),
             steps: None,
+            bitwidth: None,
             expect: None,
             error: None,
         });
@@ -626,6 +699,7 @@ fn read_inner(
     let term = expression.and_then(|n| match r.val(n, &Env::default())? {
         Val::E(e) => Some(Evaluable::Expr(e)),
         Val::F(f) => Some(Evaluable::Formula(f)),
+        Val::I(i) => Some(Evaluable::Int(i)),
     });
     if r.errors.is_empty() {
         Ok((
@@ -1263,10 +1337,11 @@ impl<'t> Reader<'t> {
         n: &'n Node,
         env: &Env,
     ) -> Option<(&'n str, Option<&'static str>)> {
+        // `@f` is the field itself, as an overloaded field after a join is.
         let (name, op) = match &n.term {
-            Term::Name(f) => (f.as_str(), None),
+            Term::Name(f) => (f.strip_prefix('@').unwrap_or(f), None),
             Term::Prefix(op @ ("^" | "*" | "~"), inner) => match &inner.term {
-                Term::Name(f) => (f.as_str(), Some(*op)),
+                Term::Name(f) => (f.strip_prefix('@').unwrap_or(f), Some(*op)),
                 _ => return None,
             },
             _ => return None,
@@ -1332,12 +1407,30 @@ impl<'t> Reader<'t> {
                 }
             };
             let mut scopes = Vec::new();
+            let mut bitwidth = None;
+            let mut unsupported = None;
             for (set, n, exact, pos) in &c.scope.sets {
-                if matches!(set.as_str(), "Int" | "int" | "seq" | "String") {
+                // `for 5 Int` is the bitwidth (LOGIC.md 15.1).
+                if matches!(set.as_str(), "Int" | "int") {
+                    bitwidth = Some(*n as u32);
+                    continue;
+                }
+                if matches!(set.as_str(), "seq" | "String") {
                     self.err("als.unsupported", format!("a scope on `{set}`"), *pos);
                     continue;
                 }
                 match self.sig(set) {
+                    // LOGIC.md 15.2: a scope on a signature that is not
+                    // top-level is an error of this command alone.
+                    Some(e) if self.top_name(&e).is_some_and(|t| t != e.to_string()) => {
+                        unsupported.get_or_insert_with(|| {
+                            als_error(
+                                "als.unsupported",
+                                format!("a scope on `{set}`, which is not a top-level signature"),
+                                self.place(*pos),
+                            )
+                        });
+                    }
                     Some(e) => scopes.push((e, *n as usize, *exact)),
                     None => self.err(
                         "als.unknown_name",
@@ -1354,14 +1447,19 @@ impl<'t> Reader<'t> {
                     default_scope: c.scope.default.unwrap_or(3) as usize,
                     scopes,
                     steps: c.scope.steps.map(|s| s as usize),
+                    bitwidth,
                     expect: c.expect,
-                    error: c.scope.unbounded.map(|p| {
-                        als_error(
-                            "als.unsupported",
-                            "an unbounded number of steps (`1..`)".to_string(),
-                            self.place(p),
-                        )
-                    }),
+                    error: c
+                        .scope
+                        .unbounded
+                        .map(|p| {
+                            als_error(
+                                "als.unsupported",
+                                "an unbounded number of steps (`1..`)".to_string(),
+                                self.place(p),
+                            )
+                        })
+                        .or(unsupported),
                 });
             }
         }
@@ -1404,6 +1502,9 @@ impl<'t> Reader<'t> {
     fn expr(&mut self, n: &Node, env: &Env) -> Option<Expr> {
         match self.val(n, env)? {
             Val::E(e) => Some(e),
+            // Alloy's toSet (TranslateAlloyToKodkod): an integer where a set
+            // belongs is its atom.
+            Val::I(i) => Some(i.to_set()),
             Val::F(_) => {
                 self.err(
                     "als.sort",
@@ -1415,9 +1516,128 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// An integer: a set where an integer belongs is the sum of its integer
+    /// atoms, as Alloy's toInt makes it (TranslateAlloyToKodkod).
+    fn int(&mut self, n: &Node, env: &Env) -> Option<IntExpr> {
+        match self.val(n, env)? {
+            Val::I(i) => Some(i),
+            Val::E(e) => Some(e.sum()),
+            Val::F(_) => {
+                self.err(
+                    "als.sort",
+                    "a formula where an integer belongs".to_string(),
+                    n.pos,
+                );
+                None
+            }
+        }
+    }
+
+    /// `Int`, the set of integer atoms, made the first time a model uses an
+    /// integer (LOGIC.md 15.1).
+    fn ints(&mut self) -> Expr {
+        let e = self.m.ints();
+        if !self.sigs.iter().any(|(n, _)| n == "Int") {
+            self.sigs.push(("Int".to_string(), e.clone()));
+        }
+        e
+    }
+
+    /// A value as a set: an integer is its atom.
+    fn as_expr(&mut self, v: Val, pos: Pos) -> Option<Expr> {
+        match v {
+            Val::E(e) => Some(e),
+            Val::I(i) => Some(i.to_set()),
+            Val::F(_) => {
+                self.err(
+                    "als.sort",
+                    "a formula where an expression belongs".to_string(),
+                    pos,
+                );
+                None
+            }
+        }
+    }
+
+    /// A value as an integer: a set is the sum of its integer atoms.
+    fn as_int(&mut self, v: Val, pos: Pos) -> Option<IntExpr> {
+        match v {
+            Val::I(i) => Some(i),
+            Val::E(e) => Some(e.sum()),
+            Val::F(_) => {
+                self.err(
+                    "als.sort",
+                    "a formula where an integer belongs".to_string(),
+                    pos,
+                );
+                None
+            }
+        }
+    }
+
+    /// A function or predicate of util/integer (`util/integer.als` at
+    /// `59ba203`), in Elinvar's own statement of it (LOGIC.md 15.1).
+    fn int_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
+        self.ints();
+        let mut ns = Vec::new();
+        for a in args {
+            ns.push(self.as_int(a.clone(), pos)?);
+        }
+        let zero = IntExpr::constant(0);
+        let op = |o| Val::I(ns[0].apply(o, &ns[1]));
+        let cmp = |c| Val::F(ns[0].compare_with(c, &ns[1]));
+        let cmp0 = |c| Val::F(ns[0].compare_with(c, &zero));
+        Some(match name {
+            "add" | "plus" => op(IntOp::Plus),
+            "sub" | "minus" => op(IntOp::Minus),
+            "mul" => op(IntOp::Times),
+            "div" => op(IntOp::Divide),
+            "rem" => op(IntOp::Remainder),
+            "negate" => Val::I(ns[0].negate()),
+            "eq" => cmp(IntComparison::Equal),
+            "gt" => cmp(IntComparison::Greater),
+            "lt" => cmp(IntComparison::Less),
+            "gte" => cmp(IntComparison::GreaterOrEqual),
+            "lte" => cmp(IntComparison::LessOrEqual),
+            "zero" => cmp0(IntComparison::Equal),
+            "pos" => cmp0(IntComparison::Greater),
+            "neg" => cmp0(IntComparison::Less),
+            "nonpos" => cmp0(IntComparison::LessOrEqual),
+            "nonneg" => cmp0(IntComparison::GreaterOrEqual),
+            "signum" => {
+                let negative = ns[0].lt(&zero);
+                let positive = ns[0].gt(&zero);
+                let inner = IntExpr::if_then_else(&positive, &IntExpr::constant(1), &zero);
+                Val::I(IntExpr::if_then_else(
+                    &negative,
+                    &IntExpr::constant(-1),
+                    &inner,
+                ))
+            }
+            "larger" | "smaller" => {
+                let less = ns[0].lt(&ns[1]);
+                let (a, b) = if name == "larger" {
+                    (&ns[1], &ns[0])
+                } else {
+                    (&ns[0], &ns[1])
+                };
+                Val::I(IntExpr::if_then_else(&less, a, b))
+            }
+            _ => unreachable!("only names of INT_BUILTINS are given"),
+        })
+    }
+
     fn formula(&mut self, n: &Node, env: &Env) -> Option<Formula> {
         match self.val(n, env)? {
             Val::F(f) => Some(f),
+            Val::I(_) => {
+                self.err(
+                    "als.sort",
+                    "an integer where a formula belongs".to_string(),
+                    n.pos,
+                );
+                None
+            }
             Val::E(_) => {
                 self.err(
                     "als.sort",
@@ -1434,6 +1654,7 @@ impl<'t> Reader<'t> {
         Some(match self.val_unplaced(n, env)? {
             Val::E(e) => Val::E(e.placed(place)),
             Val::F(f) => Val::F(f.placed(place)),
+            Val::I(i) => Val::I(i.placed(place)),
         })
     }
 
@@ -1531,6 +1752,7 @@ impl<'t> Reader<'t> {
             for a in args {
                 match a {
                     Val::E(e) => exprs.push(e),
+                    Val::I(i) => exprs.push(i.to_set()),
                     Val::F(_) => {
                         self.err("als.sort", format!("a formula given to `{name}`"), pos);
                         return None;
@@ -1584,9 +1806,21 @@ impl<'t> Reader<'t> {
         };
         self.calls.push(name.to_string());
         let out = if is_fun {
-            match &p.body.term {
-                Term::Block(items) if items.len() == 1 => self.expr(&items[0], &env).map(Val::E),
-                _ => self.expr(&p.body, &env).map(Val::E),
+            let body = match &p.body.term {
+                Term::Block(items) if items.len() == 1 => &items[0],
+                _ => &p.body,
+            };
+            // A function's value is a set or an integer.
+            match self.val(body, &env) {
+                Some(Val::F(_)) => {
+                    self.err(
+                        "als.sort",
+                        format!("the function `{name}` has a formula for its value"),
+                        pos,
+                    );
+                    None
+                }
+                v => v,
             }
         } else {
             self.formula(&p.body, &env).map(Val::F)
@@ -1636,7 +1870,10 @@ impl<'t> Reader<'t> {
         if self.callable(name) {
             return self.call(name, Vec::new(), pos);
         }
-        if matches!(name, "Int" | "int" | "String" | "seq") {
+        if name == "Int" {
+            return Some(Val::E(self.ints()));
+        }
+        if matches!(name, "int" | "String" | "seq") {
             self.err("als.unsupported", format!("`{name}` (LOGIC.md 15.2)"), pos);
             return None;
         }
@@ -1701,22 +1938,15 @@ impl<'t> Reader<'t> {
         Some(match &n.term {
             Term::Name(name) => return self.name(name, n.pos, env),
             Term::Number(k) => {
-                self.err(
-                    "als.unsupported",
-                    format!("the integer {k} (LOGIC.md 15.2)"),
-                    n.pos,
-                );
-                return None;
-            }
-            Term::Cardinality => {
-                self.err("als.unsupported", "`#` (LOGIC.md 15.2)".to_string(), n.pos);
-                return None;
+                self.ints();
+                Val::I(IntExpr::constant(*k))
             }
             Term::None => Val::E(Expr::none()),
             Term::Univ => Val::E(self.m.univ()),
             Term::Iden => Val::E(self.m.iden()),
             Term::Prime(a) => match self.val(a, env)? {
                 Val::E(e) => Val::E(e.prime()),
+                Val::I(i) => Val::E(i.to_set().prime()),
                 Val::F(_) => {
                     self.err("als.sort", "a prime on a formula".to_string(), n.pos);
                     return None;
@@ -1724,6 +1954,14 @@ impl<'t> Reader<'t> {
             },
             Term::Prefix(op, a) => match *op {
                 "!" => Val::F(self.formula(a, env)?.not()),
+                "#" => {
+                    self.ints();
+                    Val::I(self.expr(a, env)?.count())
+                }
+                "int" => {
+                    self.ints();
+                    Val::I(self.int(a, env)?)
+                }
                 "~" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Transpose)),
                 "^" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Closure)),
                 "*" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::ReflexiveClosure)),
@@ -1821,9 +2059,28 @@ impl<'t> Reader<'t> {
                     let y = self.expr(b, env)?;
                     Val::E(x.apply_binary(bop, &y))
                 }
+                // LOGIC.md 15.1: integers compare as integers; `=` and `!=`
+                // only when both sides are integers, as in Alloy.
+                "<" | ">" | "=<" | ">=" => {
+                    let x = self.int(a, env)?;
+                    let y = self.int(b, env)?;
+                    let cmp = match *op {
+                        "<" => IntComparison::Less,
+                        ">" => IntComparison::Greater,
+                        "=<" => IntComparison::LessOrEqual,
+                        _ => IntComparison::GreaterOrEqual,
+                    };
+                    Val::F(x.compare_with(cmp, &y))
+                }
                 "in" | "=" | "!=" | "!in" => {
-                    let x = self.expr(a, env)?;
-                    let y = self.expr(b, env)?;
+                    let va = self.val(a, env)?;
+                    let vb = self.val(b, env)?;
+                    if let (Val::I(x), Val::I(y), "=" | "!=") = (&va, &vb, *op) {
+                        let eq = x.equals(y);
+                        return Some(Val::F(if *op == "=" { eq } else { eq.not() }));
+                    }
+                    let x = self.as_expr(va, a.pos)?;
+                    let y = self.as_expr(vb, b.pos)?;
                     // `r in A -> lone B` also says what the arrow's
                     // multiplicity says of `r`.
                     let typed = if matches!(*op, "in" | "!in") && Self::has_mult(b) {
@@ -1869,6 +2126,9 @@ impl<'t> Reader<'t> {
                 let cond = self.formula(c, env)?;
                 match (self.val(a, env)?, self.val(b, env)?) {
                     (Val::E(x), Val::E(y)) => Val::E(Expr::if_then_else(&cond, &x, &y)),
+                    (Val::I(x), Val::I(y)) => Val::I(IntExpr::if_then_else(&cond, &x, &y)),
+                    (Val::I(x), Val::E(y)) => Val::E(Expr::if_then_else(&cond, &x.to_set(), &y)),
+                    (Val::E(x), Val::I(y)) => Val::E(Expr::if_then_else(&cond, &x, &y.to_set())),
                     (Val::F(x), Val::F(y)) => Val::F(cond.implies(&x).and(&cond.not().implies(&y))),
                     _ => {
                         self.err(
@@ -1896,6 +2156,47 @@ impl<'t> Reader<'t> {
                 return out;
             }
             Term::Box(e, args) => {
+                // `int[e]` is the sum of `e`'s integer atoms and `Int[n]` the
+                // atom of `n` (LOGIC.md 15.1).
+                if let Term::Name(f) = &e.term
+                    && matches!(f.as_str(), "int" | "Int")
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                    && let [a] = args.as_slice()
+                {
+                    self.ints();
+                    return Some(if f == "int" {
+                        Val::I(self.int(a, env)?)
+                    } else {
+                        Val::E(self.int(a, env)?.to_set())
+                    });
+                }
+                // The functions of util/integer, which Alloy opens in every
+                // module, where the model declares none of the name.
+                if let Term::Name(f) = &e.term
+                    && self.param_count(f).is_none()
+                    && INT_BUILTINS.iter().any(|(n, k)| n == f && *k == args.len())
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    let mut vals = Vec::new();
+                    for a in args {
+                        vals.push(self.val(a, env)?);
+                    }
+                    return self.int_builtin(f, &vals, e.pos);
+                }
+                if let Term::Infix(".", recv, name) = &e.term
+                    && let Term::Name(f) = &name.term
+                    && self.param_count(f).is_none()
+                    && INT_BUILTINS
+                        .iter()
+                        .any(|(n, k)| n == f && *k == args.len() + 1)
+                    && !env.vars.iter().any(|(n, _)| n == f)
+                {
+                    let mut vals = vec![self.val(recv, env)?];
+                    for a in args {
+                        vals.push(self.val(a, env)?);
+                    }
+                    return self.int_builtin(f, &vals, name.pos);
+                }
                 // `f[x]` calls `f` when it has parameters; a function with
                 // none is a relation, and `f[x]` joins it: `x.f`.
                 if let Term::Name(f) = &e.term
@@ -1925,6 +2226,17 @@ impl<'t> Reader<'t> {
                     out = self.expr(a, env)?.join(&out);
                 }
                 Val::E(out)
+            }
+            Term::Quant("sum", decls, body) => {
+                self.ints();
+                let mut inner = env.clone();
+                let (ds, distinct) = self.decls(decls, &mut inner)?;
+                if !distinct.is_empty() {
+                    self.err("als.unsupported", "`sum disj`".to_string(), n.pos);
+                    return None;
+                }
+                let v = self.int(body, &inner)?;
+                Val::I(IntExpr::sum_over(ds, &v))
             }
             Term::Quant(q, decls, body) => {
                 let mut inner = env.clone();

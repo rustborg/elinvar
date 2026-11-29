@@ -604,9 +604,16 @@ builder turns them into bounds and facts (R11).
   order, `first` the first of them and `next` each to the one after. This is
   the order Alloy fixes for `util/ordering` whatever symmetry breaking says
   (DESIGN.md section 7.5).
+- `Int`, the set of integer atoms ([section 16](#16-integers)), is a top-level set that holds,
+  in each command, exactly one atom for each integer of the command's
+  bitwidth, named by it and from the least: `-8` to `7` at the default
+  bitwidth of 4. A bitwidth above 16 in a model with `Int` is an error
+  (`model.bitwidth`), since `Int` would have `2^w` atoms; the universe's
+  own limit is 32 ([section 16.1](#161-bitwidth-and-integer-atoms)).
 
 | Code | When | Message carries |
 |---|---|---|
+| `model.bitwidth` | a command asks for a bitwidth above 16 in a model with `Int` | the bitwidth |
 | `model.no_scope` | a command leaves a top-level set without a scope | the set |
 | `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | the action, the expression |
@@ -868,6 +875,13 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `open util/relation`, `open util/graph[S]`, `open util/boolean`, with or without `as` | their predicates, functions, and signatures, in Elinvar's own statement of them (`crates/elinvar-als/src/modules/`), with Alloy's names and parameters; called as `alias/name` or `name`, a declaration of the model's own winning over a module's of one name and number of parameters |
 | `open m [A, B] as a` of the model's own module `m` | the module's signatures, fields, facts, predicates, functions, and assertions, each named `a/name`, with the module's parameters read as `A` and `B`, and a module it opens as `b` named `a/b`; its commands are not the model's. The file is found beside the opening one, as Alloy finds it: the opening file's own `module` name says how deep it sits. A name used without its module means the one declaration that ends in `/name`; a field so named among several is chosen by type |
 | `module m [A, B]` heading the model itself | `A` and `B` are signatures, unless the model declares them |
+| a number, `#e`, `sum x: e \| n`, `int[e]`, `int e`, `Int[n]`, and `Int` | the integers of [section 16](#16-integers): `Int` is the builder's set of integer atoms, made the first time a model uses an integer. As in Alloy, which casts the same way (`TranslateAlloyToKodkod`, `toInt` and `toSet` at `59ba203`), a set where an integer belongs is the sum of its integer atoms, and an integer where a set belongs is its atom |
+| `a < b`, `a > b`, `a =< b` and `a <= b`, `a >= b`, each negated by `!` or `not` | integer comparisons ([section 16.3](#163-comparisons-and-the-set-of-an-integer)) |
+| `a = b`, `a != b` | integer comparison when both sides are integers, and set equality otherwise, an integer side cast to its atom. `+` and `-` are always union and difference, of integers too, as in Alloy (`ExprBinary.java` at `59ba203`: "these are always relational operators now"): `#a = #b + 1` compares the set `Int[#a]` with `Int[#b] + Int[1]` |
+| `for 5 Int`, `for 5 int` | a bitwidth of 5 for the command; 4 without one, as in Alloy |
+| the functions and predicates of `util/integer`, which Alloy opens in every module, so that `open util/integer` adds nothing: `add`, `plus`, `sub`, `minus`, `mul`, `div`, `rem`, `negate`, `signum`, `larger`, `smaller`, `eq`, `gt`, `lt`, `gte`, `lte`, `zero`, `pos`, `neg`, `nonpos`, `nonneg`, called as `f[a, b]` or `a.f[b]` | their meaning in `util/integer.als` at `59ba203`, unless the model declares the name |
+| a scope on a module's signature, as `3 msg/Tick` | the scope of that signature |
+| `open util/graph[A]` and `open util/graph[B]`, a library module opened with two lists of arguments | two modules, as Alloy makes one for each list: each copy's declarations are named `alias/name`. Two opens of `util/ordering` on one set are one ordering |
 | `this/A` | `A` |
 | `@f` in a signature fact | the field `f` itself, not `this.f` |
 | a file without commands | Alloy's default command, `run {}` named `Default` |
@@ -875,7 +889,8 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Integers and `Int`, `#`, sequences, strings, the unbounded `1..` steps (an error of that command
+Sequences, strings, the functions of `util/integer` not listed in section
+15.1 (such as `max`, `min`, `next` over integers), `sum disj`, the unbounded `1..` steps (an error of that command
 alone, when it runs; the file's other commands run), `open` of a library module other than `util/ordering`, `util/relation`,
 `util/graph`, and `util/boolean`, or of a model's own module whose file is
 not found (model text given without a file, as over MCP, has none), an ordering on a set that is not top-level, a declaration

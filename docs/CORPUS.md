@@ -146,11 +146,12 @@ none. It first ran on 2026-11-28, with a JDK unpacked under
 every command of every model Elinvar reads with those answers
 (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them
 with Alloy's 16 integer atoms in every universe, a model's own modules
-read beside it, and a budget of 2,000,000 conflicts per command: 147
-commands agree, none disagrees, and none runs out of its budget.
-The 17 files it does not read use integers, `#`, or the other constructs of
-LOGIC.md section 15.2; two commands of `temporal/trash` ask for unbounded
-steps.
+read beside it, and a budget of 2,000,000 conflicts per command: 210
+commands agree and none disagrees. Every file is read. One command runs
+out of its budget, the fourth of `puzzles/handshake`, and one cannot run:
+the second of `systems/javatypes_soundness` gives a scope to a signature
+that is not top-level (LOGIC.md section 15.2); and two commands of
+`temporal/trash` ask for unbounded steps.
 
 The Rust translations of `corpus.rs` also say where their expected answers
 came from, before the oracle ran: the model's own `expect` line, its

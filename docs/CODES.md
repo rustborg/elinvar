@@ -40,6 +40,7 @@ fix, and its place (AGENTS.md law 21).
 | `trace.loop` | a loop target that is not a state | loop back to one of the trace's states, from 0 |
 | `trace.relations` | the states disagree about which changing relations they give, or give a fixed one | give every state the same changing relations, and fixed relations in the fixed instance |
 | `enumerate.too_large` | brute-force enumeration over more free tuples than its cap | shrink the upper bounds, raise the cap, or use the solver |
+| `model.bitwidth` | a command asks for a bitwidth above 16 in a model with integers, whose `Int` set would have 2^w atoms | give the command a bitwidth from 1 to 16 with `bitwidth` |
 | `model.no_scope` | a command leaves a top-level set without a scope | give the set a scope with `scope`, `scope_of`, or `exactly` |
 | `model.not_a_set` | a scope is given for something that is not a top-level set of the model | give scopes only to the model's top-level sets |
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | name a relation declared with `changing_field`, `changing_relation`, or `changing_subset` |

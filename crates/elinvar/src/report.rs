@@ -69,6 +69,15 @@ pub const RESULT_SCHEMA: &str = r##"{
       "additionalProperties": false,
       "properties": {
         "atoms": { "type": "array", "items": { "type": "string" } },
+        "bitwidth": {
+          "description": "the bitwidth of the integers, present only with integer atoms (LOGIC.md 16.1)",
+          "type": "integer", "minimum": 1, "maximum": 32
+        },
+        "ints": {
+          "description": "each integer atom's integer, by atom name; present only with integer atoms",
+          "type": "object",
+          "additionalProperties": { "type": "integer" }
+        },
         "relations": {
           "type": "array",
           "items": {
