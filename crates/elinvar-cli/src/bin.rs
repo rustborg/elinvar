@@ -4,9 +4,11 @@
 
 use elinvar_cli::{mcp, verbs};
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 use verbs::{Output, Overrides};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELP: &str = "elinvar: find the holes in a design before you build it
 
@@ -20,12 +22,13 @@ verbs:
   render RESULT            render a result JSON's instance or trace as Graphviz dot or Mermaid
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
-  explain [CODE|schema:result]
-                           explain an error code, print the result's JSON Schema, or
-                           list every code
+  explain [CODE|schema:result|skill]
+                           explain an error code, print the result's JSON Schema, print
+                           the embedded agent guide, or list every code
   serve --mcp              offer all verbs as MCP tools over stdio
 
-`elinvar <verb> --help` explains each verb in full.
+Pass `-` for any single input file argument to read from stdin.
+`elinvar <verb> --help` explains each verb in full; `elinvar --version` prints the version.
 
 exit status: 0 every promise holds, or the instance was found; 1 a counterexample was
 found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or the
@@ -123,17 +126,18 @@ or `false`.
 
 exit status: 0 evaluated; 3 errors.";
 
-const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema:result] [--json]
+const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema:result | skill] [--json]
 
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
-With `schema:result`, prints the JSON Schema of a result. With nothing, lists
-every code.";
+With `schema:result`, prints the JSON Schema of a result. With `skill`, prints
+the embedded agent guide (SKILL.md). With nothing, lists every code.";
 
 const SERVE_HELP: &str = "elinvar serve --mcp
 
 Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
-line. The tools are check, run, eval, and explain: each takes the model as text
-and returns the same JSON as `--json`. The server keeps no state between calls.";
+line. The tools are check, run, diff, import_sql, render, eval, and explain: each
+takes its inputs as data and returns the same JSON as `--json`. The server keeps no
+state between calls.";
 
 struct Args {
     positional: Vec<String>,
@@ -189,7 +193,26 @@ fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 fn read(path: &str) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
+    if path == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
+    }
+}
+
+fn display_path(path: &str) -> &str {
+    if path == "-" { "<stdin>" } else { path }
+}
+
+fn read_pair(a: &str, b: &str) -> Result<(String, String), String> {
+    if a == "-" && b == "-" {
+        return Err("cannot read both inputs from stdin (`-`)".to_string());
+    }
+    Ok((read(a)?, read(b)?))
 }
 
 fn print(out: &Output, json: bool) -> ExitCode {
@@ -206,8 +229,22 @@ fn print(out: &Output, json: bool) -> ExitCode {
     ExitCode::from(out.status)
 }
 
-fn usage(message: &str, help: &str) -> ExitCode {
-    eprintln!("elinvar: {message}\n\n{help}");
+fn usage(message: &str, help: &str, json: bool) -> ExitCode {
+    if json {
+        let body = serde_json::json!({
+            "elinvar": 1,
+            "error": message,
+            "help": help,
+        });
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&body).unwrap_or_default()
+        );
+    } else {
+        eprintln!("elinvar: {message}\n\n{help}");
+    }
     ExitCode::from(3)
 }
 
@@ -217,9 +254,25 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     };
+    let wants_json = args.iter().any(|x| x == "--json");
+    if matches!(verb.as_str(), "--version" | "-V" | "version") {
+        if wants_json {
+            let body = serde_json::json!({
+                "elinvar": 1,
+                "version": VERSION,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&body).unwrap_or_default()
+            );
+        } else {
+            println!("elinvar {VERSION}");
+        }
+        return ExitCode::SUCCESS;
+    }
     let a = match parse(&args[1..]) {
         Ok(a) => a,
-        Err(m) => return usage(&m, HELP),
+        Err(m) => return usage(&m, HELP, wants_json),
     };
     let p: Vec<&str> = a.positional.iter().map(String::as_str).collect();
     match verb.as_str() {
@@ -240,14 +293,17 @@ fn main() -> ExitCode {
             let (file, name) = match p[..] {
                 [f] => (f, None),
                 [f, n] => (f, Some(n)),
-                _ => return usage("expected FILE and an optional NAME", help),
+                _ => return usage("expected FILE and an optional NAME", help, a.json),
             };
             let text = match read(file) {
                 Ok(t) => t,
-                Err(m) => return usage(&m, help),
+                Err(m) => return usage(&m, help, a.json),
             };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
-            print(&verbs::solve(verb, file, &text, name, a.over), a.json)
+            print(
+                &verbs::solve(verb, display_path(file), &text, name, a.over),
+                a.json,
+            )
         }
         "diff" => {
             if a.help {
@@ -255,14 +311,20 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let [old_file, new_file] = p[..] else {
-                return usage("expected OLD and NEW model files", DIFF_HELP);
+                return usage("expected OLD and NEW model files", DIFF_HELP, a.json);
             };
-            let (old_text, new_text) = match (read(old_file), read(new_file)) {
-                (Ok(o), Ok(n)) => (o, n),
-                (Err(m), _) | (_, Err(m)) => return usage(&m, DIFF_HELP),
+            let (old_text, new_text) = match read_pair(old_file, new_file) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, DIFF_HELP, a.json),
             };
             print(
-                &verbs::diff(old_file, &old_text, new_file, &new_text, a.over),
+                &verbs::diff(
+                    display_path(old_file),
+                    &old_text,
+                    display_path(new_file),
+                    &new_text,
+                    a.over,
+                ),
                 a.json,
             )
         }
@@ -272,13 +334,13 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let [file] = p[..] else {
-                return usage("expected FILE (a SQL DDL schema)", IMPORT_HELP);
+                return usage("expected FILE (a SQL DDL schema)", IMPORT_HELP, a.json);
             };
             let sql = match read(file) {
                 Ok(t) => t,
-                Err(m) => return usage(&m, IMPORT_HELP),
+                Err(m) => return usage(&m, IMPORT_HELP, a.json),
             };
-            print(&verbs::import_sql(file, &sql), a.json)
+            print(&verbs::import_sql(display_path(file), &sql), a.json)
         }
         "render" => {
             if a.help {
@@ -286,15 +348,21 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let [result] = p[..] else {
-                return usage("expected RESULT (a result JSON file)", RENDER_HELP);
+                return usage("expected RESULT (a result JSON file)", RENDER_HELP, a.json);
             };
             let result_text = match read(result) {
                 Ok(r) => r,
-                Err(m) => return usage(&m, RENDER_HELP),
+                Err(m) => return usage(&m, RENDER_HELP, a.json),
             };
             let value: serde_json::Value = match serde_json::from_str(&result_text) {
                 Ok(v) => v,
-                Err(e) => return usage(&format!("`{result}` is not JSON: {e}"), RENDER_HELP),
+                Err(e) => {
+                    return usage(
+                        &format!("`{}` is not JSON: {e}", display_path(result)),
+                        RENDER_HELP,
+                        a.json,
+                    );
+                }
             };
             print(&verbs::render(&value, a.format, a.state), a.json)
         }
@@ -304,18 +372,30 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let [file, result, expr] = p[..] else {
-                return usage("expected FILE, RESULT, and EXPR", EVAL_HELP);
+                return usage("expected FILE, RESULT, and EXPR", EVAL_HELP, a.json);
             };
-            let (text, result_text) = match (read(file), read(result)) {
-                (Ok(t), Ok(r)) => (t, r),
-                (Err(m), _) | (_, Err(m)) => return usage(&m, EVAL_HELP),
+            let (text, result_text) = match read_pair(file, result) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, EVAL_HELP, a.json),
             };
             let value: serde_json::Value = match serde_json::from_str(&result_text) {
                 Ok(v) => v,
-                Err(e) => return usage(&format!("`{result}` is not JSON: {e}"), EVAL_HELP),
+                Err(e) => {
+                    return usage(
+                        &format!("`{}` is not JSON: {e}", display_path(result)),
+                        EVAL_HELP,
+                        a.json,
+                    );
+                }
             };
             print(
-                &verbs::eval(file, &text, &value, expr, a.state.unwrap_or(0)),
+                &verbs::eval(
+                    display_path(file),
+                    &text,
+                    &value,
+                    expr,
+                    a.state.unwrap_or(0),
+                ),
                 a.json,
             )
         }
@@ -338,6 +418,6 @@ fn main() -> ExitCode {
             mcp::serve();
             ExitCode::SUCCESS
         }
-        other => usage(&format!("unknown verb `{other}`"), HELP),
+        other => usage(&format!("unknown verb `{other}`"), HELP, a.json),
     }
 }

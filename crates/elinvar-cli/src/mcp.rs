@@ -86,7 +86,7 @@ fn tools() -> Value {
         },
         {
             "name": "explain",
-            "description": "Explain an error code, give the result's JSON Schema (schema:result), or list every code.",
+            "description": "Explain an error code, give the result's JSON Schema (schema:result), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }

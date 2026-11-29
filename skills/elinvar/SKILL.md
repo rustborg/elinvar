@@ -18,12 +18,13 @@ reading them one at a time does not find.
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
    Or turn a SQL schema into a starter model with `elinvar import schema.sql`.
-2. `elinvar check model.als --json`. One call per check; nothing is kept between calls.
+2. `elinvar check model.als --json` (pass `-` as any single file argument to read from
+   stdin without writing a temp file). One call per check; nothing is kept between calls.
    Add `--explain` to get the minimal unsatisfiable core of named facts when a check
    gives `holds` or `vacuous`.
 3. Read the verdict. On a counterexample, read its `story`: the steps that break the
    promise, already shrunk to the fewest atoms. Render it with
-   `elinvar render result.json --mermaid` (or `--dot`).
+   `elinvar render result.json --mermaid` (or pipe `elinvar check m.als --json | elinvar render - --mermaid`).
 4. Fix the design, or the model if it says something the design does not, and check
    again. Compare two revisions directly with `elinvar diff old.als new.als --json`.
 
@@ -43,7 +44,8 @@ Ask questions about a counterexample without solving again:
 | errors | the model has errors; each has `code`, `place`, and `fix` | 3 |
 
 `elinvar explain CODE` explains any error code; `elinvar explain schema:result` prints
-the JSON Schema of a result.
+the JSON Schema of a result; `elinvar explain skill` prints this guide directly from
+the binary.
 
 ## Writing a model
 

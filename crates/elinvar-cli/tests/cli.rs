@@ -21,6 +21,27 @@ fn elinvar(args: &[&str]) -> (i32, String) {
     )
 }
 
+fn elinvar_stdin(args: &[&str], input: &str) -> (i32, String) {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
 #[test]
 fn check_exit_statuses_and_json() {
     let file = hole("hierarchy.als");
@@ -288,4 +309,68 @@ fn render_dot_and_mermaid_for_instance_and_trace() {
     assert_eq!(code, 0, "{mmd}");
     assert!(mmd.starts_with("flowchart LR"));
     assert!(mmd.contains("shared"));
+}
+
+#[test]
+fn stdin_version_explain_skill_and_json_cli_errors() {
+    // 1. Stdin (`-`) on check, import, and piped check -> render.
+    let model = "sig A { r: set A }\nassert NoLoop { all a: A | a not in a.r }\ncheck NoLoop for 2";
+    let (code, json) = elinvar_stdin(&["check", "-", "--json"], model);
+    assert_eq!(code, 1, "{json}");
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["verdict"], "counterexample");
+
+    let (code, mmd) = elinvar_stdin(&["render", "-", "--mermaid"], &json);
+    assert_eq!(code, 0, "{mmd}");
+    assert!(mmd.starts_with("flowchart LR"));
+
+    let (code, als) = elinvar_stdin(
+        &["import", "-"],
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+    );
+    assert_eq!(code, 0, "{als}");
+    assert!(als.contains("sig t"));
+
+    // Rejecting `-` for both inputs in a two-file verb, as JSON when requested.
+    let (code, err) = elinvar_stdin(&["diff", "-", "-", "--json"], "");
+    assert_eq!(code, 3, "{err}");
+    let v: Value = serde_json::from_str(&err).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("stdin"));
+
+    // 2. Embedded SKILL.md via `explain skill`.
+    let (code, skill) = elinvar(&["explain", "skill"]);
+    assert_eq!(code, 0);
+    assert!(skill.contains("# Elinvar"));
+    assert!(skill.contains("elinvar explain skill"));
+    let (code, skill_json) = elinvar(&["explain", "skill", "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&skill_json).unwrap();
+    assert_eq!(v["subject"], "skill");
+    assert_eq!(v["content"].as_str().unwrap(), skill);
+
+    // 3. `--version` and `-V`, plain and JSON.
+    let (code, ver) = elinvar(&["--version"]);
+    assert_eq!(code, 0);
+    assert!(ver.starts_with("elinvar "));
+    let (code, ver_short) = elinvar(&["-V"]);
+    assert_eq!(code, 0);
+    assert_eq!(ver_short, ver);
+    let (code, ver_json) = elinvar(&["--version", "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&ver_json).unwrap();
+    assert_eq!(v["elinvar"], 1);
+    assert!(v["version"].as_str().is_some());
+
+    // 4. Structured JSON errors on bad flags, unknown verbs, and missing files.
+    for args in [
+        &["check", "--json", "--bogus"][..],
+        &["check", "/nonexistent-elinvar-model.als", "--json"][..],
+        &["nosuchverb", "--json"][..],
+    ] {
+        let (code, out) = elinvar(args);
+        assert_eq!(code, 3, "{args:?}: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["elinvar"], 1);
+        assert!(v["error"].as_str().is_some());
+    }
 }

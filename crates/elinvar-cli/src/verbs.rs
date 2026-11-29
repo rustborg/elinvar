@@ -504,7 +504,11 @@ fn all_codes() -> Vec<&'static elinvar::logic::Code> {
     elinvar::codes().chain(elinvar_als::ALS_CODES).collect()
 }
 
-/// `explain`: a code, a schema, or the list of codes.
+/// The agent guide embedded in the binary (`elinvar explain skill`), kept in
+/// sync with `skills/elinvar/SKILL.md` by `cargo x generate`.
+pub const SKILL: &str = include_str!("SKILL.md");
+
+/// `explain`: a code, a schema, the embedded skill guide, or the list of codes.
 pub fn explain(subject: Option<&str>) -> Output {
     match subject {
         None => {
@@ -524,6 +528,15 @@ pub fn explain(subject: Option<&str>) -> Output {
             text: elinvar::RESULT_SCHEMA.to_string(),
             status: 0,
         },
+        Some("skill") => Output {
+            json: json!({
+                "elinvar": 1,
+                "subject": "skill",
+                "content": SKILL,
+            }),
+            text: SKILL.to_string(),
+            status: 0,
+        },
         Some(code) => match all_codes().into_iter().find(|c| c.code == code) {
             Some(c) => Output {
                 json: serde_json::to_value(c).unwrap_or(Value::Null),
@@ -531,10 +544,11 @@ pub fn explain(subject: Option<&str>) -> Output {
                 status: 0,
             },
             None => Output {
-                json: json!({ "error": format!("no code or schema `{code}`") }),
+                json: json!({ "error": format!("no code or subject `{code}`") }),
                 text: format!(
-                    "no code or schema `{code}`; `elinvar explain` lists every code, and \
-                     `elinvar explain schema:result` prints the result's schema\n"
+                    "no code or subject `{code}`; `elinvar explain` lists every code, \
+                     `elinvar explain schema:result` prints the result's schema, and \
+                     `elinvar explain skill` prints the agent guide\n"
                 ),
                 status: 3,
             },
