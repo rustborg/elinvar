@@ -173,7 +173,7 @@ struct Search {
     bounds: Bounds,
     shape: Shape,
     circuit: Circuit,
-    solver: Cdcl,
+    solver: Box<dyn Solver>,
     primaries: Vec<Primary>,
     loop_vars: Vec<Bool>,
     checked_sat: bool,
@@ -183,9 +183,14 @@ struct Search {
 }
 
 impl Search {
-    fn new(bounds: &Bounds, formula: &Formula, shape: Shape, options: &Options) -> Search {
+    fn new(
+        bounds: &Bounds,
+        formula: &Formula,
+        shape: Shape,
+        options: &Options,
+        mut solver: Box<dyn Solver>,
+    ) -> Search {
         let mut circuit = Circuit::new();
-        let mut solver = Cdcl::new();
         let (root, primaries, loop_vars) = {
             let (mut tr, primaries, loop_vars) = Translator::new(&mut circuit, bounds, shape);
             let mut root = tr.formula(formula);
@@ -200,7 +205,7 @@ impl Search {
             }
             (root, primaries, loop_vars)
         };
-        let satisfiable = circuit.assert(&mut solver, root);
+        let satisfiable = circuit.assert(solver.as_mut(), root);
         Search {
             bounds: bounds.clone(),
             shape,
@@ -368,10 +373,7 @@ impl Search {
     }
 }
 
-/// A search for the instances, or traces, of one problem, one after
-/// another. With changing relations, it tries the shapes of LOGIC.md 13.4
-/// in order: by number of states, then by loop target.
-pub struct Finder {
+struct Engine<'f> {
     user_bounds: Bounds,
     bounds: Bounds,
     formula: Formula,
@@ -381,19 +383,18 @@ pub struct Finder {
     shapes: Vec<Shape>,
     next_shape: usize,
     current: Option<Search>,
+    make_solver: Box<dyn FnMut() -> Box<dyn Solver> + 'f>,
     conflicts: u64,
     stats: Stats,
 }
 
-impl Finder {
-    /// Translates a problem: bounds and a formula with no free variables.
-    ///
-    /// Errors: every error of the formula against the bounds, together.
-    pub fn new(
+impl<'f> Engine<'f> {
+    fn new(
         bounds: &Bounds,
         formula: &Formula,
         options: &Options,
-    ) -> Result<Finder, Vec<Error>> {
+        make_solver: Box<dyn FnMut() -> Box<dyn Solver> + 'f>,
+    ) -> Result<Engine<'f>, Vec<Error>> {
         let errors = check_formula(formula, Against::Bounds(bounds));
         if !errors.is_empty() {
             return Err(errors);
@@ -420,7 +421,7 @@ impl Finder {
         } else {
             vec![Shape::single(depth)]
         };
-        Ok(Finder {
+        Ok(Engine {
             user_bounds: bounds.clone(),
             bounds: sk.bounds,
             formula: formula.clone(),
@@ -430,33 +431,29 @@ impl Finder {
             shapes,
             next_shape: 0,
             current: None,
+            make_solver,
             conflicts: 0,
             stats: Stats::default(),
         })
     }
 
-    /// Statistics so far: the size of the last translation, and the
-    /// conflicts of every solve.
-    pub fn stats(&self) -> Stats {
+    fn stats(&self) -> Stats {
         let mut stats = self.stats;
-        stats.conflicts = self.conflicts
-            + self
-                .current
-                .as_ref()
-                .map_or(0, |s| s.solver.total_conflicts);
+        stats.conflicts =
+            self.conflicts + self.current.as_ref().map_or(0, |s| s.solver.conflicts());
         stats
     }
 
-    /// The next instance or trace, after ruling out those already given
-    /// (LOGIC.md 12.6 and 13.4).
-    pub fn next_instance(&mut self) -> Next {
+    fn next_instance(&mut self) -> Next {
         loop {
             if self.current.is_none() {
                 let Some(&shape) = self.shapes.get(self.next_shape) else {
                     return Next::Done;
                 };
                 self.next_shape += 1;
-                let search = Search::new(&self.bounds, &self.skolemized, shape, &self.options);
+                let solver = (self.make_solver)();
+                let search =
+                    Search::new(&self.bounds, &self.skolemized, shape, &self.options, solver);
                 self.stats.primary_variables = search.primaries.len() as u32;
                 self.stats.gates = search.circuit.gate_count();
                 self.current = Some(search);
@@ -465,7 +462,7 @@ impl Finder {
             match search.next(&self.options.budget) {
                 Err(()) => return Next::Unknown,
                 Ok(None) => {
-                    self.conflicts += search.solver.total_conflicts;
+                    self.conflicts += search.solver.conflicts();
                     self.current = None;
                 }
                 Ok(Some((fixed, states, loop_to))) => {
@@ -489,6 +486,56 @@ impl Finder {
 
     fn referee_trace(&self, trace: &Trace) {
         referee_trace(&self.user_bounds, &self.formula, &self.skolemized, trace);
+    }
+}
+
+/// A search for the instances, or traces, of one problem, one after
+/// another. With changing relations, it tries the shapes of LOGIC.md 13.4
+/// in order: by number of states, then by loop target.
+pub struct Finder(Engine<'static>);
+
+impl Finder {
+    /// Translates a problem: bounds and a formula with no free variables,
+    /// using the default solver.
+    ///
+    /// Errors: every error of the formula against the bounds, together.
+    pub fn new(
+        bounds: &Bounds,
+        formula: &Formula,
+        options: &Options,
+    ) -> Result<Finder, Vec<Error>> {
+        Finder::with_solver(bounds, formula, options, Cdcl::new)
+    }
+
+    /// Translates a problem using a solver built by `make_solver` (R9,
+    /// DESIGN.md section 7.4). Each trace shape asks for a fresh solver.
+    /// Every returned instance or trace is still refereed by `elinvar-logic`.
+    ///
+    /// Errors: every error of the formula against the bounds, together.
+    pub fn with_solver<S, F>(
+        bounds: &Bounds,
+        formula: &Formula,
+        options: &Options,
+        mut make_solver: F,
+    ) -> Result<Finder, Vec<Error>>
+    where
+        S: Solver + 'static,
+        F: FnMut() -> S + 'static,
+    {
+        let factory = Box::new(move || Box::new(make_solver()) as Box<dyn Solver>);
+        Ok(Finder(Engine::new(bounds, formula, options, factory)?))
+    }
+
+    /// Statistics so far: the size of the last translation, and the
+    /// conflicts of every solve.
+    pub fn stats(&self) -> Stats {
+        self.0.stats()
+    }
+
+    /// The next instance or trace, after ruling out those already given
+    /// (LOGIC.md 12.6 and 13.4).
+    pub fn next_instance(&mut self) -> Next {
+        self.0.next_instance()
     }
 }
 
@@ -661,7 +708,7 @@ pub(crate) fn shrink_tuples(
         Shape::single(depth)
     };
     let off = Options::default().symmetry_breaking(false);
-    let mut search = Search::new(&sk.bounds, &sk.formula, shape, &off);
+    let mut search = Search::new(&sk.bounds, &sk.formula, shape, &off, Box::new(Cdcl::new()));
     let wrap = |(fixed, states): (Instance, Vec<Instance>)| {
         if temporal {
             let trace = Trace::new(fixed, states, loop_to)
@@ -673,7 +720,7 @@ pub(crate) fn shrink_tuples(
             Next::Instance(fixed)
         }
     };
-    let spent = |s: &Search| s.solver.total_conflicts;
+    let spent = |s: &Search| s.solver.conflicts();
     let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
     let first = search.solve_assuming(&[], &left(&search));
     let mut current = match first {
@@ -773,7 +820,24 @@ impl Outcome {
 /// Looks for an instance of `formula` within `bounds`; with changing
 /// relations, a trace of at most `options.steps` states.
 pub fn run(bounds: &Bounds, formula: &Formula, options: &Options) -> Result<Outcome, Vec<Error>> {
-    let mut finder = Finder::new(bounds, formula, options)?;
+    run_with_solver(bounds, formula, options, Cdcl::new)
+}
+
+/// Like [`run`], using a solver built by `make_solver` (R9, DESIGN.md
+/// section 7.4). Every returned instance or trace is still refereed by
+/// `elinvar-logic`.
+pub fn run_with_solver<S, F>(
+    bounds: &Bounds,
+    formula: &Formula,
+    options: &Options,
+    mut make_solver: F,
+) -> Result<Outcome, Vec<Error>>
+where
+    S: Solver + 'static,
+    F: FnMut() -> S,
+{
+    let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
+    let mut finder = Engine::new(bounds, formula, options, factory)?;
     let next = finder.next_instance();
     let stats = finder.stats();
     Ok(match next {
@@ -796,25 +860,46 @@ pub fn check(
     assertion: &Formula,
     options: &Options,
 ) -> Result<Outcome, Vec<Error>> {
+    check_with_solver(bounds, rules, assertion, options, Cdcl::new)
+}
+
+/// Like [`check`], using a solver built by `make_solver` (R9, DESIGN.md
+/// section 7.4). Every returned instance or trace is still refereed by
+/// `elinvar-logic`.
+pub fn check_with_solver<S, F>(
+    bounds: &Bounds,
+    rules: &Formula,
+    assertion: &Formula,
+    options: &Options,
+    mut make_solver: F,
+) -> Result<Outcome, Vec<Error>>
+where
+    S: Solver + 'static,
+    F: FnMut() -> S,
+{
     let negated = rules.and(&assertion.not());
-    let mut finder = Finder::new(bounds, &negated, options)?;
-    let next = finder.next_instance();
-    let mut stats = finder.stats();
-    match next {
-        Next::Done => {}
-        Next::Unknown => {
-            return Ok(Outcome::without(
-                Verdict::Unknown,
-                Some(unknown_note(&options.budget, "nothing is known")),
-                stats,
-            ));
+    let mut stats = {
+        let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
+        let mut finder = Engine::new(bounds, &negated, options, factory)?;
+        let next = finder.next_instance();
+        let stats = finder.stats();
+        match next {
+            Next::Done => stats,
+            Next::Unknown => {
+                return Ok(Outcome::without(
+                    Verdict::Unknown,
+                    Some(unknown_note(&options.budget, "nothing is known")),
+                    stats,
+                ));
+            }
+            next => {
+                return Ok(Outcome::from_next(next, Verdict::Counterexample, stats)
+                    .expect("an instance or a trace"));
+            }
         }
-        next => {
-            return Ok(Outcome::from_next(next, Verdict::Counterexample, stats)
-                .expect("an instance or a trace"));
-        }
-    }
-    let mut rules_only = Finder::new(bounds, rules, options)?;
+    };
+    let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
+    let mut rules_only = Engine::new(bounds, rules, options, factory)?;
     let next = rules_only.next_instance();
     stats.conflicts += rules_only.stats().conflicts;
     let (verdict, note) = match next {
@@ -841,7 +926,24 @@ pub fn count(
     options: &Options,
     limit: u64,
 ) -> Result<Option<u64>, Vec<Error>> {
-    let mut finder = Finder::new(bounds, formula, options)?;
+    count_with_solver(bounds, formula, options, limit, Cdcl::new)
+}
+
+/// Like [`count`], using a solver built by `make_solver` (R9, DESIGN.md
+/// section 7.4).
+pub fn count_with_solver<S, F>(
+    bounds: &Bounds,
+    formula: &Formula,
+    options: &Options,
+    limit: u64,
+    mut make_solver: F,
+) -> Result<Option<u64>, Vec<Error>>
+where
+    S: Solver + 'static,
+    F: FnMut() -> S,
+{
+    let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
+    let mut finder = Engine::new(bounds, formula, options, factory)?;
     let mut n = 0;
     while n < limit {
         match finder.next_instance() {

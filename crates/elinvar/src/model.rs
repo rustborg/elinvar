@@ -2,7 +2,7 @@
 //! subsets, relations and fields, facts, and commands.
 
 use crate::skolem::substitute_formula;
-use crate::solve::{Options, Outcome, StepLabel, check, run};
+use crate::solve::{Options, Outcome, StepLabel, check_with_solver, run_with_solver};
 use elinvar_logic::{
     Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Relation, Trace, TupleSet,
     Universe, Variable, evaluate_trace_at,
@@ -1350,17 +1350,36 @@ impl<'m> Command<'m> {
         Some((lower.into_iter().collect(), upper.into_iter().collect()))
     }
 
-    /// Runs the command.
+    /// Runs the command with the default solver.
     ///
     /// Errors: those of [`Command::bounds`], then every error of the
     /// formulas.
     pub fn solve(&self) -> Result<Outcome, Vec<Error>> {
+        self.solve_with(crate::sat::Cdcl::new)
+    }
+
+    /// Runs the command with a solver built by `make_solver` (R9,
+    /// DESIGN.md section 7.4). Every returned instance or trace is still
+    /// refereed by `elinvar-logic`.
+    ///
+    /// Errors: those of [`Command::bounds`], then every error of the
+    /// formulas.
+    pub fn solve_with<S, F>(&self, make_solver: F) -> Result<Outcome, Vec<Error>>
+    where
+        S: crate::sat::Solver + 'static,
+        F: FnMut() -> S,
+    {
         let bounds = self.bounds()?;
         let facts = self.facts_for(Some(&bounds));
         let mut out = if self.is_check {
-            check(&bounds, &facts, &self.formula, &self.options)?
+            check_with_solver(&bounds, &facts, &self.formula, &self.options, make_solver)?
         } else {
-            run(&bounds, &facts.and(&self.formula), &self.options)?
+            run_with_solver(
+                &bounds,
+                &facts.and(&self.formula),
+                &self.options,
+                make_solver,
+            )?
         };
         if let Some(trace) = &out.trace {
             out.labels = self.model.labels(trace);

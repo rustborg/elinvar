@@ -216,3 +216,182 @@ fn a_negated_no_is_skolemized() {
             .is_empty()
     );
 }
+
+/// R9, DESIGN.md section 7.4: an independent tiny DPLL solver plugs into
+/// `run_with_solver`, `check_with_solver`, `count_with_solver`,
+/// `Finder::with_solver`, and `Command::solve_with`, and every instance it
+/// returns is still refereed by `elinvar-logic`.
+#[test]
+fn pluggable_solver_runs_checks_and_counts() {
+    use elinvar::sat::{Lit, Solved, Solver, Var};
+    use elinvar::{Finder, Model, Next, check_with_solver, count_with_solver, run_with_solver};
+
+    #[derive(Default)]
+    struct TinyDpll {
+        vars: u32,
+        clauses: Vec<Vec<Lit>>,
+        model: Vec<bool>,
+        conflicts: u64,
+    }
+
+    impl TinyDpll {
+        fn eval_lit(assign: &[Option<bool>], l: Lit) -> Option<bool> {
+            assign[l.var().0 as usize].map(|v| v != l.is_negative())
+        }
+
+        fn dpll(&mut self, assign: &mut Vec<Option<bool>>, limit: Option<u64>) -> Solved {
+            let mut trail = Vec::new();
+            loop {
+                let mut unit: Option<Lit> = None;
+                for clause in &self.clauses {
+                    let mut sat = false;
+                    let mut unset = None;
+                    let mut unset_count = 0usize;
+                    for &l in clause {
+                        match Self::eval_lit(assign, l) {
+                            Some(true) => {
+                                sat = true;
+                                break;
+                            }
+                            Some(false) => {}
+                            None => {
+                                unset = Some(l);
+                                unset_count += 1;
+                            }
+                        }
+                    }
+                    if sat {
+                        continue;
+                    }
+                    if unset_count == 0 {
+                        self.conflicts += 1;
+                        for v in trail {
+                            assign[v] = None;
+                        }
+                        if limit.is_some_and(|c| self.conflicts >= c) {
+                            return Solved::Unknown;
+                        }
+                        return Solved::Unsat;
+                    }
+                    if unset_count == 1 {
+                        unit = unset;
+                        break;
+                    }
+                }
+                if let Some(u) = unit {
+                    let idx = u.var().0 as usize;
+                    assign[idx] = Some(!u.is_negative());
+                    trail.push(idx);
+                } else {
+                    break;
+                }
+            }
+            let Some(var) = assign.iter().position(Option::is_none) else {
+                self.model = assign.iter().map(|v| v.unwrap_or(false)).collect();
+                return Solved::Sat;
+            };
+            for val in [false, true] {
+                assign[var] = Some(val);
+                match self.dpll(assign, limit) {
+                    Solved::Sat => return Solved::Sat,
+                    Solved::Unknown => {
+                        assign[var] = None;
+                        for v in trail {
+                            assign[v] = None;
+                        }
+                        return Solved::Unknown;
+                    }
+                    Solved::Unsat => {}
+                }
+            }
+            assign[var] = None;
+            for v in trail {
+                assign[v] = None;
+            }
+            Solved::Unsat
+        }
+    }
+
+    impl Solver for TinyDpll {
+        fn new_var(&mut self) -> Var {
+            let v = Var(self.vars);
+            self.vars += 1;
+            v
+        }
+
+        fn add_clause(&mut self, clause: &[Lit]) {
+            self.clauses.push(clause.to_vec());
+        }
+
+        fn solve(&mut self, assumptions: &[Lit], budget: &Budget) -> Solved {
+            let mut assign = vec![None; self.vars as usize];
+            for &a in assumptions {
+                let want = !a.is_negative();
+                let slot = &mut assign[a.var().0 as usize];
+                if let Some(prev) = *slot
+                    && prev != want
+                {
+                    return Solved::Unsat;
+                }
+                *slot = Some(want);
+            }
+            let limit = budget.conflicts.map(|c| self.conflicts.saturating_add(c));
+            self.dpll(&mut assign, limit)
+        }
+
+        fn value(&self, var: Var) -> bool {
+            self.model.get(var.0 as usize).copied().unwrap_or(false)
+        }
+
+        fn conflicts(&self) -> u64 {
+            self.conflicts
+        }
+    }
+
+    let (b, person, knows) = people(2);
+    let rules = knows.is_in(&person.product(&person));
+    let no_self = knows.intersection(&Expr::iden()).no();
+    let within = knows.join(&Expr::univ()).is_in(&person);
+
+    let mut created = 0usize;
+    let out = run_with_solver(&b, &rules.and(&knows.some()), &Options::default(), || {
+        created += 1;
+        TinyDpll::default()
+    })
+    .unwrap();
+    assert_eq!(out.verdict, Verdict::Found);
+    assert_eq!(created, 1);
+
+    let mut check_solvers = 0usize;
+    let out = check_with_solver(&b, &rules, &within, &Options::default(), || {
+        check_solvers += 1;
+        TinyDpll::default()
+    })
+    .unwrap();
+    assert_eq!(out.verdict, Verdict::Holds);
+    // One solver for the negation, a second for vacuity.
+    assert_eq!(check_solvers, 2);
+
+    let out =
+        check_with_solver(&b, &rules, &no_self, &Options::default(), TinyDpll::default).unwrap();
+    assert_eq!(out.verdict, Verdict::Counterexample);
+
+    let off = Options::default().symmetry_breaking(false);
+    let n_default = count(&b, &rules, &off, 1000).unwrap();
+    let n_custom = count_with_solver(&b, &rules, &off, 1000, TinyDpll::default).unwrap();
+    assert_eq!(n_custom, n_default);
+
+    let mut finder =
+        Finder::with_solver(&b, &rules.and(&knows.some()), &off, TinyDpll::default).unwrap();
+    assert!(matches!(finder.next_instance(), Next::Instance(_)));
+
+    let mut m = Model::new();
+    let p = m.set("Person");
+    let k = m.field("knows", &p, &p);
+    let out = m
+        .check(&k.intersection(&Expr::iden()).no())
+        .scope(2)
+        .solve_with(TinyDpll::default)
+        .unwrap();
+    assert_eq!(out.verdict, Verdict::Counterexample);
+}

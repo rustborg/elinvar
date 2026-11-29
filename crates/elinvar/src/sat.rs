@@ -114,6 +114,11 @@ pub trait Solver {
     fn solve(&mut self, assumptions: &[Lit], budget: &Budget) -> Solved;
     /// The value of a variable in the model, after `Solved::Sat`.
     fn value(&self, var: Var) -> bool;
+    /// Total conflicts spent by this solver, for statistics. Returns `0`
+    /// when a solver does not report conflict counts.
+    fn conflicts(&self) -> u64 {
+        0
+    }
 }
 
 const TRUE: u8 = 1;
@@ -761,6 +766,10 @@ impl Solver for Cdcl {
 
     fn value(&self, var: Var) -> bool {
         self.model.get(var.0 as usize).copied().unwrap_or(false)
+    }
+
+    fn conflicts(&self) -> u64 {
+        self.total_conflicts
     }
 }
 

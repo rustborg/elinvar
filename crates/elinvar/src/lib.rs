@@ -35,5 +35,6 @@ pub fn codes() -> impl Iterator<Item = &'static logic::Code> {
     logic::CODES.iter().chain(MODEL_CODES)
 }
 pub use solve::{
-    Finder, Next, Options, Outcome, Stats, StepLabel, Verdict, check, count, run, tuples_named,
+    Finder, Next, Options, Outcome, Stats, StepLabel, Verdict, check, check_with_solver, count,
+    count_with_solver, run, run_with_solver, tuples_named,
 };
