@@ -263,6 +263,21 @@ pub const CODES: &[Code] = &[
         "give the relation a tuple set in the instance",
     ),
     code(
+        "trace.no_states",
+        "a trace with no states",
+        "give the trace at least one state",
+    ),
+    code(
+        "trace.loop",
+        "a loop target that is not a state",
+        "loop back to one of the trace's states, from 0",
+    ),
+    code(
+        "trace.relations",
+        "the states disagree about which changing relations they give, or give a fixed one",
+        "give every state the same changing relations, and fixed relations in the fixed instance",
+    ),
+    code(
         "enumerate.too_large",
         "brute-force enumeration over more free tuples than its cap",
         "shrink the upper bounds, raise the cap, or use the solver",

@@ -1,11 +1,13 @@
 //! The model builder (LOGIC.md section 12.9, R11): sets with a scope,
 //! subsets, relations and fields, facts, and commands.
 
-use crate::solve::{Options, Outcome, check, run};
+use crate::skolem::substitute_formula;
+use crate::solve::{Options, Outcome, StepLabel, check, run};
 use elinvar_logic::{
-    Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Relation, TupleSet, Universe,
-    Variable,
+    Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Relation, Trace, TupleSet,
+    Universe, Variable, evaluate_trace_at,
 };
+use std::collections::BTreeMap;
 
 /// The engine's own error codes, beside those of the logic.
 pub const MODEL_CODES: &[Code] = &[
@@ -18,6 +20,16 @@ pub const MODEL_CODES: &[Code] = &[
         "model.not_a_set",
         "a scope is given for something that is not a top-level set of the model",
         "give scopes only to the model's top-level sets",
+    ),
+    Code::new(
+        "model.not_changing",
+        "an action's effect names something that is not a changing relation of the model",
+        "name a relation declared with `changing_field`, `changing_relation`, or `changing_subset`",
+    ),
+    Code::new(
+        "model.changing_after_action",
+        "a changing relation is declared after an action, so that action's frame misses it",
+        "declare every changing relation before the first action",
     ),
 ];
 
@@ -51,12 +63,93 @@ struct RelationDecl {
     multiplicity: Option<Multiplicity>,
 }
 
-/// A model: sets, relations, and facts.
+/// A named step with parameters (LOGIC.md 13.5).
+#[derive(Clone, Debug)]
+pub struct Action {
+    name: String,
+    vars: Vec<Variable>,
+    ranges: Vec<Expr>,
+    formula: Formula,
+}
+
+impl Action {
+    /// The action's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// That the action happens now with these arguments: its guard, its
+    /// effects, and its frame.
+    pub fn happens(&self, args: &[&Expr]) -> Formula {
+        let map: Vec<(Variable, Expr)> = self
+            .vars
+            .iter()
+            .cloned()
+            .zip(args.iter().map(|&a| a.clone()))
+            .collect();
+        substitute_formula(&self.formula, &map, &mut BTreeMap::new())
+    }
+
+    /// That the action happens now with some arguments.
+    fn happens_somehow(&self) -> Formula {
+        if self.vars.is_empty() {
+            return self.formula.clone();
+        }
+        let decls = self
+            .vars
+            .iter()
+            .zip(&self.ranges)
+            .map(|(v, r)| Decl::new(v, r))
+            .collect();
+        Formula::some(decls, &self.formula)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    Add,
+    Remove,
+    Set,
+}
+
+/// What an action does: its guard and its effects (LOGIC.md 13.5).
+#[derive(Debug, Default)]
+pub struct Step {
+    guards: Vec<Formula>,
+    effects: Vec<(Expr, Effect, Expr)>,
+}
+
+impl Step {
+    /// The action can happen only when `f` holds.
+    pub fn when(&mut self, f: Formula) {
+        self.guards.push(f);
+    }
+
+    /// `r' = r + e`, combined with the action's other effects on `r` in
+    /// the order written.
+    pub fn add(&mut self, r: &Expr, e: Expr) {
+        self.effects.push((r.clone(), Effect::Add, e));
+    }
+
+    /// `r' = r - e`
+    pub fn remove(&mut self, r: &Expr, e: Expr) {
+        self.effects.push((r.clone(), Effect::Remove, e));
+    }
+
+    /// `r' = e`
+    pub fn set(&mut self, r: &Expr, e: Expr) {
+        self.effects.push((r.clone(), Effect::Set, e));
+    }
+}
+
+/// A model: sets, relations, actions, and facts.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     sets: Vec<SetDecl>,
     relations: Vec<RelationDecl>,
     facts: Vec<Formula>,
+    actions: Vec<Action>,
+    errors: Vec<Error>,
 }
 
 impl Model {
@@ -66,7 +159,31 @@ impl Model {
     }
 
     fn add_set(&mut self, name: &str, kind: SetKind, is_abstract: bool) -> Expr {
-        let relation = Relation::unary(name);
+        self.add_set_changing(name, kind, is_abstract, false)
+    }
+
+    fn note_changing(&mut self, name: &str) {
+        if !self.actions.is_empty() {
+            self.errors.push(model_error(
+                "model.changing_after_action",
+                format!("`{name}` is declared after an action"),
+            ));
+        }
+    }
+
+    fn add_set_changing(
+        &mut self,
+        name: &str,
+        kind: SetKind,
+        is_abstract: bool,
+        changing: bool,
+    ) -> Expr {
+        let relation = if changing {
+            self.note_changing(name);
+            Relation::changing(name, 1)
+        } else {
+            Relation::unary(name)
+        };
         let e = Expr::relation(&relation);
         self.sets.push(SetDecl {
             relation,
@@ -86,6 +203,12 @@ impl Model {
     /// A top-level set: its own atoms, as many as the command's scope.
     pub fn set(&mut self, name: &str) -> Expr {
         self.add_set(name, SetKind::Top, false)
+    }
+
+    /// A top-level set whose members may change from state to state; its
+    /// atoms are fixed by the scope as any top-level set's are.
+    pub fn changing_set(&mut self, name: &str) -> Expr {
+        self.add_set_changing(name, SetKind::Top, false, true)
     }
 
     /// A top-level set that is the union of the sets that extend it.
@@ -138,14 +261,138 @@ impl Model {
         )
     }
 
+    /// A subset of `parent` that may change from state to state.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::subset`].
+    pub fn changing_subset(&mut self, name: &str, parent: &Expr) -> Expr {
+        let parent = self.parent(parent);
+        self.add_set_changing(
+            name,
+            SetKind::Sub {
+                parent,
+                extends: false,
+            },
+            false,
+            true,
+        )
+    }
+
+    /// A relation over columns that may change from state to state.
+    pub fn changing_relation(&mut self, name: &str, columns: &[&Expr]) -> Expr {
+        self.add_relation_changing(name, columns, None, true)
+    }
+
+    /// A field that may change from state to state.
+    pub fn changing_field(&mut self, name: &str, domain: &Expr, range: &Expr) -> Expr {
+        self.add_relation_changing(name, &[domain, range], None, true)
+    }
+
+    /// A field with a multiplicity that may change from state to state; the
+    /// multiplicity holds in every state.
+    pub fn changing_field_with(
+        &mut self,
+        name: &str,
+        domain: &Expr,
+        multiplicity: Multiplicity,
+        range: &Expr,
+    ) -> Expr {
+        self.add_relation_changing(name, &[domain, range], Some(multiplicity), true)
+    }
+
+    fn changing_relations(&self) -> Vec<Relation> {
+        let sets = self.sets.iter().map(|s| &s.relation);
+        let rels = self.relations.iter().map(|r| &r.relation);
+        sets.chain(rels)
+            .filter(|r| r.is_changing())
+            .cloned()
+            .collect()
+    }
+
+    /// An action: a named step with parameters, one per set in `params`
+    /// (LOGIC.md 13.5). `body` gets the step and the parameters, and says
+    /// when the action can happen and what it changes. Every changing
+    /// relation it does not change stays as it was.
+    pub fn action<const N: usize>(
+        &mut self,
+        name: &str,
+        params: [&Expr; N],
+        body: impl FnOnce(&mut Step, [Expr; N]),
+    ) -> Action {
+        let vars: Vec<Variable> = (0..N)
+            .map(|i| Variable::new(format!("{name}.{i}")))
+            .collect();
+        let args: [Expr; N] = std::array::from_fn(|i| Expr::variable(&vars[i]));
+        let mut step = Step::default();
+        body(&mut step, args);
+        let mut parts = step.guards;
+        let changing = self.changing_relations();
+        let mut changed: Vec<Relation> = Vec::new();
+        for (target, _, _) in &step.effects {
+            match target.kind() {
+                ExprKind::Relation(r) if changing.contains(r) => {
+                    if !changed.contains(r) {
+                        changed.push(r.clone());
+                    }
+                }
+                _ => self.errors.push(model_error(
+                    "model.not_changing",
+                    format!("the action `{name}` changes `{target}`"),
+                )),
+            }
+        }
+        for r in &changed {
+            let current = Expr::relation(r);
+            let mut next = current.clone();
+            for (target, effect, e) in &step.effects {
+                if matches!(target.kind(), ExprKind::Relation(t) if t == r) {
+                    next = match effect {
+                        Effect::Add => next.union(e),
+                        Effect::Remove => next.difference(e),
+                        Effect::Set => e.clone(),
+                    };
+                }
+            }
+            parts.push(current.prime().equals(&next));
+        }
+        for r in changing.iter().filter(|r| !changed.contains(r)) {
+            let e = Expr::relation(r);
+            parts.push(e.prime().equals(&e));
+        }
+        let action = Action {
+            name: name.to_string(),
+            vars,
+            ranges: params.iter().map(|&p| p.clone()).collect(),
+            formula: Formula::and_all(parts),
+        };
+        self.actions.push(action.clone());
+        action
+    }
+
     fn add_relation(
         &mut self,
         name: &str,
         columns: &[&Expr],
         multiplicity: Option<Multiplicity>,
     ) -> Expr {
+        self.add_relation_changing(name, columns, multiplicity, false)
+    }
+
+    fn add_relation_changing(
+        &mut self,
+        name: &str,
+        columns: &[&Expr],
+        multiplicity: Option<Multiplicity>,
+        changing: bool,
+    ) -> Expr {
         let columns: Vec<usize> = columns.iter().map(|c| self.parent(c)).collect();
-        let relation = Relation::new(name, columns.len());
+        let relation = if changing {
+            self.note_changing(name);
+            Relation::changing(name, columns.len())
+        } else {
+            Relation::new(name, columns.len())
+        };
         let e = Expr::relation(&relation);
         self.relations.push(RelationDecl {
             relation,
@@ -220,7 +467,13 @@ impl Model {
         for (i, s) in self.sets.iter().enumerate() {
             let e = Expr::relation(&s.relation);
             if let SetKind::Sub { parent, .. } = s.kind {
-                fs.push(e.is_in(&Expr::relation(&self.sets[parent].relation)));
+                let inside = e.is_in(&Expr::relation(&self.sets[parent].relation));
+                // A changing set is inside its parent in every state.
+                fs.push(if s.relation.is_changing() {
+                    inside.always()
+                } else {
+                    inside
+                });
             }
             let extensions: Vec<Expr> = self
                 .sets
@@ -256,14 +509,37 @@ impl Model {
             let product = cols[1..]
                 .iter()
                 .fold(cols[0].clone(), |acc, c| acc.product(c));
-            fs.push(e.is_in(&product));
+            let mut typing = vec![e.is_in(&product)];
             if let Some(m) = r.multiplicity {
                 let x = Variable::new("x");
-                fs.push(Formula::all(
+                typing.push(Formula::all(
                     vec![Decl::new(&x, &cols[0])],
                     &Expr::variable(&x).join(&e).apply_multiplicity(m),
                 ));
             }
+            // A changing relation is typed in every state.
+            for t in typing {
+                fs.push(if r.relation.is_changing() {
+                    t.always()
+                } else {
+                    t
+                });
+            }
+        }
+        if !self.actions.is_empty() {
+            // LOGIC.md 13.5: every step is an action, or nothing changes.
+            let mut steps: Vec<Formula> =
+                self.actions.iter().map(Action::happens_somehow).collect();
+            steps.push(Formula::and_all(
+                self.changing_relations()
+                    .iter()
+                    .map(|r| {
+                        let e = Expr::relation(r);
+                        e.prime().equals(&e)
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            fs.push(Formula::or_all(steps).always());
         }
         fs.extend(self.facts.iter().cloned());
         Formula::and_all(fs)
@@ -320,6 +596,12 @@ impl<'m> Command<'m> {
         self
     }
 
+    /// At most `n` states in a trace (LOGIC.md 13.4).
+    pub fn steps(mut self, n: usize) -> Command<'m> {
+        self.options.steps = n;
+        self
+    }
+
     /// Search options: symmetry breaking and the budget.
     pub fn options(mut self, options: Options) -> Command<'m> {
         self.options = options;
@@ -331,7 +613,7 @@ impl<'m> Command<'m> {
     /// Errors: `model.no_scope`, `model.not_a_set`.
     pub fn bounds(&self) -> Result<Bounds, Vec<Error>> {
         let m = self.model;
-        let mut errors = Vec::new();
+        let mut errors = m.errors.clone();
         let mut sizes: Vec<(usize, bool)> = Vec::new();
         for (i, s) in m.sets.iter().enumerate() {
             let own = self
@@ -426,10 +708,65 @@ impl<'m> Command<'m> {
     pub fn solve(&self) -> Result<Outcome, Vec<Error>> {
         let bounds = self.bounds()?;
         let facts = self.model.all_facts();
-        if self.is_check {
-            check(&bounds, &facts, &self.formula, &self.options)
+        let mut out = if self.is_check {
+            check(&bounds, &facts, &self.formula, &self.options)?
         } else {
-            run(&bounds, &facts.and(&self.formula), &self.options)
+            run(&bounds, &facts.and(&self.formula), &self.options)?
+        };
+        if let Some(trace) = &out.trace {
+            out.labels = self.model.labels(trace);
         }
+        Ok(out)
+    }
+}
+
+impl Model {
+    /// LOGIC.md 13.5: each step of the trace, labelled with the first
+    /// action and arguments that happen at it.
+    fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
+        let n = trace.universe().size();
+        (0..trace.states().len())
+            .map(|k| {
+                for a in &self.actions {
+                    let arity = a.vars.len();
+                    let total = n.pow(arity as u32);
+                    for code in 0..total {
+                        let mut atoms = vec![0; arity];
+                        let mut c = code;
+                        for slot in atoms.iter_mut().rev() {
+                            *slot = c % n;
+                            c /= n;
+                        }
+                        let bindings: Vec<(Variable, usize)> =
+                            a.vars.iter().cloned().zip(atoms.iter().copied()).collect();
+                        let in_range = a
+                            .vars
+                            .iter()
+                            .zip(&a.ranges)
+                            .map(|(v, r)| Expr::variable(v).is_in(r));
+                        let f = Formula::and_all(in_range.chain([a.formula.clone()]));
+                        if evaluate_trace_at(trace, &f, k, &bindings) == Ok(true) {
+                            return StepLabel {
+                                action: Some(a.name.clone()),
+                                args: atoms
+                                    .iter()
+                                    .map(|&x| {
+                                        trace
+                                            .universe()
+                                            .atom(x)
+                                            .expect("an atom of the universe")
+                                            .to_string()
+                                    })
+                                    .collect(),
+                            };
+                        }
+                    }
+                }
+                StepLabel {
+                    action: None,
+                    args: Vec::new(),
+                }
+            })
+            .collect()
     }
 }

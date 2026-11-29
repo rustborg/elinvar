@@ -5,8 +5,11 @@ use crate::circuit::{Bool, Circuit};
 use crate::sat::{Budget, Cdcl, Lit, Solved, Solver};
 use crate::skolem::skolemize;
 use crate::symmetry;
-use crate::translate::{Primary, Translator};
-use elinvar_logic::{Against, Bounds, Error, Formula, Instance, TupleSet, check_formula, evaluate};
+use crate::translate::{Primary, Shape, Translator};
+use elinvar_logic::{
+    Against, Bounds, Error, Formula, Instance, Relation, Trace, TupleSet, check_formula, evaluate,
+    evaluate_trace,
+};
 use serde::Serialize;
 use std::fmt;
 
@@ -18,7 +21,12 @@ pub struct Options {
     pub symmetry_breaking: bool,
     /// The budget of each solve. There is always one (AGENTS.md law 22).
     pub budget: Budget,
+    /// The most states a trace may have (LOGIC.md 13.4).
+    pub steps: usize,
 }
+
+/// Alloy's default limit on steps (`ScopeComputer.java`, `maxtrace`).
+pub const DEFAULT_STEPS: usize = 10;
 
 /// The default budget: generous and finite.
 pub const DEFAULT_CONFLICTS: u64 = 10_000_000;
@@ -28,6 +36,7 @@ impl Default for Options {
         Options {
             symmetry_breaking: true,
             budget: Budget::conflicts(DEFAULT_CONFLICTS),
+            steps: DEFAULT_STEPS,
         }
     }
 }
@@ -37,6 +46,13 @@ impl Options {
     #[must_use]
     pub fn symmetry_breaking(mut self, on: bool) -> Options {
         self.symmetry_breaking = on;
+        self
+    }
+
+    /// The same options with another limit on steps.
+    #[must_use]
+    pub fn steps(mut self, steps: usize) -> Options {
+        self.steps = steps;
         self
     }
 
@@ -95,6 +111,17 @@ pub struct Stats {
     pub conflicts: u64,
 }
 
+/// What happened at one step of a trace (LOGIC.md 13.5): an action and
+/// its arguments, or nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct StepLabel {
+    /// The action, or `None` when nothing changed.
+    pub action: Option<String>,
+    /// The arguments, as atom names.
+    pub args: Vec<String>,
+}
+
 /// The answer to `run` or `check`.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
@@ -102,9 +129,15 @@ pub struct Stats {
 pub struct Outcome {
     /// The verdict.
     pub verdict: Verdict,
-    /// The instance, for `found` and `counterexample`. It holds the user's
-    /// relations, then the skolem relations that name witnesses.
+    /// The instance, for `found` and `counterexample` without changing
+    /// relations. It holds the user's relations, then the skolem relations
+    /// that name witnesses.
     pub instance: Option<Instance>,
+    /// The trace, for `found` and `counterexample` with changing relations.
+    pub trace: Option<Trace>,
+    /// For a trace of a model with actions, step `k` is the one out of
+    /// state `k` (LOGIC.md 13.5).
+    pub labels: Vec<StepLabel>,
     /// For `unknown`, what is known and which budget ran out.
     pub note: Option<String>,
     /// Statistics.
@@ -114,24 +147,140 @@ pub struct Outcome {
 /// What the next solve gave.
 #[derive(Clone, Debug)]
 pub enum Next {
-    /// An instance, refereed.
+    /// An instance of a problem with no changing relation, refereed.
     Instance(Instance),
-    /// No more instances.
+    /// A trace of a problem with changing relations, refereed.
+    Trace(Trace),
+    /// No more instances or traces.
     Done,
     /// The budget ran out.
     Unknown,
 }
 
-/// A search for the instances of one problem, one after another.
-pub struct Finder {
-    user_bounds: Bounds,
+/// The search for one shape of trace: one circuit and one solver.
+struct Search {
     bounds: Bounds,
-    formula: Formula,
+    shape: Shape,
     circuit: Circuit,
     solver: Cdcl,
     primaries: Vec<Primary>,
     exhausted: bool,
-    budget: Budget,
+}
+
+impl Search {
+    fn new(bounds: &Bounds, formula: &Formula, shape: Shape, options: &Options) -> Search {
+        let mut circuit = Circuit::new();
+        let mut solver = Cdcl::new();
+        let (root, primaries) = {
+            let (mut tr, primaries) = Translator::new(&mut circuit, bounds, shape);
+            let mut root = tr.formula(formula);
+            if options.symmetry_breaking && root != Bool::FALSE {
+                let sbp = symmetry::predicate(&mut tr, bounds, &primaries);
+                root = tr.circuit.and([root, sbp]);
+            }
+            (root, primaries)
+        };
+        let satisfiable = circuit.assert(&mut solver, root);
+        Search {
+            bounds: bounds.clone(),
+            shape,
+            circuit,
+            solver,
+            primaries,
+            exhausted: !satisfiable,
+        }
+    }
+
+    fn is_true(&self, b: Bool) -> bool {
+        let l = self.circuit.lit(b);
+        self.solver.value(l.var()) != l.is_negative()
+    }
+
+    /// The next model, read as the fixed instance and the states, with the
+    /// model ruled out afterwards (LOGIC.md 12.6). `None` when there are no
+    /// more; `Err` when the budget ran out.
+    fn next(&mut self, budget: &Budget) -> Result<Option<(Instance, Vec<Instance>)>, ()> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        match self.solver.solve(&[], budget) {
+            Solved::Unsat => {
+                self.exhausted = true;
+                Ok(None)
+            }
+            Solved::Unknown => Err(()),
+            Solved::Sat => {
+                let read = self.read();
+                let block: Vec<Lit> = self
+                    .primaries
+                    .iter()
+                    .map(|p| {
+                        let l = self.circuit.lit(p.value);
+                        if self.is_true(p.value) { !l } else { l }
+                    })
+                    .collect();
+                if block.is_empty() {
+                    self.exhausted = true;
+                } else {
+                    self.solver.add_clause(&block);
+                }
+                Ok(Some(read))
+            }
+        }
+    }
+
+    fn read(&self) -> (Instance, Vec<Instance>) {
+        let universe = self.bounds.universe();
+        let mut fixed = Instance::new(universe);
+        let mut states: Vec<Instance> = (0..self.shape.states)
+            .map(|_| Instance::new(universe))
+            .collect();
+        for (pos, (r, lower, _)) in self.bounds.entries().enumerate() {
+            let set_for = |state: usize| {
+                let mut set = lower.clone();
+                for p in self
+                    .primaries
+                    .iter()
+                    .filter(|p| p.relation == pos && p.state == state)
+                {
+                    if self.is_true(p.value) {
+                        set.insert_index(p.tuple)
+                            .expect("a primary variable's tuple is in its relation's upper bound");
+                    }
+                }
+                set
+            };
+            if r.is_changing() {
+                for (state, instance) in states.iter_mut().enumerate() {
+                    instance
+                        .set(r, set_for(state))
+                        .expect("the bounds' relations are distinct and well formed");
+                }
+            } else {
+                fixed
+                    .set(r, set_for(0))
+                    .expect("the bounds' relations are distinct and well formed");
+            }
+        }
+        (fixed, states)
+    }
+}
+
+/// A search for the instances, or traces, of one problem, one after
+/// another. With changing relations, it tries the shapes of LOGIC.md 13.4
+/// in order: by number of states, then by loop target.
+pub struct Finder {
+    user_bounds: Bounds,
+    bounds: Bounds,
+    formula: Formula,
+    skolemized: Formula,
+    options: Options,
+    temporal: bool,
+    shapes: Vec<Shape>,
+    next_shape: usize,
+    current: Option<Search>,
+    conflicts: u64,
+    stats: Stats,
 }
 
 impl Finder {
@@ -148,89 +297,78 @@ impl Finder {
             return Err(errors);
         }
         let sk = skolemize(formula, bounds);
-        let mut circuit = Circuit::new();
-        let mut solver = Cdcl::new();
-        let (root, primaries) = {
-            let (mut tr, primaries) = Translator::new(&mut circuit, &sk.bounds);
-            let mut root = tr.formula(&sk.formula);
-            if options.symmetry_breaking && root != Bool::FALSE {
-                let sbp = symmetry::predicate(&mut tr, &sk.bounds, &primaries);
-                root = tr.circuit.and([root, sbp]);
-            }
-            (root, primaries)
+
+        let temporal = bounds.relations().any(Relation::is_changing);
+        let depth = formula.past_depth();
+        let shapes: Vec<Shape> = if temporal {
+            (1..=options.steps.max(1))
+                .flat_map(|l| (0..l).map(move |j| Shape::new(l, j, depth)))
+                .collect()
+        } else {
+            vec![Shape::single(depth)]
         };
-        let satisfiable = circuit.assert(&mut solver, root);
         Ok(Finder {
             user_bounds: bounds.clone(),
             bounds: sk.bounds,
             formula: formula.clone(),
-            circuit,
-            solver,
-            primaries,
-            exhausted: !satisfiable,
-            budget: options.budget,
+            skolemized: sk.formula,
+            options: *options,
+            temporal,
+            shapes,
+            next_shape: 0,
+            current: None,
+            conflicts: 0,
+            stats: Stats::default(),
         })
     }
 
-    /// Statistics so far.
+    /// Statistics so far: the size of the last translation, and the
+    /// conflicts of every solve.
     pub fn stats(&self) -> Stats {
-        Stats {
-            primary_variables: self.circuit.primary_count(),
-            gates: self.circuit.gate_count(),
-            conflicts: self.solver.total_conflicts,
-        }
+        let mut stats = self.stats;
+        stats.conflicts = self.conflicts
+            + self
+                .current
+                .as_ref()
+                .map_or(0, |s| s.solver.total_conflicts);
+        stats
     }
 
-    /// The next instance, after ruling out those already given (LOGIC.md
-    /// 12.6).
+    /// The next instance or trace, after ruling out those already given
+    /// (LOGIC.md 12.6 and 13.4).
     pub fn next_instance(&mut self) -> Next {
-        if self.exhausted {
-            return Next::Done;
-        }
-        match self.solver.solve(&[], &self.budget) {
-            Solved::Unsat => {
-                self.exhausted = true;
-                Next::Done
+        loop {
+            if self.current.is_none() {
+                let Some(&shape) = self.shapes.get(self.next_shape) else {
+                    return Next::Done;
+                };
+                self.next_shape += 1;
+                let search = Search::new(&self.bounds, &self.skolemized, shape, &self.options);
+                self.stats.primary_variables = search.circuit.primary_count();
+                self.stats.gates = search.circuit.gate_count();
+                self.current = Some(search);
             }
-            Solved::Unknown => Next::Unknown,
-            Solved::Sat => {
-                let instance = self.read_instance();
-                self.referee(&instance);
-                let block: Vec<Lit> = self
-                    .primaries
-                    .iter()
-                    .map(|p| {
-                        let l = self.circuit.lit(p.value);
-                        if self.solver.value(l.var()) { !l } else { l }
-                    })
-                    .collect();
-                if block.is_empty() {
-                    self.exhausted = true;
-                } else {
-                    self.solver.add_clause(&block);
+            let search = self.current.as_mut().expect("set just above");
+            match search.next(&self.options.budget) {
+                Err(()) => return Next::Unknown,
+                Ok(None) => {
+                    self.conflicts += search.solver.total_conflicts;
+                    self.current = None;
                 }
-                Next::Instance(instance)
-            }
-        }
-    }
-
-    fn read_instance(&self) -> Instance {
-        let universe = self.bounds.universe();
-        let mut instance = Instance::new(universe);
-        for (pos, (r, lower, _)) in self.bounds.entries().enumerate() {
-            let mut set = lower.clone();
-            for p in self.primaries.iter().filter(|p| p.relation == pos) {
-                let l = self.circuit.lit(p.value);
-                if self.solver.value(l.var()) {
-                    set.insert_index(p.tuple)
-                        .expect("a primary variable's tuple is in its relation's upper bound");
+                Ok(Some((fixed, states))) => {
+                    let loop_to = search.shape.loop_to;
+                    return if self.temporal {
+                        let trace = Trace::new(fixed, states, loop_to)
+                            .expect("a shape has states and a loop target among them");
+                        self.referee_trace(&trace);
+                        Next::Trace(trace)
+                    } else {
+                        self.referee(&fixed);
+                        Next::Instance(fixed)
+                    };
                 }
             }
-            instance
-                .set(r, set)
-                .expect("the bounds' relations are distinct and well formed");
         }
-        instance
     }
 
     /// LOGIC.md 12.7: within the bounds, and the formula as the user wrote
@@ -250,6 +388,22 @@ impl Finder {
             ),
         }
     }
+
+    fn referee_trace(&self, trace: &Trace) {
+        assert!(
+            trace.within(&self.user_bounds),
+            "Elinvar bug: the solver returned a trace outside the bounds \
+             (the referee's check of LOGIC.md 12.7). Please report it with the model."
+        );
+        match evaluate_trace(trace, &self.formula) {
+            Ok(true) => {}
+            other => panic!(
+                "Elinvar bug: the solver returned a trace on which the formula is \
+                 {other:?}, not true (the referee's check of LOGIC.md 12.7). Please \
+                 report it with the model."
+            ),
+        }
+    }
 }
 
 fn unknown_note(budget: &Budget, known: &str) -> String {
@@ -262,36 +416,55 @@ fn unknown_note(budget: &Budget, known: &str) -> String {
     format!("{which} ran out; {known}")
 }
 
-/// Looks for an instance of `formula` within `bounds`.
+impl Outcome {
+    fn from_next(next: Next, found: Verdict, stats: Stats) -> Option<Outcome> {
+        let (instance, trace) = match next {
+            Next::Instance(i) => (Some(i), None),
+            Next::Trace(t) => (None, Some(t)),
+            Next::Done | Next::Unknown => return None,
+        };
+        Some(Outcome {
+            verdict: found,
+            instance,
+            trace,
+            labels: Vec::new(),
+            note: None,
+            stats,
+        })
+    }
+
+    fn without(verdict: Verdict, note: Option<String>, stats: Stats) -> Outcome {
+        Outcome {
+            verdict,
+            instance: None,
+            trace: None,
+            labels: Vec::new(),
+            note,
+            stats,
+        }
+    }
+}
+
+/// Looks for an instance of `formula` within `bounds`; with changing
+/// relations, a trace of at most `options.steps` states.
 pub fn run(bounds: &Bounds, formula: &Formula, options: &Options) -> Result<Outcome, Vec<Error>> {
     let mut finder = Finder::new(bounds, formula, options)?;
     let next = finder.next_instance();
     let stats = finder.stats();
     Ok(match next {
-        Next::Instance(i) => Outcome {
-            verdict: Verdict::Found,
-            instance: Some(i),
-            note: None,
+        Next::Done => Outcome::without(Verdict::None, None, stats),
+        Next::Unknown => Outcome::without(
+            Verdict::Unknown,
+            Some(unknown_note(&options.budget, "nothing is known")),
             stats,
-        },
-        Next::Done => Outcome {
-            verdict: Verdict::None,
-            instance: None,
-            note: None,
-            stats,
-        },
-        Next::Unknown => Outcome {
-            verdict: Verdict::Unknown,
-            instance: None,
-            note: Some(unknown_note(&options.budget, "nothing is known")),
-            stats,
-        },
+        ),
+        next => Outcome::from_next(next, Verdict::Found, stats).expect("an instance or a trace"),
     })
 }
 
 /// Looks for a counterexample to `assertion` under `rules` within
 /// `bounds`; when there is none, tells `holds` from `vacuous` (LOGIC.md
-/// 12.1).
+/// 12.1 and 13.4).
 pub fn check(
     bounds: &Bounds,
     rules: &Formula,
@@ -303,29 +476,24 @@ pub fn check(
     let next = finder.next_instance();
     let mut stats = finder.stats();
     match next {
-        Next::Instance(i) => {
-            return Ok(Outcome {
-                verdict: Verdict::Counterexample,
-                instance: Some(i),
-                note: None,
-                stats,
-            });
-        }
-        Next::Unknown => {
-            return Ok(Outcome {
-                verdict: Verdict::Unknown,
-                instance: None,
-                note: Some(unknown_note(&options.budget, "nothing is known")),
-                stats,
-            });
-        }
         Next::Done => {}
+        Next::Unknown => {
+            return Ok(Outcome::without(
+                Verdict::Unknown,
+                Some(unknown_note(&options.budget, "nothing is known")),
+                stats,
+            ));
+        }
+        next => {
+            return Ok(Outcome::from_next(next, Verdict::Counterexample, stats)
+                .expect("an instance or a trace"));
+        }
     }
     let mut rules_only = Finder::new(bounds, rules, options)?;
     let next = rules_only.next_instance();
     stats.conflicts += rules_only.stats().conflicts;
     let (verdict, note) = match next {
-        Next::Instance(_) => (Verdict::Holds, None),
+        Next::Instance(_) | Next::Trace(_) => (Verdict::Holds, None),
         Next::Done => (Verdict::Vacuous, None),
         Next::Unknown => (
             Verdict::Unknown,
@@ -335,17 +503,13 @@ pub fn check(
             )),
         ),
     };
-    Ok(Outcome {
-        verdict,
-        instance: None,
-        note,
-        stats,
-    })
+    Ok(Outcome::without(verdict, note, stats))
 }
 
-/// The number of instances of `formula` within `bounds`, by the solver,
-/// up to `limit`. `None` if the budget ran out first. With symmetry
-/// breaking off, this is the count brute force gives (R18).
+/// The number of instances, or traces, of `formula` within `bounds`, by
+/// the solver, up to `limit`. `None` if the budget ran out first. With
+/// symmetry breaking off and no changing relations, this is the count brute
+/// force gives (R18).
 pub fn count(
     bounds: &Bounds,
     formula: &Formula,
@@ -356,7 +520,7 @@ pub fn count(
     let mut n = 0;
     while n < limit {
         match finder.next_instance() {
-            Next::Instance(_) => n += 1,
+            Next::Instance(_) | Next::Trace(_) => n += 1,
             Next::Done => return Ok(Some(n)),
             Next::Unknown => return Ok(None),
         }

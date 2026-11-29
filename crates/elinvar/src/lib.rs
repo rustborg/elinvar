@@ -14,5 +14,7 @@ mod symmetry;
 mod translate;
 
 pub use elinvar_logic as logic;
-pub use model::{Command, MODEL_CODES, Model};
-pub use solve::{Finder, Next, Options, Outcome, Stats, Verdict, check, count, run, tuples_named};
+pub use model::{Action, Command, MODEL_CODES, Model, Step};
+pub use solve::{
+    Finder, Next, Options, Outcome, Stats, StepLabel, Verdict, check, count, run, tuples_named,
+};

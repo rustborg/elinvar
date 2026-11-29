@@ -7,6 +7,7 @@ use crate::ast::{Decl, Expr, ExprKind, Formula, FormulaKind};
 use crate::bounds::{Bounds, Instance};
 use crate::error::Error;
 use crate::relation::{Relation, Variable};
+use crate::trace::Trace;
 use crate::universe::{capacity, capacity_error};
 use std::collections::BTreeSet;
 
@@ -17,6 +18,8 @@ pub enum Against<'a> {
     Instance(&'a Instance),
     /// Bounds: a relation they lack is `logic.unbound_relation`.
     Bounds(&'a Bounds),
+    /// A trace: a relation it lacks is `instance.missing_relation`.
+    Trace(&'a Trace),
 }
 
 impl Against<'_> {
@@ -24,6 +27,7 @@ impl Against<'_> {
         match self {
             Against::Instance(i) => i.universe().size(),
             Against::Bounds(b) => b.universe().size(),
+            Against::Trace(t) => t.universe().size(),
         }
     }
 
@@ -31,12 +35,13 @@ impl Against<'_> {
         match self {
             Against::Instance(i) => i.contains(r),
             Against::Bounds(b) => b.contains(r),
+            Against::Trace(t) => t.contains(r),
         }
     }
 
     fn missing(&self, r: &Relation) -> Error {
         match self {
-            Against::Instance(_) => Error::new(
+            Against::Instance(_) | Against::Trace(_) => Error::new(
                 "instance.missing_relation",
                 format!("the instance has no tuple set for `{r}`"),
             ),
@@ -51,6 +56,15 @@ impl Against<'_> {
 /// Every error in a formula, in the order a walk from the root meets them.
 pub fn check_formula(f: &Formula, against: Against<'_>) -> Vec<Error> {
     let mut c = Checker::new(against);
+    c.formula(f);
+    c.errors
+}
+
+/// Every error in a formula whose free variables are all among `bound`, as
+/// for [`evaluate_trace_at`](crate::evaluate_trace_at).
+pub fn check_formula_bound(f: &Formula, against: Against<'_>, bound: &[Variable]) -> Vec<Error> {
+    let mut c = Checker::new(against);
+    c.scope.extend(bound.iter().cloned());
     c.formula(f);
     c.errors
 }
@@ -171,7 +185,7 @@ impl<'a> Checker<'a> {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Unary(_, a) => self.expr(a),
+            ExprKind::Unary(_, a) | ExprKind::Prime(a) => self.expr(a),
             ExprKind::Comprehension(decls, body) => {
                 let n = self.decls(decls, e.place());
                 self.formula(body);
@@ -200,10 +214,13 @@ impl<'a> Checker<'a> {
                     self.formula(g);
                 }
             }
-            FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            FormulaKind::Implies(a, b)
+            | FormulaKind::Iff(a, b)
+            | FormulaKind::TemporalBinary(_, a, b) => {
                 self.formula(a);
                 self.formula(b);
             }
+            FormulaKind::Temporal(_, g) => self.formula(g),
             FormulaKind::Quantified(_, decls, body) => {
                 let n = self.decls(decls, f.place());
                 self.formula(body);

@@ -1,6 +1,6 @@
 # Elinvar: design
 
-Status: draft 1, 2026-11-28. Phases 1 and 2 are built.
+Status: draft 1, 2026-11-28. Phases 1 to 3 are built.
 Companions: [REQUIREMENTS.md](../REQUIREMENTS.md) (what Elinvar must do; `R` numbers refer to it),
 [LOGIC.md](LOGIC.md) (the relational logic and its meaning),
 [CORPUS.md](CORPUS.md) (the models checked against Alloy),
@@ -982,8 +982,12 @@ Open:
    classes, and Pardinus's temporal translator, for their design. No code
    follows them. A file that does follows AGENTS.md law 38.
 2. The default solver. Decided above: Elinvar's own.
-3. The time translation: state atoms as Pardinus does, or unrolling in the
-   circuit ([section 8.3](#83-translation)).
+3. The time translation. Settled on 2026-11-28 when LOGIC.md section 13 was
+   written, as [section 8.3](#83-translation) said it would be: unrolling in the circuit,
+   one problem per number of states and loop target, positions unrolled by
+   past depth ([LOGIC.md section 13.4](LOGIC.md#134-finding-traces)). One problem per loop target is
+   more solves than one with a variable loop, and simpler to see correct;
+   it is revisited if traces are slow.
 4. Whether phase 5, the agent door, should come before phase 4. For: it is
    the first door, and reading `.als` early would let the corpus run without
    hand translation. Against: R16 wants the corpus twice, and stories and

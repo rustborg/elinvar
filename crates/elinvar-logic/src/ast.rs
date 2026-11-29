@@ -126,6 +126,75 @@ impl Quantifier {
     }
 }
 
+/// A temporal operator on one formula (LOGIC.md section 13.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemporalOp {
+    /// `after F`: in the next state.
+    After,
+    /// `always F`: now and in every later state.
+    Always,
+    /// `eventually F`: now or in some later state.
+    Eventually,
+    /// `before F`: in the previous state, and there is one.
+    Before,
+    /// `historically F`: now and in every earlier state.
+    Historically,
+    /// `once F`: now or in some earlier state.
+    Once,
+}
+
+impl TemporalOp {
+    /// How it is written.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TemporalOp::After => "after",
+            TemporalOp::Always => "always",
+            TemporalOp::Eventually => "eventually",
+            TemporalOp::Before => "before",
+            TemporalOp::Historically => "historically",
+            TemporalOp::Once => "once",
+        }
+    }
+
+    /// Whether it looks back in time.
+    pub fn is_past(self) -> bool {
+        matches!(
+            self,
+            TemporalOp::Before | TemporalOp::Historically | TemporalOp::Once
+        )
+    }
+}
+
+/// A temporal operator on two formulas (LOGIC.md section 13.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemporalBinaryOp {
+    /// `F until G`
+    Until,
+    /// `F releases G`
+    Releases,
+    /// `F since G`
+    Since,
+    /// `F triggered G`
+    Triggered,
+}
+
+impl TemporalBinaryOp {
+    /// How it is written.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TemporalBinaryOp::Until => "until",
+            TemporalBinaryOp::Releases => "releases",
+            TemporalBinaryOp::Since => "since",
+            TemporalBinaryOp::Triggered => "triggered",
+        }
+    }
+
+    /// Whether it looks back in time.
+    pub fn is_past(self) -> bool {
+        matches!(self, TemporalBinaryOp::Since | TemporalBinaryOp::Triggered)
+    }
+}
+
 /// A declaration `x: e`, with `e` of arity 1 (LOGIC.md section 5).
 #[derive(Clone, Debug)]
 pub struct Decl {
@@ -166,6 +235,8 @@ pub enum ExprKind {
     Comprehension(Vec<Decl>, Formula),
     /// `F => a else b`
     IfThenElse(Formula, Expr, Expr),
+    /// `e'`: the value in the next state (LOGIC.md 13.2).
+    Prime(Expr),
 }
 
 pub(crate) struct ExprNode {
@@ -202,6 +273,10 @@ pub enum FormulaKind {
     Iff(Formula, Formula),
     /// `q x1: e1, ..., xm: em | F`
     Quantified(Quantifier, Vec<Decl>, Formula),
+    /// `after F`, `always F`, and the other unary temporal operators.
+    Temporal(TemporalOp, Formula),
+    /// `F until G`, and the other binary temporal operators.
+    TemporalBinary(TemporalBinaryOp, Formula, Formula),
 }
 
 pub(crate) struct FormulaNode {
@@ -480,6 +555,17 @@ impl Expr {
         self.binary(BinaryOp::RangeRestriction, other)
     }
 
+    /// `self'`, the value in the next state.
+    #[track_caller]
+    pub fn prime(&self) -> Expr {
+        expr_node(
+            ExprKind::Prime(self.clone()),
+            self.arity(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
     /// `~self`
     #[track_caller]
     pub fn transpose(&self) -> Expr {
@@ -740,6 +826,99 @@ impl Formula {
         )
     }
 
+    /// `op self`, for a unary temporal operator.
+    #[track_caller]
+    pub fn temporal(&self, op: TemporalOp) -> Formula {
+        formula_node(
+            FormulaKind::Temporal(op, self.clone()),
+            self.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `self op other`, for a binary temporal operator.
+    #[track_caller]
+    pub fn temporal_binary(&self, op: TemporalBinaryOp, other: &Formula) -> Formula {
+        formula_node(
+            FormulaKind::TemporalBinary(op, self.clone(), other.clone()),
+            self.is_well_formed() && other.is_well_formed(),
+            Vec::new(),
+            Place::caller(),
+        )
+    }
+
+    /// `after self`
+    #[track_caller]
+    pub fn after(&self) -> Formula {
+        self.temporal(TemporalOp::After)
+    }
+
+    /// `always self`
+    #[track_caller]
+    pub fn always(&self) -> Formula {
+        self.temporal(TemporalOp::Always)
+    }
+
+    /// `eventually self`
+    #[track_caller]
+    pub fn eventually(&self) -> Formula {
+        self.temporal(TemporalOp::Eventually)
+    }
+
+    /// `before self`
+    #[track_caller]
+    pub fn before(&self) -> Formula {
+        self.temporal(TemporalOp::Before)
+    }
+
+    /// `historically self`
+    #[track_caller]
+    pub fn historically(&self) -> Formula {
+        self.temporal(TemporalOp::Historically)
+    }
+
+    /// `once self`
+    #[track_caller]
+    pub fn once(&self) -> Formula {
+        self.temporal(TemporalOp::Once)
+    }
+
+    /// `self until other`
+    #[track_caller]
+    pub fn until(&self, other: &Formula) -> Formula {
+        self.temporal_binary(TemporalBinaryOp::Until, other)
+    }
+
+    /// `self releases other`
+    #[track_caller]
+    pub fn releases(&self, other: &Formula) -> Formula {
+        self.temporal_binary(TemporalBinaryOp::Releases, other)
+    }
+
+    /// `self since other`
+    #[track_caller]
+    pub fn since(&self, other: &Formula) -> Formula {
+        self.temporal_binary(TemporalBinaryOp::Since, other)
+    }
+
+    /// `self triggered other`
+    #[track_caller]
+    pub fn triggered(&self, other: &Formula) -> Formula {
+        self.temporal_binary(TemporalBinaryOp::Triggered, other)
+    }
+
+    /// The greatest number of past operators nested in one another
+    /// (LOGIC.md 13.3).
+    pub fn past_depth(&self) -> usize {
+        past_depth_formula(self)
+    }
+
+    /// Whether the formula has a temporal operator or a prime.
+    pub fn is_temporal(&self) -> bool {
+        temporal_formula(self)
+    }
+
     /// `all x1: e1, ..., xm: em | body`
     #[track_caller]
     pub fn all(decls: Vec<Decl>, body: &Formula) -> Formula {
@@ -771,6 +950,88 @@ impl Formula {
     }
 }
 
+fn past_depth_expr(e: &Expr) -> usize {
+    match e.kind() {
+        ExprKind::Binary(_, a, b) => past_depth_expr(a).max(past_depth_expr(b)),
+        ExprKind::Unary(_, a) | ExprKind::Prime(a) => past_depth_expr(a),
+        ExprKind::Comprehension(decls, body) => decls
+            .iter()
+            .map(|d| past_depth_expr(&d.expr))
+            .fold(past_depth_formula(body), usize::max),
+        ExprKind::IfThenElse(c, a, b) => past_depth_formula(c)
+            .max(past_depth_expr(a))
+            .max(past_depth_expr(b)),
+        ExprKind::Relation(_)
+        | ExprKind::Variable(_)
+        | ExprKind::None
+        | ExprKind::Univ
+        | ExprKind::Iden => 0,
+    }
+}
+
+fn past_depth_formula(f: &Formula) -> usize {
+    match f.kind() {
+        FormulaKind::Constant(_) => 0,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+            past_depth_expr(a).max(past_depth_expr(b))
+        }
+        FormulaKind::Multiplicity(_, a) => past_depth_expr(a),
+        FormulaKind::Not(g) => past_depth_formula(g),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => {
+            fs.iter().map(past_depth_formula).max().unwrap_or(0)
+        }
+        FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            past_depth_formula(a).max(past_depth_formula(b))
+        }
+        FormulaKind::Quantified(_, decls, body) => decls
+            .iter()
+            .map(|d| past_depth_expr(&d.expr))
+            .fold(past_depth_formula(body), usize::max),
+        FormulaKind::Temporal(op, g) => past_depth_formula(g) + usize::from(op.is_past()),
+        FormulaKind::TemporalBinary(op, a, b) => {
+            past_depth_formula(a).max(past_depth_formula(b)) + usize::from(op.is_past())
+        }
+    }
+}
+
+fn temporal_expr(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Prime(_) => true,
+        ExprKind::Binary(_, a, b) => temporal_expr(a) || temporal_expr(b),
+        ExprKind::Unary(_, a) => temporal_expr(a),
+        ExprKind::Comprehension(decls, body) => {
+            decls.iter().any(|d| temporal_expr(&d.expr)) || temporal_formula(body)
+        }
+        ExprKind::IfThenElse(c, a, b) => {
+            temporal_formula(c) || temporal_expr(a) || temporal_expr(b)
+        }
+        ExprKind::Relation(_)
+        | ExprKind::Variable(_)
+        | ExprKind::None
+        | ExprKind::Univ
+        | ExprKind::Iden => false,
+    }
+}
+
+fn temporal_formula(f: &Formula) -> bool {
+    match f.kind() {
+        FormulaKind::Constant(_) => false,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+            temporal_expr(a) || temporal_expr(b)
+        }
+        FormulaKind::Multiplicity(_, a) => temporal_expr(a),
+        FormulaKind::Not(g) => temporal_formula(g),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().any(temporal_formula),
+        FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            temporal_formula(a) || temporal_formula(b)
+        }
+        FormulaKind::Quantified(_, decls, body) => {
+            decls.iter().any(|d| temporal_expr(&d.expr)) || temporal_formula(body)
+        }
+        FormulaKind::Temporal(..) | FormulaKind::TemporalBinary(..) => true,
+    }
+}
+
 fn write_decls(f: &mut fmt::Formatter<'_>, decls: &[Decl]) -> fmt::Result {
     for (i, d) in decls.iter().enumerate() {
         if i > 0 {
@@ -799,6 +1060,7 @@ impl fmt::Display for Expr {
                 write!(f, " | {body}}}")
             }
             ExprKind::IfThenElse(c, a, b) => write!(f, "({c} => {a} else {b})"),
+            ExprKind::Prime(a) => write!(f, "{a}'"),
         }
     }
 }
@@ -842,6 +1104,8 @@ impl fmt::Display for Formula {
                 write_decls(f, decls)?;
                 write!(f, " | {body})")
             }
+            FormulaKind::Temporal(op, g) => write!(f, "({} {g})", op.keyword()),
+            FormulaKind::TemporalBinary(op, a, b) => write!(f, "({a} {} {b})", op.keyword()),
         }
     }
 }

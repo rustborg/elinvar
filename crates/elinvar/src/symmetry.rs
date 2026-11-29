@@ -69,7 +69,7 @@ pub fn predicate(tr: &mut Translator<'_>, bounds: &Bounds, primaries: &[Primary]
                     continue;
                 }
                 let y = tr
-                    .relation_table(r)
+                    .relation_table_in(r, p.state)
                     .entries
                     .get(&image)
                     .copied()

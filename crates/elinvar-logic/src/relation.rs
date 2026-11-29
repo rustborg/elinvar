@@ -8,6 +8,7 @@ use std::sync::Arc;
 struct Declared {
     name: String,
     arity: usize,
+    changing: bool,
     place: Place,
 }
 
@@ -28,8 +29,25 @@ impl Relation {
         Relation(Arc::new(Declared {
             name: name.into(),
             arity,
+            changing: false,
             place: Place::caller(),
         }))
+    }
+
+    /// A relation that may change from state to state (LOGIC.md 13.1).
+    #[track_caller]
+    pub fn changing(name: impl Into<String>, arity: usize) -> Relation {
+        Relation(Arc::new(Declared {
+            name: name.into(),
+            arity,
+            changing: true,
+            place: Place::caller(),
+        }))
+    }
+
+    /// Whether the relation may change from state to state.
+    pub fn is_changing(&self) -> bool {
+        self.0.changing
     }
 
     /// A relation of arity 1.
@@ -92,6 +110,7 @@ impl Variable {
         Variable(Arc::new(Declared {
             name: name.into(),
             arity: 1,
+            changing: false,
             place: Place::caller(),
         }))
     }

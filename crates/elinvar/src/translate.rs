@@ -8,7 +8,7 @@
 use crate::circuit::{Bool, Circuit};
 use elinvar_logic::{
     BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
-    Relation, UnaryOp, Variable,
+    Relation, TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
 };
 use std::collections::BTreeMap;
 
@@ -31,23 +31,85 @@ impl Table {
     }
 }
 
+/// The shape of a trace: `states` states looping to `loop_to`, and the
+/// positions of LOGIC.md 13.3 for a formula's past depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub states: usize,
+    pub loop_to: usize,
+    pub positions: usize,
+}
+
+impl Shape {
+    /// The shape of a static problem: one state looping to itself.
+    pub fn single(past_depth: usize) -> Shape {
+        Shape::new(1, 0, past_depth)
+    }
+
+    /// `states` states looping to `loop_to`.
+    pub fn new(states: usize, loop_to: usize, past_depth: usize) -> Shape {
+        Shape {
+            states,
+            loop_to,
+            positions: loop_to + (past_depth + 1) * (states - loop_to),
+        }
+    }
+
+    fn period(&self) -> usize {
+        self.states - self.loop_to
+    }
+
+    fn next(&self, p: usize) -> usize {
+        if p + 1 < self.positions {
+            p + 1
+        } else {
+            self.positions - self.period()
+        }
+    }
+
+    fn state_at(&self, p: usize) -> usize {
+        if p < self.states {
+            p
+        } else {
+            self.loop_to + (p - self.loop_to) % self.period()
+        }
+    }
+
+    /// The positions from `p` on, until one repeats.
+    fn forward(&self, p: usize) -> Vec<usize> {
+        let mut seq = vec![p];
+        let mut q = p;
+        loop {
+            q = self.next(q);
+            if seq.contains(&q) {
+                return seq;
+            }
+            seq.push(q);
+        }
+    }
+}
+
 /// The translation of one problem: the circuit, the tables of the
 /// relations, and the caches.
 pub struct Translator<'c> {
     pub circuit: &'c mut Circuit,
     n: u64,
-    relations: Vec<(Relation, Table)>,
+    shape: Shape,
+    pos: usize,
+    /// A fixed relation has one table; a changing one, one per state.
+    relations: Vec<(Relation, Vec<Table>)>,
     env: Vec<(Variable, u64)>,
     free_vars: BTreeMap<usize, Vec<Variable>>,
-    expr_cache: BTreeMap<(usize, Vec<u64>), Table>,
-    formula_cache: BTreeMap<(usize, Vec<u64>), Bool>,
+    expr_cache: BTreeMap<(usize, usize, Vec<u64>), Table>,
+    formula_cache: BTreeMap<(usize, usize, Vec<u64>), Bool>,
 }
 
-/// One primary variable: its relation's position in the bounds, the tuple,
-/// and the value.
+/// One primary variable: its relation's position in the bounds, the state
+/// (0 for a fixed relation), the tuple, and the value.
 #[derive(Clone, Copy, Debug)]
 pub struct Primary {
     pub relation: usize,
+    pub state: usize,
     pub tuple: u64,
     pub value: Bool,
 }
@@ -55,36 +117,49 @@ pub struct Primary {
 impl<'c> Translator<'c> {
     /// Makes the tables of the relations: true on the lower bound, a new
     /// primary variable on the rest of the upper bound, relation by
-    /// relation and by tuple index (LOGIC.md 12.3).
-    pub fn new(circuit: &'c mut Circuit, bounds: &Bounds) -> (Translator<'c>, Vec<Primary>) {
+    /// relation, a changing relation's state by state, and by tuple index
+    /// (LOGIC.md 12.3 and 13.4).
+    pub fn new(
+        circuit: &'c mut Circuit,
+        bounds: &Bounds,
+        shape: Shape,
+    ) -> (Translator<'c>, Vec<Primary>) {
         let mut relations = Vec::new();
         let mut primaries = Vec::new();
         for (pos, (r, lower, upper)) in bounds.entries().enumerate() {
-            let mut t = Table {
-                arity: r.arity(),
-                entries: BTreeMap::new(),
-            };
             let lower: Vec<u64> = lower.indices().collect();
-            for i in upper.indices() {
-                let v = if lower.binary_search(&i).is_ok() {
-                    Bool::TRUE
-                } else {
-                    let v = circuit.new_var();
-                    primaries.push(Primary {
-                        relation: pos,
-                        tuple: i,
-                        value: v,
-                    });
-                    v
+            let count = if r.is_changing() { shape.states } else { 1 };
+            let mut tables = Vec::with_capacity(count);
+            for state in 0..count {
+                let mut t = Table {
+                    arity: r.arity(),
+                    entries: BTreeMap::new(),
                 };
-                t.insert(i, v);
+                for i in upper.indices() {
+                    let v = if lower.binary_search(&i).is_ok() {
+                        Bool::TRUE
+                    } else {
+                        let v = circuit.new_var();
+                        primaries.push(Primary {
+                            relation: pos,
+                            state,
+                            tuple: i,
+                            value: v,
+                        });
+                        v
+                    };
+                    t.insert(i, v);
+                }
+                tables.push(t);
             }
-            relations.push((r.clone(), t));
+            relations.push((r.clone(), tables));
         }
         (
             Translator {
                 circuit,
                 n: bounds.universe().size() as u64,
+                shape,
+                pos: 0,
                 relations,
                 env: Vec::new(),
                 free_vars: BTreeMap::new(),
@@ -104,14 +179,28 @@ impl<'c> Translator<'c> {
             .expect("problems are checked before translation, so every node is well formed")
     }
 
-    /// The table of a relation.
-    pub fn relation_table(&self, r: &Relation) -> &Table {
-        &self
+    /// The table of a relation in a state; a fixed relation has one.
+    pub fn relation_table_in(&self, r: &Relation, state: usize) -> &Table {
+        let tables = &self
             .relations
             .iter()
             .find(|(s, _)| s == r)
             .expect("problems are checked before translation, so every relation is bounded")
-            .1
+            .1;
+        &tables[if r.is_changing() { state } else { 0 }]
+    }
+
+    /// The table of a relation at the current position.
+    fn relation_table(&self, r: &Relation) -> &Table {
+        self.relation_table_in(r, self.shape.state_at(self.pos))
+    }
+
+    fn at<T>(&mut self, p: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let old = self.pos;
+        self.pos = p;
+        let out = f(self);
+        self.pos = old;
+        out
     }
 
     // Free variables, by first occurrence, for the cache key.
@@ -128,7 +217,7 @@ impl<'c> Translator<'c> {
                 add_all(&mut out, self.expr_free(a));
                 add_all(&mut out, self.expr_free(b));
             }
-            ExprKind::Unary(_, a) => add_all(&mut out, self.expr_free(a)),
+            ExprKind::Unary(_, a) | ExprKind::Prime(a) => add_all(&mut out, self.expr_free(a)),
             ExprKind::Comprehension(decls, body) => {
                 let inner = self.formula_free(body);
                 add_all(&mut out, self.decls_free(decls, inner));
@@ -182,15 +271,18 @@ impl<'c> Translator<'c> {
                     add_all(&mut out, self.formula_free(g));
                 }
             }
-            FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            FormulaKind::Implies(a, b)
+            | FormulaKind::Iff(a, b)
+            | FormulaKind::TemporalBinary(_, a, b) => {
                 add_all(&mut out, self.formula_free(a));
                 add_all(&mut out, self.formula_free(b));
             }
+            FormulaKind::Temporal(_, g) => add_all(&mut out, self.formula_free(g)),
             FormulaKind::Quantified(_, decls, body) => {
                 let inner = self.formula_free(body);
                 add_all(&mut out, self.decls_free(decls, inner));
             }
-            _ => {}
+            FormulaKind::Constant(_) => {}
         }
         self.free_vars.insert(id, out.clone());
         out
@@ -212,7 +304,7 @@ impl<'c> Translator<'c> {
     /// The table of an expression.
     pub fn expr(&mut self, e: &Expr) -> Table {
         let fv = self.expr_free(e);
-        let key = (node_id_expr(e), self.key(&fv));
+        let key = (node_id_expr(e), self.pos, self.key(&fv));
         if let Some(t) = self.expr_cache.get(&key) {
             return t.clone();
         }
@@ -285,6 +377,10 @@ impl<'c> Translator<'c> {
                     let v = self.circuit.or(vs);
                     out.insert(i, v);
                 }
+            }
+            ExprKind::Prime(a) => {
+                let next = self.shape.next(self.pos);
+                return self.at(next, |tr| tr.expr(a));
             }
             ExprKind::IfThenElse(c, a, b) => {
                 let cv = self.formula(c);
@@ -477,7 +573,7 @@ impl<'c> Translator<'c> {
     /// The value of a formula.
     pub fn formula(&mut self, f: &Formula) -> Bool {
         let fv = self.formula_free(f);
-        let key = (node_id_formula(f), self.key(&fv));
+        let key = (node_id_formula(f), self.pos, self.key(&fv));
         if let Some(&b) = self.formula_cache.get(&key) {
             return b;
         }
@@ -570,6 +666,94 @@ impl<'c> Translator<'c> {
                         self.count(m, vs)
                     }
                 }
+            }
+            FormulaKind::Temporal(op, g) => self.temporal(*op, g),
+            FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(*op, a, b),
+        }
+    }
+
+    fn values_at(&mut self, positions: &[usize], f: &Formula) -> Vec<Bool> {
+        positions
+            .iter()
+            .map(|&q| self.at(q, |tr| tr.formula(f)))
+            .collect()
+    }
+
+    /// LOGIC.md 13.2 and 13.4: the definitions on the positions of 13.3,
+    /// with `and` for "every" and `or` for "some".
+    fn temporal(&mut self, op: TemporalOp, g: &Formula) -> Bool {
+        let p = self.pos;
+        match op {
+            TemporalOp::After => {
+                let q = self.shape.next(p);
+                self.at(q, |tr| tr.formula(g))
+            }
+            TemporalOp::Always => {
+                let vs = self.values_at(&self.shape.forward(p), g);
+                self.circuit.and(vs)
+            }
+            TemporalOp::Eventually => {
+                let vs = self.values_at(&self.shape.forward(p), g);
+                self.circuit.or(vs)
+            }
+            TemporalOp::Before => {
+                if p == 0 {
+                    Bool::FALSE
+                } else {
+                    self.at(p - 1, |tr| tr.formula(g))
+                }
+            }
+            TemporalOp::Historically => {
+                let back: Vec<usize> = (0..=p).collect();
+                let vs = self.values_at(&back, g);
+                self.circuit.and(vs)
+            }
+            TemporalOp::Once => {
+                let back: Vec<usize> = (0..=p).collect();
+                let vs = self.values_at(&back, g);
+                self.circuit.or(vs)
+            }
+        }
+    }
+
+    /// `f until g` along `seq`: some `g`, with `f` at every position before
+    /// it.
+    fn until_along(&mut self, seq: &[usize], f: &Formula, g: &Formula) -> Bool {
+        let fs = self.values_at(seq, f);
+        let gs = self.values_at(seq, g);
+        let mut cases = Vec::with_capacity(seq.len());
+        let mut so_far = Bool::TRUE;
+        for (fv, gv) in fs.into_iter().zip(gs) {
+            cases.push(self.circuit.and([so_far, gv]));
+            so_far = self.circuit.and([so_far, fv]);
+        }
+        self.circuit.or(cases)
+    }
+
+    fn temporal_binary(&mut self, op: TemporalBinaryOp, f: &Formula, g: &Formula) -> Bool {
+        let p = self.pos;
+        let forward = self.shape.forward(p);
+        let back: Vec<usize> = (0..=p).rev().collect();
+        match op {
+            TemporalBinaryOp::Until => self.until_along(&forward, f, g),
+            TemporalBinaryOp::Since => self.until_along(&back, f, g),
+            // LOGIC.md 13.2: `not (not f until not g)`, and the same with
+            // since.
+            TemporalBinaryOp::Releases | TemporalBinaryOp::Triggered => {
+                let seq = if op == TemporalBinaryOp::Releases {
+                    forward
+                } else {
+                    back
+                };
+                let fs = self.values_at(&seq, f);
+                let gs = self.values_at(&seq, g);
+                let mut cases = Vec::with_capacity(seq.len());
+                let mut so_far = Bool::TRUE;
+                for (fv, gv) in fs.into_iter().zip(gs) {
+                    cases.push(self.circuit.and([so_far, !gv]));
+                    so_far = self.circuit.and([so_far, !fv]);
+                }
+                !self.circuit.or(cases)
             }
         }
     }

@@ -6,7 +6,8 @@ use crate::ast::Formula;
 use crate::bounds::{Bounds, Instance};
 use crate::check::{Against, check_formula};
 use crate::error::Error;
-use crate::eval::evaluate_checked;
+use crate::eval::{evaluate_checked, evaluate_trace_checked};
+use crate::trace::Trace;
 use crate::universe::TupleSet;
 
 /// Every instance within bounds, in the order of LOGIC.md section 8.
@@ -98,4 +99,93 @@ pub fn count(bounds: &Bounds, formula: &Formula, cap: usize) -> Result<u64, Vec<
         }
     }
     Ok(n)
+}
+
+/// Every trace of `length` states looping to `loop_to` within `bounds`
+/// (LOGIC.md 13.1), as [`instances`] lists instances: the free tuples are
+/// taken relation by relation in bounds order, a changing relation's block
+/// by block, state by state.
+///
+/// Errors: `enumerate.too_large`, `trace.no_states`, `trace.loop`.
+pub fn traces(
+    bounds: &Bounds,
+    length: usize,
+    loop_to: usize,
+    cap: usize,
+) -> Result<Vec<Trace>, Error> {
+    if length == 0 {
+        return Err(Error::new("trace.no_states", "a trace with no states"));
+    }
+    if loop_to >= length {
+        return Err(Error::new(
+            "trace.loop",
+            format!("the trace loops to state {loop_to}, and it has {length} states"),
+        ));
+    }
+    // (relation position, state, tuple index); the state is 0 for a fixed
+    // relation.
+    let mut free = Vec::new();
+    for (pos, (r, lower, upper)) in bounds.entries().enumerate() {
+        let states = if r.is_changing() { length } else { 1 };
+        for state in 0..states {
+            for i in upper.indices() {
+                if !lower.indices.contains(&i) {
+                    free.push((pos, state, i));
+                }
+            }
+        }
+    }
+    let m = free.len();
+    if m > cap || m > 63 {
+        return Err(Error::new(
+            "enumerate.too_large",
+            format!("{m} free tuples, and the cap is {}", cap.min(63)),
+        ));
+    }
+    let universe = bounds.universe();
+    let mut out = Vec::new();
+    for j in 0..(1u64 << m) {
+        let mut fixed = Instance::new(universe);
+        let mut states: Vec<Instance> = (0..length).map(|_| Instance::new(universe)).collect();
+        for (pos, (r, lower, _)) in bounds.entries().enumerate() {
+            let set_for = |state: usize| {
+                let mut indices = lower.indices.clone();
+                for (bit, &(p, s, i)) in free.iter().enumerate() {
+                    if p == pos && s == state && (j >> bit) & 1 == 1 {
+                        indices.insert(i);
+                    }
+                }
+                TupleSet::from_indices(universe, r.arity(), indices)
+            };
+            if r.is_changing() {
+                for (state, instance) in states.iter_mut().enumerate() {
+                    instance.push_unchecked(r, set_for(state));
+                }
+            } else {
+                fixed.push_unchecked(r, set_for(0));
+            }
+        }
+        out.push(Trace::new(fixed, states, loop_to)?);
+    }
+    Ok(out)
+}
+
+/// The number of traces of `length` states looping to `loop_to` within
+/// `bounds` on which `formula` is true.
+pub fn count_traces(
+    bounds: &Bounds,
+    formula: &Formula,
+    length: usize,
+    loop_to: usize,
+    cap: usize,
+) -> Result<u64, Vec<Error>> {
+    let errors = check_formula(formula, Against::Bounds(bounds));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let all = traces(bounds, length, loop_to, cap).map_err(|e| vec![e])?;
+    Ok(all
+        .iter()
+        .filter(|t| evaluate_trace_checked(t.fixed(), t.states(), t.loop_to(), formula))
+        .count() as u64)
 }

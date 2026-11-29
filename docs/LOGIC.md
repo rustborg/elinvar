@@ -13,7 +13,7 @@ Contents: 1 Universe, atoms, tuples · 2 Relations, bounds, instances ·
 3 Expressions · 4 Formulas · 5 Declarations and variables · 6 Errors ·
 7 The evaluator · 8 Counting by brute force · 9 Worked examples ·
 10 Compatibility with Alloy and Kodkod · 11 Not yet specified ·
-12 Finding
+12 Finding · 13 Time
 
 ## 1. Universe, atoms, tuples
 
@@ -400,12 +400,7 @@ Phase 2, after [section 12](#12-finding):
   skolemization that removes a `some` over them. Until then a declaration
   is over atoms only, as [section 5](#5-declarations-and-variables) says.
 
-Phase 3 ([DESIGN.md section 8](DESIGN.md#8-time)):
-
-- Changing relations, traces, and the meaning of each temporal operator on
-  a lasso; the evaluator on traces.
-- The time translation, and the trace lengths tried.
-- Actions and frames.
+Phase 3 is specified in [section 13](#13-time).
 
 Phase 4 ([DESIGN.md section 9](DESIGN.md#9-front-doors)):
 
@@ -577,3 +572,138 @@ builder turns them into bounds and facts (R11).
 |---|---|---|
 | `model.no_scope` | a command leaves a top-level set without a scope | the set |
 | `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |
+
+## 13. Time
+
+Phase 3 ([DESIGN.md section 8](DESIGN.md#8-time), R19 to R22).
+
+### 13.1 Changing relations and traces
+
+A relation is fixed or changing; it is declared one or the other (R19).
+
+A trace, over one universe, is an instance of the fixed relations, a list
+of `L` states, `L` at least 1, each an instance of the changing relations,
+and a loop target `j` with `0 <= j < L`. It stands for the infinite
+sequence of positions `0, 1, 2, ...`: position `p` shows state `p` when
+`p < L`, and otherwise state `j + (p - j) mod (L - j)`. After the last
+state comes state `j` again, for ever (R21).
+
+A trace is within bounds when its fixed instance is, and every state gives
+each changing relation a tuple set between that relation's bounds.
+
+### 13.2 Temporal formulas
+
+A formula holds at a position. Everything of sections 3 to 5 holds at a
+position as it does in that position's state, with the fixed relations
+the same at every position. A formula is true of a trace when it holds at
+position 0.
+
+| Written | Holds at `p` when |
+|---|---|
+| `e'` (an expression) | denotes, at `p`, what `e` denotes at `p + 1` |
+| `after F` | `F` holds at `p + 1` |
+| `always F` | `F` holds at every `q >= p` |
+| `eventually F` | `F` holds at some `q >= p` |
+| `F until G` | `G` holds at some `q >= p`, and `F` at every `r` with `p <= r < q` |
+| `F releases G` | `not (not F until not G)` holds |
+| `before F` | `p > 0` and `F` holds at `p - 1` |
+| `historically F` | `F` holds at every `q <= p` |
+| `once F` | `F` holds at some `q <= p` |
+| `F since G` | `G` holds at some `q <= p`, and `F` at every `r` with `q < r <= p` |
+| `F triggered G` | `not (not F since not G)` holds |
+
+### 13.3 Evaluating on a lasso
+
+The past depth of a formula is the greatest number of past operators
+(`before`, `historically`, `once`, `since`, `triggered`) nested in one
+another in it. With past depth `d` and period `P = L - j`, whether a
+formula holds at a position `p >= j + d * P` depends only on
+`(p - j) mod P`. So the evaluator works on the positions `0` to `N - 1`,
+`N = j + (d + 1) * P`, with the next position of `N - 1` being `N - P`. A
+future operator at `p` walks forward from `p` until a position repeats; a
+past operator walks back to 0. The evaluator checks a trace as it checks an
+instance ([section 7](#7-the-evaluator)), relations being looked for in
+the fixed instance and in every state.
+
+| Code | When | Message carries |
+|---|---|---|
+| `trace.no_states` | a trace with no states | |
+| `trace.loop` | a loop target that is not a state | the target, `L` |
+| `trace.relations` | the states do not all give tuple sets to the same changing relations, or a state gives one to a fixed relation | the relation |
+
+### 13.4 Finding traces
+
+A command with changing relations or temporal operators has a limit `S`
+on steps, 10 unless the command says otherwise, as Alloy's is
+(`ScopeComputer.java`, `maxtrace`). For `L` from 1 to `S`, and for each
+`L` every `j` from 0 to `L - 1`, it solves the static problem "a trace of
+`L` states looping to `j` satisfies the formula". The first problem with
+an instance gives the answer, so the trace found is the shortest, and of
+those the one that loops back earliest. A command with no changing
+relation solves only `L = 1`.
+
+In the circuit (section 12.3), a changing relation has one table per
+state, and its primary variables come block by block, state by state, at
+its place in bounds order. The value of a formula is computed per
+position, on the positions of section 13.3, with `and` for "every" and
+`or` for "some" over the positions the definition visits.
+
+Skolemization (section 12.2) stops below a temporal operator and below a
+prime: a skolem relation is fixed, and stands for a witness at position 0.
+
+The verdicts of section 12.1 hold with "within the bounds" read as "within
+the bounds and with at most `S` states": `holds` says no counterexample
+trace exists up to `S` states, and `vacuous` that no trace of the rules
+does.
+
+### 13.5 Actions and frames
+
+The model builder declares changing relations and actions (R22). A
+changing set, top-level or a subset, has its atoms as a fixed set does;
+which of them it holds may change. A changing relation's facts from its
+declaration, being inside its parent or its columns and its multiplicity,
+hold in every state. An action
+has a name, parameters each ranging over a set, a guard, and effects on
+changing relations: `add(r, e)` gives `r' = r + e`, `remove(r, e)` gives
+`r' = r - e`, and `set(r, e)` gives `r' = e`. Effects on one relation
+combine in the order written. Every changing relation the action does not
+name stays as it was: `r' = r`. That is the frame.
+
+That the action happens with arguments `a1, ..., ak` is the formula
+`guard and effects and frame` with the parameters bound to them. A step is
+one action happening with some arguments, or a step where every changing
+relation stays the same. The builder adds the fact `always (some step)`
+when the model has actions.
+
+Each step of a trace found is labelled with the first action, in
+declaration order, and the first arguments, in tuple order, that happen at
+it, or with "nothing changed". Step `k` is the one out of state `k`: to
+state `k + 1`, or for the last state, back to the loop target. The
+evaluator decides it, at position `k` with the parameters bound to the
+arguments.
+
+### 13.6 Worked examples
+
+Each line is a test. The universe is `(A)`, `s` is a changing set, and the
+trace has three states looping to state 1: `s` is `{}`, `{A}`, `{}`, so the
+positions show `{}`, `{A}`, `{}`, `{A}`, `{}`, and so on.
+
+| Formula | Value |
+|---|---|
+| `some s` | false |
+| `after some s` | true |
+| `eventually some s` | true |
+| `always some s` | false |
+| `always eventually some s` | true |
+| `eventually always some s` | false |
+| `no s until some s` | true |
+| `some s releases no s` | false |
+| `once some s` | false |
+| `after once some s` | true |
+| `after after before some s` | true |
+| `eventually historically no s` | true |
+| `always (some s implies before no s)` | true |
+| `after (no s since some s)` | true |
+| `some s triggered no s` | true |
+| `s' = s` | false |
+| `always not (s' = s)` | true |

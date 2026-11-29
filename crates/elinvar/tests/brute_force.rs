@@ -36,6 +36,7 @@ fn solver_set(b: &Bounds, f: &Formula) -> BTreeSet<String> {
                 out.insert(key(&user));
             }
             Next::Done => return out,
+            Next::Trace(_) => panic!("these problems have no changing relation"),
             Next::Unknown => panic!("unlimited budget ran out"),
         }
     }

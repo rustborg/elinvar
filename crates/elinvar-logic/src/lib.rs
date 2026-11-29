@@ -27,15 +27,18 @@ mod enumerate;
 mod error;
 mod eval;
 mod relation;
+mod trace;
 mod universe;
 
 pub use ast::{
-    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier, UnaryOp,
+    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
+    TemporalBinaryOp, TemporalOp, UnaryOp,
 };
 pub use bounds::{Bounds, Instance};
-pub use check::{Against, check_expr, check_formula};
-pub use enumerate::{Instances, count, instances};
+pub use check::{Against, check_expr, check_formula, check_formula_bound};
+pub use enumerate::{Instances, count, count_traces, instances, traces};
 pub use error::{CODES, Code, Error, Place, explain};
-pub use eval::{evaluate, evaluate_expr};
+pub use eval::{evaluate, evaluate_expr, evaluate_trace, evaluate_trace_at};
 pub use relation::{Relation, Variable};
+pub use trace::Trace;
 pub use universe::{Tuple, TupleSet, Universe};

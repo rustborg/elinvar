@@ -142,7 +142,10 @@ fn approximate(e: &Expr, vars: &mut Vec<(Variable, Expr)>) -> Expr {
             product.expect("a checked comprehension has a declaration")
         }
         ExprKind::IfThenElse(_, a, b) => approximate(a, vars).union(&approximate(b, vars)),
-        _ => e.clone(),
+        // Every relation holds its upper bound in every state, so the next
+        // state's value is approximated as the current one's.
+        ExprKind::Prime(a) => approximate(a, vars),
+        ExprKind::Relation(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => e.clone(),
     }
 }
 
@@ -177,7 +180,8 @@ pub fn substitute_expr(e: &Expr, map: &[(Variable, Expr)], memo: &mut Memo<Expr>
             &substitute_expr(a, map, memo),
             &substitute_expr(b, map, memo),
         ),
-        _ => e.clone(),
+        ExprKind::Prime(a) => substitute_expr(a, map, memo).prime(),
+        ExprKind::Relation(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => e.clone(),
     };
     memo.insert(id, out.clone());
     out
@@ -234,7 +238,11 @@ pub fn substitute_formula(
             substitute_decls(decls, map, &mut em),
             &substitute_formula(body, map, memo),
         ),
-        _ => f.clone(),
+        FormulaKind::Temporal(op, g) => substitute_formula(g, map, memo).temporal(*op),
+        FormulaKind::TemporalBinary(op, a, b) => {
+            substitute_formula(a, map, memo).temporal_binary(*op, &substitute_formula(b, map, memo))
+        }
+        FormulaKind::Constant(_) => f.clone(),
     };
     memo.insert(id, out.clone());
     out

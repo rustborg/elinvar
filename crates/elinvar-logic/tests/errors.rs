@@ -217,23 +217,26 @@ fn errors_serialize_with_code_fix_and_place() {
     assert!(v["place"]["line"].as_u64().unwrap() > 0);
 }
 
-/// Every code in the table of LOGIC.md section 6 is in `CODES`, and every
-/// code in `CODES` is in the table.
+/// Every code in the tables of LOGIC.md, but the model builder's, is in
+/// `CODES`, and every code in `CODES` is in a table.
 #[test]
 fn codes_match_the_spec() {
     let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/LOGIC.md"))
         .unwrap();
-    let section = spec
-        .split("## 6. Errors")
-        .nth(1)
-        .unwrap()
-        .split("## 7.")
-        .next()
-        .unwrap();
-    let in_spec: Vec<&str> = section
+    let is_code = |c: &&str| {
+        c.split_once('.').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && a.chars().all(|ch| ch.is_ascii_lowercase())
+                && !b.is_empty()
+                && b.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')
+        })
+    };
+    let in_spec: Vec<&str> = spec
         .lines()
         .filter_map(|l| l.strip_prefix("| `"))
         .filter_map(|l| l.split('`').next())
+        .filter(is_code)
+        .filter(|c| !c.starts_with("model."))
         .collect();
     let mut in_code: Vec<&str> = CODES.iter().map(|c| c.code).collect();
     let mut sorted_spec = in_spec.clone();

@@ -5,12 +5,14 @@
 //! sorted sets of tuple indices. No caching, no shortcut, no optimization.
 
 use crate::ast::{
-    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier, UnaryOp,
+    BinaryOp, Decl, Expr, ExprKind, Formula, FormulaKind, Multiplicity, Quantifier,
+    TemporalBinaryOp, TemporalOp, UnaryOp,
 };
 use crate::bounds::Instance;
 use crate::check::{Against, check_expr, check_formula};
 use crate::error::Error;
 use crate::relation::Variable;
+use crate::trace::Trace;
 use crate::universe::{TupleSet, capacity};
 use std::collections::BTreeSet;
 
@@ -23,7 +25,22 @@ pub fn evaluate(instance: &Instance, formula: &Formula) -> Result<bool, Vec<Erro
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(Evaluator::new(instance).formula(formula))
+    Ok(evaluate_checked(instance, formula))
+}
+
+/// The truth value of a formula with no free variables on a trace: whether
+/// it holds at position 0 (LOGIC.md 13.2).
+pub fn evaluate_trace(trace: &Trace, formula: &Formula) -> Result<bool, Vec<Error>> {
+    let errors = check_formula(formula, Against::Trace(trace));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(evaluate_trace_checked(
+        trace.fixed(),
+        trace.states(),
+        trace.loop_to(),
+        formula,
+    ))
 }
 
 /// The tuple set an expression with no free variables denotes in an
@@ -33,7 +50,7 @@ pub fn evaluate_expr(instance: &Instance, expr: &Expr) -> Result<TupleSet, Vec<E
     if !errors.is_empty() {
         return Err(errors);
     }
-    let set = Evaluator::new(instance).expr(expr);
+    let set = Evaluator::new(instance, &[], 0, 0).expr(expr);
     Ok(TupleSet::from_indices(
         instance.universe(),
         set.arity,
@@ -44,7 +61,51 @@ pub fn evaluate_expr(instance: &Instance, expr: &Expr) -> Result<TupleSet, Vec<E
 /// Evaluates a formula already checked against an instance with the same
 /// relations.
 pub(crate) fn evaluate_checked(instance: &Instance, formula: &Formula) -> bool {
-    Evaluator::new(instance).formula(formula)
+    Evaluator::new(instance, &[], 0, formula.past_depth()).formula(formula)
+}
+
+/// Whether a formula holds on a trace at position `position`, with each
+/// variable of `bindings` bound to an atom (LOGIC.md 13.5, for labelling
+/// the steps of a trace). Its free variables must all be bound there.
+pub fn evaluate_trace_at(
+    trace: &Trace,
+    formula: &Formula,
+    position: usize,
+    bindings: &[(Variable, usize)],
+) -> Result<bool, Vec<Error>> {
+    let vars: Vec<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
+    let errors = crate::check::check_formula_bound(formula, Against::Trace(trace), &vars);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut ev = Evaluator::new(
+        trace.fixed(),
+        trace.states(),
+        trace.loop_to(),
+        formula.past_depth(),
+    );
+    // Positions past the evaluator's own range repeat its last period.
+    let mut p = position;
+    while p >= ev.positions {
+        p -= ev.period;
+    }
+    ev.pos = p;
+    ev.env = bindings
+        .iter()
+        .map(|(v, a)| (v.clone(), *a as u64))
+        .collect();
+    Ok(ev.formula(formula))
+}
+
+/// Evaluates a formula already checked against a trace with the same
+/// relations.
+pub(crate) fn evaluate_trace_checked(
+    fixed: &Instance,
+    states: &[Instance],
+    loop_to: usize,
+    formula: &Formula,
+) -> bool {
+    Evaluator::new(fixed, states, loop_to, formula.past_depth()).formula(formula)
 }
 
 struct Set {
@@ -52,19 +113,78 @@ struct Set {
     indices: BTreeSet<u64>,
 }
 
+/// The evaluator works on the positions `0` to `positions - 1` of LOGIC.md
+/// 13.3. A static instance is a trace of one state looping to itself, with
+/// every relation in `fixed` and no states.
 struct Evaluator<'a> {
-    instance: &'a Instance,
+    fixed: &'a Instance,
+    states: &'a [Instance],
+    len: usize,
+    loop_to: usize,
+    period: usize,
+    positions: usize,
+    pos: usize,
     n: u64,
     env: Vec<(Variable, u64)>,
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(instance: &'a Instance) -> Evaluator<'a> {
+    fn new(
+        fixed: &'a Instance,
+        states: &'a [Instance],
+        loop_to: usize,
+        past_depth: usize,
+    ) -> Evaluator<'a> {
+        let len = states.len().max(1);
+        let period = len - loop_to;
         Evaluator {
-            instance,
-            n: instance.universe().size() as u64,
+            fixed,
+            states,
+            len,
+            loop_to,
+            period,
+            positions: loop_to + (past_depth + 1) * period,
+            pos: 0,
+            n: fixed.universe().size() as u64,
             env: Vec::new(),
         }
+    }
+
+    fn next(&self, p: usize) -> usize {
+        if p + 1 < self.positions {
+            p + 1
+        } else {
+            self.positions - self.period
+        }
+    }
+
+    fn state_at(&self, p: usize) -> usize {
+        if p < self.len {
+            p
+        } else {
+            self.loop_to + (p - self.loop_to) % self.period
+        }
+    }
+
+    /// The positions from `p` on, until one repeats.
+    fn forward(&self, p: usize) -> Vec<usize> {
+        let mut seq = vec![p];
+        let mut q = p;
+        loop {
+            q = self.next(q);
+            if seq.contains(&q) {
+                return seq;
+            }
+            seq.push(q);
+        }
+    }
+
+    fn at<T>(&mut self, p: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let old = self.pos;
+        self.pos = p;
+        let out = f(self);
+        self.pos = old;
+        out
     }
 
     /// `n^k`. Capacity was checked for every arity in the formula.
@@ -82,8 +202,10 @@ impl<'a> Evaluator<'a> {
         let arity = Self::arity(e);
         let indices: BTreeSet<u64> = match e.kind() {
             ExprKind::Relation(r) => self
-                .instance
-                .get(r)
+                .states
+                .get(self.state_at(self.pos))
+                .and_then(|s| s.get(r))
+                .or_else(|| self.fixed.get(r))
                 .expect("missing relations are rejected before evaluation")
                 .indices
                 .clone(),
@@ -134,6 +256,10 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.expr(b).indices
                 }
+            }
+            ExprKind::Prime(a) => {
+                let next = self.next(self.pos);
+                self.at(next, |ev| ev.expr(a)).indices
             }
         };
         Set { arity, indices }
@@ -290,6 +416,82 @@ impl<'a> Evaluator<'a> {
                     Quantifier::One => true_count == 1,
                     Quantifier::Lone => true_count <= 1,
                 }
+            }
+            FormulaKind::Temporal(op, g) => self.temporal(*op, g),
+            FormulaKind::TemporalBinary(op, a, b) => self.temporal_binary(*op, a, b),
+        }
+    }
+
+    /// LOGIC.md 13.2, on the positions of 13.3.
+    fn temporal(&mut self, op: TemporalOp, g: &Formula) -> bool {
+        let p = self.pos;
+        match op {
+            TemporalOp::After => {
+                let q = self.next(p);
+                self.at(q, |ev| ev.formula(g))
+            }
+            TemporalOp::Always => self
+                .forward(p)
+                .into_iter()
+                .all(|q| self.at(q, |ev| ev.formula(g))),
+            TemporalOp::Eventually => self
+                .forward(p)
+                .into_iter()
+                .any(|q| self.at(q, |ev| ev.formula(g))),
+            TemporalOp::Before => p > 0 && self.at(p - 1, |ev| ev.formula(g)),
+            TemporalOp::Historically => (0..=p).all(|q| self.at(q, |ev| ev.formula(g))),
+            TemporalOp::Once => (0..=p).any(|q| self.at(q, |ev| ev.formula(g))),
+        }
+    }
+
+    fn temporal_binary(&mut self, op: TemporalBinaryOp, f: &Formula, g: &Formula) -> bool {
+        let p = self.pos;
+        match op {
+            TemporalBinaryOp::Until => {
+                for q in self.forward(p) {
+                    if self.at(q, |ev| ev.formula(g)) {
+                        return true;
+                    }
+                    if !self.at(q, |ev| ev.formula(f)) {
+                        return false;
+                    }
+                }
+                false
+            }
+            TemporalBinaryOp::Releases => {
+                // LOGIC.md 13.2: not (not f until not g).
+                for q in self.forward(p) {
+                    if !self.at(q, |ev| ev.formula(g)) {
+                        return false;
+                    }
+                    if self.at(q, |ev| ev.formula(f)) {
+                        return true;
+                    }
+                }
+                true
+            }
+            TemporalBinaryOp::Since => {
+                for q in (0..=p).rev() {
+                    if self.at(q, |ev| ev.formula(g)) {
+                        return true;
+                    }
+                    if !self.at(q, |ev| ev.formula(f)) {
+                        return false;
+                    }
+                }
+                false
+            }
+            TemporalBinaryOp::Triggered => {
+                // LOGIC.md 13.2: not (not f since not g).
+                for q in (0..=p).rev() {
+                    if !self.at(q, |ev| ev.formula(g)) {
+                        return false;
+                    }
+                    if self.at(q, |ev| ev.formula(f)) {
+                        return true;
+                    }
+                }
+                true
             }
         }
     }

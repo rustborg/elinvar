@@ -9,8 +9,8 @@ Updated 2026-11-28.
 
 ## Now
 
-Phase 3, time: changing relations, temporal formulas, traces, the evaluator on traces,
-actions with frames (R19 to R22). LOGIC.md is extended first.
+Phase 4, answers: results as data with schemas, error codes with fixes, stories,
+shrinking (R23 to R26, R30 to R33).
 
 Carried over from phase 0: CI has not yet run `cargo x verify` on the three platforms.
 `verify` has passed on macOS only (decided 2026-11-28 to go ahead meanwhile), and the first
@@ -20,10 +20,12 @@ Owed from phase 2: the first instances are golden files, but they are compared o
 platforms only once CI runs; `cargo x oracle` is not written (no Java); one corpus command
 is slow ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
 
+Owed from phase 3: the temporal models `leader` and `leader_events`, which open
+`util/ordering`, are not translated.
+
 ## Next, in order
 
-1. Phase 4, answers: results as data, stories, shrinking.
-2. Phase 5, the agent door: Alloy text, the command line, MCP.
+1. Phase 5, the agent door: Alloy text, the command line, MCP.
 
 ## Not now
 
@@ -33,6 +35,11 @@ is slow ([CORPUS.md section 6](docs/CORPUS.md#6-the-first-ten)).
 
 ## Done lately
 
+- 2026-11-28: phase 3. Changing relations, the ten temporal operators and the prime,
+  traces as lassos, the evaluator on traces, finding the shortest trace, actions with
+  frames, and labelled steps. The solver agrees with brute force on 300 random temporal
+  problems; the README's sharing hole is found as a shortest trace and its fixed sibling
+  holds; two of Alloy's temporal models agree with their reasoned answers.
 - 2026-11-28: phase 2. `elinvar` finds instances: skolemization, the circuit, clauses,
   Elinvar's own CDCL solver, symmetry breaking, `run`, `check` with `holds` told from
   `vacuous`, budgets, the next instance, the referee, and the model builder. The solver

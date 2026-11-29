@@ -9,7 +9,8 @@ It is a relational model finder in Rust, inspired by
 [Alloy](https://alloytools.org/), and built for coding agents first: one
 command, a verdict as data, and a short story when a promise breaks.
 
-The relational core, its evaluator, and finding with a SAT solver are built.
+The relational core, its evaluator, finding with a SAT solver, and time are
+built.
 The rest of this book is the plan.
 
 ## Reading this book
@@ -34,8 +35,8 @@ sections they summarize, and where the two disagree, the specification wins.
 | 0 | workspace, verbs, laws, the design | done, but for a first CI run |
 | 1 | the relational core and the evaluator | done |
 | 2 | finding: translation, solver, `run` and `check` | done |
-| 3 | time: changing relations, traces | now |
-| 4 | answers: results as data, stories, the smallest counterexample | later |
+| 3 | time: changing relations, traces | done |
+| 4 | answers: results as data, stories, the smallest counterexample | now |
 | 5 | the agent door: Alloy text, the command line, MCP | later |
 
 The plan by phase, with what closes each, is the

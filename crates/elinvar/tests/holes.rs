@@ -79,3 +79,83 @@ fn access() {
         .unwrap();
     assert_eq!(out.verdict, Verdict::Holds);
 }
+
+/// The sharing model of corpus/holes/sharing.als, with rule 3 as given.
+fn sharing(note_needs_access: bool) -> (Model, Expr, Expr, Expr, elinvar::Action) {
+    let mut m = Model::new();
+    let person = m.set("Person");
+    let item = m.set("Item");
+    let owner = m.field_with("owner", &item, Multiplicity::One, &person);
+    let follows = m.changing_field("follows", &person, &person);
+    let shared = m.changing_field("shared", &item, &person);
+    let notes = m.changing_field("notes", &item, &person);
+    // canOpen: owner + (shared & owner.~follows)
+    let can_open = owner.union(&shared.intersection(&owner.join(&follows.transpose())));
+    m.fact(shared.no().and(&notes.no()));
+    m.action("share", [&item, &person], |step, [i, p]| {
+        step.when(i.join(&owner).is_in(&p.join(&follows)));
+        step.add(&shared, i.product(&p));
+    });
+    m.action("unfollow", [&person, &person], |step, [p, q]| {
+        step.when(q.is_in(&p.join(&follows)));
+        step.remove(&follows, p.product(&q));
+    });
+    let note = m.action("note", [&item, &person], |step, [i, p]| {
+        if note_needs_access {
+            step.when(p.is_in(&i.join(&can_open)));
+        } else {
+            step.when(p.is_in(&i.join(&shared))); // rule 3 forgot the follow
+        }
+        step.add(&notes, i.product(&p));
+    });
+    (m, item, person, can_open, note)
+}
+
+fn notes_need_access(
+    item: &Expr,
+    person: &Expr,
+    can_open: &Expr,
+    note: &elinvar::Action,
+) -> Formula {
+    let (i, ie) = var("i");
+    let (p, pe) = var("p");
+    Formula::all(
+        vec![Decl::new(&i, item), Decl::new(&p, person)],
+        &note
+            .happens(&[&ie, &pe])
+            .implies(&pe.is_in(&ie.join(can_open))),
+    )
+    .always()
+}
+
+#[test]
+fn sharing_hole_is_a_three_step_trace() {
+    // corpus/holes/sharing.als: check NotesNeedAccess for 3 but 6 steps.
+    let (m, item, person, can_open, note) = sharing(false);
+    let promise = notes_need_access(&item, &person, &can_open, &note);
+    let out = m.check(&promise).scope(3).steps(6).solve().unwrap();
+    assert_eq!(out.verdict, Verdict::Counterexample);
+    // The shortest trace has four states: nothing can break the promise
+    // before an item is shared, a follow ended, and a note left. Which
+    // order of steps comes first is the solver's; the README's order, with
+    // the promise broken at the earliest step, is shrinking's to find
+    // (DESIGN.md section 9.6).
+    assert_eq!(out.trace.unwrap().states().len(), 4);
+    let actions: Vec<Option<&str>> = out.labels.iter().map(|l| l.action.as_deref()).collect();
+    assert_eq!(actions[0], Some("share"), "{:?}", out.labels);
+    let unfollow = actions.iter().position(|a| *a == Some("unfollow"));
+    let last_note = actions.iter().rposition(|a| *a == Some("note"));
+    assert!(
+        matches!((unfollow, last_note), (Some(u), Some(n)) if u < n),
+        "{:?}",
+        out.labels
+    );
+}
+
+#[test]
+fn sharing_sibling_holds() {
+    let (m, item, person, can_open, note) = sharing(true);
+    let promise = notes_need_access(&item, &person, &can_open, &note);
+    let out = m.check(&promise).scope(3).steps(6).solve().unwrap();
+    assert_eq!(out.verdict, Verdict::Holds);
+}

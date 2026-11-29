@@ -558,3 +558,246 @@ fn mark_sweep_gc() {
         Verdict::Holds,
     );
 }
+
+#[test]
+fn trash() {
+    // examples/temporal/trash.als. Reasoning: a file enters the trash only
+    // by `delete`, leaves it by `restore` or `empty`, and `empty` is the
+    // only step that removes files, so every assertion holds; the facts
+    // allow traces, so the verdicts are holds. Its `for 1.. steps`
+    // commands ask for unbounded traces, which Elinvar does not do
+    // (REQUIREMENTS.md section 6); they are run here with the default limit
+    // of 10 steps.
+    let mut m = Model::new();
+    let file = m.changing_set("File");
+    let trash = m.changing_subset("Trash", &file);
+    m.fact(trash.no());
+    let delete = m.action("delete", [&file], |s, [f]| {
+        s.when(f.is_in(&trash).not());
+        s.add(&trash, f);
+    });
+    let restore = m.action("restore", [&file], |s, [f]| {
+        s.when(f.is_in(&trash));
+        s.remove(&trash, f);
+    });
+    let empty = m.action("empty", [], |s, []| {
+        s.when(trash.some());
+        s.set(&trash, Expr::none());
+        s.set(&file, file.difference(&trash));
+    });
+    expect(
+        "trash run example",
+        m.run(&Formula::truth()).scope(3),
+        Verdict::Found,
+    );
+    let (f, fe) = var("f");
+    let restore_after_delete = all(
+        &[(&f, &file)],
+        &restore
+            .happens(&[&fe])
+            .implies(&delete.happens(&[&fe]).once()),
+    )
+    .always();
+    expect(
+        "trash check restoreAfterDelete for 10 steps",
+        m.check(&restore_after_delete).scope(3).steps(10),
+        Verdict::Holds,
+    );
+    let delete_all = file
+        .is_in(&trash)
+        .and(&empty.happens(&[]))
+        .implies(&file.no().always().after())
+        .always();
+    expect(
+        "trash check deleteAll",
+        m.check(&delete_all).scope(3),
+        Verdict::Holds,
+    );
+    expect(
+        "trash check Exercise1",
+        m.check(&file.prime().is_in(&file).always()).scope(3),
+        Verdict::Holds,
+    );
+    expect(
+        "trash check Exercise2",
+        m.check(
+            &file
+                .prime()
+                .equals(&file)
+                .not()
+                .implies(&empty.happens(&[]))
+                .always(),
+        )
+        .scope(3),
+        Verdict::Holds,
+    );
+    let never_delete = all(&[(&f, &file)], &delete.happens(&[&fe]).not()).always();
+    expect(
+        "trash check Exercise3",
+        m.check(&never_delete.implies(&empty.happens(&[]).not().always()))
+            .scope(3),
+        Verdict::Holds,
+    );
+    expect(
+        "trash check Exercise4",
+        m.check(&file.no().implies(&file.no().always()).always())
+            .scope(3),
+        Verdict::Holds,
+    );
+    // restoreEnabled[f] is f in Trash.
+    let possible = all(
+        &[(&f, &file)],
+        &delete.happens(&[&fe]).implies(
+            &empty
+                .happens(&[])
+                .or(&restore.happens(&[&fe]))
+                .releases(&fe.is_in(&trash))
+                .after(),
+        ),
+    )
+    .always();
+    expect(
+        "trash check restoreIsPossibleBeforeEmpty for 3 but 10 steps",
+        m.check(&possible).scope(3),
+        Verdict::Holds,
+    );
+}
+
+/// examples/temporal/buffer.als, as a model with its actions.
+struct Buffer {
+    m: Model,
+    value: Expr,
+    read: Expr,
+    content: Expr,
+    send: elinvar::Action,
+    receive: elinvar::Action,
+}
+
+fn buffer_model() -> Buffer {
+    let mut m = Model::new();
+    let value = m.set("Value");
+    let buffer = m.set("Buffer");
+    let succ = m.field_with("succ", &buffer, Multiplicity::One, &buffer);
+    let content = m.changing_field_with("content", &buffer, Multiplicity::Lone, &value);
+    let read = m.changing_subset("read", &buffer);
+    let write = m.changing_subset("write", &buffer);
+    m.fact(read.one().and(&write.one()).always());
+    let (b, be) = var("b");
+    m.fact(all(
+        &[(&b, &buffer)],
+        &buffer.is_in(&be.join(&succ.closure())),
+    ));
+    m.fact(read.equals(&write).and(&content.no()));
+    let send = m.action("send", [&value], |s, [v]| {
+        s.when(write.join(&content).no());
+        s.add(&content, write.product(&v));
+        s.set(&write, write.join(&succ));
+    });
+    let receive = m.action("receive", [&value], |s, [v]| {
+        s.when(read.join(&content).some());
+        s.when(v.equals(&read.join(&content)));
+        s.remove(&content, read.product(&v));
+        s.set(&read, read.join(&succ));
+    });
+    Buffer {
+        m,
+        value,
+        read,
+        content,
+        send,
+        receive,
+    }
+}
+
+impl Buffer {
+    /// receiveWeakFairness
+    fn fairness(&self, v: &Variable, ve: &Expr) -> Formula {
+        let enabled = self
+            .read
+            .join(&self.content)
+            .some()
+            .and(&self.read.join(&self.content).equals(ve));
+        all(
+            &[(v, &self.value)],
+            &enabled
+                .always()
+                .eventually()
+                .implies(&self.receive.happens(&[ve]).eventually().always()),
+        )
+    }
+}
+
+#[test]
+fn buffer_runs() {
+    // examples/temporal/buffer.als: the facts allow traces, and weak
+    // fairness is satisfiable.
+    let b = buffer_model();
+    expect(
+        "buffer run",
+        b.m.run(&Formula::truth()).scope(3),
+        Verdict::Found,
+    );
+    let (v, ve) = var("v");
+    expect(
+        "buffer run receiveWeakFairness",
+        b.m.run(&b.fairness(&v, &ve)).scope(3),
+        Verdict::Found,
+    );
+}
+
+/// examples/temporal/buffer.als, its checks. Reasoning: a cell is written
+/// only when empty and read in the order written, so values leave in the
+/// order they came, and only values that were sent; with weak fairness on
+/// receiving, a value sent is received. Every assertion holds. Each takes
+/// several seconds in a release build (CORPUS.md section 6).
+#[test]
+#[ignore = "slow: about 20 s in a release build; run by `cargo x corpus`"]
+fn buffer_checks() {
+    let b = buffer_model();
+    let (m, value, send, receive) = (&b.m, &b.value, &b.send, &b.receive);
+    let (v, ve) = var("v");
+    let received_was_sent = all(
+        &[(&v, value)],
+        &receive
+            .happens(&[&ve])
+            .implies(&send.happens(&[&ve]).once())
+            .always(),
+    );
+    expect(
+        "buffer check everyReceivedValueWasSent for 4",
+        m.check(&received_was_sent).scope(4),
+        Verdict::Holds,
+    );
+    let (x, xe) = var("x");
+    let (y, ye) = var("y");
+    let order = all(
+        &[(&x, value), (&y, value)],
+        &receive
+            .happens(&[&xe])
+            .and(&receive.happens(&[&ye]).once())
+            .implies(
+                &send
+                    .happens(&[&xe])
+                    .and(&send.happens(&[&ye]).once())
+                    .once(),
+            )
+            .always(),
+    );
+    expect(
+        "buffer check orderIsPreserved for 3",
+        m.check(&order).scope(3),
+        Verdict::Holds,
+    );
+    let delivered = b.fairness(&v, &ve).implies(&all(
+        &[(&v, value)],
+        &send
+            .happens(&[&ve])
+            .implies(&receive.happens(&[&ve]).eventually())
+            .always(),
+    ));
+    expect(
+        "buffer check everySentValueWillBeReceived for 3",
+        m.check(&delivered).scope(3),
+        Verdict::Holds,
+    );
+}

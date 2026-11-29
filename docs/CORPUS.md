@@ -1,7 +1,8 @@
 # The corpus
 
-Status: phase 2, 2026-11-28. Ten models are translated and agree with
-their expected answers ([section 6](#6-the-first-ten)); two planted holes are found.
+Status: phase 3, 2026-11-28. Twelve models are translated and agree with
+their expected answers ([section 6](#6-the-first-ten)), two of them temporal; three planted
+holes are found, the README's sharing example among them.
 
 Elinvar never runs Alloy to build or test ([AGENTS.md](../AGENTS.md) law 2), so part of
 its evidence is a corpus of models with answers that Alloy gave once and
@@ -106,6 +107,7 @@ skolemization.
 ```
 corpus/holes/hierarchy.als             planted holes, Elinvar's own, as Alloy
 corpus/holes/access.als                text with `expect` lines
+corpus/holes/sharing.als               the README's example, a trace
 crates/elinvar/tests/corpus.rs         Alloy's models in Rust, each citing its
                                        .als file at the pinned commit, with its
                                        expected answers and where they come from
@@ -237,6 +239,11 @@ build.
 | `examples/toys/ceilingsAndFloors` | 5 | `expect` lines | 75 s at scope 10, 28 ms at 6 |
 | `book/chapter2/addressBook1a` | 1 | an empty predicate: any case | under 1 ms |
 | `examples/systems/marksweepgc` | 3 | `expect` lines | 2 ms |
+| `examples/temporal/trash` | 8 | reasoning in `corpus.rs`; its two `for 1.. steps` commands, which ask for unbounded traces, are run with 10 steps | 0.6 s |
+| `examples/temporal/buffer` | 5 | reasoning in `corpus.rs` | 10 s |
+
+The other two temporal models, `leader` and `leader_events`, open
+`util/ordering` and are not translated yet.
 
 One command is slow. `check BelowToo'' for 10` of `ceilingsAndFloors` is a
 counting argument in disguise: injective floors and ceilings among as many
@@ -245,4 +252,5 @@ principle's. Elinvar's solver takes 1.4 s at scope 8, 3 to 20 s at 9, and
 75 to 150 s at 10 on that machine, the spread from run to run being the
 machine's load, not the answer, which is the same every time. It is marked
 slow, so `cargo x test` skips it and `cargo x corpus` runs it. Stronger
-symmetry breaking is the known remedy and is not done.
+symmetry breaking is the known remedy and is not done. The three checks of
+`buffer`, 3 to 10 s each, are marked slow too.
