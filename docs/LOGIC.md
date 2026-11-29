@@ -604,6 +604,19 @@ builder turns them into bounds and facts (R11).
   order, `first` the first of them and `next` each to the one after. This is
   the order Alloy fixes for `util/ordering` whatever symmetry breaking says
   (DESIGN.md section 7.5).
+- A set that extends another may have a scope too, as in Alloy
+  (`ScopeComputer` and `BoundsComputer` at `59ba203`). It gets no atoms of
+  its own: its command has the fact that it has at most `k` atoms, or
+  exactly `k`, stated as `BoundsComputer.size` states it: `no s or some
+  v1, ..., vk: s | s = v1 + ... + vk`, with the `vi` disjoint for exactly
+  `k`, `lone s` and `one s` for 1, and `no s` for 0. A scope of at least
+  the parent's atoms adds nothing, as Alloy's does not. The atoms of the
+  extensions with an exact scope must fit in their top-level set, which
+  grows to hold them; and an abstract top-level set without a scope of its
+  own, each of whose extensions has a scope or is `one`, holds at most
+  their sum; and of an abstract set with a scope, all of whose extensions
+  but one have a scope or are `one`, the one left has the difference, or 0
+  (`derive_abstract_scope`).
 - `Int`, the set of integer atoms ([section 16](#16-integers)), is a top-level set that holds,
   in each command, exactly one atom for each integer of the command's
   bitwidth, named by it and from the least: `-8` to `7` at the default
@@ -897,8 +910,8 @@ not found (model text given without a file, as over MCP, has none), an ordering 
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature (such as one over
 `univ`), an overloaded field or an ordering's function whose meaning the type
-does not settle, scopes on sets
-that are not top-level, `;` between formulas, and functions and predicates
+does not settle, scopes on signatures
+declared `in` another, `;` between formulas, and functions and predicates
 that call themselves. Each is
 `als.unsupported`, with the construct and the line.
 

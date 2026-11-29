@@ -200,6 +200,8 @@ struct Reader<'t> {
     var_types: Vec<(Variable, Vec<Vec<String>>)>,
     /// Each signature's parent, for its ancestors' fields.
     parents: Vec<(String, String)>,
+    /// Signatures declared `in` another: a scope cannot be given to them.
+    subset_sigs: Vec<String>,
     preds: Vec<&'t ParamsT>,
     funs: Vec<&'t ParamsT>,
     asserts: Vec<(&'t str, &'t Node)>,
@@ -617,6 +619,12 @@ fn read_inner(
         sigs: Vec::new(),
         fields: Vec::new(),
         var_types: Vec::new(),
+        subset_sigs: tree
+            .sigs
+            .iter()
+            .filter(|s| s.inside.is_some())
+            .flat_map(|s| s.names.iter().map(|(n, _)| n.clone()))
+            .collect(),
         parents: tree
             .sigs
             .iter()
@@ -1420,13 +1428,15 @@ impl<'t> Reader<'t> {
                     continue;
                 }
                 match self.sig(set) {
-                    // LOGIC.md 15.2: a scope on a signature that is not
-                    // top-level is an error of this command alone.
-                    Some(e) if self.top_name(&e).is_some_and(|t| t != e.to_string()) => {
+                    // LOGIC.md 15.2: a scope on a signature declared `in`
+                    // another is an error of this command alone.
+                    Some(_) if self.subset_sigs.contains(&self.resolve(set)) => {
                         unsupported.get_or_insert_with(|| {
                             als_error(
                                 "als.unsupported",
-                                format!("a scope on `{set}`, which is not a top-level signature"),
+                                format!(
+                                    "a scope on `{set}`, which is declared `in` another signature"
+                                ),
                                 self.place(*pos),
                             )
                         });

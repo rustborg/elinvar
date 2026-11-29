@@ -833,6 +833,34 @@ impl<'m> Command<'m> {
             })
             .collect();
         let all_one = !children.is_empty() && children.iter().all(|c| c.one);
+        // LOGIC.md 12.9: an extension's own scope, as ScopeComputer has it.
+        let scope_of = |j: usize| {
+            self.scopes
+                .iter()
+                .rev()
+                .find(|(e, _, _)| m.index_of(e) == Some(j))
+                .map(|(_, k, exact)| (*k, *exact))
+        };
+        let child_index = |c: &SetDecl| m.sets.iter().position(|t| t.relation == c.relation);
+        // Exactly scoped extensions must fit, as `one` ones do.
+        let exact_below: usize = children
+            .iter()
+            .filter_map(|c| child_index(c).and_then(scope_of))
+            .filter(|&(_, exact)| exact)
+            .map(|(k, _)| k)
+            .sum();
+        // derive_abstract_scope: an abstract set without a scope of its own,
+        // each of whose extensions has a scope or is `one`, has their sum.
+        let children_sum: Option<usize> = children
+            .iter()
+            .map(|c| {
+                if c.one {
+                    Some(1)
+                } else {
+                    child_index(c).and_then(scope_of).map(|(k, _)| k)
+                }
+            })
+            .sum();
         if s.ints {
             return Some((1usize << self.bitwidth.min(16), true));
         }
@@ -843,10 +871,95 @@ impl<'m> Command<'m> {
             // ScopeComputer.derive_abstract_scope: an abstract set without
             // its own scope, whose extensions are all `one`, has their sum.
             (SetKind::Top, None, _) if s.is_abstract && all_one => (children.len(), true),
+            (SetKind::Top, None, _)
+                if s.is_abstract && !children.is_empty() && children_sum.is_some() =>
+            {
+                (children_sum.unwrap_or(0), ordered)
+            }
             (SetKind::Top, None, Some(k)) => (k, ordered),
             (SetKind::Top, None, None) => return None,
         };
-        Some((k.max(ones), exact))
+        Some((k.max(ones + exact_below), exact))
+    }
+
+    /// ScopeComputer.derive_abstract_scope's second rule: an abstract set with
+    /// a scope, all of whose extensions but one have a scope and none is
+    /// `one`, gives the one left the difference (LOGIC.md 12.9).
+    fn derived_scopes(&self) -> Vec<(Expr, usize, bool)> {
+        let m = self.model;
+        let own = |j: usize| {
+            self.scopes
+                .iter()
+                .rev()
+                .find(|(e, _, _)| m.index_of(e) == Some(j))
+                .map(|(_, k, _)| *k)
+        };
+        let mut out = Vec::new();
+        for (i, s) in m.sets.iter().enumerate() {
+            if !s.is_abstract {
+                continue;
+            }
+            let Some(total) = own(i) else { continue };
+            let children: Vec<usize> = (0..m.sets.len())
+                .filter(|&j| {
+                    m.sets[j].kind
+                        == SetKind::Sub {
+                            parent: i,
+                            extends: true,
+                        }
+                })
+                .collect();
+            let missing: Vec<usize> = children
+                .iter()
+                .copied()
+                .filter(|&j| own(j).is_none() && !m.sets[j].one)
+                .collect();
+            if let [j] = missing.as_slice() {
+                let given: usize = children
+                    .iter()
+                    .filter(|&&c| c != *j)
+                    .map(|&c| {
+                        if m.sets[c].one {
+                            1
+                        } else {
+                            own(c).unwrap_or(0)
+                        }
+                    })
+                    .sum();
+                out.push((
+                    Expr::relation(&m.sets[*j].relation),
+                    total.saturating_sub(given),
+                    false,
+                ));
+            }
+        }
+        out
+    }
+
+    /// The facts of this command: the model's, and for each set that extends
+    /// another and has a scope, that it has at most (or exactly) that many
+    /// atoms, stated as Alloy's `BoundsComputer.size` states it at `59ba203`
+    /// (LOGIC.md 12.9).
+    pub fn facts(&self) -> Formula {
+        let m = self.model;
+        let mut fs = vec![m.all_facts()];
+        let mut done: Vec<usize> = Vec::new();
+        let mut scopes: Vec<(Expr, usize, bool)> = self.scopes.clone();
+        scopes.extend(self.derived_scopes());
+        for (e, k, exact) in scopes.iter().rev() {
+            let Some(i) = m.index_of(e) else { continue };
+            if done.contains(&i) || !matches!(m.sets[i].kind, SetKind::Sub { extends: true, .. }) {
+                continue;
+            }
+            done.push(i);
+            // A bound no smaller than the parent's atoms says nothing.
+            let room = self.size_of(m.top(i)).map_or(0, |(n, _)| n);
+            if !*exact && *k >= room {
+                continue;
+            }
+            fs.push(size_fact(e, *k, *exact));
+        }
+        Formula::and_all(fs)
     }
 
     pub(crate) fn top_sizes(&self) -> Vec<(Expr, String, usize, bool)> {
@@ -906,7 +1019,7 @@ impl<'m> Command<'m> {
     /// formula hold. The agent suite replays an agent's answer so (DESIGN.md
     /// section 9.8). A static instance is a trace of one state.
     pub fn witnessed_by(&self, trace: &Trace) -> Result<bool, Vec<Error>> {
-        let facts = self.model.all_facts();
+        let facts = self.facts();
         let f = if self.is_check {
             facts.and(&self.formula.not())
         } else {
@@ -956,9 +1069,10 @@ impl<'m> Command<'m> {
             sizes.push(size);
         }
         for (e, _, _) in &self.scopes {
+            // A top-level set, or one that extends another (LOGIC.md 12.9).
             let top = m
                 .index_of(e)
-                .is_some_and(|i| !matches!(m.sets[i].kind, SetKind::Sub { .. }));
+                .is_some_and(|i| !matches!(m.sets[i].kind, SetKind::Sub { extends: false, .. }));
             if !top {
                 errors.push(model_error(
                     "model.not_a_set",
@@ -1073,7 +1187,7 @@ impl<'m> Command<'m> {
     /// formulas.
     pub fn solve(&self) -> Result<Outcome, Vec<Error>> {
         let bounds = self.bounds()?;
-        let facts = self.model.all_facts();
+        let facts = self.facts();
         let mut out = if self.is_check {
             check(&bounds, &facts, &self.formula, &self.options)?
         } else {
@@ -1134,5 +1248,30 @@ impl Model {
                 }
             })
             .collect()
+    }
+}
+
+/// `s` has at most `k` atoms, or exactly `k`: `no s or some v1, ..., vk: s |
+/// s = v1 + ... + vk`, the `vi` disjoint when exact, as Alloy's
+/// `BoundsComputer.size` states it (LOGIC.md 12.9).
+fn size_fact(s: &Expr, k: usize, exact: bool) -> Formula {
+    match k {
+        0 => return s.no(),
+        1 => return if exact { s.one() } else { s.lone() },
+        _ => {}
+    }
+    let vars: Vec<Variable> = (1..=k).map(|j| Variable::new(format!("v{j}"))).collect();
+    let es: Vec<Expr> = vars.iter().map(Expr::variable).collect();
+    let mut sum = es[0].clone();
+    let mut disjoint = Vec::new();
+    for e in &es[1..] {
+        disjoint.push(e.intersection(&sum).no());
+        sum = e.union(&sum);
+    }
+    let decls: Vec<Decl> = vars.iter().map(|v| Decl::new(v, s)).collect();
+    if exact {
+        Formula::some(decls, &sum.equals(s).and(&Formula::and_all(disjoint)))
+    } else {
+        s.no().or(&Formula::some(decls, &sum.equals(s)))
     }
 }

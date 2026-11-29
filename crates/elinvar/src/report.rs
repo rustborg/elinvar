@@ -452,7 +452,7 @@ impl Command<'_> {
             }
         }
         if fully && let Ok(bounds) = cmd.bounds() {
-            let negated = self.model.all_facts().and(&self.formula.not());
+            let negated = self.facts().and(&self.formula.not());
             let (states, loop_to) = best
                 .trace
                 .as_ref()

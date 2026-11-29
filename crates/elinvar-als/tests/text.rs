@@ -451,3 +451,39 @@ fn integers_in_model_text() {
         vec![Some(Verdict::Holds), Some(Verdict::Found)]
     );
 }
+
+/// LOGIC.md 12.9: scopes on signatures that extend others, as Alloy's
+/// ScopeComputer and BoundsComputer give them.
+#[test]
+fn scopes_on_extensions() {
+    let verdicts = |text: &str| -> Vec<Option<Verdict>> {
+        let m = elinvar_als::read("t.als", text).unwrap();
+        m.commands
+            .iter()
+            .map(|c| m.command(c).report().verdict)
+            .collect()
+    };
+    assert_eq!(
+        verdicts(
+            "abstract sig T {} sig A extends T {} sig B extends T {}
+             -- at most 1 A, though T has room for 3
+             check { lone A } for 3 but 1 A
+             -- exactly 2 A: there are two
+             run { #A = 2 } for 3 but exactly 2 A
+             check { #A = 2 } for 3 but exactly 2 A
+             -- T has no scope, so it holds A's and B's: 1 + 2
+             check { #T =< 3 } for 1 A, 2 B
+             run { #T = 3 } for 1 A, 2 B
+             -- T has 2 and A has 2, so B has none
+             check { no B } for 2 T, 2 A"
+        ),
+        vec![
+            Some(Verdict::Holds),
+            Some(Verdict::Found),
+            Some(Verdict::Holds),
+            Some(Verdict::Holds),
+            Some(Verdict::Found),
+            Some(Verdict::Holds),
+        ]
+    );
+}
