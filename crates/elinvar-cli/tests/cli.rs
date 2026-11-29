@@ -99,7 +99,7 @@ fn explain_and_help() {
     ] {
         assert!(text.contains(code), "{code}");
     }
-    for verb in ["check", "run", "eval", "explain", "serve"] {
+    for verb in ["check", "run", "diff", "eval", "explain", "serve"] {
         let (code, text) = elinvar(&[verb, "--help"]);
         assert_eq!(code, 0, "{verb}");
         assert!(text.starts_with("elinvar"), "{verb}");
@@ -146,8 +146,52 @@ fn mcp_session() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["check", "run", "eval", "explain"]);
+    assert_eq!(names, ["check", "run", "diff", "eval", "explain"]);
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let result: Value = serde_json::from_str(text).unwrap();
     assert_eq!(result["verdict"], "counterexample");
+}
+
+#[test]
+fn diff_finds_tightened_loosened_diverged_and_equivalent() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v1 = dir.join("v1.als");
+    let v2 = dir.join("v2.als");
+    let v3 = dir.join("v3.als");
+    let v4 = dir.join("v4.als");
+    std::fs::write(&v1, "sig P { knows: set P }\nfact { no knows & iden }").unwrap();
+    std::fs::write(
+        &v2,
+        "sig P { knows: set P }\nfact { no knows & iden }\nfact { knows = ~knows }",
+    )
+    .unwrap();
+    std::fs::write(&v3, "sig P { knows: set P }\nfact { knows = ~knows }").unwrap();
+    std::fs::write(&v4, "sig P { knows: set P }\nfact { no (iden & knows) }").unwrap();
+
+    // v1 -> v2: tightened (new adds symmetry).
+    let (code, json) = elinvar(&["diff", v1.to_str().unwrap(), v2.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1);
+    let val: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(val["verdict"], "tightened");
+    assert_eq!(val["only_in_old"]["verdict"], "counterexample");
+    assert_eq!(val["only_in_new"]["verdict"], "holds");
+
+    // v2 -> v1: loosened.
+    let (code, json) = elinvar(&["diff", v2.to_str().unwrap(), v1.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1);
+    let val: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(val["verdict"], "loosened");
+
+    // v1 -> v3: diverged.
+    let (code, json) = elinvar(&["diff", v1.to_str().unwrap(), v3.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1);
+    let val: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(val["verdict"], "diverged");
+
+    // v1 -> v4: equivalent.
+    let (code, json) = elinvar(&["diff", v1.to_str().unwrap(), v4.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    let val: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(val["verdict"], "equivalent");
 }

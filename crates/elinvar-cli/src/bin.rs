@@ -15,12 +15,13 @@ usage: elinvar <verb> [arguments] [flags]
 verbs:
   check FILE [NAME]        run every check command of an Alloy file, or the one named
   run FILE [NAME]          run every run command, or the one named
+  diff OLD NEW             compare two Alloy models and show cases allowed by one only
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
   explain [CODE|schema:result]
                            explain an error code, print the result's JSON Schema, or
                            list every code
-  serve --mcp              offer check, run, eval, and explain as MCP tools over stdio
+  serve --mcp              offer check, run, diff, eval, and explain as MCP tools over stdio
 
 `elinvar <verb> --help` explains each verb in full.
 
@@ -60,6 +61,27 @@ predicate it runs), and shows an instance of the facts and the predicate, or say
 there is none up to the scope. Flags as for `elinvar check --help`.
 
 exit status: 0 found; 1 none; 2 unknown; 3 errors.";
+
+const DIFF_HELP: &str = "elinvar diff OLD NEW [--json] [--scope N] [--steps N] [--budget N]
+
+Compares two Alloy 6 models sharing the same signatures and fields. Finds a
+minimal shrunk instance or trace allowed by OLD and forbidden by NEW
+(tightened), and one allowed by NEW and forbidden by OLD (loosened).
+
+Verdicts:
+  equivalent  both models allow the same cases up to the scope
+  tightened   NEW forbids at least one case OLD allows, and allows nothing extra
+  loosened    NEW allows at least one case OLD forbids, and forbids nothing extra
+  diverged    each model allows at least one case the other forbids
+  unknown     the budget ran out first
+
+flags:
+  --json        print the diff report as JSON
+  --scope N     the scope of every top-level signature (default 3)
+  --steps N     at most N states in a trace
+  --budget N    at most N solver conflicts per solve
+
+exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
 const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--json]
 
@@ -186,6 +208,23 @@ fn main() -> ExitCode {
             };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
             print(&verbs::solve(verb, file, &text, name, a.over), a.json)
+        }
+        "diff" => {
+            if a.help {
+                println!("{DIFF_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            let [old_file, new_file] = p[..] else {
+                return usage("expected OLD and NEW model files", DIFF_HELP);
+            };
+            let (old_text, new_text) = match (read(old_file), read(new_file)) {
+                (Ok(o), Ok(n)) => (o, n),
+                (Err(m), _) | (_, Err(m)) => return usage(&m, DIFF_HELP),
+            };
+            print(
+                &verbs::diff(old_file, &old_text, new_file, &new_text, a.over),
+                a.json,
+            )
         }
         "eval" => {
             if a.help {

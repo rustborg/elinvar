@@ -643,6 +643,7 @@ builder turns them into bounds and facts (R11).
 | `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | the action, the expression |
 | `model.changing_after_action` | a changing relation is declared after an action, whose frame then misses it | the relation |
+| `model.diff_mismatch` | two models compared with `diff` do not declare the same signatures and fields with the same arities and mutability | the mismatched relation |
 
 ## 13. Time
 

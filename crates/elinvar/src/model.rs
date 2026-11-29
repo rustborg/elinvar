@@ -38,6 +38,11 @@ pub const MODEL_CODES: &[Code] = &[
         "a changing relation is declared after an action, so that action's frame misses it",
         "declare every changing relation before the first action",
     ),
+    Code::new(
+        "model.diff_mismatch",
+        "two models being compared with `diff` do not declare the same signatures and fields with the same arities and mutability",
+        "compare models that share the same signatures, fields, arities, and `var` declarations",
+    ),
 ];
 
 fn model_error(code: &'static str, message: String) -> Error {

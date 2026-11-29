@@ -4,7 +4,7 @@
 
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
-use elinvar::{Report, Verdict};
+use elinvar::{DiffVerdict, Options, Report, Verdict, diff_models};
 use elinvar_als::Evaluable;
 use serde_json::{Value, json};
 
@@ -256,6 +256,59 @@ pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usi
             }
         }
         Err(errors) => error_output("eval", errors),
+    }
+}
+
+/// `diff`: compares two Alloy models sharing the same signatures and fields,
+/// finding minimal shrunk cases allowed by one and forbidden by the other
+/// (REQUIREMENTS.md section 8).
+pub fn diff(
+    old_file: &str,
+    old_text: &str,
+    new_file: &str,
+    new_text: &str,
+    over: Overrides,
+) -> Output {
+    let old_loader = |module: &str| {
+        std::fs::read_to_string(elinvar_als::module_file(old_file, old_text, module)).ok()
+    };
+    let old_model =
+        match elinvar_als::read_with_loader(old_file, old_text, Default::default(), &old_loader) {
+            Ok(m) => m,
+            Err(errors) => return error_output("diff", errors),
+        };
+    let new_loader = |module: &str| {
+        std::fs::read_to_string(elinvar_als::module_file(new_file, new_text, module)).ok()
+    };
+    let new_model =
+        match elinvar_als::read_with_loader(new_file, new_text, Default::default(), &new_loader) {
+            Ok(m) => m,
+            Err(errors) => return error_output("diff", errors),
+        };
+    let scope = over.scope.unwrap_or(3);
+    let mut opts = Options::default();
+    if let Some(n) = over.steps {
+        opts = opts.steps(n);
+    }
+    if let Some(b) = over.budget {
+        opts = opts.budget(Budget::conflicts(b));
+    }
+    let report = diff_models(&old_model.model, &new_model.model, scope, &opts);
+    let status = if !report.errors.is_empty() {
+        3
+    } else {
+        match report.verdict {
+            Some(DiffVerdict::Equivalent) => 0,
+            Some(DiffVerdict::Tightened | DiffVerdict::Loosened | DiffVerdict::Diverged) => 1,
+            Some(DiffVerdict::Unknown) => 2,
+            Some(_) | None => 3,
+        }
+    };
+    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    Output {
+        json,
+        text: report.story,
+        status,
     }
 }
 

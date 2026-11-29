@@ -26,6 +26,7 @@
 #[cfg(feature = "bitslice")]
 mod bitslice;
 mod circuit;
+mod diff;
 mod model;
 pub mod prelude;
 mod report;
@@ -37,6 +38,7 @@ mod translate;
 
 #[cfg(feature = "bitslice")]
 pub use bitslice::count_bitsliced;
+pub use diff::{DiffReport, DiffVerdict, diff_models};
 pub use elinvar_logic as logic;
 pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step};
 pub use report::{

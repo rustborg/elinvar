@@ -32,6 +32,21 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": model_props(), "required": ["model"] }
         },
         {
+            "name": "diff",
+            "description": "Compare two Alloy models sharing the same signatures and fields, finding minimal shrunk cases allowed by one and forbidden by the other.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old_model": { "type": "string", "description": "the old model text" },
+                    "new_model": { "type": "string", "description": "the new model text" },
+                    "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
+                    "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
+                    "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" }
+                },
+                "required": ["old_model", "new_model"]
+            }
+        },
+        {
             "name": "eval",
             "description": "Evaluate an expression or formula on the instance or trace of a result from check or run, at a state, without solving again.",
             "inputSchema": {
@@ -78,6 +93,15 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 args["command"].as_str(),
                 over,
             ))
+        }
+        "diff" => {
+            let old = args["old_model"]
+                .as_str()
+                .ok_or("`old_model` must be the old model's text")?;
+            let new = args["new_model"]
+                .as_str()
+                .ok_or("`new_model` must be the new model's text")?;
+            Ok(verbs::diff("old.als", old, "new.als", new, over))
         }
         "eval" => {
             let expr = args["expression"]
