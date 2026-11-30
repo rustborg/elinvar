@@ -71,6 +71,17 @@ pub enum Solved {
     Unknown,
 }
 
+/// Which limit of a [`Budget`] ended a solve as [`Solved::Unknown`] (N26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BudgetExhausted {
+    /// The conflict limit was reached.
+    Conflicts,
+    /// The wall-clock time limit was reached.
+    Time,
+}
+
 /// How much a solve may spend. `None` means no limit of that kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
@@ -138,6 +149,11 @@ pub trait Solver {
     /// not extract cores.
     fn unsat_core(&self) -> Vec<Lit> {
         Vec::new()
+    }
+    /// After `Solved::Unknown`, which limit of the [`Budget`] ended the search,
+    /// if the solver tracks it (N26).
+    fn unknown_reason(&self) -> Option<BudgetExhausted> {
+        None
     }
 }
 
@@ -212,6 +228,8 @@ pub struct Cdcl {
     /// Subset of the last solve's assumptions that derived `Unsat`.
     conflict: Vec<Lit>,
     restarts: u32,
+    /// Which limit stopped the last solve when it returned `Solved::Unknown`.
+    last_unknown: Option<BudgetExhausted>,
     /// Conflicts over the solver's life, for statistics.
     pub total_conflicts: u64,
 }
@@ -250,6 +268,7 @@ impl Cdcl {
             model: Vec::new(),
             conflict: Vec::new(),
             restarts: 0,
+            last_unknown: None,
             total_conflicts: 0,
         }
     }
@@ -682,6 +701,10 @@ impl Cdcl {
         spent: &mut u64,
         start: Instant,
     ) -> Search {
+        if budget.time.is_some_and(|t| start.elapsed() >= t) {
+            self.last_unknown = Some(BudgetExhausted::Time);
+            return Search::Unknown;
+        }
         let mut conflicts = 0u64;
         loop {
             if let Some(confl) = self.propagate() {
@@ -706,9 +729,15 @@ impl Cdcl {
                     self.enqueue(first, Some(cref));
                 }
                 self.var_inc /= 0.95;
-                if budget.conflicts.is_some_and(|c| *spent >= c)
-                    || budget.time.is_some_and(|t| start.elapsed() >= t)
+                if budget.conflicts.is_some_and(|c| *spent >= c) {
+                    self.last_unknown = Some(BudgetExhausted::Conflicts);
+                    return Search::Unknown;
+                }
+                if budget
+                    .time
+                    .is_some_and(|t| (*spent & 15) == 0 && start.elapsed() >= t)
                 {
+                    self.last_unknown = Some(BudgetExhausted::Time);
                     return Search::Unknown;
                 }
             } else {
@@ -813,8 +842,13 @@ impl Solver for Cdcl {
     fn solve(&mut self, assumptions: &[Lit], budget: &Budget) -> Solved {
         self.model.clear();
         self.conflict.clear();
+        self.last_unknown = None;
         if !self.ok {
             return Solved::Unsat;
+        }
+        if budget.time.is_some_and(|t| t.is_zero()) {
+            self.last_unknown = Some(BudgetExhausted::Time);
+            return Solved::Unknown;
         }
         self.cancel_until(0);
         let start = Instant::now();
@@ -854,6 +888,10 @@ impl Solver for Cdcl {
 
     fn unsat_core(&self) -> Vec<Lit> {
         self.conflict.clone()
+    }
+
+    fn unknown_reason(&self) -> Option<BudgetExhausted> {
+        self.last_unknown
     }
 }
 
@@ -1086,5 +1124,32 @@ mod tests {
             s.unsat_core(),
             vec![Lit::positive(v[0]), Lit::positive(v[2])]
         );
+    }
+
+    #[test]
+    fn unknown_reason_distinguishes_conflicts_from_time() {
+        // Pigeonhole 5 into 4 takes many conflicts.
+        let mut s = Cdcl::new();
+        let vars: Vec<Vec<Var>> = (0..5)
+            .map(|_| (0..4).map(|_| s.new_var()).collect())
+            .collect();
+        for row in &vars {
+            let clause: Vec<Lit> = row.iter().map(|&v| Lit::positive(v)).collect();
+            s.add_clause(&clause);
+        }
+        for (p1, r1) in vars.iter().enumerate() {
+            for r2 in &vars[(p1 + 1)..] {
+                for (&a, &b) in r1.iter().zip(r2.iter()) {
+                    s.add_clause(&[Lit::negative(a), Lit::negative(b)]);
+                }
+            }
+        }
+        let b_time = Budget::conflicts(1_000_000).with_time(Duration::ZERO);
+        assert_eq!(s.solve(&[], &b_time), Solved::Unknown);
+        assert_eq!(s.unknown_reason(), Some(BudgetExhausted::Time));
+
+        let b_confl = Budget::conflicts(2).with_time(Duration::from_secs(60));
+        assert_eq!(s.solve(&[], &b_confl), Solved::Unknown);
+        assert_eq!(s.unknown_reason(), Some(BudgetExhausted::Conflicts));
     }
 }

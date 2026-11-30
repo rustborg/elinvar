@@ -67,6 +67,7 @@ fn model_props() -> Value {
         "scope": { "type": "integer", "minimum": 0, "description": "the scope of every top-level signature the command does not name" },
         "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
         "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
+        "timeout": { "type": "string", "description": "wall-clock time limit per solve (e.g. `30s`, `500ms`, `2m`)" },
         "explain": { "type": "boolean", "description": "on holds, proved, or vacuous checks, extract the minimal unsat core of rules that established the verdict" },
         "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" },
         "induction": { "type": "integer", "minimum": 1, "description": "prove `always P` for any number of steps by k-induction" },
@@ -105,7 +106,8 @@ fn tools() -> Value {
                     "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
-                    "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" }
+                    "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
+                    "timeout": { "type": "string", "description": "wall-clock time limit per solve (e.g. `30s`, `500ms`, `2m`)" }
                 },
                 "required": ["old_model", "new_model"]
             }
@@ -168,7 +170,8 @@ fn tools() -> Value {
                     "allow_dead": { "type": "array", "items": { "type": "string" }, "description": "step names expected to be dead" },
                     "scope": { "type": "integer", "minimum": 1 },
                     "steps": { "type": "integer", "minimum": 1 },
-                    "budget": { "type": "integer", "minimum": 1 }
+                    "budget": { "type": "integer", "minimum": 1 },
+                    "timeout": { "type": "string", "description": "wall-clock time limit per test (e.g. `30s`, `500ms`)" }
                 },
                 "required": ["model"]
             }
@@ -255,10 +258,15 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             .as_str()
             .ok_or_else(|| "`model` must be the model's text".to_string())
     };
+    let timeout_ms = match opt_str(args, "timeout")? {
+        Some(raw) => Some(verbs::parse_duration_ms(raw)?),
+        None => None,
+    };
     let over = Overrides {
         scope: opt_usize(args, "scope")?,
         steps: opt_usize(args, "steps")?,
         budget: opt_u64(args, "budget")?,
+        timeout_ms,
         explain: opt_bool(args, "explain")?,
         brief: opt_bool(args, "brief")?,
         inductive: opt_usize(args, "induction")?,

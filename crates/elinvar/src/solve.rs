@@ -2,7 +2,7 @@
 //! sections 12.1, 12.6, and 12.7).
 
 use crate::circuit::{Bool, Circuit};
-use crate::sat::{Budget, Cdcl, Lit, Solved, Solver};
+use crate::sat::{Budget, BudgetExhausted, Cdcl, Lit, Solved, Solver};
 use crate::skolem::skolemize;
 use crate::symmetry;
 use crate::translate::{Primary, Shape, Translator};
@@ -12,6 +12,7 @@ use elinvar_logic::{
 };
 use serde::Serialize;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 /// How a search runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -427,6 +428,10 @@ struct Engine<'f> {
     /// The size of the latest search, and the conflicts of the searches
     /// already finished; `stats()` adds the current one's.
     stats: Stats,
+    /// Shared wall-clock deadline across all trace shapes when `options.budget.time` is set.
+    deadline: Option<Instant>,
+    /// Which budget limit caused the last `Next::Unknown`, if known.
+    last_unknown: Option<BudgetExhausted>,
 }
 
 impl<'f> Engine<'f> {
@@ -449,6 +454,7 @@ impl<'f> Engine<'f> {
         }
         let temporal = bounds.relations().any(Relation::is_changing);
         let shapes = shapes(temporal, options.steps, formula.past_depth());
+        let deadline = options.budget.time.map(|t| Instant::now() + t);
         Ok(Engine {
             user_bounds: bounds.clone(),
             bounds: sk.bounds,
@@ -461,6 +467,8 @@ impl<'f> Engine<'f> {
             current: None,
             make_solver,
             stats: Stats::default(),
+            deadline,
+            last_unknown: None,
         })
     }
 
@@ -470,8 +478,26 @@ impl<'f> Engine<'f> {
         stats
     }
 
+    fn unknown_reason(&self) -> Option<BudgetExhausted> {
+        self.last_unknown
+    }
+
+    fn remaining_budget(&self) -> Option<Budget> {
+        let mut b = self.options.budget;
+        if let Some(deadline) = self.deadline {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            b.time = Some(rem);
+        }
+        Some(b)
+    }
+
     fn next_instance(&mut self) -> Next {
+        self.last_unknown = None;
         loop {
+            let Some(budget) = self.remaining_budget() else {
+                self.last_unknown = Some(BudgetExhausted::Time);
+                return Next::Unknown;
+            };
             if self.current.is_none() {
                 let Some(&shape) = self.shapes.get(self.next_shape) else {
                     return Next::Done;
@@ -485,8 +511,17 @@ impl<'f> Engine<'f> {
                 self.current = Some(search);
             }
             let search = self.current.as_mut().expect("set just above");
-            match search.next(&self.options.budget) {
-                Err(()) => return Next::Unknown,
+            match search.next(&budget) {
+                Err(()) => {
+                    self.last_unknown = search.solver.unknown_reason().or_else(|| {
+                        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                            Some(BudgetExhausted::Time)
+                        } else {
+                            None
+                        }
+                    });
+                    return Next::Unknown;
+                }
                 Ok(None) => {
                     self.stats.conflicts += search.solver.conflicts();
                     self.current = None;
@@ -808,12 +843,39 @@ pub(crate) fn shrink_tuples(
     Some((wrap(current), used, finished))
 }
 
-fn unknown_note(budget: &Budget, known: &str) -> String {
-    let which = match (budget.conflicts, budget.time) {
-        (Some(c), Some(t)) => format!("the budget of {c} conflicts or {} ms", t.as_millis()),
-        (Some(c), None) => format!("the budget of {c} conflicts"),
-        (None, Some(t)) => format!("the time budget of {} ms", t.as_millis()),
-        (None, None) => "the budget".to_string(),
+fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms == 0 {
+        "0ms".to_string()
+    } else if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms.is_multiple_of(60_000) {
+        format!("{}m", ms / 60_000)
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.2}s", d.as_secs_f64())
+    }
+}
+
+fn unknown_note(budget: &Budget, reason: Option<BudgetExhausted>, known: &str) -> String {
+    let which = match reason {
+        Some(BudgetExhausted::Time) => match budget.time {
+            Some(t) => format!("the time limit of {}", format_duration(t)),
+            None => "the time limit".to_string(),
+        },
+        Some(BudgetExhausted::Conflicts) => match budget.conflicts {
+            Some(c) => format!("the conflict budget of {c} conflicts"),
+            None => "the conflict budget".to_string(),
+        },
+        None => match (budget.conflicts, budget.time) {
+            (Some(c), Some(t)) => {
+                format!("the budget of {c} conflicts or {}", format_duration(t))
+            }
+            (Some(c), None) => format!("the conflict budget of {c} conflicts"),
+            (None, Some(t)) => format!("the time limit of {}", format_duration(t)),
+            (None, None) => "the budget".to_string(),
+        },
     };
     format!("{which} ran out; {known}")
 }
@@ -887,7 +949,11 @@ where
         Next::Done => Outcome::without(Verdict::None, None, stats),
         Next::Unknown => Outcome::without(
             Verdict::Unknown,
-            Some(unknown_note(&options.budget, "nothing is known")),
+            Some(unknown_note(
+                &options.budget,
+                finder.unknown_reason(),
+                "nothing is known",
+            )),
             stats,
         ),
         next => Outcome::from_next(next, Verdict::Found, stats).expect("an instance or a trace"),
@@ -937,6 +1003,7 @@ where
     S: Solver + 'static,
     F: FnMut() -> S,
 {
+    let deadline = options.budget.time.map(|t| Instant::now() + t);
     let negated = rules.and(&assertion.not());
     let mut stats = {
         let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
@@ -948,7 +1015,11 @@ where
             Next::Unknown => {
                 return Ok(Outcome::without(
                     Verdict::Unknown,
-                    Some(unknown_note(&options.budget, "nothing is known")),
+                    Some(unknown_note(
+                        &options.budget,
+                        finder.unknown_reason(),
+                        "nothing is known",
+                    )),
                     stats,
                 ));
             }
@@ -958,8 +1029,23 @@ where
             }
         }
     };
+    let mut rules_opts = *options;
+    if let Some(d) = deadline {
+        let Some(rem) = d.checked_duration_since(Instant::now()) else {
+            return Ok(Outcome::without(
+                Verdict::Unknown,
+                Some(unknown_note(
+                    &options.budget,
+                    Some(BudgetExhausted::Time),
+                    "no counterexample exists within the bounds, and whether the rules allow any case is not settled",
+                )),
+                stats,
+            ));
+        };
+        rules_opts.budget.time = Some(rem);
+    }
     let factory = Box::new(|| Box::new(make_solver()) as Box<dyn Solver>);
-    let mut rules_only = Engine::new(bounds, rules, options, factory)?;
+    let mut rules_only = Engine::new(bounds, rules, &rules_opts, factory)?;
     let next = rules_only.next_instance();
     stats.conflicts += rules_only.stats().conflicts;
     let (verdict, note) = match next {
@@ -969,6 +1055,7 @@ where
             Verdict::Unknown,
             Some(unknown_note(
                 &options.budget,
+                rules_only.unknown_reason(),
                 "no counterexample exists within the bounds, and whether the rules allow any case is not settled",
             )),
         ),

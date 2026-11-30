@@ -615,7 +615,19 @@ impl Command<'_> {
         let mut cmd = self.clone();
         let mut spent = 0u64;
         let mut fully = true;
-        let left = |spent: u64| Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
+        let deadline = self
+            .options
+            .budget
+            .time
+            .map(|t| std::time::Instant::now() + t);
+        let left = |spent: u64| -> Option<Budget> {
+            let mut b = Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
+            if let Some(d) = deadline {
+                let rem = d.checked_duration_since(std::time::Instant::now())?;
+                b = b.with_time(rem);
+            }
+            Some(b)
+        };
         let target_verdict = if self.is_check {
             Verdict::Counterexample
         } else {
@@ -628,8 +640,12 @@ impl Command<'_> {
             }
             let mut k = start;
             while k > 0 {
+                let Some(budget) = left(spent) else {
+                    fully = false;
+                    break 'sets;
+                };
                 let mut trial = cmd.with_scope(&set, k - 1);
-                trial.options = trial.options.budget(left(spent));
+                trial.options = trial.options.budget(budget);
                 match trial.solve_with(&mut *make_solver) {
                     Ok(out) => {
                         spent += out.stats.conflicts;

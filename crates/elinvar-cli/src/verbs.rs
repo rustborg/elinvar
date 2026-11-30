@@ -27,6 +27,8 @@ pub struct Overrides {
     pub scope: Option<usize>,
     pub steps: Option<usize>,
     pub budget: Option<u64>,
+    /// Wall-clock time limit in milliseconds (`--timeout`, N26).
+    pub timeout_ms: Option<u64>,
     pub explain: bool,
     pub brief: bool,
     /// Optional k-induction override (`--induction` / `--induction K`, N9).
@@ -37,6 +39,44 @@ pub struct Overrides {
     pub summary: bool,
     /// Shrink `run` instances to the fewest atoms and tuples (W13).
     pub shrink: bool,
+}
+
+/// Parses a human-friendly duration string (`500ms`, `30s`, `2m`, `1h`, or
+/// plain seconds like `60`) into milliseconds (N26).
+pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("timeout duration cannot be empty".to_string());
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000u64)
+    } else {
+        (s, 1_000u64)
+    };
+    let n: u64 = num_str.trim().parse().map_err(|_| {
+        format!("invalid duration `{raw}` (use e.g. `500ms`, `30s`, `2m`, or seconds)")
+    })?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("duration `{raw}` is too large"))
+}
+
+/// Builds a [`Budget`] from [`Overrides`], returning `None` when neither
+/// `--budget` nor `--timeout` was specified.
+pub(crate) fn budget_from_overrides(over: Overrides, default_conflicts: u64) -> Option<Budget> {
+    if over.budget.is_none() && over.timeout_ms.is_none() {
+        return None;
+    }
+    let mut b = Budget::conflicts(over.budget.unwrap_or(default_conflicts));
+    if let Some(ms) = over.timeout_ms {
+        b = b.with_time(std::time::Duration::from_millis(ms));
+    }
+    Some(b)
 }
 
 fn status_of(r: &Report) -> u8 {
@@ -143,7 +183,7 @@ pub fn solve(
     name: Option<&str>,
     over: Overrides,
 ) -> Output {
-    solve_with_modules(verb, file, text, name, over, true)
+    solve_with_modules(verb, file, text, name, over, true, None)
 }
 
 /// `check` and `run` on inline model text (stdin or MCP), without reading
@@ -155,7 +195,29 @@ pub fn solve_inline(
     name: Option<&str>,
     over: Overrides,
 ) -> Output {
-    solve_with_modules(verb, file, text, name, over, false)
+    solve_with_modules(verb, file, text, name, over, false, None)
+}
+
+/// Like [`solve`], notifying `on_progress` as each check or climb scope starts
+/// so the CLI can report live progress on stderr (N26).
+pub fn solve_with_progress(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    name: Option<&str>,
+    over: Overrides,
+    allow_local_modules: bool,
+    on_progress: &(dyn Fn(&str) + Sync),
+) -> Output {
+    solve_with_modules(
+        verb,
+        file,
+        text,
+        name,
+        over,
+        allow_local_modules,
+        Some(on_progress),
+    )
 }
 
 fn solve_with_modules(
@@ -165,6 +227,7 @@ fn solve_with_modules(
     name: Option<&str>,
     over: Overrides,
     allow_local_modules: bool,
+    on_progress: Option<&(dyn Fn(&str) + Sync)>,
 ) -> Output {
     let model = match read_model(verb, file, text, allow_local_modules) {
         Ok(m) => m,
@@ -190,7 +253,11 @@ fn solve_with_modules(
         .into_par_iter()
         .map(|spec| {
             if check && over.climb {
-                return climb_check(&model, spec, over);
+                return climb_check(&model, spec, over, on_progress);
+            }
+            let scope_label = over.scope.unwrap_or_else(|| spec.default_scope());
+            if let Some(cb) = on_progress {
+                cb(&format!("{verb} `{}` (scope {scope_label})", spec.name));
             }
             let mut cmd = model.command(spec);
             if let Some(k) = over.scope {
@@ -199,8 +266,8 @@ fn solve_with_modules(
             if let Some(n) = over.steps {
                 cmd = cmd.steps(n);
             }
-            if let Some(b) = over.budget {
-                cmd = cmd.budget(Budget::conflicts(b));
+            if let Some(b) = budget_from_overrides(over, 10_000_000) {
+                cmd = cmd.budget(b);
             }
             if let Some(k) = over.inductive
                 && check
@@ -251,19 +318,43 @@ fn solve_with_modules(
 }
 
 /// W11: climbs scopes starting at `over.scope` (or the command's default scope)
-/// under a shared conflict budget until a counterexample/proof/vacuity is found
-/// or the budget runs out.
-fn climb_check(model: &AlsModel, spec: &elinvar_als::CommandSpec, over: Overrides) -> Report {
+/// under a shared conflict and/or time budget until a counterexample/proof/vacuity
+/// is found or the budget runs out.
+fn climb_check(
+    model: &AlsModel,
+    spec: &elinvar_als::CommandSpec,
+    over: Overrides,
+    on_progress: Option<&(dyn Fn(&str) + Sync)>,
+) -> Report {
     let start = over.scope.unwrap_or_else(|| spec.default_scope());
     let mut remaining = over.budget.unwrap_or(1_000_000);
+    let deadline = over
+        .timeout_ms
+        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
     let max_scope = start.saturating_add(12).min(24);
     let mut s = start;
     let mut last_holds: Option<(usize, Report)> = None;
     loop {
-        let mut cmd = model
-            .command(spec)
-            .scope(s)
-            .budget(Budget::conflicts(remaining.max(1)));
+        if let Some(cb) = on_progress {
+            cb(&format!("climb `{}` (scope {s})", spec.name));
+        }
+        let mut budget = Budget::conflicts(remaining.max(1));
+        if let Some(d) = deadline {
+            let Some(rem) = d.checked_duration_since(std::time::Instant::now()) else {
+                if let Some((hi, mut best)) = last_holds {
+                    let note = format!(
+                        "holds up to scope {hi}; scope {s} was not started (time limit reached)"
+                    );
+                    best.note = Some(note.clone());
+                    best.story.push_str(&format!("  note: {note}\n"));
+                    return best;
+                }
+                budget = budget.with_time(std::time::Duration::ZERO);
+                return model.command(spec).scope(s).budget(budget).report();
+            };
+            budget = budget.with_time(rem);
+        }
+        let mut cmd = model.command(spec).scope(s).budget(budget);
         if let Some(n) = over.steps {
             cmd = cmd.steps(n);
         }
@@ -280,11 +371,17 @@ fn climb_check(model: &AlsModel, spec: &elinvar_als::CommandSpec, over: Override
         match rep.verdict {
             Some(Verdict::Holds) => {
                 last_holds = Some((s, rep));
-                if remaining == 0 || s >= max_scope {
+                let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                if remaining == 0 || timed_out || s >= max_scope {
                     let (hi, mut best) = last_holds.expect("just stored");
-                    let note = if remaining == 0 {
+                    let note = if timed_out {
                         format!(
-                            "holds up to scope {hi}; scope {} was not started (budget exhausted)",
+                            "holds up to scope {hi}; scope {} was not started (time limit reached)",
+                            hi + 1
+                        )
+                    } else if remaining == 0 {
+                        format!(
+                            "holds up to scope {hi}; scope {} was not started (conflict budget exhausted)",
                             hi + 1
                         )
                     } else {
@@ -298,8 +395,14 @@ fn climb_check(model: &AlsModel, spec: &elinvar_als::CommandSpec, over: Override
             }
             Some(Verdict::Unknown) => {
                 if let Some((hi, mut best)) = last_holds {
+                    let why = rep
+                        .note
+                        .as_deref()
+                        .filter(|n| n.contains("time limit"))
+                        .map(|_| "time limit")
+                        .unwrap_or("conflict budget");
                     let note =
-                        format!("holds up to scope {hi}; scope {s} did not finish within budget");
+                        format!("holds up to scope {hi}; scope {s} did not finish within {why}");
                     best.note = Some(note.clone());
                     best.story.push_str(&format!("  note: {note}\n"));
                     return best;
@@ -790,8 +893,8 @@ pub fn run_all(
     if let Some(n) = over.steps {
         cmd = cmd.steps(n);
     }
-    if let Some(b) = over.budget {
-        cmd = cmd.budget(Budget::conflicts(b));
+    if let Some(b) = budget_from_overrides(over, 10_000_000) {
+        cmd = cmd.budget(b);
     }
     let sym_parts: Vec<Vec<usize>> = match cmd.bounds() {
         Ok(b) => elinvar::symmetry_partition(&b)
@@ -1133,7 +1236,7 @@ pub fn tests_with_options(
     // so every table can be populated from an empty database.
     let default_steps = if is_sql { (max_fk_depth + 3).max(5) } else { 4 };
     let steps = over.steps.unwrap_or(default_steps);
-    let budget = over.budget.map(Budget::conflicts).unwrap_or_default();
+    let budget = budget_from_overrides(over, 10_000_000).unwrap_or_default();
     let mut out_text = String::new();
     let mut idx = 0usize;
     let cases = match model.model.generate_tests_for_tables(
@@ -3727,8 +3830,8 @@ pub fn diff_with_options_and_extra(
     {
         opts = opts.steps(4);
     }
-    if let Some(b) = over.budget {
-        opts = opts.budget(Budget::conflicts(b));
+    if let Some(b) = budget_from_overrides(over, 10_000_000) {
+        opts = opts.budget(b);
     }
     let old_bw = old_model
         .commands
@@ -3913,8 +4016,8 @@ pub fn diff_of_with_extra(
     {
         opts = opts.steps(4);
     }
-    if let Some(b) = over.budget {
-        opts = opts.budget(Budget::conflicts(b));
+    if let Some(b) = budget_from_overrides(over, 10_000_000) {
+        opts = opts.budget(b);
     }
     let old_bw = old_model
         .commands

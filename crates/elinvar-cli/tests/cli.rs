@@ -3134,3 +3134,71 @@ fn sidecar_promises_and_queries_with_flag_n23() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn timeout_and_budget_distinction_n26() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n26_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Pigeonhole-style model where checking at scope 6 needs many conflicts.
+    let model = dir.join("hard.als");
+    std::fs::write(
+        &model,
+        "sig Pigeon { hole: one Hole }\n\
+         sig Hole {}\n\
+         assert Collide { not (all disj p1, p2: Pigeon | p1.hole != p2.hole) }\n\
+         check Collide for 6 but exactly 6 Pigeon, exactly 5 Hole\n",
+    )
+    .unwrap();
+
+    // 1. `--timeout 0ms` with a large `--budget` reports the time limit ended the search.
+    let (c_time, out_time) = elinvar(&[
+        "check",
+        model.to_str().unwrap(),
+        "--budget",
+        "10000000",
+        "--timeout",
+        "0ms",
+        "--json",
+    ]);
+    assert_eq!(c_time, 2, "expected unknown (exit 2): {out_time}");
+    let v_time: Value = serde_json::from_str(&out_time).unwrap();
+    assert_eq!(v_time["verdict"], "unknown", "{out_time}");
+    let note_time = v_time["note"].as_str().unwrap_or("");
+    assert!(
+        note_time.contains("time limit"),
+        "expected note to name time limit, got: {note_time}"
+    );
+
+    // 2. Tiny `--budget 2` with a long `--timeout 60s` reports the conflict budget ended it.
+    let (c_confl, out_confl) = elinvar(&[
+        "check",
+        model.to_str().unwrap(),
+        "--budget",
+        "2",
+        "--timeout",
+        "60s",
+        "--json",
+    ]);
+    assert_eq!(c_confl, 2, "expected unknown (exit 2): {out_confl}");
+    let v_confl: Value = serde_json::from_str(&out_confl).unwrap();
+    assert_eq!(v_confl["verdict"], "unknown", "{out_confl}");
+    let note_confl = v_confl["note"].as_str().unwrap_or("");
+    assert!(
+        note_confl.contains("conflict budget"),
+        "expected note to name conflict budget, got: {note_confl}"
+    );
+
+    // 3. Invalid duration is rejected cleanly with exit 3.
+    let (c_bad, _) = elinvar(&["check", model.to_str().unwrap(), "--timeout", "soon"]);
+    assert_eq!(c_bad, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

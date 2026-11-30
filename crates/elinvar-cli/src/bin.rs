@@ -37,7 +37,7 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N]
+    "elinvar check FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `check` command of FILE (an Alloy 6 model, or a `.sql` schema paired
 with `--with promises.als`), or only the one named NAME (its label, or the
@@ -69,11 +69,12 @@ flags:
   --scope N            the scope of every top-level signature the command does not name
   --steps N            at most N states in a trace
   --budget N           at most N solver conflicts per solve (default 10000000)
+  --timeout DUR        wall-clock time limit per solve (e.g. `500ms`, `30s`, `2m`)
 
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
+    "elinvar run FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `run` command of FILE (an Alloy 6 model or `.sql` schema), or only
 the one named NAME (its label, or the predicate it runs), and shows an instance
@@ -87,7 +88,7 @@ With `--all`, enumerates every non-isomorphic instance up to the scope (capped a
 exit status: 0 found; 1 none; 2 unknown; 3 errors.";
 
 const TESTS_HELP: &str =
-    "elinvar tests FILE [--with FILE] [--json] [--sql] [--tables A,B [--with-referencing]] [--values SPEC] [--allow-dead S1,S2] [--scope N] [--steps N] [--budget N]
+    "elinvar tests FILE [--with FILE] [--json] [--sql] [--tables A,B [--with-referencing]] [--values SPEC] [--allow-dead S1,S2] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Generates step reachability and per-guard refusal tests from a model with steps
 (or a `.sql` schema, imported with `--temporal --from-empty`):
@@ -108,6 +109,7 @@ flags:
   --scope N            scope per top-level signature (default 3)
   --steps N            at most N states per trace (default 5 for `.sql`, 4 for `.als`)
   --budget N           at most N solver conflicts per test
+  --timeout DUR        wall-clock time limit per test (e.g. `500ms`, `30s`, `2m`)
   --json               print all results as one JSON document
 
 exit status: 0 all steps reachable (or expected dead) and all guards decide; 1 unexpected dead step or unreachable guard; 2 not reached within steps or unknown; 3 errors.";
@@ -122,7 +124,7 @@ statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N]
+    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
 `.sql` schemas (including triggers and views when present; unread rules identical
@@ -151,6 +153,7 @@ flags:
   --scope N            the scope of every top-level signature (default 3)
   --steps N            at most N states in a trace
   --budget N           at most N solver conflicts per solve
+  --timeout DUR        wall-clock time limit per solve (e.g. `500ms`, `30s`, `2m`)
 
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
@@ -358,6 +361,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--scope" => a.over.scope = Some(number("--scope")?),
             "--steps" => a.over.steps = Some(number("--steps")?),
             "--budget" => a.over.budget = Some(number("--budget")? as u64),
+            "--timeout" => {
+                let raw = it
+                    .next()
+                    .ok_or("--timeout needs a duration (e.g. `500ms`, `30s`, `2m`)")?;
+                a.over.timeout_ms = Some(verbs::parse_duration_ms(raw)?);
+            }
             "--induction" => {
                 let k = if let Some(next) = it.peek()
                     && let Ok(n) = next.parse::<usize>()
@@ -410,11 +419,14 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--brief` is only valid for `check` and `run`, not `{verb}`"
         ));
     }
-    if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())
+    if (a.over.scope.is_some()
+        || a.over.steps.is_some()
+        || a.over.budget.is_some()
+        || a.over.timeout_ms.is_some())
         && !matches!(verb, "check" | "run" | "diff" | "tests")
     {
         return Err(format!(
-            "`--scope`, `--steps`, and `--budget` are not valid for `{verb}`"
+            "`--scope`, `--steps`, `--budget`, and `--timeout` are not valid for `{verb}`"
         ));
     }
     if (a.all || a.limit.is_some()) && verb != "run" {
@@ -599,6 +611,71 @@ fn print(out: &Output, json: bool) -> ExitCode {
     ExitCode::from(out.status)
 }
 
+/// CLI-only stderr heartbeat for long-running solves (N26; AGENTS.md law 23
+/// keeps all stderr output in `elinvar-cli`, never in library crates).
+/// Silent for fast commands; prints a live status line every 3 seconds while
+/// a solve is in progress.
+struct ProgressReporter {
+    state: std::sync::Arc<(std::sync::Mutex<(bool, String)>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn start(initial: String) -> Self {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((false, initial)),
+            std::sync::Condvar::new(),
+        ));
+        let bg = std::sync::Arc::clone(&state);
+        let started = std::time::Instant::now();
+        let thread = std::thread::spawn(move || {
+            let (lock, cvar) = &*bg;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let interval = std::time::Duration::from_secs(3);
+            while !guard.0 {
+                let (g, timeout) = match cvar.wait_timeout(guard, interval) {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                guard = g;
+                if guard.0 {
+                    break;
+                }
+                if timeout.timed_out() {
+                    let secs = started.elapsed().as_secs();
+                    eprintln!("[elinvar] {} ({secs}s elapsed)...", guard.1);
+                }
+            }
+        });
+        ProgressReporter {
+            state,
+            thread: Some(thread),
+        }
+    }
+
+    fn set(&self, status: &str) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.1.clear();
+            guard.1.push_str(status);
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.0 = true;
+            self.state.1.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn usage(message: &str, help: &str, json: bool) -> ExitCode {
     if json {
         let body = serde_json::json!({
@@ -698,6 +775,7 @@ fn main() -> ExitCode {
                 raw_text
             };
             let allow_local = file != "-" && !file.ends_with(".sql");
+            let progress = ProgressReporter::start(format!("{verb} {}", display_path(file)));
             let out = if verb == "run" && a.all {
                 let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
                 verbs::run_all(
@@ -709,11 +787,18 @@ fn main() -> ExitCode {
                     a.limit.unwrap_or(1000),
                     allow_local,
                 )
-            } else if !allow_local {
-                verbs::solve_inline(verb, display_path(file), &text, name, a.over)
             } else {
-                verbs::solve(verb, display_path(file), &text, name, a.over)
+                verbs::solve_with_progress(
+                    verb,
+                    display_path(file),
+                    &text,
+                    name,
+                    a.over,
+                    allow_local,
+                    &|msg| progress.set(msg),
+                )
             };
+            drop(progress);
             print(&out, a.json)
         }
         "tests" => {
@@ -747,6 +832,7 @@ fn main() -> ExitCode {
                 extra_als,
             };
             if a.json {
+                let _progress = ProgressReporter::start(format!("tests {}", display_path(file)));
                 let out = verbs::tests_with_options(
                     display_path(file),
                     &text,
@@ -827,6 +913,11 @@ fn main() -> ExitCode {
             } else {
                 raw_new
             };
+            let _progress = ProgressReporter::start(format!(
+                "diff {} {}",
+                display_path(old_file),
+                display_path(new_file)
+            ));
             let out = if let Some(fun_name) = a.diff_of.as_deref() {
                 verbs::diff_of_with_extra(
                     display_path(old_file),
