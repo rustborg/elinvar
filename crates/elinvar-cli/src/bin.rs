@@ -131,7 +131,7 @@ flags:
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
 const IMPORT_HELP: &str =
-    "elinvar import FILE [--json] [--strict] [--temporal] [--tables A,B] [--only-ruled]
+    "elinvar import FILE [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
 
 Reads SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL,
 UNIQUE, FOREIGN KEY / REFERENCES, CHECK constraints, and with `--temporal`,
@@ -142,12 +142,15 @@ Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
 
 flags:
-  --json         print `{ elinvar, tables, skipped, ignored, model }` as JSON
-  --strict       fail with exit 3 if any SQL rule was skipped (non-rule statements
-                 such as `CREATE INDEX` and `PRAGMA` are listed under `ignored`)
-  --temporal     emit stateful `var` tables, insert/update/delete steps, and triggers
-  --tables A,B   import only these tables and those they reference via foreign keys
-  --only-ruled   omit columns not mentioned in any key, index, constraint, or trigger
+  --json              print `{ elinvar, tables, skipped, ignored, outside_referencing_tables, dropped_triggers, model }` as JSON
+  --strict            fail with exit 3 if any SQL rule was skipped (non-rule statements
+                      such as `CREATE INDEX` and `PRAGMA` are listed under `ignored`)
+  --temporal          emit stateful `var` tables, insert/update/delete steps, and triggers
+  --from-empty        with `--temporal`, require all tables to start empty so every state
+                      is reached by guarded steps
+  --tables A,B        import only these tables and those they reference via foreign keys
+  --with-referencing  with `--tables`, also include tables that point into the slice via FKs
+  --only-ruled        omit columns not mentioned in any key, index, constraint, or trigger
 
 exit status: 0 imported; 3 errors (or skipped rules with `--strict`).";
 
@@ -202,7 +205,9 @@ struct Args {
     mcp: bool,
     strict: bool,
     temporal: bool,
+    from_empty: bool,
     tables: Vec<String>,
+    with_referencing: bool,
     only_ruled: bool,
     all: bool,
     limit: Option<usize>,
@@ -221,7 +226,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         mcp: false,
         strict: false,
         temporal: false,
+        from_empty: false,
         tables: Vec::new(),
+        with_referencing: false,
         only_ruled: false,
         all: false,
         limit: None,
@@ -257,6 +264,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
             "--temporal" => a.temporal = true,
+            "--from-empty" => a.from_empty = true,
+            "--with-referencing" => a.with_referencing = true,
             "--only-ruled" => a.only_ruled = true,
             "--tables" => {
                 let raw = it
@@ -377,9 +386,14 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.mcp && verb != "serve" {
         return Err(format!("`--mcp` is only valid for `serve`, not `{verb}`"));
     }
-    if (a.strict || a.temporal || a.only_ruled || !a.tables.is_empty()) && verb != "import" {
+    if (a.strict || a.temporal || a.from_empty || a.only_ruled) && verb != "import" {
         return Err(format!(
-            "`--strict`, `--temporal`, `--tables`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+            "`--strict`, `--temporal`, `--from-empty`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+        ));
+    }
+    if (!a.tables.is_empty() || a.with_referencing) && !matches!(verb, "import" | "tests") {
+        return Err(format!(
+            "`--tables` and `--with-referencing` are only valid for `import` and `tests`, not `{verb}`"
         ));
     }
     Ok(())
@@ -607,7 +621,9 @@ fn main() -> ExitCode {
             };
             let opts = elinvar_als::SqlImportOptions::new()
                 .temporal(a.temporal)
+                .from_empty(a.from_empty)
                 .tables(a.tables)
+                .with_referencing(a.with_referencing)
                 .only_ruled(a.only_ruled);
             let (out, note) = verbs::import_sql_with(display_path(file), &sql, &opts, a.strict);
             if let Some(msg) = note {

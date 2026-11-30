@@ -115,7 +115,9 @@ fn tools() -> Value {
                     "sql": { "type": "string", "description": "SQL DDL schema text" },
                     "strict": { "type": "boolean", "description": "fail if any SQL statement or constraint was skipped" },
                     "temporal": { "type": "boolean", "description": "emit stateful var tables, insert/update/delete steps, and triggers" },
+                    "from_empty": { "type": "boolean", "description": "with temporal, require all tables to start empty so every state is reached by steps" },
                     "tables": { "type": "array", "items": { "type": "string" }, "description": "import only these tables and their foreign-key targets" },
+                    "with_referencing": { "type": "boolean", "description": "with tables, also include tables that point into the slice via foreign keys" },
                     "only_ruled": { "type": "boolean", "description": "omit columns not referenced by any key, index, constraint, or trigger" }
                 },
                 "required": ["sql"]
@@ -299,6 +301,8 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;
             let strict = opt_bool(args, "strict")?;
             let temporal = opt_bool(args, "temporal")?;
+            let from_empty = opt_bool(args, "from_empty")?;
+            let with_referencing = opt_bool(args, "with_referencing")?;
             let only_ruled = opt_bool(args, "only_ruled")?;
             let tables = match args.get("tables") {
                 None | Some(Value::Null) => Vec::new(),
@@ -314,7 +318,9 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             };
             let opts = elinvar_als::SqlImportOptions::new()
                 .temporal(temporal)
+                .from_empty(from_empty)
                 .tables(tables)
+                .with_referencing(with_referencing)
                 .only_ruled(only_ruled);
             Ok(verbs::import_sql_with("schema.sql", sql, &opts, strict).0)
         }

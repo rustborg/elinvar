@@ -25,9 +25,16 @@ pub struct SqlSkipped {
 pub struct SqlImportOptions {
     /// Emit stateful `var` tables, insert/update/delete steps, and triggers.
     pub temporal: bool,
+    /// When `temporal` is true, add `fact StartEmpty` so every table begins
+    /// empty and every state is reached by guarded steps (N17).
+    pub from_empty: bool,
     /// When non-empty, import only these tables and the tables they
     /// transitively reference via foreign keys.
     pub tables: Vec<String>,
+    /// When `tables` is non-empty, also keep tables that reference the slice
+    /// via foreign keys (plus their own foreign-key targets) so deletes remain
+    /// constrained (N19).
+    pub with_referencing: bool,
     /// When true, omit columns not referenced by any key, unique constraint
     /// or index, CHECK constraint, or trigger.
     pub only_ruled: bool,
@@ -47,10 +54,24 @@ impl SqlImportOptions {
         self
     }
 
+    /// Require every table to start empty when importing with `--temporal` (N17).
+    #[must_use]
+    pub fn from_empty(mut self, yes: bool) -> Self {
+        self.from_empty = yes;
+        self
+    }
+
     /// Restrict import to these tables and their transitive foreign-key targets.
     #[must_use]
     pub fn tables(mut self, tables: Vec<String>) -> Self {
         self.tables = tables;
+        self
+    }
+
+    /// Also keep tables that point into `--tables` via foreign keys (N19).
+    #[must_use]
+    pub fn with_referencing(mut self, yes: bool) -> Self {
+        self.with_referencing = yes;
         self
     }
 
@@ -77,6 +98,16 @@ pub struct SqlImport {
     /// Non-rule statements with nothing to constrain rows (such as non-unique
     /// `CREATE INDEX`, `PRAGMA`, or `DROP`), kept apart from `skipped` (B9).
     pub ignored: Vec<SqlSkipped>,
+    /// When `--tables` sliced the schema, tables left outside the slice that
+    /// have foreign keys pointing into kept tables (N19).
+    pub outside_referencing_tables: Vec<String>,
+    /// When `--tables` sliced the schema, triggers dropped because they live on
+    /// or write to a table outside the slice (N19).
+    pub dropped_triggers: Vec<String>,
+    /// Database-valid sample strings inferred from simple string-shape CHECK
+    /// constraints (`GLOB`, `lower`, `length`, `trim`), keyed by `table.col`
+    /// in lowercase (B16).
+    pub sample_values: BTreeMap<String, Vec<String>>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -419,8 +450,17 @@ enum SqlLit {
 }
 
 #[derive(Clone, Debug)]
+enum SqlFromSource {
+    Table(String),
+    Subquery {
+        select: Box<SqlSelect>,
+        cols: Vec<(SqlExpr, String)>,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct SqlFromItem {
-    table: String,
+    source: SqlFromSource,
     alias: Option<String>,
     on: Option<SqlExpr>,
 }
@@ -459,6 +499,12 @@ impl SqlSelect {
             }
         }
         for item in &self.from {
+            if let SqlFromSource::Subquery { select, cols } = &item.source {
+                select.collect_qualified_new_old(out);
+                for (e, _) in cols {
+                    e.collect_qualified_new_old(out);
+                }
+            }
             if let Some(on) = &item.on {
                 on.collect_qualified_new_old(out);
             }
@@ -474,14 +520,47 @@ impl SqlSelect {
     fn collect_table_cols(&self, out: &mut BTreeMap<String, BTreeSet<String>>) {
         let mut alias_to_table: BTreeMap<String, String> = BTreeMap::new();
         for item in &self.from {
-            let tkey = item.table.to_ascii_lowercase();
-            alias_to_table.insert(tkey.clone(), tkey.clone());
-            if let Some(a) = &item.alias {
-                alias_to_table.insert(a.to_ascii_lowercase(), tkey);
+            match &item.source {
+                SqlFromSource::Table(table) => {
+                    let tkey = table.to_ascii_lowercase();
+                    alias_to_table.insert(tkey.clone(), tkey.clone());
+                    if let Some(a) = &item.alias {
+                        alias_to_table.insert(a.to_ascii_lowercase(), tkey);
+                    }
+                }
+                SqlFromSource::Subquery { select, cols } => {
+                    select.collect_table_cols(out);
+                    // Also collect columns referenced inside derived-table projections.
+                    let mut inner_aliases: BTreeMap<String, String> = BTreeMap::new();
+                    for fi in &select.from {
+                        if let SqlFromSource::Table(t) = &fi.source {
+                            let tk = t.to_ascii_lowercase();
+                            inner_aliases.insert(tk.clone(), tk.clone());
+                            if let Some(a) = &fi.alias {
+                                inner_aliases.insert(a.to_ascii_lowercase(), tk);
+                            }
+                        }
+                    }
+                    let inner_default = if select.from.len() == 1 {
+                        match &select.from[0].source {
+                            SqlFromSource::Table(t) => Some(t.to_ascii_lowercase()),
+                            SqlFromSource::Subquery { .. } => None,
+                        }
+                    } else {
+                        None
+                    };
+                    for (e, _) in cols {
+                        collect_select_expr_cols(e, inner_default.as_deref(), &inner_aliases, out);
+                        e.collect_exists_table_cols(out);
+                    }
+                }
             }
         }
         let default_table = if self.from.len() == 1 {
-            Some(self.from[0].table.to_ascii_lowercase())
+            match &self.from[0].source {
+                SqlFromSource::Table(t) => Some(t.to_ascii_lowercase()),
+                SqlFromSource::Subquery { .. } => None,
+            }
         } else {
             None
         };
@@ -1177,40 +1256,22 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("FROM") {
             return None;
         }
-        let first_table = self.table_name().ok()?;
-        let first_alias = self.parse_alias_opt();
-        let mut from = vec![SqlFromItem {
-            table: first_table,
-            alias: first_alias,
-            on: None,
-        }];
+        let first_item = self.parse_from_item(None)?;
+        let mut from = vec![first_item];
 
         loop {
             if self.eat_sym(",") {
-                let t = self.table_name().ok()?;
-                let a = self.parse_alias_opt();
-                from.push(SqlFromItem {
-                    table: t,
-                    alias: a,
-                    on: None,
-                });
+                from.push(self.parse_from_item(None)?);
                 continue;
             }
             let is_join = self.eat_kw("JOIN")
                 || ((self.eat_kw("INNER") || self.eat_kw("CROSS")) && self.eat_kw("JOIN"));
             if is_join {
-                let t = self.table_name().ok()?;
-                let a = self.parse_alias_opt();
-                let on = if self.eat_kw("ON") {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                from.push(SqlFromItem {
-                    table: t,
-                    alias: a,
-                    on,
-                });
+                let mut item = self.parse_from_item(None)?;
+                if self.eat_kw("ON") {
+                    item.on = Some(self.parse_expr()?);
+                }
+                from.push(item);
                 continue;
             }
             break;
@@ -1253,6 +1314,117 @@ impl<'a> Parser<'a> {
             filter,
             order_by,
             limit,
+        })
+    }
+
+    /// Parses one `FROM` item: either a table name or a derived table
+    /// `(SELECT expr [AS col], ... FROM ... [WHERE ...]) [AS] alias` (N18).
+    fn parse_from_item(&mut self, on: Option<SqlExpr>) -> Option<SqlFromItem> {
+        if self.eat_sym("(") {
+            if !self.eat_kw("SELECT") {
+                return None;
+            }
+            let mut cols = Vec::new();
+            loop {
+                let expr = self.parse_expr()?;
+                let alias = if self.eat_kw("AS")
+                    || (!self.is_clause_kw()
+                        && !self.is_sym(",")
+                        && !self.is_sym(")")
+                        && !self.is_kw("FROM")
+                        && matches!(
+                            self.peek(),
+                            Some(Spanned {
+                                tok: Tok::Word(_),
+                                ..
+                            })
+                        )) {
+                    self.word().ok()?
+                } else if let SqlExpr::Col { name, .. } = &expr {
+                    name.clone()
+                } else {
+                    format!("col{}", cols.len() + 1)
+                };
+                cols.push((expr, alias));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if !self.eat_kw("FROM") {
+                return None;
+            }
+            let mut from = vec![self.parse_from_item(None)?];
+            loop {
+                if self.eat_sym(",") {
+                    from.push(self.parse_from_item(None)?);
+                    continue;
+                }
+                let is_join = self.eat_kw("JOIN")
+                    || ((self.eat_kw("INNER") || self.eat_kw("CROSS")) && self.eat_kw("JOIN"));
+                if is_join {
+                    let mut item = self.parse_from_item(None)?;
+                    if self.eat_kw("ON") {
+                        item.on = Some(self.parse_expr()?);
+                    }
+                    from.push(item);
+                    continue;
+                }
+                break;
+            }
+            let filter = if self.eat_kw("WHERE") {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            let order_by = if self.eat_kw("ORDER") {
+                if !self.eat_kw("BY") {
+                    return None;
+                }
+                let ord_expr = self.parse_add()?;
+                let desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    false
+                };
+                Some((Box::new(ord_expr), desc))
+            } else {
+                None
+            };
+            let limit = if self.eat_kw("LIMIT") {
+                match self.parse_lit()? {
+                    SqlLit::Num(n) => Some(n),
+                    _ => return None,
+                }
+            } else {
+                None
+            };
+            if !self.eat_sym(")") {
+                return None;
+            }
+            let alias = self.parse_alias_opt();
+            let select = SqlSelect {
+                proj: SqlSelectProj::Any,
+                from,
+                filter,
+                order_by,
+                limit,
+            };
+            return Some(SqlFromItem {
+                source: SqlFromSource::Subquery {
+                    select: Box::new(select),
+                    cols,
+                },
+                alias,
+                on,
+            });
+        }
+        let table = self.table_name().ok()?;
+        let alias = self.parse_alias_opt();
+        Some(SqlFromItem {
+            source: SqlFromSource::Table(table),
+            alias,
+            on,
         })
     }
 
@@ -2499,6 +2671,8 @@ struct EmitCtx<'a> {
     default: Option<RowBinding>,
     /// Named qualifier bindings (lowercased), such as `"new"`, `"old"`, table name, or alias.
     quals: BTreeMap<String, RowBinding>,
+    /// Derived-table column definitions `(alias_lower, col_lower) -> rewritten SqlExpr` (N18).
+    derived_cols: BTreeMap<(String, String), SqlExpr>,
     /// Whether `EXISTS (SELECT ...)` subqueries are allowed (triggers only).
     allow_exists: bool,
     /// Counter for unique subquery variable names `q1`, `q2`, ...
@@ -2531,10 +2705,27 @@ impl<'a> EmitCtx<'a> {
             ordered,
             default: Some(binding),
             quals,
+            derived_cols: BTreeMap::new(),
             allow_exists: false,
             sub_counter: 0,
             int_lits: Vec::new(),
         }
+    }
+
+    fn is_complex_value(&self, expr: &SqlExpr) -> bool {
+        if is_complex_value(expr) {
+            return true;
+        }
+        if let SqlExpr::Col {
+            qual: Some(q),
+            name,
+        } = expr
+        {
+            return self
+                .derived_cols
+                .contains_key(&(q.to_ascii_lowercase(), name.to_ascii_lowercase()));
+        }
+        false
     }
 
     fn resolve_col(&self, qual: &Option<String>, name: &str) -> Result<ResolvedColRef, String> {
@@ -2604,7 +2795,7 @@ impl<'a> EmitCtx<'a> {
                 f: AlloyF::False,
             }),
             SqlExpr::IsNull(inner, is_null) => {
-                if is_complex_value(inner) {
+                if self.is_complex_value(inner) {
                     let flag = *is_null;
                     return self.emit_with_value(inner, &mut |ctx, val| {
                         ctx.emit_tv(&SqlExpr::IsNull(Box::new(val.clone()), flag))
@@ -2656,7 +2847,7 @@ impl<'a> EmitCtx<'a> {
                 list,
                 negated,
             } => {
-                if is_complex_value(expr) {
+                if self.is_complex_value(expr) {
                     let list_c = list.clone();
                     let neg = *negated;
                     return self.emit_with_value(expr, &mut |ctx, val| {
@@ -2817,7 +3008,7 @@ impl<'a> EmitCtx<'a> {
                         "IN (SELECT ...) subqueries are only supported in triggers".to_string()
                     );
                 }
-                if is_complex_value(expr) {
+                if self.is_complex_value(expr) {
                     let sel_c = select.clone();
                     let neg = *negated;
                     return self.emit_with_value(expr, &mut |ctx, val| {
@@ -2872,14 +3063,14 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             SqlExpr::Is(a, b, positive) => {
-                if is_complex_value(a) {
+                if self.is_complex_value(a) {
                     let b_c = b.clone();
                     let pos = *positive;
                     return self.emit_with_value(a, &mut |ctx, va| {
                         ctx.emit_tv(&SqlExpr::Is(Box::new(va.clone()), b_c.clone(), pos))
                     });
                 }
-                if is_complex_value(b) {
+                if self.is_complex_value(b) {
                     let a_c = a.clone();
                     let pos = *positive;
                     return self.emit_with_value(b, &mut |ctx, vb| {
@@ -2916,7 +3107,7 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             SqlExpr::Cmp(a, op, b) => {
-                if is_complex_value(a) {
+                if self.is_complex_value(a) {
                     let op_c = op.clone();
                     let b_c = b.clone();
                     return self.emit_with_value(a, &mut |ctx, va| {
@@ -2927,7 +3118,7 @@ impl<'a> EmitCtx<'a> {
                         ))
                     });
                 }
-                if is_complex_value(b) {
+                if self.is_complex_value(b) {
                     let a_c = a.clone();
                     let op_c = op.clone();
                     return self.emit_with_value(b, &mut |ctx, vb| {
@@ -3032,42 +3223,86 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Builds quantifier declarations, combined `ON`/`WHERE` condition, and a
-    /// child [`EmitCtx`] for a `SELECT ... FROM ... [JOIN ...] [WHERE ...]`.
+    /// child [`EmitCtx`] for a `SELECT ... FROM ... [JOIN ...] [WHERE ...]`,
+    /// including derived tables `FROM (SELECT ... AS col FROM ...) alias` (N18).
     fn build_select_scope(
         &mut self,
         sel: &SqlSelect,
     ) -> Result<(Vec<String>, AlloyF, EmitCtx<'a>), String> {
         let mut sub_quals = self.quals.clone();
+        let mut sub_derived = self.derived_cols.clone();
         let mut decls = Vec::new();
+        let mut cond = AlloyF::True;
         let mut first_bind: Option<RowBinding> = None;
         let mut seen_tables: BTreeSet<String> = BTreeSet::new();
 
         for item in &sel.from {
-            let tkey = item.table.to_ascii_lowercase();
-            let Some(&sub_ti) = self.table_by_lower.get(&tkey) else {
-                return Err(format!(
-                    "subquery references unknown table `{}`",
-                    item.table
-                ));
-            };
-            self.sub_counter += 1;
-            let qvar = format!("q{}", self.sub_counter);
-            let sub_t = &self.tables[sub_ti];
-            let bind = RowBinding {
-                table_idx: sub_ti,
-                row_var: Some(qvar.clone()),
-                primed: false,
-            };
-            if first_bind.is_none() {
-                first_bind = Some(bind.clone());
+            match &item.source {
+                SqlFromSource::Table(table) => {
+                    let tkey = table.to_ascii_lowercase();
+                    let Some(&sub_ti) = self.table_by_lower.get(&tkey) else {
+                        return Err(format!("subquery references unknown table `{table}`"));
+                    };
+                    self.sub_counter += 1;
+                    let qvar = format!("q{}", self.sub_counter);
+                    let sub_t = &self.tables[sub_ti];
+                    let bind = RowBinding {
+                        table_idx: sub_ti,
+                        row_var: Some(qvar.clone()),
+                        primed: false,
+                    };
+                    if first_bind.is_none() {
+                        first_bind = Some(bind.clone());
+                    }
+                    if seen_tables.insert(tkey.clone()) {
+                        sub_quals.insert(tkey, bind.clone());
+                    }
+                    if let Some(a) = &item.alias {
+                        sub_quals.insert(a.to_ascii_lowercase(), bind.clone());
+                    }
+                    decls.push(format!("{qvar}: {}", sub_t.alloy_name));
+                }
+                SqlFromSource::Subquery { select, cols } => {
+                    let (inner_decls, inner_cond, inner_ctx) = self.build_select_scope(select)?;
+                    self.sub_counter = inner_ctx.sub_counter;
+                    self.int_lits.extend(inner_ctx.int_lits);
+                    decls.extend(inner_decls);
+                    cond = cond.and(inner_cond);
+                    let tag = self.sub_counter;
+                    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+                    for (k, v) in &inner_ctx.quals {
+                        let new_k = format!("__sub{tag}_{k}");
+                        sub_quals.insert(new_k.clone(), v.clone());
+                        remap.insert(k.clone(), new_k);
+                    }
+                    let default_qual = inner_ctx.default.as_ref().map(|b| {
+                        let dk = format!("__sub{tag}_default");
+                        sub_quals.insert(dk.clone(), b.clone());
+                        dk
+                    });
+                    for ((dk, dc), dexpr) in &inner_ctx.derived_cols {
+                        let new_dk = format!("__sub{tag}_{dk}");
+                        sub_derived.insert(
+                            (new_dk.clone(), dc.clone()),
+                            rewrite_sql_expr_quals(dexpr, &remap, default_qual.as_deref()),
+                        );
+                        remap.insert(dk.clone(), new_dk);
+                    }
+                    let outer_alias = item
+                        .alias
+                        .as_deref()
+                        .unwrap_or("__derived")
+                        .to_ascii_lowercase();
+                    for (proj_expr, proj_alias) in cols {
+                        let rewritten =
+                            rewrite_sql_expr_quals(proj_expr, &remap, default_qual.as_deref());
+                        sub_derived.insert(
+                            (outer_alias.clone(), proj_alias.to_ascii_lowercase()),
+                            rewritten,
+                        );
+                    }
+                }
             }
-            if seen_tables.insert(tkey.clone()) {
-                sub_quals.insert(tkey, bind.clone());
-            }
-            if let Some(a) = &item.alias {
-                sub_quals.insert(a.to_ascii_lowercase(), bind.clone());
-            }
-            decls.push(format!("{qvar}: {}", sub_t.alloy_name));
         }
 
         let default = if sel.from.len() == 1 {
@@ -3081,12 +3316,12 @@ impl<'a> EmitCtx<'a> {
             ordered: self.ordered,
             default,
             quals: sub_quals,
+            derived_cols: sub_derived,
             allow_exists: true,
             sub_counter: self.sub_counter,
             int_lits: Vec::new(),
         };
 
-        let mut cond = AlloyF::True;
         for item in &sel.from {
             if let Some(on) = &item.on {
                 cond = cond.and(sub_ctx.emit_tv(on)?.t);
@@ -3099,13 +3334,25 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Evaluates a complex scalar value expression (`ScalarSubquery`,
-    /// `Coalesce`/`ifnull`, `Case`) in continuation-passing style so it works
-    /// uniformly inside comparisons, `IS [NOT] NULL`, `IN`, and nested calls.
+    /// `Coalesce`/`ifnull`, `Case`, or derived-table column) in
+    /// continuation-passing style so it works uniformly inside comparisons,
+    /// `IS [NOT] NULL`, `IN`, and nested calls.
     fn emit_with_value(
         &mut self,
         expr: &SqlExpr,
         cont: &mut dyn FnMut(&mut EmitCtx<'a>, &SqlExpr) -> Result<Tv, String>,
     ) -> Result<Tv, String> {
+        if let SqlExpr::Col {
+            qual: Some(q),
+            name,
+        } = expr
+            && let Some(derived) = self
+                .derived_cols
+                .get(&(q.to_ascii_lowercase(), name.to_ascii_lowercase()))
+                .cloned()
+        {
+            return self.emit_with_value(&derived, cont);
+        }
         match expr {
             SqlExpr::Coalesce(args) => {
                 if args.is_empty() {
@@ -3635,6 +3882,56 @@ impl<'a> EmitCtx<'a> {
             {
                 Ok(eq_atoms(a, b, op))
             }
+            // N18: comparing text/enum columns across two tables (`a.role = p.for_role`):
+            // match on every string literal shared by both domains without loosening either.
+            (ResolvedKind::Enum { values: va, .. }, ResolvedKind::Enum { values: vb, .. })
+                if matches!(op, "=" | "!=") =>
+            {
+                let mut eq = AlloyF::False;
+                for (s, ev_a) in va {
+                    if let Some(ev_b) = vb.get(s) {
+                        let both = AlloyF::atom(
+                            format!("({a} = {ev_a} and {b} = {ev_b})"),
+                            Some(format!("({a} != {ev_a} or {b} != {ev_b})")),
+                        );
+                        eq = eq.or(both);
+                    }
+                }
+                let ne = eq.clone().not();
+                Ok(if op == "=" { (eq, ne) } else { (ne, eq) })
+            }
+            (ResolvedKind::Enum { values: va, .. }, ResolvedKind::Domain { literals: lb, .. })
+                if matches!(op, "=" | "!=") =>
+            {
+                let mut eq = AlloyF::False;
+                for (s, ev_a) in va {
+                    if let Some(ev_b) = lb.get(s) {
+                        let both = AlloyF::atom(
+                            format!("({a} = {ev_a} and {b} = {ev_b})"),
+                            Some(format!("({a} != {ev_a} or {b} != {ev_b})")),
+                        );
+                        eq = eq.or(both);
+                    }
+                }
+                let ne = eq.clone().not();
+                Ok(if op == "=" { (eq, ne) } else { (ne, eq) })
+            }
+            (ResolvedKind::Domain { literals: la, .. }, ResolvedKind::Enum { values: vb, .. })
+                if matches!(op, "=" | "!=") =>
+            {
+                let mut eq = AlloyF::False;
+                for (s, ev_b) in vb {
+                    if let Some(ev_a) = la.get(s) {
+                        let both = AlloyF::atom(
+                            format!("({a} = {ev_a} and {b} = {ev_b})"),
+                            Some(format!("({a} != {ev_a} or {b} != {ev_b})")),
+                        );
+                        eq = eq.or(both);
+                    }
+                }
+                let ne = eq.clone().not();
+                Ok(if op == "=" { (eq, ne) } else { (ne, eq) })
+            }
             _ => Err(format!(
                 "columns `{a}` and `{b}` have incompatible types for `{op}`"
             )),
@@ -3728,6 +4025,193 @@ fn is_complex_value(expr: &SqlExpr) -> bool {
     )
 }
 
+fn rewrite_sql_expr_quals(
+    expr: &SqlExpr,
+    remap: &BTreeMap<String, String>,
+    default_qual: Option<&str>,
+) -> SqlExpr {
+    match expr {
+        SqlExpr::Col { qual, name } => {
+            let new_qual = match qual {
+                Some(q) => remap
+                    .get(&q.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| Some(q.clone())),
+                None => default_qual.map(str::to_string),
+            };
+            SqlExpr::Col {
+                qual: new_qual,
+                name: name.clone(),
+            }
+        }
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(rewrite_sql_expr_quals(a, remap, default_qual)),
+            Box::new(rewrite_sql_expr_quals(b, remap, default_qual)),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(rewrite_sql_expr_quals(a, remap, default_qual)),
+            Box::new(rewrite_sql_expr_quals(b, remap, default_qual)),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_sql_expr_quals(a, remap, default_qual))),
+        SqlExpr::IsNull(a, is_null) => SqlExpr::IsNull(
+            Box::new(rewrite_sql_expr_quals(a, remap, default_qual)),
+            *is_null,
+        ),
+        SqlExpr::Is(a, b, pos) => SqlExpr::Is(
+            Box::new(rewrite_sql_expr_quals(a, remap, default_qual)),
+            Box::new(rewrite_sql_expr_quals(b, remap, default_qual)),
+            *pos,
+        ),
+        SqlExpr::InList {
+            expr,
+            list,
+            negated,
+        } => SqlExpr::InList {
+            expr: Box::new(rewrite_sql_expr_quals(expr, remap, default_qual)),
+            list: list.clone(),
+            negated: *negated,
+        },
+        SqlExpr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => SqlExpr::InSubquery {
+            expr: Box::new(rewrite_sql_expr_quals(expr, remap, default_qual)),
+            select: Box::new(rewrite_sql_select_quals(select, remap, default_qual)),
+            negated: *negated,
+        },
+        SqlExpr::Between {
+            expr,
+            lo,
+            hi,
+            negated,
+        } => SqlExpr::Between {
+            expr: Box::new(rewrite_sql_expr_quals(expr, remap, default_qual)),
+            lo: Box::new(rewrite_sql_expr_quals(lo, remap, default_qual)),
+            hi: Box::new(rewrite_sql_expr_quals(hi, remap, default_qual)),
+            negated: *negated,
+        },
+        SqlExpr::Cmp(a, op, b) => SqlExpr::Cmp(
+            Box::new(rewrite_sql_expr_quals(a, remap, default_qual)),
+            op.clone(),
+            Box::new(rewrite_sql_expr_quals(b, remap, default_qual)),
+        ),
+        SqlExpr::Exists(sel) => {
+            SqlExpr::Exists(Box::new(rewrite_sql_select_quals(sel, remap, default_qual)))
+        }
+        SqlExpr::ScalarSubquery(sel) => {
+            SqlExpr::ScalarSubquery(Box::new(rewrite_sql_select_quals(sel, remap, default_qual)))
+        }
+        SqlExpr::Coalesce(args) => SqlExpr::Coalesce(
+            args.iter()
+                .map(|a| rewrite_sql_expr_quals(a, remap, default_qual))
+                .collect(),
+        ),
+        SqlExpr::Case { whens, else_expr } => SqlExpr::Case {
+            whens: whens
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        rewrite_sql_expr_quals(w, remap, default_qual),
+                        rewrite_sql_expr_quals(t, remap, default_qual),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(rewrite_sql_expr_quals(e, remap, default_qual))),
+        },
+        SqlExpr::Add(terms) => SqlExpr::Add(
+            terms
+                .iter()
+                .map(|e| rewrite_sql_expr_quals(e, remap, default_qual))
+                .collect(),
+        ),
+        SqlExpr::Lit(l) => SqlExpr::Lit(l.clone()),
+    }
+}
+
+fn rewrite_sql_select_quals(
+    sel: &SqlSelect,
+    remap: &BTreeMap<String, String>,
+    default_qual: Option<&str>,
+) -> SqlSelect {
+    let mut inner_remap = remap.clone();
+    for item in &sel.from {
+        if let SqlFromSource::Table(t) = &item.source {
+            inner_remap.remove(&t.to_ascii_lowercase());
+        }
+        if let Some(a) = &item.alias {
+            inner_remap.remove(&a.to_ascii_lowercase());
+        }
+    }
+    let inner_default = if sel.from.is_empty() {
+        default_qual
+    } else {
+        None
+    };
+    let proj = match &sel.proj {
+        SqlSelectProj::Any => SqlSelectProj::Any,
+        SqlSelectProj::Expr(e) => SqlSelectProj::Expr(Box::new(rewrite_sql_expr_quals(
+            e,
+            &inner_remap,
+            inner_default,
+        ))),
+        SqlSelectProj::Agg { func, expr } => SqlSelectProj::Agg {
+            func: *func,
+            expr: Box::new(rewrite_sql_expr_quals(expr, &inner_remap, inner_default)),
+        },
+    };
+    let from = sel
+        .from
+        .iter()
+        .map(|item| {
+            let source = match &item.source {
+                SqlFromSource::Table(t) => SqlFromSource::Table(t.clone()),
+                SqlFromSource::Subquery { select, cols } => SqlFromSource::Subquery {
+                    select: Box::new(rewrite_sql_select_quals(
+                        select,
+                        &inner_remap,
+                        inner_default,
+                    )),
+                    cols: cols
+                        .iter()
+                        .map(|(e, a)| {
+                            (
+                                rewrite_sql_expr_quals(e, &inner_remap, inner_default),
+                                a.clone(),
+                            )
+                        })
+                        .collect(),
+                },
+            };
+            SqlFromItem {
+                source,
+                alias: item.alias.clone(),
+                on: item
+                    .on
+                    .as_ref()
+                    .map(|e| rewrite_sql_expr_quals(e, &inner_remap, inner_default)),
+            }
+        })
+        .collect();
+    SqlSelect {
+        proj,
+        from,
+        filter: sel
+            .filter
+            .as_ref()
+            .map(|e| Box::new(rewrite_sql_expr_quals(e, &inner_remap, inner_default))),
+        order_by: sel.order_by.as_ref().map(|(e, d)| {
+            (
+                Box::new(rewrite_sql_expr_quals(e, &inner_remap, inner_default)),
+                *d,
+            )
+        }),
+        limit: sel.limit,
+    }
+}
+
 struct ScanCtx<'a> {
     table_by_lower: &'a BTreeMap<String, usize>,
     col_maps: &'a [BTreeMap<String, usize>],
@@ -3799,14 +4283,46 @@ impl ScanCtx<'_> {
         let mut sub_quals = outer_quals.clone();
         let mut first_ti = None;
         for item in &sel.from {
-            let tkey = item.table.to_ascii_lowercase();
-            if let Some(&ti) = self.table_by_lower.get(&tkey) {
-                if first_ti.is_none() {
-                    first_ti = Some(ti);
+            match &item.source {
+                SqlFromSource::Table(table) => {
+                    let tkey = table.to_ascii_lowercase();
+                    if let Some(&ti) = self.table_by_lower.get(&tkey) {
+                        if first_ti.is_none() {
+                            first_ti = Some(ti);
+                        }
+                        sub_quals.entry(tkey).or_insert(ti);
+                        if let Some(a) = &item.alias {
+                            sub_quals.insert(a.to_ascii_lowercase(), ti);
+                        }
+                    }
                 }
-                sub_quals.entry(tkey).or_insert(ti);
-                if let Some(a) = &item.alias {
-                    sub_quals.insert(a.to_ascii_lowercase(), ti);
+                SqlFromSource::Subquery { select, cols } => {
+                    self.scan_select(select, &sub_quals);
+                    // Also scan projected expressions inside the derived table.
+                    let mut inner_quals = sub_quals.clone();
+                    let mut inner_first = None;
+                    for fi in &select.from {
+                        if let SqlFromSource::Table(t) = &fi.source
+                            && let Some(&ti) = self.table_by_lower.get(&t.to_ascii_lowercase())
+                        {
+                            if inner_first.is_none() {
+                                inner_first = Some(ti);
+                            }
+                            inner_quals.entry(t.to_ascii_lowercase()).or_insert(ti);
+                            if let Some(a) = &fi.alias {
+                                inner_quals.insert(a.to_ascii_lowercase(), ti);
+                            }
+                        }
+                    }
+                    let inner_def = if select.from.len() == 1 {
+                        inner_first
+                    } else {
+                        None
+                    };
+                    for (e, _) in cols {
+                        let mut dummy = Vec::new();
+                        self.collect_value_cols(e, inner_def, &inner_quals, &mut dummy);
+                    }
                 }
             }
         }
@@ -4067,7 +4583,11 @@ pub fn import_sql_with(
         ]);
     }
 
-    // W3: filter to requested tables + transitive FK targets when `--tables` is given.
+    // W3 & N19: filter to requested tables + transitive FK targets (and
+    // optionally referencing tables) when `--tables` is given, and record any
+    // outside referencing tables and dropped triggers.
+    let mut outside_referencing_tables: Vec<String> = Vec::new();
+    let mut dropped_triggers: Vec<String> = Vec::new();
     if !opts.tables.is_empty() {
         let by_lower: BTreeMap<String, usize> = raw_tables
             .iter()
@@ -4096,18 +4616,65 @@ pub fn import_sql_with(
                 }
             }
         }
-        while let Some(ti) = queue.pop() {
-            let t = &raw_tables[ti];
-            for fk in t
+        let close_forward = |keep: &mut BTreeSet<usize>, queue: &mut Vec<usize>| {
+            while let Some(ti) = queue.pop() {
+                let t = &raw_tables[ti];
+                for fk in t
+                    .fks
+                    .iter()
+                    .chain(t.columns.iter().filter_map(|c| c.inline_fk.as_ref()))
+                {
+                    if let Some(&target) = by_lower.get(&fk.target_table.to_ascii_lowercase())
+                        && keep.insert(target)
+                    {
+                        queue.push(target);
+                    }
+                }
+            }
+        };
+        close_forward(&mut keep, &mut queue);
+        if opts.with_referencing {
+            // Pull in any table that points into the slice, then close forward FKs again.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (ti, t) in raw_tables.iter().enumerate() {
+                    if keep.contains(&ti) {
+                        continue;
+                    }
+                    let points_in = t
+                        .fks
+                        .iter()
+                        .chain(t.columns.iter().filter_map(|c| c.inline_fk.as_ref()))
+                        .any(|fk| {
+                            by_lower
+                                .get(&fk.target_table.to_ascii_lowercase())
+                                .is_some_and(|target| keep.contains(target))
+                        });
+                    if points_in && keep.insert(ti) {
+                        queue.push(ti);
+                        changed = true;
+                    }
+                }
+                close_forward(&mut keep, &mut queue);
+            }
+        }
+        // N19: record tables left out that have a foreign key pointing into `keep`.
+        for (ti, t) in raw_tables.iter().enumerate() {
+            if keep.contains(&ti) {
+                continue;
+            }
+            let points_in = t
                 .fks
                 .iter()
                 .chain(t.columns.iter().filter_map(|c| c.inline_fk.as_ref()))
-            {
-                if let Some(&target) = by_lower.get(&fk.target_table.to_ascii_lowercase())
-                    && keep.insert(target)
-                {
-                    queue.push(target);
-                }
+                .any(|fk| {
+                    by_lower
+                        .get(&fk.target_table.to_ascii_lowercase())
+                        .is_some_and(|target| keep.contains(target))
+                });
+            if points_in {
+                outside_referencing_tables.push(t.name.clone());
             }
         }
         let mut filtered = Vec::new();
@@ -4122,7 +4689,34 @@ pub fn import_sql_with(
             .map(|t| t.name.to_ascii_lowercase())
             .collect();
         raw_indexes.retain(|idx| kept_names.contains(&idx.table.to_ascii_lowercase()));
-        raw_triggers.retain(|tr| kept_names.contains(&tr.table.to_ascii_lowercase()));
+        let mut kept_triggers = Vec::new();
+        for tr in raw_triggers {
+            let on_kept = kept_names.contains(&tr.table.to_ascii_lowercase());
+            let writes_outside = match &tr.action {
+                TriggerAction::Insert { target_table, .. } => {
+                    !kept_names.contains(&target_table.to_ascii_lowercase())
+                }
+                TriggerAction::Raise => false,
+            };
+            if on_kept && !writes_outside {
+                kept_triggers.push(tr);
+            } else if on_kept && writes_outside {
+                dropped_triggers.push(format!(
+                    "{} (on {}, writes outside slice)",
+                    tr.name, tr.table
+                ));
+            } else {
+                // Trigger on an outside table that references a kept table.
+                let t_low = tr.table.to_ascii_lowercase();
+                if outside_referencing_tables
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&t_low))
+                {
+                    dropped_triggers.push(format!("{} (on dropped table {})", tr.name, tr.table));
+                }
+            }
+        }
+        raw_triggers = kept_triggers;
     }
 
     // W3: when `--only-ruled` is set, drop columns not mentioned in any key,
@@ -4469,6 +5063,31 @@ pub fn import_sql_with(
         for ci in 0..t.columns.len() {
             let root = uf.find((ti, ci));
             comps.entry(root).or_default().push((ti, ci));
+        }
+    }
+    // N18: when an Enum column is compared with an open Domain column,
+    // propagate the Enum's string literals into the Domain's `str_lits` so
+    // singleton atoms exist for equality comparison without closing the Domain.
+    for members in comps.values() {
+        let mut comp_enum_lits: Vec<String> = Vec::new();
+        for m in members {
+            if let Some(vals) = enum_vals.get(m) {
+                for v in vals {
+                    if !comp_enum_lits.contains(v) {
+                        comp_enum_lits.push(v.clone());
+                    }
+                }
+            }
+        }
+        if !comp_enum_lits.is_empty() {
+            for &m in members {
+                if !enum_vals.contains_key(&m) {
+                    let entry = str_lits.entry(m).or_default();
+                    for v in &comp_enum_lits {
+                        entry.insert(v.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -4971,7 +5590,22 @@ pub fn import_sql_with(
     };
 
     // Assemble the Alloy 6 output text.
-    let mut out = String::from("-- Generated by Elinvar from SQL DDL\n\n");
+    let mut out = String::from("-- Generated by Elinvar from SQL DDL\n");
+    if !outside_referencing_tables.is_empty() {
+        let _ = writeln!(
+            out,
+            "-- slice left out referencing table(s): {}",
+            outside_referencing_tables.join(", ")
+        );
+    }
+    if !dropped_triggers.is_empty() {
+        let _ = writeln!(
+            out,
+            "-- slice dropped trigger(s): {}",
+            dropped_triggers.join(", ")
+        );
+    }
+    out.push('\n');
     for og in &ordered_groups {
         let _ = writeln!(out, "open util/ordering[{}] as {}", og.sig_name, og.alias);
     }
@@ -5054,6 +5688,18 @@ pub fn import_sql_with(
     for f in &facts {
         let _ = writeln!(out, "{f}\n");
     }
+    if opts.temporal && opts.from_empty && !resolved_tables.is_empty() {
+        let empties: Vec<String> = resolved_tables
+            .iter()
+            .map(|t| format!("no {}", t.alloy_name))
+            .collect();
+        let start_name = alloc_unique("StartEmpty", &mut used_top);
+        let _ = writeln!(
+            out,
+            "fact {start_name} {{\n  {}\n}}\n",
+            empties.join(" and ")
+        );
+    }
     for p in &temporal_preds {
         let _ = writeln!(out, "{p}\n");
     }
@@ -5102,6 +5748,20 @@ pub fn import_sql_with(
         let _ = writeln!(out, "run Show {{}} for 3 but {}", buts.join(", "));
     }
 
+    // B16: infer database-valid sample strings from simple string-shape CHECK
+    // constraints (`GLOB`, `lower`, `upper`, `length`, `trim`) so SQL replay
+    // scripts satisfy them on real databases.
+    let mut sample_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (ti, t) in resolved_tables.iter().enumerate() {
+        let col_names: Vec<&str> = t.columns.iter().map(|c| c.sql_name.as_str()).collect();
+        extract_table_shape_samples(
+            &t.sql_name,
+            &col_names,
+            &table_skipped[ti],
+            &mut sample_values,
+        );
+    }
+
     // Collect every skipped entry in source line order.
     let mut all_skipped: Vec<SqlSkipped> = Vec::new();
     for bucket in table_skipped {
@@ -5120,7 +5780,222 @@ pub fn import_sql_with(
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
         skipped: all_skipped,
         ignored: top_ignored,
+        outside_referencing_tables,
+        dropped_triggers,
+        sample_values,
     })
+}
+
+/// B16: extracts simple string-shape constraints (`GLOB '...'`, `x = lower(x)`,
+/// `x = upper(x)`, `length(x) = N` / `>= N` / `<= N` / `> N`, `trim(x) = x`)
+/// from a table's skipped CHECK clauses and synthesizes valid sample values.
+fn extract_table_shape_samples(
+    table_name: &str,
+    col_names: &[&str],
+    skipped: &[SqlSkipped],
+    out: &mut BTreeMap<String, Vec<String>>,
+) {
+    #[derive(Default)]
+    struct ColShape {
+        glob: Option<String>,
+        lower: bool,
+        upper: bool,
+        min_len: Option<usize>,
+        max_len: Option<usize>,
+    }
+    let mut shapes: BTreeMap<String, ColShape> = BTreeMap::new();
+    for sk in skipped {
+        let s = sk.sql.as_str();
+        let s_low = s.to_ascii_lowercase();
+        for &col in col_names {
+            let clow = col.to_ascii_lowercase();
+            // 1. `col GLOB 'pattern'`
+            let glob_needle = format!("{clow} glob '");
+            if let Some(pos) = s_low.find(&glob_needle) {
+                let start = pos + glob_needle.len();
+                if let Some(end_rel) = s[start..].find('\'') {
+                    let pat = s[start..start + end_rel].to_string();
+                    shapes.entry(clow.clone()).or_default().glob = Some(pat);
+                }
+            }
+            // 2. `col = lower(col)` or `lower(col) = col`
+            let low_call = format!("lower({clow})");
+            if s_low.contains(&low_call) {
+                shapes.entry(clow.clone()).or_default().lower = true;
+            }
+            let up_call = format!("upper({clow})");
+            if s_low.contains(&up_call) {
+                shapes.entry(clow.clone()).or_default().upper = true;
+            }
+            // 3. `length(col) OP N` or `length(trim(col)) OP N`
+            for fn_pat in [format!("length({clow})"), format!("length(trim({clow}))")] {
+                if let Some(pos) = s_low.find(&fn_pat) {
+                    let rest = s_low[pos + fn_pat.len()..].trim_start();
+                    let sh = shapes.entry(clow.clone()).or_default();
+                    if let Some(after) = rest.strip_prefix(">=") {
+                        if let Some(n) = parse_leading_usize(after) {
+                            sh.min_len = Some(sh.min_len.map_or(n, |m| m.max(n)));
+                        }
+                    } else if let Some(after) = rest.strip_prefix("<=") {
+                        if let Some(n) = parse_leading_usize(after) {
+                            sh.max_len = Some(sh.max_len.map_or(n, |m| m.min(n)));
+                        }
+                    } else if let Some(after) = rest.strip_prefix('>') {
+                        if let Some(n) = parse_leading_usize(after) {
+                            sh.min_len = Some(sh.min_len.map_or(n + 1, |m| m.max(n + 1)));
+                        }
+                    } else if let Some(after) = rest.strip_prefix('<') {
+                        if let Some(n) = parse_leading_usize(after) {
+                            let cap = n.saturating_sub(1);
+                            sh.max_len = Some(sh.max_len.map_or(cap, |m| m.min(cap)));
+                        }
+                    } else if let Some(after) = rest.strip_prefix('=') {
+                        if let Some(n) = parse_leading_usize(after) {
+                            sh.min_len = Some(sh.min_len.map_or(n, |m| m.max(n)));
+                            sh.max_len = Some(sh.max_len.map_or(n, |m| m.min(n)));
+                        }
+                    } else if let Some(after) = rest.strip_prefix("between")
+                        && let Some((a, b)) = after.split_once("and")
+                        && let (Some(lo), Some(hi)) =
+                            (parse_leading_usize(a), parse_leading_usize(b))
+                    {
+                        sh.min_len = Some(sh.min_len.map_or(lo, |m| m.max(lo)));
+                        sh.max_len = Some(sh.max_len.map_or(hi, |m| m.min(hi)));
+                    }
+                }
+            }
+        }
+    }
+    let tlow = table_name.to_ascii_lowercase();
+    for (col, sh) in shapes {
+        let mut samples = Vec::new();
+        if let Some(pat) = &sh.glob {
+            samples = synthesize_glob_samples(pat, 8);
+        }
+        if samples.is_empty() {
+            let target_len = match (sh.min_len, sh.max_len) {
+                (Some(lo), Some(hi)) => lo.min(hi).max(1),
+                (Some(lo), None) => lo.max(1),
+                (None, Some(hi)) => hi.clamp(1, 6),
+                (None, None) => 4,
+            };
+            let pad_ch = if sh.upper && !sh.lower { 'A' } else { 'a' };
+            for i in 0..8usize {
+                let mut v = String::with_capacity(target_len);
+                let suffix = if target_len == 1 {
+                    let c = if sh.upper && !sh.lower {
+                        (b'A' + (i as u8 % 26)) as char
+                    } else {
+                        (b'a' + (i as u8 % 26)) as char
+                    };
+                    c.to_string()
+                } else {
+                    format!("{i}")
+                };
+                for _ in 0..target_len.saturating_sub(suffix.len()) {
+                    v.push(pad_ch);
+                }
+                v.push_str(&suffix[..suffix.len().min(target_len)]);
+                if sh.lower {
+                    v = v.to_ascii_lowercase();
+                } else if sh.upper {
+                    v = v.to_ascii_uppercase();
+                }
+                samples.push(v);
+            }
+        }
+        out.insert(format!("{tlow}.{col}"), samples);
+    }
+}
+
+fn parse_leading_usize(s: &str) -> Option<usize> {
+    let digits: String = s
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Generates distinct strings matching a simple SQLite GLOB pattern such as
+/// `[A-Z][A-Z]`, `[0-9][0-9][0-9][0-9]`, `[a-z]*`, or `[a-f0-9]...`.
+fn synthesize_glob_samples(pat: &str, count: usize) -> Vec<String> {
+    let mut slots: Vec<Vec<char>> = Vec::new();
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '[' => {
+                let mut end = i + 1;
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    return Vec::new();
+                }
+                let inside = &chars[i + 1..end];
+                if inside.first() == Some(&'^') {
+                    return Vec::new();
+                }
+                let mut choices = Vec::new();
+                let mut j = 0;
+                while j < inside.len() {
+                    if j + 2 < inside.len() && inside[j + 1] == '-' {
+                        let lo = inside[j];
+                        let hi = inside[j + 2];
+                        for c in lo..=hi {
+                            if choices.len() < 16 {
+                                choices.push(c);
+                            }
+                        }
+                        j += 3;
+                    } else {
+                        choices.push(inside[j]);
+                        j += 1;
+                    }
+                }
+                if choices.is_empty() {
+                    return Vec::new();
+                }
+                slots.push(choices);
+                i = end + 1;
+            }
+            '?' => {
+                slots.push(vec!['a', 'b', 'c', 'd']);
+                i += 1;
+            }
+            '*' => {
+                // `*` matches 0+ chars; emit one lowercase letter slot if nothing else varies.
+                i += 1;
+            }
+            c => {
+                slots.push(vec![c]);
+                i += 1;
+            }
+        }
+    }
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for k in 0..count {
+        let mut rem = k;
+        let mut s_chars = vec!['a'; slots.len()];
+        for idx in (0..slots.len()).rev() {
+            let cs = &slots[idx];
+            s_chars[idx] = cs[rem % cs.len()];
+            rem /= cs.len();
+        }
+        let s: String = s_chars.into_iter().collect();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 fn frame_table(t: &ResolvedTable) -> String {
@@ -5193,6 +6068,7 @@ fn trigger_ctx<'a>(
         ordered,
         default: None,
         quals,
+        derived_cols: BTreeMap::new(),
         allow_exists: true,
         sub_counter: 0,
         int_lits: Vec::new(),
@@ -5343,6 +6219,16 @@ fn emit_trigger_insert_assignment(
             ))
         }
         _ => Err("unsupported expression in trigger INSERT VALUES".to_string()),
+    }
+}
+
+fn flatten_sql_or<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
+    match expr {
+        SqlExpr::Or(a, b) => {
+            flatten_sql_or(a, out);
+            flatten_sql_or(b, out);
+        }
+        other => out.push(other),
     }
 }
 
@@ -5547,6 +6433,60 @@ fn emit_temporal_steps(
             // Triggers on `(ti, ek)`.
             if let Some(trs) = by_table.get(&(ti, ek)) {
                 for &tr in trs {
+                    // B16: for refusing triggers whose WHEN is a top-level OR of
+                    // multiple conditions (`C1 OR C2 ...`), split into one named
+                    // guard predicate per OR branch so `tests` tests every refusal
+                    // reason and `--explain` isolates each branch.
+                    if matches!(tr.action, TriggerAction::Raise)
+                        && let Some(when_expr) = &tr.when
+                    {
+                        let mut branches = Vec::new();
+                        flatten_sql_or(when_expr, &mut branches);
+                        if branches.len() >= 2 {
+                            let mut branch_guards = Vec::with_capacity(branches.len());
+                            let mut err_reason = None;
+                            for b in branches {
+                                let mut sub_tr = tr.clone();
+                                sub_tr.when = Some(b.clone());
+                                match emit_trigger_fire_cond(
+                                    &sub_tr,
+                                    ti,
+                                    tables,
+                                    table_by_lower,
+                                    ordered,
+                                    has_old,
+                                    has_new,
+                                    all_int_lits,
+                                ) {
+                                    Ok(f) => branch_guards.push(f.not()),
+                                    Err(reason) => {
+                                        err_reason = Some(reason);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(reason) = err_reason {
+                                table_skipped[ti].push(SqlSkipped {
+                                    place: tr.place.clone(),
+                                    sql: tr.sql.clone(),
+                                    reason,
+                                });
+                                continue;
+                            }
+                            for (bi, guard) in branch_guards.into_iter().enumerate() {
+                                let gname = alloc_unique(
+                                    &format!("{}_branch_{}", tr.name, bi + 1),
+                                    used_names,
+                                );
+                                preds.push(format!(
+                                    "pred {gname}[r: {rsig}] {{\n  {}\n}}",
+                                    guard.render()
+                                ));
+                                lines.push(format!("{gname}[r]"));
+                            }
+                            continue;
+                        }
+                    }
                     let fire = match emit_trigger_fire_cond(
                         tr,
                         ti,

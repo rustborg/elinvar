@@ -1905,9 +1905,8 @@ pub fn import_sql_with(
                     })
                 })
                 .collect();
-            let note = if imp.skipped.is_empty() {
-                None
-            } else {
+            let mut note_parts = Vec::new();
+            if !imp.skipped.is_empty() {
                 let n = imp.skipped.len();
                 let word = if n == 1 { "rule" } else { "rules" };
                 let extra = if imp.ignored.is_empty() {
@@ -1915,8 +1914,26 @@ pub fn import_sql_with(
                 } else {
                     format!(", {} non-rule statement(s) ignored", imp.ignored.len())
                 };
+                note_parts.push(format!("skipped {n} {word}{extra}"));
+            }
+            if !imp.outside_referencing_tables.is_empty() {
+                note_parts.push(format!(
+                    "slice left out referencing table(s): {}",
+                    imp.outside_referencing_tables.join(", ")
+                ));
+            }
+            if !imp.dropped_triggers.is_empty() {
+                note_parts.push(format!(
+                    "slice dropped {} trigger(s)",
+                    imp.dropped_triggers.len()
+                ));
+            }
+            let note = if note_parts.is_empty() {
+                None
+            } else {
                 Some(format!(
-                    "elinvar import: skipped {n} {word}{extra} (see comments or --json)"
+                    "elinvar import: {} (see comments or --json)",
+                    note_parts.join("; ")
                 ))
             };
             (
@@ -1926,6 +1943,9 @@ pub fn import_sql_with(
                         "tables": imp.tables,
                         "skipped": skipped_json,
                         "ignored": ignored_json,
+                        "outside_referencing_tables": imp.outside_referencing_tables,
+                        "dropped_triggers": imp.dropped_triggers,
+                        "sample_values": imp.sample_values,
                         "model": imp.model,
                     }),
                     text: imp.model,

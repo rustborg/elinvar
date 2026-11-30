@@ -668,3 +668,150 @@ CREATE TABLE d (id INT PRIMARY KEY, note TEXT);
     let r3 = run_cmd(&vac_model, "ANonNeg");
     assert_eq!(r3.verdict, Some(Verdict::Vacuous), "story:\n{}", r3.story);
 }
+
+#[test]
+fn n17_n18_n19_and_shape_or_split() {
+    // N18 part 1 & 2: derived table in FROM with CASE WHEN ... END AS id,
+    // plus cross-table enum equality `a.role = p.for_role` (different enum sets
+    // sharing values), plus N17 `--from-empty`, plus B16.4 OR-split trigger,
+    // plus B16.3 simple shape CHECK sample synthesis.
+    let sql = r#"
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    sponsor_id INTEGER REFERENCES accounts(id),
+    role TEXT NOT NULL CHECK (role IN ('admin', 'member', 'guest')),
+    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
+    code TEXT NOT NULL CHECK (code = lower(code) AND length(code) = 32)
+);
+CREATE TABLE policies (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    for_role TEXT NOT NULL CHECK (for_role IN ('member', 'guest')),
+    blocked INTEGER NOT NULL CHECK (blocked IN (0, 1))
+);
+CREATE TABLE reads (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    kind TEXT NOT NULL CHECK (kind IN ('free', 'paid'))
+);
+CREATE TRIGGER tr_late_read BEFORE INSERT ON reads
+WHEN EXISTS (
+    SELECT 1
+    FROM (
+        SELECT CASE WHEN a.sponsor_id IS NOT NULL THEN a.sponsor_id ELSE a.id END AS payer_id
+        FROM accounts a
+        WHERE a.id = NEW.account_id
+    ) p
+    JOIN accounts reader ON reader.id = NEW.account_id
+    JOIN policies pol ON pol.account_id = p.payer_id AND reader.role = pol.for_role
+    WHERE pol.blocked = 1
+)
+BEGIN
+    SELECT RAISE(ABORT, 'blocked by payer policy');
+END;
+CREATE TRIGGER tr_or_guard BEFORE INSERT ON policies
+WHEN NEW.for_role = 'guest' OR NEW.blocked = 1
+BEGIN
+    SELECT RAISE(ABORT, 'disallowed policy');
+END;
+"#;
+
+    let imp = elinvar_als::import_sql_with(
+        "n18.sql",
+        sql,
+        &elinvar_als::SqlImportOptions::new()
+            .temporal(true)
+            .from_empty(true),
+    )
+    .unwrap();
+
+    // N18: both triggers (derived FROM table + cross-table enum comparison + OR trigger)
+    // must be read with ZERO skipped triggers!
+    let skipped_triggers: Vec<_> = imp
+        .skipped
+        .iter()
+        .filter(|s| s.sql.to_ascii_uppercase().contains("TRIGGER"))
+        .collect();
+    assert!(
+        skipped_triggers.is_empty(),
+        "expected 0 skipped triggers, got: {skipped_triggers:?}\nmodel:\n{}",
+        imp.model
+    );
+    // N17: `--from-empty` emits `fact StartEmpty`.
+    assert!(imp.model.contains("fact StartEmpty"), "{}", imp.model);
+    // B16.4: `tr_or_guard` is split into two named branch predicates.
+    assert!(imp.model.contains("tr_or_guard_branch_1"), "{}", imp.model);
+    assert!(imp.model.contains("tr_or_guard_branch_2"), "{}", imp.model);
+    // B16.3: sample values inferred for `accounts.country` (`GLOB '[A-Z][A-Z]'`)
+    // and `accounts.code` (`lower` + `length = 32`).
+    let countries = imp
+        .sample_values
+        .get("accounts.country")
+        .expect("country samples");
+    assert!(
+        countries
+            .iter()
+            .all(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_uppercase())),
+        "bad country samples: {countries:?}"
+    );
+    let codes = imp
+        .sample_values
+        .get("accounts.code")
+        .expect("code samples");
+    assert!(
+        codes
+            .iter()
+            .all(|s| s.len() == 32 && s == &s.to_ascii_lowercase()),
+        "bad code samples: {codes:?}"
+    );
+    // Generated Alloy model must parse and run cleanly!
+    let parsed = elinvar_als::read("n18.als", &imp.model).expect("valid Alloy");
+    let r = parsed.command(parsed.find("Show").unwrap()).report();
+    assert_eq!(r.verdict, Some(Verdict::Found), "{}", r.story);
+
+    // N19: `--tables accounts` reports `policies` and `reads` as outside referencing
+    // tables and drops triggers on them; `--with-referencing` pulls them in.
+    let sliced = elinvar_als::import_sql_with(
+        "n19.sql",
+        sql,
+        &elinvar_als::SqlImportOptions::new()
+            .temporal(true)
+            .tables(vec!["accounts".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(sliced.tables, vec!["accounts"]);
+    assert!(
+        sliced
+            .outside_referencing_tables
+            .contains(&"policies".to_string())
+            && sliced
+                .outside_referencing_tables
+                .contains(&"reads".to_string()),
+        "outside_referencing_tables: {:?}",
+        sliced.outside_referencing_tables
+    );
+    assert!(
+        !sliced.dropped_triggers.is_empty(),
+        "expected dropped triggers reported: {:?}",
+        sliced.dropped_triggers
+    );
+    assert!(
+        sliced
+            .model
+            .contains("-- slice left out referencing table(s):"),
+        "{}",
+        sliced.model
+    );
+
+    let full_ref = elinvar_als::import_sql_with(
+        "n19_ref.sql",
+        sql,
+        &elinvar_als::SqlImportOptions::new()
+            .temporal(true)
+            .tables(vec!["accounts".to_string()])
+            .with_referencing(true),
+    )
+    .unwrap();
+    assert_eq!(full_ref.tables.len(), 3, "tables: {:?}", full_ref.tables);
+    assert!(full_ref.outside_referencing_tables.is_empty());
+}
