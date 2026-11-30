@@ -49,6 +49,7 @@ fix, and its place (AGENTS.md law 21).
 | `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | check whether the promise is a tautology or restates a definition rather than testing a rule |
 | `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | increase the scope or steps, or inspect why the premise can never happen |
 | `model.invalid_steps` | a command asks for 0 steps; a trace needs at least 1 state | use at least 1 step (`but 1 steps` or `--steps 1`) |
+| `model.scope_too_large` | a command asks for more atoms in its scope than the bounded checker supports | lower the command's scope (maximum 4096 non-integer atoms in total) |
 | `als.syntax` | text that is not Alloy, or not this subset's grammar | write the model in the subset of Alloy 6 that LOGIC.md section 15 lists |
 | `als.unknown_name` | a name that is no signature, field, predicate, function, parameter, or variable in scope | declare the name, or fix its spelling |
 | `als.unsupported` | a construct outside the subset of LOGIC.md section 15.2 | rewrite the model without it; LOGIC.md section 15.2 lists what is not read |

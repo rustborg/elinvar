@@ -56,6 +56,11 @@ pub const MODEL_CODES: &[Code] = &[
         "a command asks for 0 steps; a trace needs at least 1 state",
         "use at least 1 step (`but 1 steps` or `--steps 1`)",
     ),
+    Code::new(
+        "model.scope_too_large",
+        "a command asks for more atoms in its scope than the bounded checker supports",
+        "lower the command's scope (maximum 4096 non-integer atoms in total)",
+    ),
 ];
 
 pub(crate) fn model_error(code: &'static str, message: String) -> Error {
@@ -1576,6 +1581,20 @@ impl<'m> Command<'m> {
             errors.push(model_error(
                 "model.invalid_steps",
                 "a command asks for 0 steps; a trace needs at least 1 state".to_string(),
+            ));
+        }
+        // B35: reject absurdly large scopes before allocating atom pools.
+        const MAX_SCOPE_ATOMS: usize = 4096;
+        let non_int_atoms: usize = m
+            .sets
+            .iter()
+            .zip(&sizes)
+            .filter(|(s, _)| !s.ints && !matches!(s.kind, SetKind::Sub { .. }))
+            .fold(0usize, |acc, (_, &(k, _))| acc.saturating_add(k));
+        if non_int_atoms > MAX_SCOPE_ATOMS {
+            errors.push(model_error(
+                "model.scope_too_large",
+                format!("scope asks for {non_int_atoms} atoms (maximum is {MAX_SCOPE_ATOMS})"),
             ));
         }
         if !errors.is_empty() {

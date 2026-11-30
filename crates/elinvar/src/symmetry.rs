@@ -32,6 +32,7 @@ fn preserved(set: &TupleSet, n: u64, a: u64, b: u64) -> bool {
 
 /// The parts of the universe: atoms that no bound tells apart, each part in
 /// atom order, parts in the order of their first atom.
+#[must_use]
 pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
     let u = bounds.universe();
     let n = u.size() as u64;

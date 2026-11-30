@@ -184,6 +184,9 @@ pub enum Term {
     /// `. -> + - & ++ <: :> in = != !in && || => <=> until releases since
     /// triggered`
     Infix(&'static str, Box<Node>, Box<Node>),
+    /// Flat chain of associative `&&` or `||` operands so long conjunctions
+    /// and disjunctions do not overflow the call stack (B34).
+    Chain(&'static str, Vec<Node>),
     /// `F => G else H`
     IfElse(Box<Node>, Box<Node>, Box<Node>),
     /// `e[a, b]`
@@ -281,10 +284,15 @@ pub struct FileT {
     pub module_params: Vec<String>,
 }
 
+/// Maximum nesting depth for parenthesized/recursive expressions so deeply
+/// nested input produces a syntax error instead of overflowing the stack (B34).
+const MAX_DEPTH: usize = 128;
+
 pub struct Parser<'f> {
     file: &'f str,
     toks: Vec<(Tok, Pos)>,
     at: usize,
+    depth: usize,
 }
 
 type P<T> = Result<T, Error>;
@@ -315,7 +323,26 @@ impl<'f> Parser<'f> {
     }
 
     pub fn new(file: &'f str, toks: Vec<(Tok, Pos)>) -> Parser<'f> {
-        Parser { file, toks, at: 0 }
+        Parser {
+            file,
+            toks,
+            at: 0,
+            depth: 0,
+        }
+    }
+
+    fn nested<T>(&mut self, pos: Pos, f: impl FnOnce(&mut Self) -> P<T>) -> P<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(
+                self.file,
+                pos,
+                format!("expression nesting exceeds the maximum depth of {MAX_DEPTH}"),
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek(&self) -> &Tok {
@@ -916,25 +943,27 @@ impl<'f> Parser<'f> {
     /// `{ F G ... }`
     fn block(&mut self) -> P<Node> {
         let pos = self.pos();
-        self.expect_sym("{")?;
-        let mut items = Vec::new();
-        while !self.eat_sym("}") {
-            if matches!(self.peek(), Tok::End) {
-                return self.error("`}`");
+        self.nested(pos, |p| {
+            p.expect_sym("{")?;
+            let mut items = Vec::new();
+            while !p.eat_sym("}") {
+                if matches!(p.peek(), Tok::End) {
+                    return p.error("`}`");
+                }
+                items.push(p.expr(0)?);
+                if p.eat_sym(";") {
+                    return Err(Error::with_fix(
+                        "als.unsupported",
+                        "`;` between formulas",
+                        "write the formulas on their own lines, or join them with `and`",
+                    )
+                    .at(Place::new(p.file, pos.line, pos.column)));
+                }
             }
-            items.push(self.expr(0)?);
-            if self.eat_sym(";") {
-                return Err(Error::with_fix(
-                    "als.unsupported",
-                    "`;` between formulas",
-                    "write the formulas on their own lines, or join them with `and`",
-                )
-                .at(Place::new(self.file, pos.line, pos.column)));
-            }
-        }
-        Ok(Node {
-            term: Term::Block(items),
-            pos,
+            Ok(Node {
+                term: Term::Block(items),
+                pos,
+            })
         })
     }
 
@@ -969,7 +998,8 @@ impl<'f> Parser<'f> {
     }
 
     /// An expression or a formula, by Alloy's precedence, from loosest
-    /// (`level` 0) to tightest.
+    /// (`level` 0) to tightest, using iterative precedence climbing so nested
+    /// expressions use minimal stack depth (B34).
     pub fn expr(&mut self, level: u8) -> P<Node> {
         let pos = self.pos();
         // Quantifiers and let reach as far right as they can.
@@ -978,174 +1008,301 @@ impl<'f> Parser<'f> {
                 let save = self.at;
                 self.next();
                 if self.decls_ahead() {
-                    let mut decls = vec![self.decl(false)?];
-                    while self.eat_sym(",") {
-                        decls.push(self.decl(false)?);
-                    }
-                    let body = self.body()?;
-                    return Ok(Node {
-                        term: Term::Quant(q, decls, Box::new(body)),
-                        pos,
+                    return self.nested(pos, |p| {
+                        let mut decls = vec![p.decl(false)?];
+                        while p.eat_sym(",") {
+                            decls.push(p.decl(false)?);
+                        }
+                        let body = p.body()?;
+                        Ok(Node {
+                            term: Term::Quant(q, decls, Box::new(body)),
+                            pos,
+                        })
                     });
                 }
                 self.at = save;
             }
             if self.eat_word("let") {
-                let mut binds = Vec::new();
-                loop {
-                    let (n, _) = self.name()?;
-                    self.expect_sym("=")?;
-                    binds.push((n, self.expr(2)?));
-                    if !self.eat_sym(",") {
-                        break;
+                return self.nested(pos, |p| {
+                    let mut binds = Vec::new();
+                    loop {
+                        let (n, _) = p.name()?;
+                        p.expect_sym("=")?;
+                        binds.push((n, p.expr(2)?));
+                        if !p.eat_sym(",") {
+                            break;
+                        }
                     }
-                }
-                let body = self.body()?;
-                return Ok(Node {
-                    term: Term::Let(binds, Box::new(body)),
-                    pos,
+                    let body = p.body()?;
+                    Ok(Node {
+                        term: Term::Let(binds, Box::new(body)),
+                        pos,
+                    })
                 });
             }
         }
-        match level {
-            // or
-            0 | 1 => self.left(level, &[("||", "||"), ("or", "||")], 2),
-            // iff
-            2 => self.left(level, &[("<=>", "<=>"), ("iff", "<=>")], 3),
-            // implies, right to left, with else
-            3 => {
-                let a = self.expr(4)?;
-                if self.eat_sym("=>") || self.eat_word("implies") {
-                    let b = self.operand(3)?;
-                    if self.eat_word("else") {
-                        let c = self.operand(3)?;
-                        return Ok(Node {
-                            term: Term::IfElse(Box::new(a), Box::new(b), Box::new(c)),
-                            pos,
-                        });
-                    }
-                    return Ok(Node {
-                        term: Term::Infix("=>", Box::new(a), Box::new(b)),
-                        pos,
-                    });
-                }
-                Ok(a)
+
+        // Prefix operators from loosest (6) to tightest (10), then postfix/unary/atom.
+        let mut a = if level <= 6 && (self.eat_sym("!") || self.eat_word("not")) {
+            let inner = self.nested(pos, Self::prefix_operand)?;
+            Node {
+                term: Term::Prefix("!", Box::new(inner)),
+                pos,
             }
-            // and
-            4 => self.left(level, &[("&&", "&&"), ("and", "&&")], 5),
-            // binary temporal
-            5 => self.left(
-                level,
-                &[
-                    ("until", "until"),
-                    ("releases", "releases"),
-                    ("since", "since"),
-                    ("triggered", "triggered"),
-                ],
-                6,
-            ),
-            // not and unary temporal
-            6 => {
-                if self.eat_sym("!") || self.eat_word("not") {
-                    let a = self.prefix_operand()?;
-                    return Ok(Node {
-                        term: Term::Prefix("!", Box::new(a)),
-                        pos,
-                    });
-                }
-                if let Some(t) = TEMPORAL_PREFIX.iter().find(|t| self.is_word(t)) {
-                    self.next();
-                    let a = self.prefix_operand()?;
-                    return Ok(Node {
-                        term: Term::Prefix(t, Box::new(a)),
-                        pos,
-                    });
-                }
-                self.expr(7)
+        } else if level <= 6
+            && let Some(t) = TEMPORAL_PREFIX.iter().find(|t| self.is_word(t))
+        {
+            self.next();
+            let inner = self.nested(pos, Self::prefix_operand)?;
+            Node {
+                term: Term::Prefix(t, Box::new(inner)),
+                pos,
             }
-            // comparison
-            7 => {
-                let a = self.expr(8)?;
-                // `!` or `not` before a comparison negates it, as `a !< b`.
+        } else if level <= 8
+            && let Some(m) = ["no", "some", "one", "lone"]
+                .into_iter()
+                .find(|m| self.is_word(m))
+        {
+            self.next();
+            let inner = self.nested(pos, |p| p.expr(9))?;
+            Node {
+                term: Term::Prefix(m, Box::new(inner)),
+                pos,
+            }
+        } else if level <= 10 && self.eat_sym("#") {
+            let inner = self.nested(pos, |p| p.expr(10))?;
+            Node {
+                term: Term::Prefix("#", Box::new(inner)),
+                pos,
+            }
+        } else if level <= 10
+            && self.is_word("int")
+            && !matches!(self.peek_at(1), Tok::Sym("[" | "/"))
+        {
+            // `int e`, the cast without brackets (LOGIC.md 15.1).
+            self.next();
+            let inner = self.nested(pos, |p| p.expr(10))?;
+            Node {
+                term: Term::Prefix("int", Box::new(inner)),
+                pos,
+            }
+        } else {
+            self.postfix()?
+        };
+
+        // Iterative infix precedence climbing (levels 1..=15).
+        let mut had_cmp = false;
+        loop {
+            // Level 15: `:>`
+            if level <= 15 && self.eat_sym(":>") {
+                let b = self.operand(16)?;
+                a = Node {
+                    term: Term::Infix(":>", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 14: `<:`
+            if level <= 14 && self.eat_sym("<:") {
+                let b = self.operand(15)?;
+                a = Node {
+                    term: Term::Infix("<:", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 13: arrow `[m] -> [n]`
+            if level <= 13
+                && let Some(op) = self.eat_arrow()
+            {
+                let b = self.expr(14)?;
+                a = Node {
+                    term: Term::Infix(op, Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 12: `&`
+            if level <= 12 && self.eat_sym("&") {
+                let b = self.operand(13)?;
+                a = Node {
+                    term: Term::Infix("&", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 11: `++`
+            if level <= 11 && self.eat_sym("++") {
+                let b = self.operand(12)?;
+                a = Node {
+                    term: Term::Infix("++", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 9: `+`, `-`
+            if level <= 9
+                && let Some(op) = if self.eat_sym("+") {
+                    Some("+")
+                } else if self.eat_sym("-") {
+                    Some("-")
+                } else {
+                    None
+                }
+            {
+                let b = self.operand(10)?;
+                a = Node {
+                    term: Term::Infix(op, Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 7: comparison (non-associative)
+            if level <= 7 && !had_cmp {
                 let negated = (self.is_word("not") || self.is_sym("!"))
                     && match self.peek_at(1) {
                         Tok::Name(x) => x == "in",
                         Tok::Sym(s) => COMPARISONS[..7].contains(s),
                         _ => false,
                     };
+                let save = self.at;
                 if negated {
                     self.next();
                 }
-                let op = if let Some(&s) = COMPARISONS.iter().find(|s| self.is_sym(s)) {
+                let cmp_op = if let Some(&s) = COMPARISONS.iter().find(|s| self.is_sym(s)) {
                     self.next();
                     Some(if s == "<=" { "=<" } else { s })
                 } else if self.eat_word("in") {
                     Some("in")
                 } else {
+                    self.at = save;
                     None
                 };
-                match op {
-                    Some(op) => {
-                        // `a = sum x: e | n` reaches as far right as it can.
-                        let b = self.operand(8)?;
-                        let cmp = Node {
-                            term: Term::Infix(op, Box::new(a), Box::new(b)),
+                if let Some(op) = cmp_op {
+                    let b = self.operand(8)?;
+                    let cmp = Node {
+                        term: Term::Infix(op, Box::new(a), Box::new(b)),
+                        pos,
+                    };
+                    a = if negated {
+                        Node {
+                            term: Term::Prefix("!", Box::new(cmp)),
                             pos,
-                        };
-                        Ok(if negated {
-                            Node {
-                                term: Term::Prefix("!", Box::new(cmp)),
-                                pos,
-                            }
-                        } else {
-                            cmp
-                        })
-                    }
-                    None => Ok(a),
+                        }
+                    } else {
+                        cmp
+                    };
+                    had_cmp = true;
+                    continue;
                 }
             }
-            // multiplicity of an expression
-            8 => {
-                if let Some(m) = ["no", "some", "one", "lone"]
+            // Level 5: binary temporal
+            if level <= 5
+                && let Some(op) = ["until", "releases", "since", "triggered"]
                     .into_iter()
-                    .find(|m| self.is_word(m))
-                {
-                    self.next();
-                    let a = self.expr(9)?;
-                    return Ok(Node {
-                        term: Term::Prefix(m, Box::new(a)),
-                        pos,
-                    });
-                }
-                self.expr(9)
+                    .find(|t| self.eat_word(t))
+            {
+                let b = self.operand(6)?;
+                a = Node {
+                    term: Term::Infix(op, Box::new(a), Box::new(b)),
+                    pos,
+                };
+                had_cmp = false;
+                continue;
             }
-            9 => self.left(level, &[("+", "+"), ("-", "-")], 10),
-            10 => {
-                if self.eat_sym("#") {
-                    let a = self.expr(10)?;
-                    return Ok(Node {
-                        term: Term::Prefix("#", Box::new(a)),
-                        pos,
-                    });
+            // Level 4: flat `&&` / `and` chain (B34)
+            if level <= 4 && (self.eat_sym("&&") || self.eat_word("and")) {
+                let mut items = vec![a, self.operand(5)?];
+                while self.eat_sym("&&") || self.eat_word("and") {
+                    items.push(self.operand(5)?);
                 }
-                // `int e`, the cast without brackets (LOGIC.md 15.1).
-                if self.is_word("int") && !matches!(self.peek_at(1), Tok::Sym("[" | "/")) {
-                    self.next();
-                    let a = self.expr(10)?;
-                    return Ok(Node {
-                        term: Term::Prefix("int", Box::new(a)),
-                        pos,
-                    });
-                }
-                self.expr(11)
+                a = Node {
+                    term: Term::Chain("&&", items),
+                    pos,
+                };
+                had_cmp = false;
+                continue;
             }
-            11 => self.left(level, &[("++", "++")], 12),
-            12 => self.left(level, &[("&", "&")], 13),
-            13 => self.arrow(),
-            14 => self.left(level, &[("<:", "<:")], 15),
-            15 => self.left(level, &[(":>", ":>")], 16),
-            _ => self.postfix(),
+            // Level 3: `=>` / `implies` (right-to-left, with optional `else`)
+            if level <= 3 && (self.eat_sym("=>") || self.eat_word("implies")) {
+                a = self.nested(pos, |p| {
+                    let b = p.operand(3)?;
+                    if p.eat_word("else") {
+                        let c = p.operand(3)?;
+                        return Ok(Node {
+                            term: Term::IfElse(Box::new(a), Box::new(b), Box::new(c)),
+                            pos,
+                        });
+                    }
+                    Ok(Node {
+                        term: Term::Infix("=>", Box::new(a), Box::new(b)),
+                        pos,
+                    })
+                })?;
+                had_cmp = false;
+                continue;
+            }
+            // Level 2: `<=>` / `iff`
+            if level <= 2 && (self.eat_sym("<=>") || self.eat_word("iff")) {
+                let b = self.operand(3)?;
+                a = Node {
+                    term: Term::Infix("<=>", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                had_cmp = false;
+                continue;
+            }
+            // Level 0/1: flat `||` / `or` chain (B34)
+            if level <= 1 && (self.eat_sym("||") || self.eat_word("or")) {
+                let mut items = vec![a, self.operand(2)?];
+                while self.eat_sym("||") || self.eat_word("or") {
+                    items.push(self.operand(2)?);
+                }
+                a = Node {
+                    term: Term::Chain("||", items),
+                    pos,
+                };
+                had_cmp = false;
+                continue;
+            }
+            break;
         }
+        Ok(a)
+    }
+
+    /// Consumes `[one|lone|some|set] -> [one|lone|some|set]` if present.
+    fn eat_arrow(&mut self) -> Option<&'static str> {
+        let save = self.at;
+        let left = ["one", "lone", "some", "set"]
+            .into_iter()
+            .find(|m| self.is_word(m));
+        if left.is_some() {
+            self.next();
+        }
+        if !self.eat_sym("->") {
+            self.at = save;
+            return None;
+        }
+        let right = ["one", "lone", "some", "set"]
+            .into_iter()
+            .find(|m| self.is_word(m));
+        if right.is_some() {
+            self.next();
+        }
+        let side = |m: Option<&'static str>| -> &'static str {
+            match m {
+                None | Some("set") => "",
+                Some(x) => x,
+            }
+        };
+        let text = format!("{}->{}", side(left), side(right));
+        Some(
+            ARROWS
+                .iter()
+                .copied()
+                .find(|a| *a == text)
+                .expect("every pair of multiplicities has an arrow"),
+        )
     }
 
     /// The operand of `!` or a temporal prefix: a quantifier or `let`
@@ -1172,70 +1329,6 @@ impl<'f> Parser<'f> {
         self.expr(level)
     }
 
-    fn left(&mut self, level: u8, ops: &[(&str, &'static str)], next: u8) -> P<Node> {
-        let pos = self.pos();
-        let mut a = self.expr(next)?;
-        loop {
-            let op = ops
-                .iter()
-                .find(|(text, _)| self.is_sym(text) || self.is_word(text));
-            let Some(&(_, op)) = op else {
-                return Ok(a);
-            };
-            self.next();
-            let b = self.operand(next)?;
-            a = Node {
-                term: Term::Infix(op, Box::new(a), Box::new(b)),
-                pos,
-            };
-            let _ = level;
-        }
-    }
-
-    /// `A -> B`, with the multiplicities a field may write around the arrow
-    /// (`A lone -> some B`), kept as `->m,n`.
-    fn arrow(&mut self) -> P<Node> {
-        let pos = self.pos();
-        let mut a = self.expr(14)?;
-        loop {
-            let save = self.at;
-            let left = ["one", "lone", "some", "set"]
-                .into_iter()
-                .find(|m| self.is_word(m));
-            if left.is_some() {
-                self.next();
-            }
-            if !self.eat_sym("->") {
-                self.at = save;
-                return Ok(a);
-            }
-            let right = ["one", "lone", "some", "set"]
-                .into_iter()
-                .find(|m| self.is_word(m));
-            if right.is_some() {
-                self.next();
-            }
-            let b = self.expr(14)?;
-            // `m->n`, with `set` written as nothing.
-            let side = |m: Option<&'static str>| -> &'static str {
-                match m {
-                    None | Some("set") => "",
-                    Some(x) => x,
-                }
-            };
-            let text = format!("{}->{}", side(left), side(right));
-            let op = ARROWS
-                .iter()
-                .copied()
-                .find(|a| *a == text)
-                .expect("every pair of multiplicities has an arrow");
-            a = Node {
-                term: Term::Infix(op, Box::new(a), Box::new(b)),
-                pos,
-            };
-        }
-    }
-
     /// Joins, boxes, primes, and the unary operators.
     fn postfix(&mut self) -> P<Node> {
         let pos = self.pos();
@@ -1248,16 +1341,19 @@ impl<'f> Parser<'f> {
                     pos,
                 };
             } else if self.eat_sym("[") {
-                let mut args = Vec::new();
-                if !self.eat_sym("]") {
-                    loop {
-                        args.push(self.expr(0)?);
-                        if self.eat_sym("]") {
-                            break;
+                let args = self.nested(pos, |p| {
+                    let mut args = Vec::new();
+                    if !p.eat_sym("]") {
+                        loop {
+                            args.push(p.expr(0)?);
+                            if p.eat_sym("]") {
+                                break;
+                            }
+                            p.expect_sym(",")?;
                         }
-                        self.expect_sym(",")?;
                     }
-                }
+                    Ok(args)
+                })?;
                 a = Node {
                     term: Term::Box(Box::new(a), args),
                     pos,
@@ -1277,7 +1373,7 @@ impl<'f> Parser<'f> {
         let pos = self.pos();
         for op in ["~", "^", "*"] {
             if self.eat_sym(op) {
-                let a = self.unary()?;
+                let a = self.nested(pos, Self::unary)?;
                 let a = self.primes(a)?;
                 return Ok(Node {
                     term: Term::Prefix(op, Box::new(a)),
@@ -1306,20 +1402,27 @@ impl<'f> Parser<'f> {
         let term = match self.peek().clone() {
             Tok::Sym("(") => {
                 self.next();
-                let e = self.expr(0)?;
-                self.expect_sym(")")?;
-                return Ok(e);
+                return self.nested(pos, |p| {
+                    let e = p.expr(0)?;
+                    p.expect_sym(")")?;
+                    Ok(e)
+                });
             }
             Tok::Sym("{") => {
                 self.next();
                 if self.decls_ahead() {
-                    let mut decls = vec![self.decl(false)?];
-                    while self.eat_sym(",") {
-                        decls.push(self.decl(false)?);
-                    }
-                    let body = self.body()?;
-                    self.expect_sym("}")?;
-                    Term::Comprehension(decls, Box::new(body))
+                    return self.nested(pos, |p| {
+                        let mut decls = vec![p.decl(false)?];
+                        while p.eat_sym(",") {
+                            decls.push(p.decl(false)?);
+                        }
+                        let body = p.body()?;
+                        p.expect_sym("}")?;
+                        Ok(Node {
+                            term: Term::Comprehension(decls, Box::new(body)),
+                            pos,
+                        })
+                    });
                 } else {
                     self.at -= 1;
                     return self.block();

@@ -663,6 +663,11 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
                 unqualify(a, aliases);
                 unqualify(b, aliases);
             }
+            Term::Chain(_, items) => {
+                for it in items {
+                    unqualify(it, aliases);
+                }
+            }
             Term::IfElse(a, b, c) => {
                 unqualify(a, aliases);
                 unqualify(b, aliases);
@@ -1929,6 +1934,11 @@ impl<'t> Reader<'t> {
                     collect_or_arms(a, outer_decls, out);
                     collect_or_arms(b, outer_decls, out);
                 }
+                Term::Chain("||", items) => {
+                    for it in items {
+                        collect_or_arms(it, outer_decls, out);
+                    }
+                }
                 Term::Quant("some", decls, body) => {
                     let mut combined = outer_decls.to_vec();
                     combined.extend(decls.iter());
@@ -1971,6 +1981,11 @@ impl<'t> Reader<'t> {
                 Term::Infix("&&" | "=>", a, b) => {
                     collect_always_steps(a, preds, visited, out);
                     collect_always_steps(b, preds, visited, out);
+                }
+                Term::Chain("&&", items) => {
+                    for it in items {
+                        collect_always_steps(it, preds, visited, out);
+                    }
                 }
                 Term::Prefix("always", body) => {
                     collect_or_arms(body, &[], out);
@@ -2020,6 +2035,11 @@ impl<'t> Reader<'t> {
                 Term::Infix(_, a, b) => {
                     scan_vars(a, preds, var_set, in_prime, visited, primed, mentioned);
                     scan_vars(b, preds, var_set, in_prime, visited, primed, mentioned);
+                }
+                Term::Chain(_, items) => {
+                    for it in items {
+                        scan_vars(it, preds, var_set, in_prime, visited, primed, mentioned);
+                    }
                 }
                 Term::IfElse(c, t, e) => {
                     scan_vars(c, preds, var_set, in_prime, visited, primed, mentioned);
@@ -2089,6 +2109,11 @@ impl<'t> Reader<'t> {
                     flatten_term_conjuncts(a, out);
                     flatten_term_conjuncts(b, out);
                 }
+                Term::Chain("&&", items) => {
+                    for it in items {
+                        flatten_term_conjuncts(it, out);
+                    }
+                }
                 _ => out.push(node),
             }
         }
@@ -2112,6 +2137,7 @@ impl<'t> Reader<'t> {
                 Term::Infix(_, a, b) => {
                     node_has_prime(a, preds, visited) || node_has_prime(b, preds, visited)
                 }
+                Term::Chain(_, items) => items.iter().any(|i| node_has_prime(i, preds, visited)),
                 Term::IfElse(c, t, e) => {
                     node_has_prime(c, preds, visited)
                         || node_has_prime(t, preds, visited)
@@ -2178,6 +2204,14 @@ impl<'t> Reader<'t> {
                         other => other,
                     };
                     format!("{} {sym} {}", render_node_text(a), render_node_text(b))
+                }
+                Term::Chain(op, items) => {
+                    let sep = if *op == "&&" { " and " } else { " or " };
+                    items
+                        .iter()
+                        .map(render_node_text)
+                        .collect::<Vec<_>>()
+                        .join(sep)
                 }
                 Term::Box(f, args) => {
                     let args_s: Vec<String> = args.iter().map(render_node_text).collect();
@@ -2634,6 +2668,11 @@ impl<'t> Reader<'t> {
                     collect_or(a, outer, out);
                     collect_or(b, outer, out);
                 }
+                Term::Chain("||", items) => {
+                    for it in items {
+                        collect_or(it, outer, out);
+                    }
+                }
                 Term::Quant("some", decls, body) => {
                     let mut combined = outer.to_vec();
                     combined.extend(decls.iter());
@@ -2674,6 +2713,11 @@ impl<'t> Reader<'t> {
                     collect_always(a, preds, visited, out);
                     collect_always(b, preds, visited, out);
                 }
+                Term::Chain("&&", items) => {
+                    for it in items {
+                        collect_always(it, preds, visited, out);
+                    }
+                }
                 Term::Prefix("always", body) => collect_or(body, &[], out),
                 Term::Name(pname) if visited.insert(pname.as_str()) => {
                     if let Some(p) = preds
@@ -2705,6 +2749,7 @@ impl<'t> Reader<'t> {
                 Term::Infix(_, a, b) => {
                     has_prime(a, preds, visited) || has_prime(b, preds, visited)
                 }
+                Term::Chain(_, items) => items.iter().any(|i| has_prime(i, preds, visited)),
                 Term::IfElse(c, t, e) => {
                     has_prime(c, preds, visited)
                         || has_prime(t, preds, visited)
@@ -3707,6 +3752,17 @@ impl<'t> Reader<'t> {
                     Val::F(self.formula(a, env)?.temporal(op))
                 }
             },
+            Term::Chain(op, items) => {
+                let mut fs = Vec::with_capacity(items.len());
+                for it in items {
+                    fs.push(self.formula(it, env)?);
+                }
+                Val::F(if *op == "&&" {
+                    Formula::and_all(fs)
+                } else {
+                    Formula::or_all(fs)
+                })
+            }
             Term::Infix(op, a, b) => {
                 if let Some(o) = self.infix_ordering(op, a, b, env) {
                     let old = self.prefer.replace(o);

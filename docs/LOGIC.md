@@ -648,6 +648,7 @@ builder turns them into bounds and facts (R11).
 | `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | the check |
 | `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | the check |
 | `model.invalid_steps` | a command asks for 0 steps; a trace needs at least 1 state | the command |
+| `model.scope_too_large` | a command asks for more than 4096 non-integer atoms in total | the requested atom count |
 
 ## 13. Time
 

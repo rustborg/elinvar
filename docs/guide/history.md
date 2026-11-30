@@ -12,7 +12,7 @@ open util/history[Tick]
 sig Tick {}
 enum Policy { Open, Closed }
 sig Entry { at: one Tick, policy: one Policy }
-sig Read { at: one Tick, saw: one Policy }
+sig Read { when: one Tick, saw: one Policy }
 ```
 
 Opening `util/history[Tick]` automatically opens `util/ordering[Tick]` on the
@@ -48,7 +48,7 @@ Checking a promise like:
 
 ```alloy
 assert SameTickAgrees {
-  all r: Read | latest[Entry, at, r.at].policy = latest_strict[Entry, at, r.at].policy
+  all r: Read | latest[Entry, at, r.when].policy = latest_strict[Entry, at, r.when].policy
 }
 check SameTickAgrees for 3
 ```

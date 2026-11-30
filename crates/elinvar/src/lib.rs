@@ -70,3 +70,4 @@ pub use solve::{
     Finder, HoldsCore, Next, Options, Outcome, Stats, StepLabel, Verdict, check, check_with_solver,
     count, count_with_solver, explain_core, run, run_with_solver, tuples_named,
 };
+pub use symmetry::partition as symmetry_partition;

@@ -81,7 +81,13 @@ fn from_reports(reports: Vec<Report>, brief: bool) -> Output {
     Output { json, text, status }
 }
 
-fn error_output(verb: &'static str, errors: Vec<Error>) -> Output {
+fn error_output(verb: &'static str, mut errors: Vec<Error>) -> Output {
+    // B6/B38: never leak internal Rust source paths (`Place::caller()`) to CLI users.
+    for e in &mut errors {
+        if e.place.as_ref().is_some_and(|p| p.file.ends_with(".rs")) {
+            e.place = None;
+        }
+    }
     if matches!(verb, "check" | "run") {
         return from_reports(vec![Report::of_errors(verb, "", errors)], false);
     }
@@ -484,7 +490,19 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
             .collect();
         u = u.with_ints(width, &pairs).map_err(|e| e.message)?;
     }
-    let fixed = instance(&u, fixed_v, relations)?;
+    let mut fixed = instance(&u, fixed_v, relations)?;
+    // B38: when `eval` evaluates an integer expression such as `#iden` on a
+    // result from an integer-free model, the model carries an `Int` relation
+    // that the saved result does not list. Bind `Int` to the empty set so
+    // `univ`, `iden`, and `#...` evaluate cleanly against the result's atoms.
+    if let Some(int_rel) = relations
+        .iter()
+        .find(|r| r.name() == "Int" && r.arity() == 1 && !r.is_changing())
+        && fixed.get(int_rel).is_none()
+    {
+        let empty = u.tuple_set(1, &[]).map_err(|e| e.message)?;
+        fixed.set(int_rel, empty).map_err(|e| e.message)?;
+    }
     if states_v.is_empty() {
         return Ok(Trace::of_instance(&fixed));
     }
@@ -495,8 +513,250 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
     Trace::new(fixed, states, loop_to).map_err(|e| e.message)
 }
 
+/// Canonical representation of an instance or trace up to symmetry-preserving
+/// atom relabeling, used by `run --all` so isomorphic duplicates are never
+/// double-counted (B37).
+type CanonKey = (usize, Vec<Vec<Vec<Vec<usize>>>>);
+
+fn canonical_key(insts: &[&Instance], loop_to: usize, sym_parts: &[Vec<usize>]) -> CanonKey {
+    use std::collections::BTreeMap;
+
+    let Some(first) = insts.first() else {
+        return (loop_to, Vec::new());
+    };
+    let u = first.universe();
+    let n = u.size();
+
+    // Extract tuples of every non-Skolem relation across all instances.
+    let mut rel_data: Vec<Vec<(usize, Vec<Vec<usize>>)>> = Vec::with_capacity(insts.len());
+    let mut active = vec![false; n];
+    for inst in insts {
+        let mut per_inst = Vec::new();
+        for (r, ts) in inst.entries() {
+            if r.name().starts_with('$') {
+                continue;
+            }
+            let arity = r.arity();
+            let mut tuples: Vec<Vec<usize>> = Vec::with_capacity(ts.len());
+            for flat in ts.indices() {
+                let mut t = vec![0usize; arity];
+                let mut rem = flat;
+                let base = n as u64;
+                for slot in t.iter_mut().rev() {
+                    let a = (rem % base) as usize;
+                    *slot = a;
+                    active[a] = true;
+                    rem /= base;
+                }
+                tuples.push(t);
+            }
+            per_inst.push((arity, tuples));
+        }
+        rel_data.push(per_inst);
+    }
+
+    // Initial atom colors: symmetry part id + per-(inst, rel, col) incidence count + self-loop count.
+    let mut part_of = vec![0usize; n];
+    for (pi, part) in sym_parts.iter().enumerate() {
+        for &a in part {
+            if a < n {
+                part_of[a] = pi;
+            }
+        }
+    }
+    let mut colors: Vec<usize> = vec![0; n];
+    {
+        type AtomInitSig = (
+            usize,
+            Vec<(usize, usize, usize, usize)>,
+            Vec<(usize, usize)>,
+        );
+        let mut sigs: Vec<AtomInitSig> = (0..n)
+            .map(|a| (part_of[a], Vec::new(), Vec::new()))
+            .collect();
+        for (ii, per_inst) in rel_data.iter().enumerate() {
+            for (ri, (arity, tuples)) in per_inst.iter().enumerate() {
+                let mut counts: Vec<Vec<usize>> = vec![vec![0; *arity]; n];
+                let mut self_loops: Vec<bool> = vec![false; n];
+                for t in tuples {
+                    for (pos, &a) in t.iter().enumerate() {
+                        counts[a][pos] += 1;
+                    }
+                    if *arity == 2 && t[0] == t[1] {
+                        self_loops[t[0]] = true;
+                    }
+                }
+                for a in 0..n {
+                    for (pos, &c) in counts[a].iter().enumerate() {
+                        if c > 0 {
+                            sigs[a].1.push((ii, ri, pos, c));
+                        }
+                    }
+                    if self_loops[a] {
+                        sigs[a].2.push((ii, ri));
+                    }
+                }
+            }
+        }
+        let unique: std::collections::BTreeSet<_> = sigs.iter().cloned().collect();
+        let palette: BTreeMap<_, usize> = unique
+            .into_iter()
+            .enumerate()
+            .map(|(id, sig)| (sig, id))
+            .collect();
+        for a in 0..n {
+            colors[a] = palette[&sigs[a]];
+        }
+    }
+
+    // Two rounds of 1-WL color refinement so non-symmetric atoms split into
+    // singletons immediately (making canonicalization O(1) on asymmetric graphs).
+    for _ in 0..2 {
+        type AtomWlSig = (usize, Vec<(usize, usize, usize, Vec<usize>)>);
+        let mut refined: Vec<AtomWlSig> = (0..n).map(|a| (colors[a], Vec::new())).collect();
+        for (ii, per_inst) in rel_data.iter().enumerate() {
+            for (ri, (_, tuples)) in per_inst.iter().enumerate() {
+                for t in tuples {
+                    let t_colors: Vec<usize> = t.iter().map(|&x| colors[x]).collect();
+                    for (pos, &a) in t.iter().enumerate() {
+                        refined[a].1.push((ii, ri, pos, t_colors.clone()));
+                    }
+                }
+            }
+        }
+        for (_, nbrs) in &mut refined {
+            nbrs.sort();
+        }
+        let unique: std::collections::BTreeSet<_> = refined.iter().cloned().collect();
+        let palette: BTreeMap<_, usize> = unique
+            .into_iter()
+            .enumerate()
+            .map(|(id, sig)| (sig, id))
+            .collect();
+        for a in 0..n {
+            colors[a] = palette[&refined[a]];
+        }
+    }
+
+    // Group each symmetry part into color-ordered sub-parts and assign fixed
+    // canonical slot ranges from the part's own atom indices.
+    let mut base_perm: Vec<usize> = (0..n).collect();
+    let mut perm_blocks: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for part in sym_parts {
+        let mut by_color: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &a in part {
+            if a < n {
+                by_color.entry(colors[a]).or_default().push(a);
+            }
+        }
+        let mut cursor = 0usize;
+        for (_, group) in by_color {
+            let slots: Vec<usize> = part[cursor..cursor + group.len()].to_vec();
+            cursor += group.len();
+            let is_active = group.iter().any(|&a| active[a]);
+            if is_active && group.len() > 1 {
+                perm_blocks.push((group, slots));
+            } else {
+                for (&a, &s) in group.iter().zip(&slots) {
+                    base_perm[a] = s;
+                }
+            }
+        }
+    }
+
+    let apply_perm = |perm: &[usize]| -> Vec<Vec<Vec<Vec<usize>>>> {
+        rel_data
+            .iter()
+            .map(|per_inst| {
+                per_inst
+                    .iter()
+                    .map(|(_, tuples)| {
+                        let mut mapped: Vec<Vec<usize>> = tuples
+                            .iter()
+                            .map(|t| t.iter().map(|&a| perm[a]).collect())
+                            .collect();
+                        mapped.sort();
+                        mapped
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    // Check total permutation count; cap exhaustive search at 4096 permutations.
+    let total_perms: usize = perm_blocks
+        .iter()
+        .try_fold(1usize, |acc, (g, _)| {
+            let fact = (1..=g.len()).try_fold(1usize, |f, k| f.checked_mul(k))?;
+            acc.checked_mul(fact)
+        })
+        .unwrap_or(usize::MAX);
+
+    if total_perms > 4096 || perm_blocks.is_empty() {
+        for (group, slots) in &perm_blocks {
+            for (&a, &s) in group.iter().zip(slots) {
+                base_perm[a] = s;
+            }
+        }
+        return (loop_to, apply_perm(&base_perm));
+    }
+
+    fn next_permutation(a: &mut [usize]) -> bool {
+        if a.len() < 2 {
+            return false;
+        }
+        let mut i = a.len() - 2;
+        while a[i] >= a[i + 1] {
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+        }
+        let mut j = a.len() - 1;
+        while a[j] <= a[i] {
+            j -= 1;
+        }
+        a.swap(i, j);
+        a[i + 1..].reverse();
+        true
+    }
+
+    let mut best: Option<Vec<Vec<Vec<Vec<usize>>>>> = None;
+    let mut cur_perm = base_perm;
+    fn search_blocks(
+        bi: usize,
+        blocks: &[(Vec<usize>, Vec<usize>)],
+        cur_perm: &mut [usize],
+        apply_perm: &impl Fn(&[usize]) -> Vec<Vec<Vec<Vec<usize>>>>,
+        best: &mut Option<Vec<Vec<Vec<Vec<usize>>>>>,
+    ) {
+        if bi == blocks.len() {
+            let cand = apply_perm(cur_perm);
+            if best.as_ref().is_none_or(|b| cand < *b) {
+                *best = Some(cand);
+            }
+            return;
+        }
+        let (group, slots) = &blocks[bi];
+        let mut order: Vec<usize> = slots.clone();
+        order.sort();
+        loop {
+            for (&a, &s) in group.iter().zip(&order) {
+                cur_perm[a] = s;
+            }
+            search_blocks(bi + 1, blocks, cur_perm, apply_perm, best);
+            if !next_permutation(&mut order) {
+                break;
+            }
+        }
+    }
+
+    search_blocks(0, &perm_blocks, &mut cur_perm, &apply_perm, &mut best);
+    (loop_to, best.unwrap_or_default())
+}
+
 /// `run --all`: enumerates every non-isomorphic instance or trace up to scope
-/// (N16, R13). With `as_sql = true`, also renders each instance as SQL inserts.
+/// (N16, R13, B37). With `as_sql = true`, also renders each instance as SQL inserts.
 pub fn run_all(
     file: &str,
     text: &str,
@@ -533,15 +793,38 @@ pub fn run_all(
     if let Some(b) = over.budget {
         cmd = cmd.budget(Budget::conflicts(b));
     }
+    let sym_parts: Vec<Vec<usize>> = match cmd.bounds() {
+        Ok(b) => elinvar::symmetry_partition(&b)
+            .into_iter()
+            .map(|p| p.into_iter().map(|a| a as usize).collect())
+            .collect(),
+        Err(errors) => return error_output("run", errors),
+    };
     let mut iter = match cmd.iter_instances() {
         Ok(it) => it,
         Err(errors) => return error_output("run", errors),
     };
+    let mut seen_keys: std::collections::BTreeSet<CanonKey> = std::collections::BTreeSet::new();
     let mut items_json = Vec::new();
     let mut sql_scripts = Vec::new();
     let mut text = String::new();
     let mut truncated = false;
     for next in iter.by_ref() {
+        let key = match &next {
+            elinvar::Next::Instance(inst) => canonical_key(&[inst], 0, &sym_parts),
+            elinvar::Next::Trace(tr) => {
+                let mut refs: Vec<&Instance> = Vec::with_capacity(1 + tr.states().len());
+                refs.push(tr.fixed());
+                for s in tr.states() {
+                    refs.push(s);
+                }
+                canonical_key(&refs, tr.loop_to(), &sym_parts)
+            }
+            _ => break,
+        };
+        if !seen_keys.insert(key) {
+            continue;
+        }
         if items_json.len() >= limit {
             truncated = true;
             break;

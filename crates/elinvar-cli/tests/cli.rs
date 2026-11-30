@@ -2681,3 +2681,190 @@ fn accepts_sql_fidelity_b29_b30_b31_b32_b33() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parser_limits_scope_cap_run_all_dedup_eval_int_and_guide_examples_b34_b35_b37_b38_b39() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b34_b39_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // B34(a): 1,000 nested parens gives a clean als.syntax error (exit 3), never stack overflow.
+    let deep = format!(
+        "sig A {{}}\ncheck {{ {}some A{} }} for 2\n",
+        "(".repeat(1000),
+        ")".repeat(1000)
+    );
+    let deep_p = dir.join("deep.als");
+    std::fs::write(&deep_p, &deep).unwrap();
+    let (c, out) = elinvar(&["check", deep_p.to_str().unwrap(), "--json"]);
+    assert_eq!(c, 3, "B34 deep parens must exit 3 cleanly: {out}");
+    let dv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(dv["errors"][0]["code"], "als.syntax", "{out}");
+
+    // B34(b): 20,000 chained `and`s runs cleanly without overflowing the stack.
+    let mut long_and = String::from("sig A {}\ncheck { some A");
+    for _ in 0..20_000 {
+        long_and.push_str(" and some A");
+    }
+    long_and.push_str(" } for 1\n");
+    let long_p = dir.join("long_and.als");
+    std::fs::write(&long_p, &long_and).unwrap();
+    let (c, out) = elinvar(&["check", long_p.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        c, 1,
+        "B34 20,000 chained `and`s should find counterexample: {out}"
+    );
+    let lv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(lv["verdict"], "counterexample", "{out}");
+
+    // B35: huge scope (100,000) fails immediately with `model.scope_too_large`.
+    let huge_p = dir.join("huge.als");
+    std::fs::write(&huge_p, "sig A {}\nrun {} for 100000\n").unwrap();
+    let (c, out) = elinvar(&["run", huge_p.to_str().unwrap(), "--json"]);
+    assert_eq!(c, 3, "B35 scope 100000 must exit 3 immediately: {out}");
+    let hv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(hv["errors"][0]["code"], "model.scope_too_large", "{out}");
+
+    // B37: `run --all` counts exact non-isomorphic structures without duplicates.
+    let tot_p = dir.join("total_order.als");
+    std::fs::write(
+        &tot_p,
+        "sig A { r: set A }\n\
+         fact {\n\
+           all x: A | x in x.r\n\
+           all x, y: A | (y in x.r and x in y.r) implies x = y\n\
+           all x, y, z: A | (y in x.r and z in y.r) implies z in x.r\n\
+           all x, y: A | y in x.r or x in y.r\n\
+         }\n\
+         run {} for exactly 3 A\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&["run", tot_p.to_str().unwrap(), "--all", "--json"]);
+    assert_eq!(c, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["count"], 1, "B37 total orders on 3 must be 1: {out}");
+    assert_eq!(v["complete"], true, "{out}");
+
+    let fun_p = dir.join("functions.als");
+    std::fs::write(&fun_p, "sig A { f: one A }\nrun {} for exactly 3 A\n").unwrap();
+    let (c, out) = elinvar(&["run", fun_p.to_str().unwrap(), "--all", "--json"]);
+    assert_eq!(c, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["count"], 7, "B37 functions on 3 must be 7: {out}");
+
+    let po_p = dir.join("poset4.als");
+    std::fs::write(
+        &po_p,
+        "sig A { r: set A }\n\
+         fact {\n\
+           all x: A | x in x.r\n\
+           all x, y: A | (y in x.r and x in y.r) implies x = y\n\
+           all x, y, z: A | (y in x.r and z in y.r) implies z in x.r\n\
+         }\n\
+         run {} for exactly 4 A\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&["run", po_p.to_str().unwrap(), "--all", "--json"]);
+    assert_eq!(c, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["count"], 16, "B37 partial orders on 4 must be 16: {out}");
+
+    // B38: `eval` `#iden` on a result from an integer-free model succeeds cleanly.
+    let noint_p = dir.join("noint.als");
+    std::fs::write(&noint_p, "sig A {}\nrun { some A } for 2\n").unwrap();
+    let (rc, run_json) = elinvar(&["run", noint_p.to_str().unwrap(), "--json"]);
+    assert_eq!(rc, 0, "{run_json}");
+    let res_p = dir.join("noint_res.json");
+    std::fs::write(&res_p, &run_json).unwrap();
+    let (ec, eval_json) = elinvar(&[
+        "eval",
+        noint_p.to_str().unwrap(),
+        res_p.to_str().unwrap(),
+        "#iden",
+        "--json",
+    ]);
+    assert_eq!(
+        ec, 0,
+        "B38 eval #iden on int-free result failed: {eval_json}"
+    );
+    let ev: Value = serde_json::from_str(&eval_json).unwrap();
+    assert!(
+        ev["value"].as_i64().is_some_and(|n| n >= 1),
+        "B38 expected positive #iden integer: {eval_json}"
+    );
+
+    // B39: every Alloy example in `docs/guide/*.md` parses and runs cleanly.
+    fn extract_alloy_blocks(md: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_block = false;
+        let mut cur = String::new();
+        for line in md.lines() {
+            if !in_block && line.trim() == "```alloy" {
+                in_block = true;
+                cur.clear();
+            } else if in_block && line.trim() == "```" {
+                in_block = false;
+                out.push(cur.clone());
+            } else if in_block {
+                cur.push_str(line);
+                cur.push('\n');
+            }
+        }
+        out
+    }
+    let guide_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide");
+
+    // `docs/guide/history.md`: joining its two blocks must produce a counterexample (exit 1).
+    let hist_md = std::fs::read_to_string(guide_dir.join("history.md")).unwrap();
+    let hist_blocks = extract_alloy_blocks(&hist_md);
+    assert!(hist_blocks.len() >= 2);
+    let hist_model = hist_blocks.join("\n");
+    let hist_p = dir.join("guide_history.als");
+    std::fs::write(&hist_p, &hist_model).unwrap();
+    let (hc, hist_out) = elinvar(&["check", hist_p.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        hc, 1,
+        "B39 history guide check should produce counterexample: {hist_out}"
+    );
+    let hv: Value = serde_json::from_str(&hist_out).unwrap();
+    assert_eq!(hv["verdict"], "counterexample", "{hist_out}");
+
+    // `docs/guide/quickstart.md`: first complete model runs cleanly.
+    let qs_md = std::fs::read_to_string(guide_dir.join("quickstart.md")).unwrap();
+    let qs_blocks = extract_alloy_blocks(&qs_md);
+    assert!(!qs_blocks.is_empty());
+    let qs_p = dir.join("guide_quickstart.als");
+    std::fs::write(&qs_p, &qs_blocks[0]).unwrap();
+    let (qc, qs_out) = elinvar(&["check", qs_p.to_str().unwrap(), "--json"]);
+    assert!(qc == 0 || qc == 1, "B39 quickstart guide failed: {qs_out}");
+
+    // `docs/guide/examples.md`: every block with a `check` or `run` command runs with zero errors.
+    let ex_md = std::fs::read_to_string(guide_dir.join("examples.md")).unwrap();
+    for (i, block) in extract_alloy_blocks(&ex_md).into_iter().enumerate() {
+        if !block.contains("sig ") && !block.contains("enum ") {
+            continue;
+        }
+        let ex_p = dir.join(format!("guide_example_{i}.als"));
+        std::fs::write(&ex_p, &block).unwrap();
+        let verb = if block.contains("check ") {
+            "check"
+        } else if block.contains("run ") {
+            "run"
+        } else {
+            continue;
+        };
+        let (ec, ex_out) = elinvar(&[verb, ex_p.to_str().unwrap(), "--json"]);
+        assert!(
+            ec == 0 || ec == 1,
+            "B39 examples.md block {i} failed (exit {ec}): {ex_out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
