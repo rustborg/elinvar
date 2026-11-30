@@ -30,6 +30,24 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed the follow-up items in `ISSUES.md` (`B55`, `W27`):
+  - `B55`: expanded `CREATE VIEW` and named `SELECT` views referenced in `FROM` and
+    `JOIN` clauses across triggers, parameterized named queries, and other views
+    (including view-over-view chains, `SELECT *`, optional view column lists, and
+    `UNION` views distributed over `EXISTS`, `IN`, and outer queries), unified derived
+    column types and parameter inference through expanded views, avoided parameter-name
+    shadowing of table columns, pulled view base tables into `--tables` slices, and
+    flagged triggers referencing edited views in `diff`.
+  - `W27`: added sound single-state unread-table and unread-column cone-of-influence
+    relaxation (`try_check_single_state_relaxed`) for single-state and `always P`
+    (non-temporal `P`) checks, distributing `always` and universal conjunctions,
+    collapsing stutter-admitting transition arms to 1 state, propagating forced-empty
+    foreign-key/domain chains, verifying non-vacuity via refereed component witnesses
+    (including closed-form monotone defaults for `SqlDateFn`), extending counterexamples
+    with 1-atom dropped-table capping and CEGAR refinement refereed against the full
+    model (law 13), and tightening `shrink_tuples` on 1-state traces with `--timeout`
+    enforcement.
+
 - 2026-11-30: closed every ninth-pass item in `ISSUES.md` (`B52`-`B54`, `W25`, `W26`):
   - `B53`: propagated the integer bitwidth computed by `import` (`SqlImport::bitwidth`)
     through `ReadOptions::default_bitwidth` into `check`, `run`, `diff`, `diff --of`,

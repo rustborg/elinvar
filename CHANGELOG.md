@@ -17,12 +17,13 @@ All notable changes to Elinvar are documented in this file.
   lasso-trace unrolling for future and past temporal formulas, k-induction
   proofs for both state invariants and 1-step transition invariants
   (`by induction [k] [using Q]`, `Verdict::Proved`, `prove_by_induction`), sound cone-of-influence
-  reduction (including constant-relation isolation, diff-aware frame stripping,
-  zero-SAT lower-bound and connected-component dropped witnesses, and COI inside
-  k-induction, `explain_holds`, and `holds_warnings`), `run` and `check` with `holds` vs `vacuous` vs `unknown`,
+  reduction (including constant-relation isolation, single-state unread-table and
+  unread-column relaxation with CEGAR refinement and empty-scope chain propagation,
+  diff-aware frame stripping, zero-SAT lower-bound and connected-component dropped
+  witnesses, and COI inside k-induction, `explain_holds`, and `holds_warnings`), `run` and `check` with `holds` vs `vacuous` vs `unknown`,
   globally minimal budgeted unsatisfiable core extraction (`explain_holds`,
   down to individual step guards), deterministic counterexample shrinking with
-  unused-signature fast-skip and witness reporting (`broken_witness`), plain-text and compact (`--brief`)
+  unused-signature fast-skip, 1-state tuple-shrink tightening, deadline enforcement, and witness reporting (`broken_witness`), plain-text and compact (`--brief`)
   stories, model-based test generation (`generate_tests` /
   `generate_tests_with` / `generate_tests_for_tables` with witness `args`,
   trigger-aware SQL rendering, table filtering, and `not_reached` distinguished
@@ -54,7 +55,9 @@ All notable changes to Elinvar are documented in this file.
   `= ANY (ARRAY[...])`, `USING btree`, `SET`/`set_config`/`SEQUENCE`/`OWNER TO`
   ignored), `CREATE VIEW` and parameterized named `-- name:` / `-- query:`
   `SELECT` queries (`:param`, `$1`, `?1`, `?`) imported as Alloy `fun`s (`views`)
-  with cross-table time/date comparisons, `--temporal` / `--from-empty` stateful
+  with cross-table time/date comparisons and automatic expansion of view references
+  (including `UNION` views and view-over-view chains) in `FROM`/`JOIN` across triggers,
+  queries, other views, `--tables` slices, and `diff`, `--temporal` / `--from-empty` stateful
   tables with retired-row non-reuse (`T_retired`) and `CREATE TRIGGER`
   translation (including `AFTER` writing triggers, `JOIN`, subqueries, derived
   `FROM (SELECT ...)` tables, `ORDER BY ... LIMIT 1`, `min`/`max`,

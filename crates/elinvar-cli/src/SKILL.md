@@ -21,7 +21,8 @@ reading them one at a time does not find.
    a `migrations/` directory of ordered `*.sql` files): `elinvar import schema.sql`
    turns tables, keys, `CREATE TYPE ... AS ENUM`, `ALTER TABLE` / `DROP` migrations,
    `CHECK` constraints, `CREATE VIEW` / parameterized `-- name:` `SELECT` queries (as
-   Alloy `fun`s), and triggers (`--temporal`, `--from-empty`, with retired-row non-reuse
+   Alloy `fun`s, and automatically expanded when referenced in `FROM`/`JOIN` inside
+   triggers, queries, or other views), and triggers (`--temporal`, `--from-empty`, with retired-row non-reuse
    and `strftime`/date guards) into an Alloy 6 model; add `--strict` to fail on any
    unread rule, or `--tables a,b` with optional `--with-referencing` and `--only-ruled`
    to narrow large schemas. Keep promises and queries in sidecar files and pass them
