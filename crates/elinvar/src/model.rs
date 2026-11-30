@@ -1908,6 +1908,53 @@ impl<'m> Command<'m> {
         opts
     }
 
+    /// Attempts a `k`-induction proof without falling back to bounded trace
+    /// checking or counterexample shrinking when induction does not close (W23).
+    ///
+    /// Returns:
+    /// - `Ok(Some(out))` when induction proved the assertion (`Verdict::Proved`),
+    ///   found the model vacuous (`Verdict::Vacuous`), or ran out of budget
+    ///   (`Verdict::Unknown`);
+    /// - `Ok(None)` when the base case or inductive step failed to close.
+    ///
+    /// ```
+    /// use elinvar::{Model, Verdict};
+    ///
+    /// let mut m = Model::new();
+    /// let item = m.set("Item");
+    /// let kept = m.changing_subset("kept", &item);
+    /// m.fact(kept.no());
+    /// m.fact(kept.is_in(&kept.prime()).always());
+    /// let out = m
+    ///     .check(&kept.is_in(&kept.prime()).always())
+    ///     .scope(2)
+    ///     .prove_by_induction(1)
+    ///     .unwrap()
+    ///     .unwrap();
+    /// assert_eq!(out.verdict, Verdict::Proved);
+    /// ```
+    pub fn prove_by_induction(&self, k: usize) -> Result<Option<Outcome>, Vec<Error>> {
+        if !self.is_check {
+            return Ok(None);
+        }
+        let bounds = self.bounds()?;
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
+        let mut make_solver = crate::sat::Cdcl::new;
+        match self.try_inductive(&bounds, &facts, k.max(1), &opts, &mut make_solver)? {
+            Ok(out) => Ok(Some(out)),
+            Err(note) if note.contains("ran out of budget") => Ok(Some(Outcome {
+                verdict: crate::solve::Verdict::Unknown,
+                instance: None,
+                trace: None,
+                labels: Vec::new(),
+                note: Some(note),
+                stats: crate::solve::Stats::default(),
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
     pub fn solve_with<S, F>(&self, mut make_solver: F) -> Result<Outcome, Vec<Error>>
     where
         S: crate::sat::Solver + 'static,
@@ -2096,31 +2143,9 @@ impl<'m> Command<'m> {
             Next::Done => {}
         }
 
-        // Verify initial prefix is satisfiable so Vacuous is never masked.
-        let (vac_next, st_v) =
-            solve_fixed_states(bounds, &base_facts, base_states, opts, &mut *make_solver)?;
-        total_stats.conflicts += st_v.conflicts;
-        match vac_next {
-            Next::Done if k == 1 => {
-                return Ok(Ok(Outcome {
-                    verdict: Verdict::Vacuous,
-                    instance: None,
-                    trace: None,
-                    labels: Vec::new(),
-                    note: None,
-                    stats: total_stats,
-                }));
-            }
-            Next::Done | Next::Unknown => {
-                return Ok(Err(
-                    "induction could not confirm a non-vacuous base prefix; fell back to bounded traces"
-                        .to_string(),
-                ));
-            }
-            Next::Instance(_) | Next::Trace(_) => {}
-        }
-
         // Step 2: Inductive step over k + 1 states (0..=k) from an arbitrary state 0.
+        // Run before the non-vacuity witness check so non-inductive candidates fail
+        // fast without paying for an extra SAT solve (W23).
         let mut step_parts = vec![static_f];
         for t in 0..=k {
             step_parts.push(after_n(&state_inv, t));
@@ -2160,6 +2185,29 @@ impl<'m> Command<'m> {
 
         match step_next {
             Next::Done => {
+                // Verify initial prefix is satisfiable so Vacuous is never masked.
+                let (vac_next, st_v) =
+                    solve_fixed_states(bounds, &base_facts, base_states, opts, &mut *make_solver)?;
+                total_stats.conflicts += st_v.conflicts;
+                match vac_next {
+                    Next::Done if k == 1 => {
+                        return Ok(Ok(Outcome {
+                            verdict: Verdict::Vacuous,
+                            instance: None,
+                            trace: None,
+                            labels: Vec::new(),
+                            note: None,
+                            stats: total_stats,
+                        }));
+                    }
+                    Next::Done | Next::Unknown => {
+                        return Ok(Err(
+                            "induction could not confirm a non-vacuous base prefix; fell back to bounded traces"
+                                .to_string(),
+                        ));
+                    }
+                    Next::Instance(_) | Next::Trace(_) => {}
+                }
                 let kind = if k == 1 {
                     "induction".to_string()
                 } else {

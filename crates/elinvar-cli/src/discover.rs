@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// Default per-candidate conflict budget so `discover` stays responsive.
 const DEFAULT_DISCOVER_CONFLICTS: u64 = 200_000;
 /// Cap on conflict budget spent extracting the unsat core for one proved invariant.
-const EXPLAIN_CAP_CONFLICTS: u64 = 200_000;
+const EXPLAIN_CAP_CONFLICTS: u64 = 50_000;
 
 /// Options for `elinvar discover` (N27).
 #[derive(Clone, Debug)]
@@ -538,18 +538,35 @@ pub fn discover(
         }
 
         candidates_checked += 1;
-        // `by_induction(1)` proves for any number of steps without depending on `steps`.
-        // Keeping `steps(3)` catches short counterexamples (like insert -> update -> delete)
-        // cleanly for `--show-rejected` (W21) while staying fast.
-        let rep = model
-            .command(spec)
-            .scope(opts.scope)
-            .steps(3)
-            .by_induction(1)
-            .budget(cand_budget)
-            .report();
+        // W23: when `--show-rejected` is off (the default), run k-induction
+        // directly without falling back to bounded trace checking or shrinking
+        // counterexamples for rejected candidates. When `--show-rejected` is
+        // on, keep bounded `steps(3)` fallback so rejected candidates carry
+        // short shrunk counterexamples (W21).
+        let (verdict, rejected_rep) = if opts.show_rejected {
+            let rep = model
+                .command(spec)
+                .scope(opts.scope)
+                .steps(3)
+                .by_induction(1)
+                .budget(cand_budget)
+                .report();
+            (rep.verdict, Some(rep))
+        } else {
+            let v = match model
+                .command(spec)
+                .scope(opts.scope)
+                .steps(2)
+                .budget(cand_budget)
+                .prove_by_induction(1)
+            {
+                Ok(Some(out)) => Some(out.verdict),
+                Ok(None) | Err(_) => None,
+            };
+            (v, None)
+        };
 
-        match rep.verdict {
+        match verdict {
             Some(Verdict::Proved) => {
                 match cand.kind {
                     "never_populated" => {
@@ -576,9 +593,9 @@ pub fn discover(
                     _ => {}
                 }
 
-                // B42: extract the minimal unsat core WITHOUT `fact StartEmpty` first so
-                // transition and constraint invariants name the real triggers/indexes they
-                // rest on rather than the empty initial state.
+                // B42/W23: extract the minimal unsat core WITHOUT `fact StartEmpty`
+                // at scope <= 2 first (2 rows suffice for all unary/binary checks
+                // and uniqueness invariants while running much faster than scope 3).
                 let mut explain_budget =
                     Budget::conflicts(per_cand_conflicts.min(EXPLAIN_CAP_CONFLICTS));
                 if let Some(d) = deadline {
@@ -588,11 +605,12 @@ pub fn discover(
                         explain_budget = explain_budget.with_time(Duration::ZERO);
                     }
                 }
+                let explain_scope = opts.scope.clamp(1, 2);
                 let rules = if cand.kind != "never_populated"
                     && let Some(&exp_spec) = explain_spec_by_name.get(cand.name.as_str())
                     && let Ok(Some(core)) = explain_model
                         .command(exp_spec)
-                        .scope(opts.scope)
+                        .scope(explain_scope)
                         .steps(2)
                         .budget(explain_budget)
                         .explain_holds()
@@ -601,8 +619,8 @@ pub fn discover(
                 } else {
                     model
                         .command(spec)
-                        .scope(opts.scope)
-                        .steps(3)
+                        .scope(explain_scope)
+                        .steps(2)
                         .budget(explain_budget)
                         .explain_holds()
                         .ok()
@@ -623,8 +641,8 @@ pub fn discover(
             Some(Verdict::Unknown) => {
                 candidates_unfinished += 1;
             }
-            Some(Verdict::Counterexample) => {
-                let cx = story_brief(&rep);
+            Some(Verdict::Counterexample) if opts.show_rejected => {
+                let cx = rejected_rep.as_ref().map(story_brief);
                 rejected.push(json!({
                     "table": cand.table,
                     "column": cand.column,
@@ -636,16 +654,18 @@ pub fn discover(
                 }));
             }
             _ => {
-                let note = rep.note.clone();
-                rejected.push(json!({
-                    "table": cand.table,
-                    "column": cand.column,
-                    "kind": cand.kind,
-                    "sentence": cand.sentence,
-                    "formula": cand.formula,
-                    "reason": "not_inductive",
-                    "counterexample": note,
-                }));
+                if opts.show_rejected {
+                    let note = rejected_rep.and_then(|r| r.note);
+                    rejected.push(json!({
+                        "table": cand.table,
+                        "column": cand.column,
+                        "kind": cand.kind,
+                        "sentence": cand.sentence,
+                        "formula": cand.formula,
+                        "reason": "not_inductive",
+                        "counterexample": note,
+                    }));
+                }
             }
         }
     }
