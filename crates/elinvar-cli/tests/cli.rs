@@ -189,11 +189,52 @@ fn explain_and_help() {
         assert!(text.contains(code), "{code}");
     }
     for verb in [
-        "check", "run", "diff", "import", "render", "eval", "explain", "serve",
+        "check", "run", "tests", "accepts", "diff", "import", "render", "eval", "explain", "serve",
     ] {
         let (code, text) = elinvar(&[verb, "--help"]);
         assert_eq!(code, 0, "{verb}");
-        assert!(text.starts_with("elinvar"), "{verb}");
+        // Each verb's own help, not the general usage.
+        assert!(
+            text.starts_with(&format!("elinvar {verb} ")),
+            "{verb}: {text}"
+        );
+    }
+}
+
+/// DESIGN.md section 9.3: arguments a verb cannot use exit 3 with a message
+/// that names them, and `serve` without a mode is an error, not a server.
+#[test]
+fn unusable_arguments_exit_3() {
+    let result = elinvar_stdin(
+        &["check", "-", "--json"],
+        "sig A { r: set A }\nassert NoLoop { all a: A | a not in a.r }\ncheck NoLoop for 2",
+    )
+    .1;
+    for (args, message) in [
+        (&["serve"][..], "`serve` needs a mode: `--mcp`"),
+        (
+            &["render", "-", "--format", "svg"][..],
+            "unknown format `svg`",
+        ),
+        (&["render", "-", "--format"][..], "--format needs"),
+    ] {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(result.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
+        assert!(err.contains(message), "{args:?}: {err}");
     }
 }
 
@@ -505,6 +546,48 @@ fn render_dot_and_mermaid_for_instance_and_trace() {
     assert_eq!(code, 0, "{dot}");
     assert!(dot.contains("subgraph cluster_state_0"));
     assert!(dot.contains("subgraph cluster_state_3"));
+    // The changing relation is drawn in the states that hold it.
+    assert!(
+        dot.contains(r#""s3_Item0" -> "s3_Person0" [label="shared"]"#),
+        "{dot}"
+    );
+    let (code, mmd) = elinvar(&["render", trace_res.to_str().unwrap(), "--mermaid"]);
+    assert_eq!(code, 0, "{mmd}");
+    assert!(mmd.contains(r#"subgraph state_3["state 3"]"#), "{mmd}");
+    assert!(
+        mmd.contains(r#"s3_Item0 -->|"shared"| s3_Person0"#),
+        "{mmd}"
+    );
+    let (code, dot) = elinvar(&[
+        "render",
+        trace_res.to_str().unwrap(),
+        "--dot",
+        "--state",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{dot}");
+    assert!(dot.contains(r#"label="state 2";"#), "{dot}");
+    assert!(
+        dot.contains(r#""Item0" -> "Person0" [label="shared"]"#),
+        "{dot}"
+    );
+    let (code, json) = elinvar(&[
+        "render",
+        trace_res.to_str().unwrap(),
+        "--state",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{json}");
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["format"], "dot");
+    assert_eq!(v["state"], 2);
+    assert!(
+        v["diagram"]
+            .as_str()
+            .unwrap()
+            .starts_with("digraph elinvar {")
+    );
     let (code, mmd) = elinvar(&[
         "render",
         trace_res.to_str().unwrap(),
@@ -1145,4 +1228,33 @@ fact { always (some a: Account | open_session[a]) }
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// LOGIC.md section 15.1: `diff` reads each model's own modules from beside
+/// it, wherever it is run from.
+#[test]
+fn diff_reads_modules_beside_the_models() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-diff-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.als"),
+        "module lib\nsig Node { next: lone Node }\n",
+    )
+    .unwrap();
+    let old = dir.join("old.als");
+    let new = dir.join("new.als");
+    std::fs::write(&old, "open lib\nfact { no n: Node | n in n.^next }\n").unwrap();
+    std::fs::write(&new, "open lib\n").unwrap();
+    let (code, json) = elinvar(&[
+        "diff",
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{json}");
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["errors"], serde_json::json!([]));
+    assert_eq!(v["verdict"], "loosened", "{json}");
+    assert_eq!(v["only_in_new"]["verdict"], "counterexample", "{json}");
+    assert_eq!(v["only_in_old"]["verdict"], "holds", "{json}");
 }

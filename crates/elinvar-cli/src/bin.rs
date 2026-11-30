@@ -691,8 +691,7 @@ fn main() -> ExitCode {
         }
         "serve" => {
             if !a.mcp {
-                println!("{SERVE_HELP}");
-                return ExitCode::from(3);
+                return usage("`serve` needs a mode: `--mcp`", SERVE_HELP, a.json);
             }
             mcp::serve();
             ExitCode::SUCCESS
