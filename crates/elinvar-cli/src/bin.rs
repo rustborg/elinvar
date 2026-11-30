@@ -37,7 +37,7 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--induction [K]] [--scope N] [--steps N] [--budget N]
+    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N]
 
 Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
 section 15, or only the one named NAME (its label, or the assertion it checks).
@@ -57,6 +57,9 @@ flags:
   --explain       on holds, proved, or vacuous checks, extract the minimal unsat core
                   of rules that established the verdict
   --brief         omit empty relations and ordering helpers from text output
+  --summary       print one compact Markdown table across all checks (and JSON summary)
+  --climb         climb scopes automatically under the conflict budget until a hole is
+                  found or the budget runs out
   --induction [K] prove `always P` for any number of steps by k-induction (default K=1);
                   falls back to bounded traces if the inductive step does not close
   --scope N       the scope of every top-level signature the command does not name
@@ -66,12 +69,13 @@ flags:
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
+    "elinvar run FILE [NAME] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
 
 Runs every `run` command of FILE, or only the one named NAME (its label, or the
 predicate it runs), and shows an instance of the facts and the predicate, or says
 there is none up to the scope.
 
+With `--shrink`, shrinks the found instance to the fewest atoms and tuples.
 With `--all`, enumerates every non-isomorphic instance up to the scope (capped at
 `--limit N`, default 1000). With `--sql`, renders each instance as SQL inserts.
 
@@ -98,7 +102,8 @@ statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether
 
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
-const DIFF_HELP: &str = "elinvar diff OLD NEW [--json] [--scope N] [--steps N] [--budget N]
+const DIFF_HELP: &str =
+    "elinvar diff OLD NEW [--of FUN] [--json] [--scope N] [--steps N] [--budget N]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
 `.sql` schemas (strictly imported so no skipped rule is mistaken for a
@@ -106,14 +111,18 @@ migration change). Finds a minimal shrunk instance or trace allowed by OLD
 and forbidden by NEW (tightened), and one allowed by NEW and forbidden by OLD
 (loosened).
 
+With `--of FUN`, compares the tuples returned by function or query FUN across
+cases allowed by both models, showing tuples lost or gained by NEW.
+
 Verdicts:
-  equivalent  both models allow the same cases up to the scope
-  tightened   NEW forbids at least one case OLD allows, and allows nothing extra
-  loosened    NEW allows at least one case OLD forbids, and forbids nothing extra
-  diverged    each model allows at least one case the other forbids
+  equivalent  both models (or functions) agree up to the scope
+  tightened   NEW forbids at least one case (or drops a tuple) OLD allows
+  loosened    NEW allows at least one case (or gains a tuple) OLD forbids
+  diverged    each side allows a case (or tuple) the other lacks
   unknown     the budget ran out first
 
 flags:
+  --of FUN      compare one function, parameterized predicate, or expression
   --json        print the diff report as JSON
   --scope N     the scope of every top-level signature (default 3)
   --steps N     at most N states in a trace
@@ -143,19 +152,21 @@ flags:
 exit status: 0 imported; 3 errors (or skipped rules with `--strict`).";
 
 const RENDER_HELP: &str =
-    "elinvar render RESULT [--format dot|mermaid|sql] [--dot] [--mermaid] [--sql] [--state K] [--json]
+    "elinvar render FILE [--format dot|mermaid|sql] [--dot] [--mermaid] [--sql] [--state K] [--json]
 
-Renders the instance or trace of RESULT (a JSON file from `elinvar check --json`
-or `elinvar run --json`) as Graphviz DOT (default), Mermaid, or executable SQL
-statements (`--sql`) to replay the instance or trace on a real database.
+Renders either:
+  - a result JSON file from `elinvar check --json` or `elinvar run --json`, as
+    Graphviz DOT (default), Mermaid, or executable SQL replay statements (`--sql`), or
+  - an Alloy model (`.als`) or SQL schema (`.sql`), as a DOT or Mermaid overview of
+    its signatures, `var` relations, `extends` hierarchy, fields, and step predicates.
 
 flags:
   --format FMT  output format: `dot` (default), `mermaid`, or `sql`
   --dot         shorthand for `--format dot`
   --mermaid     shorthand for `--format mermaid`
-  --sql         shorthand for `--format sql`
-  --state K     for a trace, render only state K (from 0)
-  --json        print `{ elinvar, format, state, diagram }` as JSON
+  --sql         shorthand for `--format sql` (result JSON only)
+  --state K     for a trace result, render only state K (from 0)
+  --json        print `{ elinvar, format, diagram, ... }` as JSON
 
 exit status: 0 rendered; 3 errors.";
 
@@ -195,6 +206,7 @@ struct Args {
     only_ruled: bool,
     all: bool,
     limit: Option<usize>,
+    diff_of: Option<String>,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -213,6 +225,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         only_ruled: false,
         all: false,
         limit: None,
+        diff_of: None,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -229,8 +242,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--json" => a.json = true,
             "--explain" => a.over.explain = true,
             "--brief" => a.over.brief = true,
+            "--climb" => a.over.climb = true,
+            "--summary" => a.over.summary = true,
+            "--shrink" => a.over.shrink = true,
             "--all" => a.all = true,
             "--limit" => a.limit = Some(number("--limit")?),
+            "--of" => {
+                let name = it
+                    .next()
+                    .ok_or("--of needs a function name or expression")?;
+                a.diff_of = Some(name.clone());
+            }
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -306,6 +328,20 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
         return Err(format!(
             "`--induction` is only valid for `check`, not `{verb}`"
         ));
+    }
+    if a.over.climb && verb != "check" {
+        return Err(format!("`--climb` is only valid for `check`, not `{verb}`"));
+    }
+    if a.over.summary && verb != "check" {
+        return Err(format!(
+            "`--summary` is only valid for `check`, not `{verb}`"
+        ));
+    }
+    if a.over.shrink && verb != "run" {
+        return Err(format!("`--shrink` is only valid for `run`, not `{verb}`"));
+    }
+    if a.diff_of.is_some() && verb != "diff" {
+        return Err(format!("`--of` is only valid for `diff`, not `{verb}`"));
     }
     if a.over.brief && !matches!(verb, "check" | "run") {
         return Err(format!(
@@ -537,8 +573,19 @@ fn main() -> ExitCode {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
-            print(
-                &verbs::diff_with_modules(
+            let out = if let Some(fun_name) = a.diff_of.as_deref() {
+                verbs::diff_of_with_modules(
+                    display_path(old_file),
+                    &old_text,
+                    old_file != "-",
+                    display_path(new_file),
+                    &new_text,
+                    new_file != "-",
+                    fun_name,
+                    a.over,
+                )
+            } else {
+                verbs::diff_with_modules(
                     display_path(old_file),
                     &old_text,
                     old_file != "-",
@@ -546,9 +593,9 @@ fn main() -> ExitCode {
                     &new_text,
                     new_file != "-",
                     a.over,
-                ),
-                a.json,
-            )
+                )
+            };
+            print(&out, a.json)
         }
         "import" => {
             let [file] = p[..] else {
@@ -569,18 +616,37 @@ fn main() -> ExitCode {
             print(&out, a.json)
         }
         "render" => {
-            let [result] = p[..] else {
-                return usage("expected RESULT (a result JSON file)", help, a.json);
+            let [input] = p[..] else {
+                return usage(
+                    "expected FILE (a result JSON, `.als` model, or `.sql` schema)",
+                    help,
+                    a.json,
+                );
             };
-            let result_text = match read(result) {
+            let input_text = match read(input) {
                 Ok(r) => r,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let value = match parse_json(&result_text, result) {
-                Ok(v) => v,
-                Err(m) => return usage(&m, help, a.json),
-            };
-            print(&verbs::render(&value, a.format, a.state), a.json)
+            let is_model = input.ends_with(".als")
+                || input.ends_with(".sql")
+                || (!input.ends_with(".json") && !input_text.trim_start().starts_with('{'));
+            if is_model {
+                print(
+                    &verbs::render_model_text(
+                        display_path(input),
+                        &input_text,
+                        a.format,
+                        input != "-",
+                    ),
+                    a.json,
+                )
+            } else {
+                let value = match parse_json(&input_text, input) {
+                    Ok(v) => v,
+                    Err(m) => return usage(&m, help, a.json),
+                };
+                print(&verbs::render(&value, a.format, a.state), a.json)
+            }
         }
         "eval" => {
             let [file, result, expr] = p[..] else {

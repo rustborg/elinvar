@@ -534,7 +534,9 @@ impl Command<'_> {
         match self.solve_with(&mut make_solver) {
             Err(errors) => report.errors = errors,
             Ok(out) => {
-                let out = if out.verdict == Verdict::Counterexample {
+                let out = if self.shrink
+                    && matches!(out.verdict, Verdict::Counterexample | Verdict::Found)
+                {
                     let (out, shrunk_to, fully) = self.shrink_with(out, &mut make_solver);
                     report.shrunk_to = Some(shrunk_to);
                     report.fully_shrunk = fully;
@@ -594,6 +596,11 @@ impl Command<'_> {
         let mut spent = 0u64;
         let mut fully = true;
         let left = |spent: u64| Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
+        let target_verdict = if self.is_check {
+            Verdict::Counterexample
+        } else {
+            Verdict::Found
+        };
         let sets = cmd.top_sizes();
         'sets: for (set, _, start, exact) in sets {
             if exact {
@@ -606,17 +613,15 @@ impl Command<'_> {
                 match trial.solve_with(&mut *make_solver) {
                     Ok(out) => {
                         spent += out.stats.conflicts;
-                        match out.verdict {
-                            Verdict::Counterexample => {
-                                best = out;
-                                cmd = trial;
-                                k -= 1;
-                            }
-                            Verdict::Unknown => {
-                                fully = false;
-                                break 'sets;
-                            }
-                            _ => break,
+                        if out.verdict == target_verdict {
+                            best = out;
+                            cmd = trial;
+                            k -= 1;
+                        } else if out.verdict == Verdict::Unknown {
+                            fully = false;
+                            break 'sets;
+                        } else {
+                            break;
                         }
                     }
                     Err(_) => break,
@@ -628,7 +633,11 @@ impl Command<'_> {
             }
         }
         if fully && let Ok(bounds) = cmd.bounds() {
-            let negated = cmd.facts_for(Some(&bounds)).and(&self.formula.not());
+            let tuple_formula = if self.is_check {
+                cmd.facts_for(Some(&bounds)).and(&self.formula.not())
+            } else {
+                cmd.facts_for(Some(&bounds)).and(&self.formula)
+            };
             let (states, loop_to) = best
                 .trace
                 .as_ref()
@@ -636,7 +645,7 @@ impl Command<'_> {
             let budget = SHRINK_CONFLICTS.saturating_sub(spent);
             match shrink_tuples(
                 &bounds,
-                &negated,
+                &tuple_formula,
                 states,
                 loop_to,
                 budget,

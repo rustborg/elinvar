@@ -113,6 +113,12 @@ impl CommandSpec {
     pub fn bitwidth(&self) -> Option<u32> {
         self.bitwidth
     }
+
+    /// The command's default scope for top-level signatures.
+    #[must_use]
+    pub fn default_scope(&self) -> usize {
+        self.default_scope
+    }
 }
 
 /// A model read from text, with its commands.
@@ -372,6 +378,158 @@ pub fn read_with_expression(
     read_with_expression_loader(file, text, expression, &no_modules)
 }
 
+/// Reads model text and resolves a named function, parameterized predicate,
+/// or expression to a single relational `Expr`, as `elinvar diff --of FUN`
+/// does (W10). Parameterized functions `fun f[x: S, ...]: ...` are lifted to
+/// their graph `{ x: S, ..., $ret0: univ, ... | $ret in f[x, ...] }`.
+pub fn read_with_function_loader(
+    file: &str,
+    text: &str,
+    fun_name: &str,
+    loader: Loader<'_>,
+) -> Result<(AlsModel, Expr), Vec<Error>> {
+    let tokens = crate::parse::Lexer::tokens(file, text).map_err(|e| vec![e])?;
+    let mut tree = crate::parse::Parser::new(file, tokens)
+        .file()
+        .map_err(|e| vec![e])?;
+    merge_local_modules(&mut tree, loader, &mut Vec::new())?;
+    main_module_params(&mut tree);
+    merge_modules(&mut tree).map_err(|e| vec![e])?;
+    let mut r = Reader {
+        file,
+        m: Model::new(),
+        orderings: Vec::new(),
+        prefer: None,
+        sigs: Vec::new(),
+        fields: Vec::new(),
+        var_types: Vec::new(),
+        subset_sigs: tree
+            .sigs
+            .iter()
+            .filter(|s| s.inside.is_some())
+            .flat_map(|s| s.names.iter().map(|(n, _)| n.clone()))
+            .collect(),
+        parents: tree
+            .sigs
+            .iter()
+            .flat_map(|s| {
+                let parent = s
+                    .extends
+                    .as_ref()
+                    .or(s.inside.as_ref())
+                    .map(|(p, _)| p.clone());
+                s.names
+                    .iter()
+                    .filter_map(move |(n, _)| parent.clone().map(|p| (n.clone(), p)))
+            })
+            .collect(),
+        preds: tree.preds.iter().collect(),
+        funs: tree.funs.iter().collect(),
+        asserts: tree
+            .asserts
+            .iter()
+            .map(|(n, _, b)| (n.as_str(), b))
+            .collect(),
+        seq_int: None,
+        calls: Vec::new(),
+        int_literals: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+    for (what, pos) in &tree.unsupported {
+        let place = r.place(*pos);
+        r.errors.push(als_error(
+            "als.unsupported",
+            format!("{what} is not read (LOGIC.md 15.2)"),
+            place,
+        ));
+    }
+    r.duplicates(&tree);
+    r.signatures(&tree.sigs);
+    for (alias, (elem, pos)) in &tree.orderings {
+        match r.sig(elem) {
+            Some(set) => {
+                let o = match r.orderings.iter().find(|(_, o)| o.set.same_node(&set)) {
+                    Some((_, o)) => o.clone(),
+                    None => r.m.ordering(&set),
+                };
+                r.orderings.push((alias.clone(), o));
+            }
+            None => r.err(
+                "als.unknown_name",
+                format!("`{elem}` is not a signature"),
+                *pos,
+            ),
+        }
+    }
+    r.field_decls(&tree.sigs);
+    for (idx, (name, f)) in tree.facts.iter().enumerate() {
+        if let Some(f) = r.formula(f, &Env::default()) {
+            let label = match name {
+                Some(n) => format!("fact {n}"),
+                None => format!("fact {}", idx + 1),
+            };
+            r.m.fact_named(label, f);
+        }
+    }
+    r.sig_facts(&tree.sigs);
+    r.analyze_steps(&tree);
+    let mut commands = r.commands(&tree.commands);
+    if tree.commands.is_empty() {
+        commands.push(CommandSpec {
+            name: "Default".to_string(),
+            check: false,
+            formula: Formula::truth(),
+            default_scope: 3,
+            scopes: Vec::new(),
+            steps: None,
+            bitwidth: None,
+            seq_scope: None,
+            expect: None,
+            inductive: None,
+            using_invariants: Vec::new(),
+            error: None,
+        });
+    }
+
+    let expr = r.resolve_function_graph(fun_name);
+    if r.errors.is_empty() {
+        let seq_int = r.seq_int.clone().map(|si| {
+            let ints = r.sig("Int").expect("seq_int creates Int");
+            (ints, si)
+        });
+        let expr = expr.ok_or_else(|| {
+            vec![als_error(
+                "als.unknown_name",
+                format!("`{fun_name}` is not a function or expression in `{file}`"),
+                Place::new(file, 1, 1),
+            )]
+        })?;
+        Ok((
+            AlsModel {
+                model: r.m,
+                commands,
+                seq_int,
+                int_literals: r.int_literals,
+                warnings: r.warnings,
+            },
+            expr,
+        ))
+    } else {
+        Err(r.errors)
+    }
+}
+
+/// Reads model text and resolves `fun_name` to a relational `Expr`, without
+/// reading local modules from disk.
+pub fn read_with_function(
+    file: &str,
+    text: &str,
+    fun_name: &str,
+) -> Result<(AlsModel, Expr), Vec<Error>> {
+    read_with_function_loader(file, text, fun_name, &no_modules)
+}
+
 /// The modules Elinvar reads besides `util/ordering` (LOGIC.md 15.1), in
 /// its own words, with their parameter.
 fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
@@ -379,6 +537,7 @@ fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
         "util/relation" => Some((include_str!("modules/relation.als"), None)),
         "util/graph" => Some((include_str!("modules/graph.als"), Some("node"))),
         "util/boolean" => Some((include_str!("modules/boolean.als"), None)),
+        "util/history" => Some((include_str!("modules/history.als"), Some("Tick"))),
         _ => None,
     }
 }
@@ -900,6 +1059,107 @@ fn mult(m: &str) -> Multiplicity {
 impl<'t> Reader<'t> {
     fn place(&self, pos: Pos) -> Place {
         Place::new(self.file, pos.line, pos.column)
+    }
+
+    /// Resolves a function name, parameterized predicate name, or arbitrary
+    /// Alloy expression into a single relational `Expr` (W10).
+    fn resolve_function_graph(&mut self, fun_name: &str) -> Option<Expr> {
+        let name = fun_name.trim();
+        if let Some(f) = self.funs.iter().copied().find(|f| f.name == name) {
+            if f.params.is_empty() {
+                return match self.val(&f.body, &Env::default())? {
+                    Val::E(e) => Some(e),
+                    Val::I(i) => Some(i.to_set()),
+                    Val::F(_) => {
+                        self.err(
+                            "als.sort",
+                            format!("function `{name}` produces a formula, not a relation"),
+                            f.pos,
+                        );
+                        None
+                    }
+                };
+            }
+            let mut inner = Env::default();
+            let (mut ds, distinct) = self.decls(&f.params, &mut inner)?;
+            let body = match self.val(&f.body, &inner)? {
+                Val::E(e) => e,
+                Val::I(i) => i.to_set(),
+                Val::F(_) => {
+                    self.err(
+                        "als.sort",
+                        format!("function `{name}` produces a formula, not a relation"),
+                        f.pos,
+                    );
+                    return None;
+                }
+            };
+            let ret_arity = body.arity().unwrap_or(1).max(1);
+            let mut ret_expr: Option<Expr> = None;
+            for j in 0..ret_arity {
+                let v = Variable::new(format!("$ret{j}"));
+                ds.push(Decl::new(&v, &Expr::univ()));
+                let ve = Expr::variable(&v);
+                ret_expr = Some(match ret_expr {
+                    None => ve,
+                    Some(acc) => acc.product(&ve),
+                });
+            }
+            let membership = ret_expr.expect("ret_arity >= 1").is_in(&body);
+            let cond = if distinct.is_empty() {
+                membership
+            } else {
+                Formula::and_all(distinct).and(&membership)
+            };
+            return Some(Expr::comprehension(ds, &cond));
+        }
+        if let Some(p) = self
+            .preds
+            .iter()
+            .copied()
+            .find(|p| p.name == name && !p.params.is_empty())
+        {
+            let mut inner = Env::default();
+            let (ds, distinct) = self.decls(&p.params, &mut inner)?;
+            let body = self.formula(&p.body, &inner)?;
+            let cond = if distinct.is_empty() {
+                body
+            } else {
+                Formula::and_all(distinct).and(&body)
+            };
+            return Some(Expr::comprehension(ds, &cond));
+        }
+        let tokens = match crate::parse::Lexer::tokens("expression", name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.errors.push(e);
+                return None;
+            }
+        };
+        let mut parser = crate::parse::Parser::new("expression", tokens);
+        let node = match parser.expr(0) {
+            Ok(n) => n,
+            Err(e) => {
+                self.errors.push(e);
+                return None;
+            }
+        };
+        if let Err(e) = parser.at_end() {
+            self.errors.push(e);
+            return None;
+        }
+        match self.val(&node, &Env::default())? {
+            Val::E(e) => Some(e),
+            Val::I(i) => Some(i.to_set()),
+            Val::F(_) => {
+                self.err(
+                    "als.sort",
+                    format!("`{name}` is a formula, not a relation or function"),
+                    Pos { line: 1, column: 1 },
+                );
+                None
+            }
+        }
     }
 
     fn err(&mut self, code: &'static str, message: String, pos: Pos) {

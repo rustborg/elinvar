@@ -500,8 +500,13 @@ impl<'f> Parser<'f> {
                         } else if name == "util/ordering" && args.len() == 1 {
                             f.orderings.push((alias, args.remove(0)));
                         } else if matches!(name.as_str(), "util/relation" | "util/boolean")
-                            || (name == "util/graph" && args.len() == 1)
+                            || (matches!(name.as_str(), "util/graph" | "util/history")
+                                && args.len() == 1)
                         {
+                            if name == "util/history" {
+                                // W15: util/history[Tick] automatically orders `Tick`.
+                                f.orderings.push((format!("{alias}_ord"), args[0].clone()));
+                            }
                             f.opens
                                 .push((name, args.into_iter().map(|(a, _)| a).collect(), alias));
                         } else if name.starts_with("util/") {

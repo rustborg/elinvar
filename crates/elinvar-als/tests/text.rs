@@ -1075,3 +1075,51 @@ END;
         score.used
     );
 }
+
+#[test]
+fn util_history_module_and_function_reader() {
+    // W15: `open util/history[Tick]` provides timestamped append-only history
+    // helpers and catches the same-tick boundary between `latest` and `latest_strict`.
+    let hist_model = "
+open util/history[Tick]
+
+sig Tick {}
+sig Policy { at: one Tick }
+
+assert LatestMatchesStrict {
+    all t: Tick | latest[Policy, at, t] = latest_strict[Policy, at, t]
+}
+check LatestMatchesStrict for 3
+
+assert SameTickExplainsDifference {
+    all t: Tick |
+        (no p: Policy | same_tick[p.at, t]) implies
+        latest[Policy, at, t] = latest_strict[Policy, at, t]
+}
+check SameTickExplainsDifference for 3
+";
+    let m = elinvar_als::read("history.als", hist_model).unwrap();
+    let r_fail = m.command(m.find("LatestMatchesStrict").unwrap()).report();
+    assert_eq!(
+        r_fail.verdict,
+        Some(Verdict::Counterexample),
+        "{}",
+        r_fail.story
+    );
+    let r_ok = m
+        .command(m.find("SameTickExplainsDifference").unwrap())
+        .report();
+    assert_eq!(r_ok.verdict, Some(Verdict::Holds), "{}", r_ok.story);
+
+    // W10: `read_with_function` resolves 0-arg and parameterized functions.
+    let f_model = "
+sig Item { tag: lone Tag }
+sig Tag {}
+fun tagged: set Item { { x: Item | some x.tag } }
+fun by_tag[t: Tag]: set Item { { x: Item | x.tag = t } }
+";
+    let (_m0, e0) = elinvar_als::read_with_function("f.als", f_model, "tagged").unwrap();
+    assert_eq!(e0.arity(), Some(1));
+    let (_m1, e1) = elinvar_als::read_with_function("f.als", f_model, "by_tag").unwrap();
+    assert_eq!(e1.arity(), Some(2));
+}

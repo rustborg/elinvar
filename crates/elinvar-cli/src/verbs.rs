@@ -5,8 +5,9 @@
 use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
 use elinvar::{
-    DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_models_with_bitwidth,
-    render_instance, render_report, render_states, story_brief,
+    DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_functions,
+    diff_models_with_bitwidth, render_instance, render_model, render_report, render_states,
+    story_brief,
 };
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
@@ -30,6 +31,12 @@ pub struct Overrides {
     pub brief: bool,
     /// Optional k-induction override (`--induction` / `--induction K`, N9).
     pub inductive: Option<usize>,
+    /// Climb scopes automatically until a hole is found or budget runs out (W11).
+    pub climb: bool,
+    /// Emit a compact one-table summary across checks (W12).
+    pub summary: bool,
+    /// Shrink `run` instances to the fewest atoms and tuples (W13).
+    pub shrink: bool,
 }
 
 fn status_of(r: &Report) -> u8 {
@@ -176,6 +183,9 @@ fn solve_with_modules(
     let reports: Vec<Report> = chosen
         .into_par_iter()
         .map(|spec| {
+            if check && over.climb {
+                return climb_check(&model, spec, over);
+            }
             let mut cmd = model.command(spec);
             if let Some(k) = over.scope {
                 cmd = cmd.scope(k);
@@ -191,6 +201,9 @@ fn solve_with_modules(
             {
                 cmd = cmd.by_induction(k);
             }
+            if !check && over.shrink {
+                cmd = cmd.shrink(true);
+            }
             if over.explain && check {
                 cmd.report_explained()
             } else {
@@ -198,30 +211,161 @@ fn solve_with_modules(
             }
         })
         .collect();
-    let mut out = from_reports(reports.clone(), over.brief);
     // N14: across multiple explained checks, report rules/guards needed by no promise.
-    if over.explain && check && reports.len() >= 2 {
+    let never_used: Vec<String> = if over.explain && check && reports.len() >= 2 {
         let cores: Vec<_> = reports.iter().filter_map(|r| r.core.as_ref()).collect();
         if cores.len() >= 2 {
-            let never_used: Vec<&str> = cores[0]
+            cores[0]
                 .unused
                 .iter()
-                .map(String::as_str)
                 .filter(|rule| {
                     cores[1..]
                         .iter()
-                        .all(|c| c.unused.iter().any(|u| u == rule))
+                        .all(|c| c.unused.iter().any(|u| u == *rule))
                 })
-                .collect();
-            if !never_used.is_empty() {
-                out.text.push_str(&format!(
-                    "\nunused by any check: {}\n",
-                    never_used.join(", ")
-                ));
-            }
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
         }
+    } else {
+        Vec::new()
+    };
+    if check && over.summary {
+        return summary_output(&reports, &never_used);
+    }
+    let mut out = from_reports(reports, over.brief);
+    if !never_used.is_empty() {
+        out.text.push_str(&format!(
+            "\nunused by any check: {}\n",
+            never_used.join(", ")
+        ));
     }
     out
+}
+
+/// W11: climbs scopes starting at `over.scope` (or the command's default scope)
+/// under a shared conflict budget until a counterexample/proof/vacuity is found
+/// or the budget runs out.
+fn climb_check(model: &AlsModel, spec: &elinvar_als::CommandSpec, over: Overrides) -> Report {
+    let start = over.scope.unwrap_or_else(|| spec.default_scope());
+    let mut remaining = over.budget.unwrap_or(1_000_000);
+    let max_scope = start.saturating_add(12).min(24);
+    let mut s = start;
+    let mut last_holds: Option<(usize, Report)> = None;
+    loop {
+        let mut cmd = model
+            .command(spec)
+            .scope(s)
+            .budget(Budget::conflicts(remaining.max(1)));
+        if let Some(n) = over.steps {
+            cmd = cmd.steps(n);
+        }
+        if let Some(k) = over.inductive {
+            cmd = cmd.by_induction(k);
+        }
+        let rep = if over.explain {
+            cmd.report_explained()
+        } else {
+            cmd.report()
+        };
+        let spent = rep.stats.conflicts.max(1);
+        remaining = remaining.saturating_sub(spent);
+        match rep.verdict {
+            Some(Verdict::Holds) => {
+                last_holds = Some((s, rep));
+                if remaining == 0 || s >= max_scope {
+                    let (hi, mut best) = last_holds.expect("just stored");
+                    let note = if remaining == 0 {
+                        format!(
+                            "holds up to scope {hi}; scope {} was not started (budget exhausted)",
+                            hi + 1
+                        )
+                    } else {
+                        format!("holds up to scope {hi} (reached climb ceiling)")
+                    };
+                    best.note = Some(note.clone());
+                    best.story.push_str(&format!("  note: {note}\n"));
+                    return best;
+                }
+                s += 1;
+            }
+            Some(Verdict::Unknown) => {
+                if let Some((hi, mut best)) = last_holds {
+                    let note =
+                        format!("holds up to scope {hi}; scope {s} did not finish within budget");
+                    best.note = Some(note.clone());
+                    best.story.push_str(&format!("  note: {note}\n"));
+                    return best;
+                }
+                return rep;
+            }
+            _ => return rep,
+        }
+    }
+}
+
+/// W12: formats check reports as a compact Markdown table and structured JSON.
+fn summary_output(reports: &[Report], never_used: &[String]) -> Output {
+    let status = reports.iter().map(status_of).max().unwrap_or(0);
+    let mut text = String::from(
+        "| Check | Verdict | Scope | Expect | Warnings | Needed rules |\n\
+         | --- | --- | --- | --- | --- | --- |\n",
+    );
+    let mut rows = Vec::with_capacity(reports.len());
+    for r in reports {
+        let verdict = r
+            .verdict
+            .map(|v| format!("{v}"))
+            .unwrap_or_else(|| "error".to_string());
+        let scope_str = {
+            let parts: Vec<String> = r.scope.0.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if parts.is_empty() {
+                "-".to_string()
+            } else {
+                parts.join(", ")
+            }
+        };
+        let expect_str = match (r.expect, r.expect_met) {
+            (Some(_), Some(true)) => "ok",
+            (Some(_), Some(false)) => "FAILED",
+            (Some(_), None) => "unknown",
+            (None, _) => "-",
+        };
+        let warn_count = r.warnings.len();
+        let needed: Vec<String> = r.core.as_ref().map(|c| c.used.clone()).unwrap_or_default();
+        let needed_str = if needed.is_empty() {
+            "-".to_string()
+        } else {
+            needed.join(", ")
+        };
+        text.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            r.name, verdict, scope_str, expect_str, warn_count, needed_str
+        ));
+        rows.push(json!({
+            "name": r.name,
+            "verdict": r.verdict,
+            "scope": r.scope,
+            "expect": r.expect,
+            "expect_met": r.expect_met,
+            "warnings": r.warnings,
+            "needed_rules": needed,
+        }));
+    }
+    if !never_used.is_empty() {
+        text.push_str(&format!(
+            "\nunused by any check: {}\n",
+            never_used.join(", ")
+        ));
+    }
+    let json = json!({
+        "elinvar": 1,
+        "command": "check",
+        "summary": rows,
+        "unused_by_any": never_used,
+    });
+    Output { json, text, status }
 }
 
 fn eval_error(message: String) -> Output {
@@ -1379,6 +1523,101 @@ pub fn diff_with_modules(
     Output { json, text, status }
 }
 
+/// `diff --of FUN`: compares the tuples returned by one function/query between
+/// two models sharing the same signatures and fields (W10).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_of_with_modules(
+    old_file: &str,
+    old_text: &str,
+    old_local: bool,
+    new_file: &str,
+    new_text: &str,
+    new_local: bool,
+    fun_name: &str,
+    over: Overrides,
+) -> Output {
+    let read_side = |file: &str, text: &str, local: bool| {
+        if local {
+            let loader = |module: &str| {
+                std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok()
+            };
+            elinvar_als::read_with_function_loader(file, text, fun_name, &loader)
+                .map_err(|e| error_output("diff", e))
+        } else {
+            elinvar_als::read_with_function(file, text, fun_name)
+                .map_err(|e| error_output("diff", e))
+        }
+    };
+    let (old_model, old_expr) = match read_side(old_file, old_text, old_local) {
+        Ok(pair) => pair,
+        Err(out) => return out,
+    };
+    let (new_model, new_expr) = match read_side(new_file, new_text, new_local) {
+        Ok(pair) => pair,
+        Err(out) => return out,
+    };
+    let scope = over.scope.unwrap_or(3);
+    let mut opts = Options::default();
+    if let Some(n) = over.steps {
+        opts = opts.steps(n);
+    }
+    if let Some(b) = over.budget {
+        opts = opts.budget(Budget::conflicts(b));
+    }
+    let old_bw = old_model
+        .commands
+        .iter()
+        .filter_map(|c| c.bitwidth())
+        .max()
+        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+    let new_bw = new_model
+        .commands
+        .iter()
+        .filter_map(|c| c.bitwidth())
+        .max()
+        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+    let bw = old_bw.max(new_bw);
+    let report = diff_functions(
+        &old_model.model,
+        &old_expr,
+        &new_model.model,
+        &new_expr,
+        scope,
+        bw,
+        &opts,
+    );
+    let status = if !report.errors.is_empty() {
+        3
+    } else {
+        match report.verdict {
+            Some(DiffVerdict::Equivalent) => 0,
+            Some(DiffVerdict::Tightened | DiffVerdict::Loosened | DiffVerdict::Diverged) => 1,
+            Some(DiffVerdict::Unknown) => 2,
+            Some(_) | None => 3,
+        }
+    };
+    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    Output {
+        json,
+        text: report.story,
+        status,
+    }
+}
+
+/// `diff --of FUN` on inline model text (MCP), without reading local modules.
+pub fn diff_of_inline(
+    old_file: &str,
+    old_text: &str,
+    new_file: &str,
+    new_text: &str,
+    fun_name: &str,
+    over: Overrides,
+) -> Output {
+    diff_of_with_modules(
+        old_file, old_text, false, new_file, new_text, false, fun_name, over,
+    )
+}
+
 /// `import`: turns SQL DDL (`CREATE TABLE`, `CREATE UNIQUE INDEX`, foreign
 /// keys, `UNIQUE`, `NOT NULL`, `CHECK`) into an Alloy 6 model in Elinvar's
 /// subset (REQUIREMENTS.md section 8).
@@ -1546,6 +1785,50 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
             status: 0,
         },
         Err(m) => eval_error(m),
+    }
+}
+
+/// `render` on a model (`.als` or `.sql`): draws the model's signatures,
+/// fields, `extends` hierarchy, and step predicates as DOT or Mermaid (W14).
+pub fn render_model_text(
+    file: &str,
+    text: &str,
+    format: DiagramFormat,
+    allow_local_modules: bool,
+) -> Output {
+    if format == DiagramFormat::Sql {
+        return eval_error(
+            "`--sql` renders an instance or trace from a result JSON, not a model schema; use `--dot` or `--mermaid` for a model".to_string(),
+        );
+    }
+    let model = if is_sql_path(file) {
+        let imp = match elinvar_als::import_sql_with(
+            file,
+            text,
+            &elinvar_als::SqlImportOptions::new().temporal(true),
+        ) {
+            Ok(i) => i,
+            Err(errors) => return error_output("render", errors),
+        };
+        match read_model("render", file, &imp.model, false) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    } else {
+        match read_model("render", file, text, allow_local_modules) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    };
+    let diagram = render_model(&model.model, format);
+    Output {
+        json: json!({
+            "elinvar": 1,
+            "format": format_name(format),
+            "diagram": diagram,
+        }),
+        text: diagram,
+        status: 0,
     }
 }
 

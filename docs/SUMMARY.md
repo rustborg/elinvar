@@ -6,6 +6,7 @@
 
 - [Quick start](guide/quickstart.md)
 - [Practical examples](guide/examples.md)
+- [Modeling dated history tables](guide/history.md)
 - [Command-line reference](guide/cli.md)
 - [Checking designs in Rust](guide/rust.md)
 - [Using Elinvar with coding agents](guide/agents.md)

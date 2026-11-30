@@ -1132,6 +1132,9 @@ pub struct Command<'m> {
     pub(crate) inductive: Option<usize>,
     /// Optional helper invariants assumed and proved jointly (`using Q`, N9).
     pub(crate) using_invariants: Vec<Formula>,
+    /// Whether to shrink found counterexamples or instances (W13; true for
+    /// `check`, false by default for `run`).
+    pub(crate) shrink: bool,
     /// Facts specific to this command (such as `seq/Int` bounds).
     extra_facts: Vec<(String, Formula)>,
 }
@@ -1152,8 +1155,16 @@ impl<'m> Command<'m> {
             expect: None,
             inductive: None,
             using_invariants: Vec::new(),
+            shrink: is_check,
             extra_facts: Vec::new(),
         }
+    }
+
+    /// Enables or disables shrinking of found instances or counterexamples
+    /// (W13). Defaults to `true` for `check` and `false` for `run`.
+    pub fn shrink(mut self, yes: bool) -> Command<'m> {
+        self.shrink = yes;
+        self
     }
 
     /// Proves a `check` of `always P` for any number of steps within the scope

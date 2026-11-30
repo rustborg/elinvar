@@ -65,8 +65,15 @@ fn model_props() -> Value {
         "scope": { "type": "integer", "minimum": 0, "description": "the scope of every top-level signature the command does not name" },
         "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
         "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
-        "explain": { "type": "boolean", "description": "on holds or vacuous checks, extract the minimal unsat core of rules that established the verdict" },
-        "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" }
+        "explain": { "type": "boolean", "description": "on holds, proved, or vacuous checks, extract the minimal unsat core of rules that established the verdict" },
+        "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" },
+        "induction": { "type": "integer", "minimum": 1, "description": "prove `always P` for any number of steps by k-induction" },
+        "climb": { "type": "boolean", "description": "climb scopes automatically under budget until a hole is found or budget runs out" },
+        "summary": { "type": "boolean", "description": "return a compact summary table across all checks" },
+        "shrink": { "type": "boolean", "description": "on run, shrink the found instance to the fewest atoms and tuples" },
+        "all": { "type": "boolean", "description": "on run, enumerate all non-isomorphic instances up to scope" },
+        "limit": { "type": "integer", "minimum": 1, "description": "maximum instances to return with `all`" },
+        "sql": { "type": "boolean", "description": "on run with `all`, also render each instance as SQL inserts" }
     })
 }
 
@@ -90,6 +97,7 @@ fn tools() -> Value {
                 "properties": {
                     "old_model": { "type": "string", "description": "the old model text (Alloy 6, or SQL DDL when `sql` is true)" },
                     "new_model": { "type": "string", "description": "the new model text (Alloy 6, or SQL DDL when `sql` is true)" },
+                    "of": { "type": "string", "description": "optional function, parameterized predicate, or expression to compare between both models" },
                     "sql": { "type": "boolean", "description": "treat both inputs as SQL DDL schemas (imported strictly)" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
@@ -115,15 +123,15 @@ fn tools() -> Value {
         },
         {
             "name": "render",
-            "description": "Render an instance or trace from a check or run result as Graphviz DOT, Mermaid, or executable SQL replay statements.",
+            "description": "Render an instance or trace from a check/run result as Graphviz DOT, Mermaid, or executable SQL, or render an Alloy model's structure as DOT or Mermaid.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "result": { "type": "object", "description": "one result object from check or run" },
+                    "model": { "type": "string", "description": "an Alloy model text to draw as a schema/step diagram (alternative to `result`)" },
                     "format": { "type": "string", "enum": ["dot", "mermaid", "sql"], "description": "output format: dot (default), mermaid, or sql" },
                     "state": { "type": "integer", "minimum": 0, "description": "for a trace, render only this state" }
-                },
-                "required": ["result"]
+                }
             }
         },
         {
@@ -229,6 +237,9 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         explain: opt_bool(args, "explain")?,
         brief: opt_bool(args, "brief")?,
         inductive: opt_usize(args, "induction")?,
+        climb: opt_bool(args, "climb")?,
+        summary: opt_bool(args, "summary")?,
+        shrink: opt_bool(args, "shrink")?,
     };
     match name {
         "check" | "run" => {
@@ -272,6 +283,11 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let new = args["new_model"]
                 .as_str()
                 .ok_or("`new_model` must be the new model's text")?;
+            if let Some(fun_name) = opt_str(args, "of")? {
+                return Ok(verbs::diff_of_inline(
+                    "old.als", old, "new.als", new, fun_name, over,
+                ));
+            }
             let (old_name, new_name) = if opt_bool(args, "sql")? {
                 ("old.sql", "new.sql")
             } else {
@@ -309,6 +325,14 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                     verbs::diagram_format(name).ok_or_else(|| format!("unknown format `{name}`"))?
                 }
             };
+            if let Some(model_text) = opt_str(args, "model")? {
+                return Ok(verbs::render_model_text(
+                    "model.als",
+                    model_text,
+                    format,
+                    false,
+                ));
+            }
             let state = opt_usize(args, "state")?;
             Ok(verbs::render(&args["result"], format, state))
         }

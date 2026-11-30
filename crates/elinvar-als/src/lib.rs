@@ -18,6 +18,7 @@ mod sql;
 
 pub use read::{
     ALS_CODES, AlsModel, CommandSpec, Evaluable, Loader, ReadOptions, module_file, read, read_with,
-    read_with_expression, read_with_expression_loader, read_with_loader,
+    read_with_expression, read_with_expression_loader, read_with_function,
+    read_with_function_loader, read_with_loader,
 };
 pub use sql::{SqlImport, SqlImportOptions, SqlSkipped, import_sql, import_sql_with};

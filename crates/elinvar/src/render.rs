@@ -824,3 +824,141 @@ pub fn render_report(
     }
     Err("the report has no instance and no trace to render".to_string())
 }
+
+/// Renders a [`Model`](crate::Model)'s structure (signatures, fields, and
+/// registered step predicates with their guards) as Mermaid or Graphviz DOT
+/// (W14).
+#[must_use]
+pub fn render_model(model: &crate::Model, format: DiagramFormat) -> String {
+    let sets = model.set_summaries();
+    let rels = model.relation_summaries();
+    let steps = model.step_specs();
+    match format {
+        DiagramFormat::Mermaid => {
+            let mut out = String::from("flowchart LR\n");
+            for (name, _, changing) in &sets {
+                let id = mermaid_id("sig_", name);
+                let label = if *changing {
+                    format!("var {name}")
+                } else {
+                    name.clone()
+                };
+                let _ = writeln!(out, "  {id}[\"{}\"]", mermaid_escape(&label));
+            }
+            for (name, parent, _) in &sets {
+                if let Some(p) = parent {
+                    let _ = writeln!(
+                        out,
+                        "  {} -.->|\"extends\"| {}",
+                        mermaid_id("sig_", name),
+                        mermaid_id("sig_", p)
+                    );
+                }
+            }
+            for (name, cols, changing) in &rels {
+                if cols.len() >= 2 {
+                    let from = mermaid_id("sig_", &cols[0]);
+                    let to = mermaid_id("sig_", &cols[cols.len() - 1]);
+                    let mut label = if *changing {
+                        format!("var {name}")
+                    } else {
+                        name.clone()
+                    };
+                    if cols.len() > 2 {
+                        let mid = cols[1..cols.len() - 1].join(", ");
+                        label = format!("{label} [{mid}]");
+                    }
+                    let _ = writeln!(out, "  {from} -->|\"{}\"| {to}", mermaid_escape(&label));
+                }
+            }
+            if !steps.is_empty() {
+                out.push_str("  subgraph Steps\n");
+                for (i, sp) in steps.iter().enumerate() {
+                    let sid = format!("step_{i}");
+                    let guards = if sp.guards.is_empty() {
+                        "(no guards)".to_string()
+                    } else {
+                        sp.guards
+                            .iter()
+                            .map(|g| g.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    {sid}[\"{}: {}\"]",
+                        mermaid_escape(&sp.name),
+                        mermaid_escape(&guards)
+                    );
+                }
+                out.push_str("  end\n");
+            }
+            out
+        }
+        DiagramFormat::Dot | DiagramFormat::Sql => {
+            let mut out = String::from("digraph model {\n  rankdir=LR;\n");
+            for (name, _, changing) in &sets {
+                let label = if *changing {
+                    format!("var {name}")
+                } else {
+                    name.clone()
+                };
+                let _ = writeln!(
+                    out,
+                    "  \"sig_{}\" [shape=box, label=\"{}\"];",
+                    dot_escape(name),
+                    dot_escape(&label)
+                );
+            }
+            for (name, parent, _) in &sets {
+                if let Some(p) = parent {
+                    let _ = writeln!(
+                        out,
+                        "  \"sig_{}\" -> \"sig_{}\" [style=dashed, label=\"extends\"];",
+                        dot_escape(name),
+                        dot_escape(p)
+                    );
+                }
+            }
+            for (name, cols, changing) in &rels {
+                if cols.len() >= 2 {
+                    let label = if *changing {
+                        format!("var {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  \"sig_{}\" -> \"sig_{}\" [label=\"{}\"];",
+                        dot_escape(&cols[0]),
+                        dot_escape(&cols[cols.len() - 1]),
+                        dot_escape(&label)
+                    );
+                }
+            }
+            if !steps.is_empty() {
+                out.push_str("  subgraph cluster_steps {\n    label=\"Steps\";\n");
+                for (i, sp) in steps.iter().enumerate() {
+                    let guards = if sp.guards.is_empty() {
+                        "(no guards)".to_string()
+                    } else {
+                        sp.guards
+                            .iter()
+                            .map(|g| g.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\\n")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    step_{i} [shape=note, label=\"{}\\n{}\"];",
+                        dot_escape(&sp.name),
+                        dot_escape(&guards)
+                    );
+                }
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+            out
+        }
+    }
+}

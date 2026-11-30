@@ -960,3 +960,189 @@ END;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wishes_w10_through_w14_cli_and_mcp() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-w10-w14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // W10: `elinvar diff OLD NEW --of FUN` compares one function/query.
+    let old_q = "
+sig User { active: lone Flag, admin: lone Flag }
+sig Flag {}
+fun visible[u: User]: set User { { x: User | some x.active } }
+";
+    let new_q_tight = "
+sig User { active: lone Flag, admin: lone Flag }
+sig Flag {}
+fun visible[u: User]: set User { { x: User | some x.active and some x.admin } }
+";
+    let new_q_equiv = "
+sig User { active: lone Flag, admin: lone Flag }
+sig Flag {}
+fun visible[u: User]: set User { { x: User | x.active != none } }
+";
+    let old_p = dir.join("old_q.als");
+    let tight_p = dir.join("tight_q.als");
+    let equiv_p = dir.join("equiv_q.als");
+    std::fs::write(&old_p, old_q).unwrap();
+    std::fs::write(&tight_p, new_q_tight).unwrap();
+    std::fs::write(&equiv_p, new_q_equiv).unwrap();
+
+    let (c_tight, out_tight) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        tight_p.to_str().unwrap(),
+        "--of",
+        "visible",
+        "--scope",
+        "2",
+    ]);
+    assert_eq!(c_tight, 1, "{out_tight}");
+    assert!(out_tight.contains("diff: tightened"), "{out_tight}");
+    assert!(out_tight.contains("tuples lost by new:"), "{out_tight}");
+
+    let (c_eq, out_eq) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        equiv_p.to_str().unwrap(),
+        "--of",
+        "visible",
+        "--scope",
+        "2",
+    ]);
+    assert_eq!(c_eq, 0, "{out_eq}");
+    assert!(out_eq.contains("diff: equivalent"), "{out_eq}");
+
+    // MCP `diff` with `of`:
+    let mcp_diff = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {
+            "name": "diff",
+            "arguments": {
+                "old_model": old_q,
+                "new_model": new_q_tight,
+                "of": "visible",
+                "scope": 2
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        mcp_diff["result"]["structuredContent"]["verdict"],
+        "tightened"
+    );
+
+    // W11: `elinvar check --climb --budget N` climbs past scope 2 to find a hole at scope 4.
+    let climb_model = "
+sig Node {}
+assert AtMostThree { #Node <= 3 }
+check AtMostThree for 2
+";
+    let (c_climb, out_climb) =
+        elinvar_stdin(&["check", "-", "--climb", "--budget", "50000"], climb_model);
+    assert_eq!(c_climb, 1, "{out_climb}");
+    assert!(out_climb.contains("COUNTEREXAMPLE"), "{out_climb}");
+
+    let climb_holds = "
+sig Node { next: lone Node }
+assert NextInNode { Node.next in Node }
+check NextInNode for 2
+";
+    let (c_ch, out_ch) = elinvar_stdin(&["check", "-", "--climb", "--budget", "5000"], climb_holds);
+    assert_eq!(c_ch, 0, "{out_ch}");
+    assert!(out_ch.contains("holds up to scope"), "{out_ch}");
+
+    // W12: `elinvar check --summary --explain` outputs a Markdown table and unused summary.
+    let sum_model = "
+sig A {}
+sig B {}
+fact NeedA { some A }
+fact UnusedB { some B }
+assert HasA { some A }
+assert StillA { some A }
+check HasA for 2 expect 0
+check StillA for 2 expect 0
+";
+    let (c_sum, out_sum) = elinvar_stdin(&["check", "-", "--summary", "--explain"], sum_model);
+    assert_eq!(c_sum, 0, "{out_sum}");
+    assert!(
+        out_sum.contains("| Check | Verdict | Scope | Expect | Warnings | Needed rules |"),
+        "{out_sum}"
+    );
+    assert!(out_sum.contains("| HasA | holds |"), "{out_sum}");
+    assert!(out_sum.contains("unused by any check:"), "{out_sum}");
+
+    let (c_sum_j, out_sum_j) = elinvar_stdin(
+        &["check", "-", "--summary", "--explain", "--json"],
+        sum_model,
+    );
+    assert_eq!(c_sum_j, 0, "{out_sum_j}");
+    let sv: Value = serde_json::from_str(&out_sum_j).unwrap();
+    assert_eq!(sv["summary"].as_array().unwrap().len(), 2);
+
+    // W13: `elinvar run --shrink` shrinks a found instance to minimal atoms.
+    let run_model = "
+sig Item { link: set Item }
+run SomeItem { some Item } for 4
+";
+    let (c_run, out_run) = elinvar_stdin(&["run", "-", "--shrink", "--json"], run_model);
+    assert_eq!(c_run, 0, "{out_run}");
+    let rv: Value = serde_json::from_str(&out_run).unwrap();
+    assert_eq!(rv["verdict"], "found");
+    let item_rel = rv["instance"]["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Item")
+        .unwrap();
+    assert_eq!(
+        item_rel["tuples"].as_array().unwrap().len(),
+        1,
+        "expected shrunk instance to have 1 Item atom: {rv}"
+    );
+
+    // W14: `elinvar render model.als --mermaid` and `--dot` render model structure.
+    let diagram_model = "
+sig Account {}
+sig ActiveAccount extends Account {}
+var sig Session { owner: one Account }
+pred open_session[a: Account] { some s: Session' - Session | s.owner = a }
+fact { always (some a: Account | open_session[a]) }
+";
+    let diag_p = dir.join("diagram.als");
+    std::fs::write(&diag_p, diagram_model).unwrap();
+
+    let (c_mmd, out_mmd) = elinvar(&["render", diag_p.to_str().unwrap(), "--mermaid"]);
+    assert_eq!(c_mmd, 0, "{out_mmd}");
+    assert!(out_mmd.contains("flowchart LR"), "{out_mmd}");
+    assert!(out_mmd.contains("ActiveAccount"), "{out_mmd}");
+    assert!(out_mmd.contains("extends"), "{out_mmd}");
+    assert!(out_mmd.contains("owner"), "{out_mmd}");
+    assert!(out_mmd.contains("open_session"), "{out_mmd}");
+
+    let (c_dot, out_dot) = elinvar(&["render", diag_p.to_str().unwrap(), "--dot"]);
+    assert_eq!(c_dot, 0, "{out_dot}");
+    assert!(out_dot.contains("digraph model"), "{out_dot}");
+    assert!(out_dot.contains("open_session"), "{out_dot}");
+
+    // MCP `render` with `model`:
+    let mcp_render = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {
+            "name": "render",
+            "arguments": { "model": diagram_model, "format": "mermaid" }
+        }
+    }))
+    .unwrap();
+    assert_eq!(mcp_render["result"]["isError"], false);
+    assert!(
+        mcp_render["result"]["structuredContent"]["diagram"]
+            .as_str()
+            .unwrap()
+            .contains("flowchart LR")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

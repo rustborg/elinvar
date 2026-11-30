@@ -321,3 +321,139 @@ pub fn diff_models_with_bitwidth(
     r.story = diff_story(&r);
     r
 }
+
+/// Compares the tuples returned by a function expression `old_expr` in `old`
+/// against `new_expr` in `new` over cases allowed by both models (W10).
+///
+/// - `Tightened`: `new_expr` drops tuples `old_expr` returns (`only_in_old`).
+/// - `Loosened`: `new_expr` gains tuples `old_expr` lacks (`only_in_new`).
+/// - `Diverged`: `new_expr` both loses and gains tuples.
+/// - `Equivalent`: both functions return the same tuples in every shared case.
+pub fn diff_functions(
+    old: &Model,
+    old_expr: &Expr,
+    new: &Model,
+    new_expr: &Expr,
+    scope: usize,
+    bitwidth: u32,
+    options: &Options,
+) -> DiffReport {
+    let errors = check_compatible(old, new);
+    if !errors.is_empty() {
+        let mut r = DiffReport {
+            elinvar: RESULT_VERSION,
+            verdict: None,
+            only_in_old: None,
+            only_in_new: None,
+            errors,
+            story: String::new(),
+        };
+        r.story = diff_story(&r);
+        return r;
+    }
+    let old_map = relation_map(old);
+    let new_facts_in_old = rebind_formula(&new.all_facts(), &old_map);
+    let new_expr_in_old = rebind_expr(new_expr, &old_map);
+
+    let mut both = old.clone();
+    both.fact_named("new_model_facts", new_facts_in_old);
+
+    let has_changing = old.relations().iter().any(Relation::is_changing);
+    let lost_prop = if has_changing {
+        old_expr.is_in(&new_expr_in_old).always()
+    } else {
+        old_expr.is_in(&new_expr_in_old)
+    };
+    let gained_prop = if has_changing {
+        new_expr_in_old.is_in(old_expr).always()
+    } else {
+        new_expr_in_old.is_in(old_expr)
+    };
+
+    let rep_old = both
+        .check(&lost_prop)
+        .named("LostTuples")
+        .scope(scope)
+        .bitwidth(bitwidth)
+        .options(*options)
+        .report();
+    let rep_new = both
+        .check(&gained_prop)
+        .named("GainedTuples")
+        .scope(scope)
+        .bitwidth(bitwidth)
+        .options(*options)
+        .report();
+
+    let mut errors = Vec::new();
+    errors.extend(rep_old.errors.iter().cloned());
+    errors.extend(rep_new.errors.iter().cloned());
+    if !errors.is_empty() {
+        let mut r = DiffReport {
+            elinvar: RESULT_VERSION,
+            verdict: None,
+            only_in_old: Some(rep_old),
+            only_in_new: Some(rep_new),
+            errors,
+            story: String::new(),
+        };
+        r.story = diff_story(&r);
+        return r;
+    }
+
+    let verdict = match (rep_old.verdict, rep_new.verdict) {
+        (Some(Verdict::Unknown), _) | (_, Some(Verdict::Unknown)) => DiffVerdict::Unknown,
+        (Some(Verdict::Counterexample), Some(Verdict::Counterexample)) => DiffVerdict::Diverged,
+        (Some(Verdict::Counterexample), _) => DiffVerdict::Tightened,
+        (_, Some(Verdict::Counterexample)) => DiffVerdict::Loosened,
+        _ => DiffVerdict::Equivalent,
+    };
+
+    let eval_diff = |rep: &Report, diff_e: &Expr| -> Option<String> {
+        if let Some(inst) = &rep.instance {
+            return elinvar_logic::evaluate_expr(inst, diff_e)
+                .ok()
+                .filter(|ts| !ts.is_empty())
+                .map(|ts| format!("{ts}"));
+        }
+        if let Some(tr) = &rep.trace {
+            let trace =
+                elinvar_logic::Trace::new(tr.fixed.clone(), tr.states.clone(), tr.loop_to).ok()?;
+            let k = rep.broken_at.unwrap_or(0);
+            return elinvar_logic::evaluate_trace_expr_at(&trace, diff_e, k)
+                .ok()
+                .filter(|ts| !ts.is_empty())
+                .map(|ts| format!("{ts}"));
+        }
+        None
+    };
+
+    let mut story = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(story, "diff: {verdict}");
+    if rep_old.verdict == Some(Verdict::Counterexample) {
+        let lost = eval_diff(&rep_old, &old_expr.difference(&new_expr_in_old)).unwrap_or_default();
+        let _ = writeln!(story, "\ntuples lost by new: {lost}");
+        story.push_str(&rep_old.story);
+    }
+    if rep_new.verdict == Some(Verdict::Counterexample) {
+        let gained = eval_diff(&rep_new, &new_expr_in_old.difference(old_expr)).unwrap_or_default();
+        let _ = writeln!(story, "\ntuples gained by new: {gained}");
+        story.push_str(&rep_new.story);
+    }
+    if verdict == DiffVerdict::Equivalent {
+        let _ = writeln!(
+            story,
+            "  both functions return the same tuples up to the searched scope."
+        );
+    }
+
+    DiffReport {
+        elinvar: RESULT_VERSION,
+        verdict: Some(verdict),
+        only_in_old: Some(rep_old),
+        only_in_new: Some(rep_new),
+        errors: Vec::new(),
+        story,
+    }
+}
