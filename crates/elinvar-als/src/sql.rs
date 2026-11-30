@@ -869,6 +869,13 @@ enum SqlExpr {
     },
     /// Named or positional query parameter (`:name`, `$name`, `$1`, `?1`, `?`, B44).
     Param(String),
+    /// SQLite date/month formatting and shifting (`strftime('%Y-%m', ...)`, N30).
+    Strftime {
+        format: String,
+        base: Box<SqlExpr>,
+        unixepoch: bool,
+        shift: Option<Box<SqlExpr>>,
+    },
     Lit(SqlLit),
 }
 
@@ -936,6 +943,12 @@ impl SqlExpr {
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_qualified_new_old(out);
+            }
+            SqlExpr::Strftime { base, shift, .. } => {
+                base.collect_cols(out);
+                if let Some(sh) = shift {
+                    sh.collect_cols(out);
+                }
             }
             SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
@@ -1951,7 +1964,13 @@ impl<'a> Parser<'a> {
                 ) {
                     return None;
                 }
-                // Supported scalar functions: IFNULL(a, b) and COALESCE(a, b, ...).
+                // Supported scalar functions: IFNULL(a, b), COALESCE(a, b, ...),
+                // STRFTIME(fmt, base, ...), and DATE(base, ...) (N30).
+                if matches!(upper.as_str(), "STRFTIME" | "DATE")
+                    && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
+                {
+                    return self.parse_strftime_call(&upper);
+                }
                 if matches!(upper.as_str(), "IFNULL" | "COALESCE")
                     && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
                 {
@@ -2000,6 +2019,81 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Parses one `||`-concatenated argument inside `strftime(...)` / `date(...)` (N30).
+    fn parse_concat_parts(&mut self) -> Option<Vec<SqlExpr>> {
+        let mut parts = vec![self.parse_add()?];
+        while self.eat_sym("||") {
+            parts.push(self.parse_add()?);
+        }
+        Some(parts)
+    }
+
+    /// Parses `strftime('%Y-%m', base [|| '-01'], ['unixepoch'], ['+N years' | '+' || expr || ' years'])`
+    /// and `date(base, ...)` (N30).
+    fn parse_strftime_call(&mut self, fn_upper: &str) -> Option<SqlExpr> {
+        self.bump();
+        if !self.eat_sym("(") {
+            return None;
+        }
+        let format = if fn_upper == "STRFTIME" {
+            match self.parse_lit()? {
+                SqlLit::Str(s) if s.contains("%Y") || s.contains("%m") || s.contains("%d") => s,
+                _ => return None,
+            }
+        } else {
+            "%Y-%m-%d".to_string()
+        };
+        if fn_upper == "STRFTIME" && !self.eat_sym(",") {
+            return None;
+        }
+
+        let base_parts = self.parse_concat_parts()?;
+        let base = match base_parts.as_slice() {
+            [single] => single.clone(),
+            [col_expr, SqlExpr::Lit(SqlLit::Str(suf))] if suf.starts_with('-') => col_expr.clone(),
+            _ => return None,
+        };
+
+        let mut unixepoch = false;
+        let mut shift: Option<Box<SqlExpr>> = None;
+        while self.eat_sym(",") {
+            let mod_parts = self.parse_concat_parts()?;
+            match mod_parts.as_slice() {
+                [SqlExpr::Lit(SqlLit::Str(m))] => {
+                    let low = m.trim().to_ascii_lowercase();
+                    if low == "unixepoch" {
+                        unixepoch = true;
+                    } else if matches!(
+                        low.as_str(),
+                        "start of month" | "start of year" | "start of day" | "utc" | "localtime"
+                    ) {
+                        // Formatting/calendar modifier compatible with monotone abstraction.
+                    } else {
+                        let n = parse_date_shift_literal(&low)?;
+                        shift = Some(Box::new(SqlExpr::Lit(SqlLit::Num(n))));
+                    }
+                }
+                [
+                    SqlExpr::Lit(SqlLit::Str(sign)),
+                    amt,
+                    SqlExpr::Lit(SqlLit::Str(unit)),
+                ] if sign.trim() == "+" && is_date_unit(unit) => {
+                    shift = Some(Box::new(amt.clone()));
+                }
+                _ => return None,
+            }
+        }
+        if !self.eat_sym(")") {
+            return None;
+        }
+        Some(SqlExpr::Strftime {
+            format,
+            base: Box::new(base),
+            unixepoch,
+            shift,
+        })
     }
 
     fn parse_check_paren(&mut self, check_start: usize) -> Result<ParsedCheck, SqlSkipped> {
@@ -3442,10 +3536,34 @@ impl ParamKind {
     }
 }
 
+fn is_date_unit(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "year" | "years" | "month" | "months" | "day" | "days"
+    )
+}
+
+fn parse_date_shift_literal(low: &str) -> Option<i64> {
+    let mut parts = low.split_whitespace();
+    let num_s = parts.next()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() || !is_date_unit(unit) {
+        return None;
+    }
+    let clean = num_s.strip_prefix('+').unwrap_or(num_s);
+    clean.parse::<i64>().ok()
+}
+
 struct EmitCtx<'a> {
     tables: &'a [ResolvedTable],
     table_by_lower: &'a BTreeMap<String, usize>,
     ordered: &'a [OrderedGroup],
+    /// Index of the shared ordered date/month group when `strftime` is used (N30).
+    date_ord_gid: Option<usize>,
+    /// Source sig names mapped to the date order via `unixepoch` (`"Int"` or ordered sig name, N30).
+    date_maps: BTreeSet<String>,
+    /// Shift kinds applied to dates (`"pos"`, `"neg"`, `"Int"`, or ordered sig name, N30).
+    date_shifts: BTreeSet<String>,
     /// Default row binding for unqualified column names (e.g. `this` or subquery row).
     default: Option<RowBinding>,
     /// Named qualifier bindings (lowercased), such as `"new"`, `"old"`, table name, or alias.
@@ -3484,6 +3602,9 @@ impl<'a> EmitCtx<'a> {
             tables,
             table_by_lower,
             ordered,
+            date_ord_gid: None,
+            date_maps: BTreeSet::new(),
+            date_shifts: BTreeSet::new(),
             default: Some(binding),
             quals,
             derived_cols: BTreeMap::new(),
@@ -4001,6 +4122,9 @@ impl<'a> EmitCtx<'a> {
             SqlExpr::Lit(SqlLit::Str(_)) => {
                 Err("string literal cannot be used directly as a condition".to_string())
             }
+            SqlExpr::Strftime { .. } => {
+                Err("strftime expression cannot be used directly as a condition".to_string())
+            }
             SqlExpr::Param(pname) => {
                 let Some((pvar, pkind)) = self.params.get(&pname.to_ascii_lowercase()) else {
                     return Err(format!("untyped query parameter `:{pname}`"));
@@ -4111,6 +4235,9 @@ impl<'a> EmitCtx<'a> {
             tables: self.tables,
             table_by_lower: self.table_by_lower,
             ordered: self.ordered,
+            date_ord_gid: self.date_ord_gid,
+            date_maps: BTreeSet::new(),
+            date_shifts: BTreeSet::new(),
             default,
             quals: sub_quals,
             derived_cols: sub_derived,
@@ -4128,6 +4255,8 @@ impl<'a> EmitCtx<'a> {
         if let Some(f) = &sel.filter {
             cond = cond.and(sub_ctx.emit_tv(f)?.t);
         }
+        self.date_maps.extend(sub_ctx.date_maps.iter().cloned());
+        self.date_shifts.extend(sub_ctx.date_shifts.iter().cloned());
         Ok((decls, cond, sub_ctx))
     }
 
@@ -4493,6 +4622,18 @@ impl<'a> EmitCtx<'a> {
             return Ok((nna, nnb, ct, cf));
         }
 
+        // N30: `strftime(...)` / `date(...)` comparisons on the shared monotone date order.
+        if matches!(a, SqlExpr::Strftime { .. }) || matches!(b, SqlExpr::Strftime { .. }) {
+            let Some(date_gid) = self.date_ord_gid else {
+                return Err("strftime date comparison requires an ordered date domain".to_string());
+            };
+            let (nna, expr_a) = self.emit_date_expr(a)?;
+            let (nnb, expr_b) = self.emit_date_expr(b)?;
+            let alias = self.ordered[date_gid].alias.clone();
+            let (ct, cf) = ordered_cmp_atoms(&alias, &expr_a, norm_op, &expr_b)?;
+            return Ok((nna, nnb, ct, cf));
+        }
+
         // Col vs Param (or Param vs Col) for parameterized named queries (B44).
         if let (SqlExpr::Col { qual, name }, SqlExpr::Param(pname)) = (a, b) {
             return self.emit_col_vs_param(qual, name, norm_op, pname, false);
@@ -4614,6 +4755,105 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             other => (acc.to_string(), other.clone()),
+        }
+    }
+
+    /// Translates a `strftime(...)` / `date(...)` or ordered date-string column
+    /// into `(nonnull_guard, alloy_date_atom)` in the shared `date_ord_gid` order (N30).
+    fn emit_date_expr(&mut self, expr: &SqlExpr) -> Result<(AlloyF, String), String> {
+        let Some(date_gid) = self.date_ord_gid else {
+            return Err("strftime requires an ordered date domain".to_string());
+        };
+        match expr {
+            SqlExpr::Col { qual, name } => {
+                let cr = self.resolve_col(qual, name)?;
+                let nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                let acc = cr.binding.col_access(self.tables, cr.col_idx);
+                let (eff_expr, eff_kind) = self.effective_col_expr(&cr, &acc);
+                match eff_kind {
+                    ResolvedKind::Ordered(gid) if gid == date_gid => Ok((nn, eff_expr)),
+                    _ => Err(format!(
+                        "column `{name}` is not compatible with the strftime date order"
+                    )),
+                }
+            }
+            SqlExpr::Strftime {
+                base,
+                unixepoch,
+                shift,
+                ..
+            } => {
+                let (mut nn, mut cur) = match base.as_ref() {
+                    SqlExpr::Col { qual, name } => {
+                        let cr = self.resolve_col(qual, name)?;
+                        let bnn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                        let acc = cr.binding.col_access(self.tables, cr.col_idx);
+                        let (eff_expr, eff_kind) = self.effective_col_expr(&cr, &acc);
+                        if *unixepoch {
+                            let src_sig = match eff_kind {
+                                ResolvedKind::Int => "Int".to_string(),
+                                ResolvedKind::Ordered(gid) => self.ordered[gid].sig_name.clone(),
+                                _ => {
+                                    return Err(format!(
+                                        "strftime(..., 'unixepoch') expects an integer or ordered time column, got `{name}`"
+                                    ));
+                                }
+                            };
+                            self.date_maps.insert(src_sig.clone());
+                            (bnn, format!("({eff_expr}).(SqlDateFn.to_date_{src_sig})"))
+                        } else {
+                            match eff_kind {
+                                ResolvedKind::Ordered(gid) if gid == date_gid => (bnn, eff_expr),
+                                _ => {
+                                    return Err(format!(
+                                        "strftime base column `{name}` is not in the ordered date domain"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err("strftime base argument must be a column".to_string()),
+                };
+
+                if let Some(sh) = shift {
+                    match sh.as_ref() {
+                        SqlExpr::Lit(SqlLit::Num(0)) => {}
+                        SqlExpr::Lit(SqlLit::Num(n)) if *n > 0 => {
+                            self.date_shifts.insert("pos".to_string());
+                            cur = format!("({cur}).(SqlDateFn.add_pos)");
+                        }
+                        SqlExpr::Lit(SqlLit::Num(_)) => {
+                            self.date_shifts.insert("neg".to_string());
+                            cur = format!("({cur}).(SqlDateFn.add_neg)");
+                        }
+                        SqlExpr::Col { qual, name } => {
+                            let cr = self.resolve_col(qual, name)?;
+                            let sh_nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                            let acc = cr.binding.col_access(self.tables, cr.col_idx);
+                            let (sh_expr, sh_kind) = self.effective_col_expr(&cr, &acc);
+                            let sh_sig = match sh_kind {
+                                ResolvedKind::Int => "Int".to_string(),
+                                ResolvedKind::Ordered(gid) => self.ordered[gid].sig_name.clone(),
+                                _ => {
+                                    return Err(format!(
+                                        "strftime date shift `{name}` must be an integer or ordered column"
+                                    ));
+                                }
+                            };
+                            self.date_shifts.insert(sh_sig.clone());
+                            nn = nn.and(sh_nn);
+                            cur = format!("({sh_expr}).(({cur}).(SqlDateFn.add_{sh_sig}))");
+                        }
+                        _ => {
+                            return Err(
+                                "strftime date shift must be a constant or column".to_string()
+                            );
+                        }
+                    }
+                }
+                Ok((nn, cur))
+            }
+            _ => Err("unsupported operand in strftime date comparison".to_string()),
         }
     }
 
@@ -5035,6 +5275,19 @@ fn rewrite_sql_expr_quals(
                 .collect(),
         ),
         SqlExpr::Param(p) => SqlExpr::Param(p.clone()),
+        SqlExpr::Strftime {
+            format,
+            base,
+            unixepoch,
+            shift,
+        } => SqlExpr::Strftime {
+            format: format.clone(),
+            base: Box::new(rewrite_sql_expr_quals(base, remap, default_qual)),
+            unixepoch: *unixepoch,
+            shift: shift
+                .as_ref()
+                .map(|s| Box::new(rewrite_sql_expr_quals(s, remap, default_qual))),
+        },
         SqlExpr::Lit(l) => SqlExpr::Lit(l.clone()),
     }
 }
@@ -5127,6 +5380,10 @@ struct ScanCtx<'a> {
     ord_compared: &'a mut BTreeSet<(usize, usize)>,
     has_int_lit: &'a mut BTreeSet<(usize, usize)>,
     str_lits: &'a mut BTreeMap<(usize, usize), BTreeSet<String>>,
+    /// Columns in the shared `strftime` date/month order (N30).
+    date_cols: &'a mut BTreeSet<(usize, usize)>,
+    /// Whether any `strftime(...)` / `date(...)` expression appeared (N30).
+    uses_strftime: &'a mut bool,
 }
 
 impl ScanCtx<'_> {
@@ -5320,7 +5577,47 @@ impl ScanCtx<'_> {
                 self.scan_pair(a, "=", b, default_ti, quals);
             }
             SqlExpr::Cmp(a, op, b) => {
-                self.scan_pair(a, op, b, default_ti, quals);
+                if matches!(a.as_ref(), SqlExpr::Strftime { .. })
+                    || matches!(b.as_ref(), SqlExpr::Strftime { .. })
+                {
+                    *self.uses_strftime = true;
+                    for side in [a.as_ref(), b.as_ref()] {
+                        match side {
+                            SqlExpr::Strftime { .. } => {
+                                self.scan_expr(side, default_ti, quals);
+                            }
+                            other => {
+                                let mut cols = Vec::new();
+                                self.collect_value_cols(other, default_ti, quals, &mut cols);
+                                for tc in cols {
+                                    self.date_cols.insert(tc);
+                                    self.ord_compared.insert(tc);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.scan_pair(a, op, b, default_ti, quals);
+                }
+            }
+            SqlExpr::Strftime {
+                base,
+                unixepoch,
+                shift,
+                ..
+            } => {
+                *self.uses_strftime = true;
+                let mut base_cols = Vec::new();
+                self.collect_value_cols(base, default_ti, quals, &mut base_cols);
+                for tc in base_cols {
+                    self.ord_compared.insert(tc);
+                    if !*unixepoch {
+                        self.date_cols.insert(tc);
+                    }
+                }
+                if let Some(sh) = shift {
+                    self.scan_expr(sh, default_ti, quals);
+                }
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 let _ = self.scan_select(sel, quals);
@@ -6016,6 +6313,8 @@ pub fn import_sql_with(
     let mut ord_compared: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut has_int_lit: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut str_lits: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
+    let mut date_cols: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut uses_strftime = false;
 
     {
         let mut scanner = ScanCtx {
@@ -6025,6 +6324,8 @@ pub fn import_sql_with(
             ord_compared: &mut ord_compared,
             has_int_lit: &mut has_int_lit,
             str_lits: &mut str_lits,
+            date_cols: &mut date_cols,
+            uses_strftime: &mut uses_strftime,
         };
         for (ti, t) in raw_tables.iter().enumerate() {
             let mut quals = BTreeMap::new();
@@ -6085,6 +6386,13 @@ pub fn import_sql_with(
         // (e.g. `f.since <= s.created_at`) unify into one shared ordered type.
         for v in &raw_views {
             let _ = scanner.scan_view_query(&v.query);
+        }
+    }
+
+    // N30: unify all date-string columns participating in `strftime` into one ordered group.
+    if let Some(&first_dc) = date_cols.iter().next() {
+        for &dc in date_cols.iter().skip(1) {
+            uf.union(first_dc, dc);
         }
     }
 
@@ -6156,10 +6464,12 @@ pub fn import_sql_with(
 
     for (root, members) in &comps {
         let all_ord_eligible = members.iter().all(|&(ti, ci)| {
-            matches!(
-                raw_tables[ti].columns[ci].base,
-                BaseColKind::Int | BaseColKind::Timestamp
-            ) && !single_fks.contains_key(&(ti, ci))
+            let base = &raw_tables[ti].columns[ci].base;
+            let num_or_date_text = matches!(base, BaseColKind::Int | BaseColKind::Timestamp)
+                || (matches!(base, BaseColKind::Domain)
+                    && !enum_vals.contains_key(&(ti, ci))
+                    && str_lits.get(&(ti, ci)).is_none_or(BTreeSet::is_empty));
+            num_or_date_text && !single_fks.contains_key(&(ti, ci))
         });
         let any_ord_cmp = members.iter().any(|k| ord_compared.contains(k));
         let any_int_lit = members.iter().any(|k| has_int_lit.contains(k));
@@ -6206,6 +6516,31 @@ pub fn import_sql_with(
             }
             shared_domain_root.insert(*root, (sig_name, lits));
         }
+    }
+
+    // N30: shared ordered date/month group when `strftime(...)` is used.
+    let date_ord_gid: Option<usize> = if uses_strftime {
+        if let Some(&dc) = date_cols.iter().next()
+            && let Some(&gid) = col_ordered.get(&dc)
+        {
+            Some(gid)
+        } else {
+            let sig_name = alloc_unique("SqlDate", &mut used_top);
+            let alias = alloc_unique(&format!("ord_{sig_name}"), &mut used_top);
+            let gid = ordered_groups.len();
+            ordered_groups.push(OrderedGroup { sig_name, alias });
+            Some(gid)
+        }
+    } else {
+        None
+    };
+    let mut date_fn = DateFnSpec {
+        date_ord_gid,
+        maps: BTreeSet::new(),
+        shifts: BTreeSet::new(),
+    };
+    if uses_strftime {
+        used_top.insert("SqlDateFn".to_string());
     }
 
     // Allocate per-table column names (never colliding with top-level sigs,
@@ -6356,10 +6691,13 @@ pub fn import_sql_with(
                 ti,
                 check_row_var,
             );
+            ctx.date_ord_gid = date_fn.date_ord_gid;
             match ctx.emit_tv(&chk.expr) {
                 Ok(tv) => {
                     let rule = tv.f.not();
                     all_int_lits.extend(ctx.int_lits);
+                    date_fn.maps.extend(ctx.date_maps);
+                    date_fn.shifts.extend(ctx.date_shifts);
                     if rule != AlloyF::True {
                         table_checks_alloy[ti].push(rule.render());
                     }
@@ -6613,12 +6951,91 @@ pub fn import_sql_with(
             &raw_triggers,
             &mut used_facts,
             &mut all_int_lits,
+            &mut date_fn,
             &mut table_skipped,
             &mut top_skipped,
         )
     } else {
         Vec::new()
     };
+
+    // N22 / B44: pre-emit each parsed `CREATE VIEW` or named `SELECT` query so
+    // any `strftime` helpers it references are included in `SqlDateFn`.
+    let mut imported_views: Vec<String> = Vec::new();
+    let mut view_defs: Vec<String> = Vec::new();
+    for v in &raw_views {
+        let mut param_order: Vec<(String, ParamKind)> = Vec::new();
+        let param_res = infer_view_params(
+            &v.query,
+            &resolved_tables,
+            &table_by_lower,
+            &table_pks,
+            &mut param_order,
+        );
+        let param_map_res = param_res.map(|()| {
+            let mut used_params: BTreeSet<String> =
+                RESERVED.iter().map(|s| (*s).to_string()).collect();
+            for t in &resolved_tables {
+                used_params.insert(t.alloy_name.clone());
+                used_params.insert(t.row_sig_name.clone());
+            }
+            let mut decls = Vec::with_capacity(param_order.len());
+            let mut map = BTreeMap::new();
+            for (raw_name, kind) in param_order {
+                let key = raw_name.to_ascii_lowercase();
+                let pvar = alloc_unique(&raw_name, &mut used_params);
+                let ty = kind.alloy_type(&resolved_tables, &ordered_groups);
+                decls.push((pvar.clone(), ty));
+                map.insert(key, (pvar, kind));
+            }
+            (decls, map)
+        });
+
+        match param_map_res.and_then(|(param_decls, param_map)| {
+            emit_view_query(
+                &v.query,
+                &resolved_tables,
+                &table_by_lower,
+                &table_pks,
+                &ordered_groups,
+                &param_map,
+                &mut date_fn,
+                &mut all_int_lits,
+            )
+            .map(|(col_types, body)| (param_decls, col_types, body))
+        }) {
+            Ok((param_decls, col_types, body)) => {
+                let fname = alloc_unique(&v.name, &mut used_top);
+                let ret_ty = if col_types.len() == 1 {
+                    format!("set {}", col_types[0])
+                } else {
+                    format!("set ({})", col_types.join(" -> "))
+                };
+                let params_sig = if param_decls.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = param_decls
+                        .iter()
+                        .map(|(n, ty)| format!("{n}: {ty}"))
+                        .collect();
+                    format!("[{}]", parts.join(", "))
+                };
+                view_defs.push(format!(
+                    "-- SQL view {} (returns {})\nfun {fname}{params_sig}: {ret_ty} {{\n  {body}\n}}\n",
+                    v.name,
+                    col_types.join(" -> ")
+                ));
+                imported_views.push(fname);
+            }
+            Err(reason) => {
+                top_skipped.push(SqlSkipped {
+                    place: v.place.clone(),
+                    sql: v.sql.clone(),
+                    reason,
+                });
+            }
+        }
+    }
 
     // Assemble the Alloy 6 output text.
     let mut out = String::from("-- Generated by Elinvar from SQL DDL\n");
@@ -6650,6 +7067,10 @@ pub fn import_sql_with(
         let _ = writeln!(out, "sig {} {{}}", og.sig_name);
     }
     if !ordered_groups.is_empty() {
+        out.push('\n');
+    }
+    if let Some(date_block) = emit_date_fn_block(&date_fn, &ordered_groups) {
+        out.push_str(&date_block);
         out.push('\n');
     }
     for (ename, evs) in &enums_to_emit {
@@ -6735,81 +7156,8 @@ pub fn import_sql_with(
         let _ = writeln!(out, "{p}\n");
     }
 
-    // N22 / B44: emit each parsed `CREATE VIEW` or named `SELECT` query as an Alloy `fun`
-    // (parameterized when the query uses `:name`, `$1`, or `?1` parameters).
-    let mut imported_views: Vec<String> = Vec::new();
-    for v in &raw_views {
-        let mut param_order: Vec<(String, ParamKind)> = Vec::new();
-        let param_res = infer_view_params(
-            &v.query,
-            &resolved_tables,
-            &table_by_lower,
-            &table_pks,
-            &mut param_order,
-        );
-        let param_map_res = param_res.map(|()| {
-            let mut used_params: BTreeSet<String> =
-                RESERVED.iter().map(|s| (*s).to_string()).collect();
-            for t in &resolved_tables {
-                used_params.insert(t.alloy_name.clone());
-                used_params.insert(t.row_sig_name.clone());
-            }
-            let mut decls = Vec::with_capacity(param_order.len());
-            let mut map = BTreeMap::new();
-            for (raw_name, kind) in param_order {
-                let key = raw_name.to_ascii_lowercase();
-                let pvar = alloc_unique(&raw_name, &mut used_params);
-                let ty = kind.alloy_type(&resolved_tables, &ordered_groups);
-                decls.push((pvar.clone(), ty));
-                map.insert(key, (pvar, kind));
-            }
-            (decls, map)
-        });
-
-        match param_map_res.and_then(|(param_decls, param_map)| {
-            emit_view_query(
-                &v.query,
-                &resolved_tables,
-                &table_by_lower,
-                &table_pks,
-                &ordered_groups,
-                &param_map,
-                &mut all_int_lits,
-            )
-            .map(|(col_types, body)| (param_decls, col_types, body))
-        }) {
-            Ok((param_decls, col_types, body)) => {
-                let fname = alloc_unique(&v.name, &mut used_top);
-                let ret_ty = if col_types.len() == 1 {
-                    format!("set {}", col_types[0])
-                } else {
-                    format!("set ({})", col_types.join(" -> "))
-                };
-                let params_sig = if param_decls.is_empty() {
-                    String::new()
-                } else {
-                    let parts: Vec<String> = param_decls
-                        .iter()
-                        .map(|(n, ty)| format!("{n}: {ty}"))
-                        .collect();
-                    format!("[{}]", parts.join(", "))
-                };
-                let _ = writeln!(
-                    out,
-                    "-- SQL view {} (returns {})\nfun {fname}{params_sig}: {ret_ty} {{\n  {body}\n}}\n",
-                    v.name,
-                    col_types.join(" -> ")
-                );
-                imported_views.push(fname);
-            }
-            Err(reason) => {
-                top_skipped.push(SqlSkipped {
-                    place: v.place.clone(),
-                    sql: v.sql.clone(),
-                    reason,
-                });
-            }
-        }
+    for vd in &view_defs {
+        let _ = writeln!(out, "{vd}");
     }
     for sk in &top_skipped {
         let _ = writeln!(
@@ -7367,6 +7715,28 @@ fn infer_view_params(
                     )?;
                 }
             }
+            SqlExpr::Strftime { base, shift, .. } => {
+                walk_expr(
+                    base,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+                if let Some(sh) = shift {
+                    walk_expr(
+                        sh,
+                        tables,
+                        table_by_lower,
+                        table_pks,
+                        quals,
+                        default_ti,
+                        out,
+                    )?;
+                }
+            }
             SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
         Ok(())
@@ -7507,7 +7877,114 @@ fn infer_view_params(
     }
 }
 
+/// Collected monotone date-map and date-shift helpers for `strftime` (N30).
+#[derive(Default)]
+struct DateFnSpec {
+    date_ord_gid: Option<usize>,
+    maps: BTreeSet<String>,
+    shifts: BTreeSet<String>,
+}
+
+/// Emits `one sig SqlDateFn` and its monotonicity fact when `strftime` is used (N30).
+fn emit_date_fn_block(spec: &DateFnSpec, ordered: &[OrderedGroup]) -> Option<String> {
+    let date_gid = spec.date_ord_gid?;
+    if spec.maps.is_empty() && spec.shifts.is_empty() {
+        return None;
+    }
+    let dsig = &ordered[date_gid].sig_name;
+    let dalias = &ordered[date_gid].alias;
+    let mut fields = Vec::new();
+    let mut rules = Vec::new();
+
+    for src in &spec.maps {
+        fields.push(format!("  to_date_{src}: {src} -> one {dsig}"));
+        if src == "Int" {
+            rules.push(format!(
+                "  all a, b: Int | int[a] < int[b] implies \
+                 (a.(SqlDateFn.to_date_Int) = b.(SqlDateFn.to_date_Int) or \
+                  a.(SqlDateFn.to_date_Int) in {dalias}/prevs[b.(SqlDateFn.to_date_Int)])"
+            ));
+        } else if let Some(src_og) = ordered.iter().find(|og| &og.sig_name == src) {
+            let salias = &src_og.alias;
+            rules.push(format!(
+                "  all a, b: {src} | a in {salias}/prevs[b] implies \
+                 (a.(SqlDateFn.to_date_{src}) = b.(SqlDateFn.to_date_{src}) or \
+                  a.(SqlDateFn.to_date_{src}) in {dalias}/prevs[b.(SqlDateFn.to_date_{src})])"
+            ));
+        }
+    }
+
+    for sh in &spec.shifts {
+        if sh == "pos" {
+            fields.push(format!("  add_pos: {dsig} -> one {dsig}"));
+            rules.push(format!(
+                "  all d: {dsig} | d in {dalias}/prevs[d.(SqlDateFn.add_pos)] or d.(SqlDateFn.add_pos) = {dalias}/last"
+            ));
+            rules.push(format!(
+                "  all a, b: {dsig} | a in {dalias}/prevs[b] implies \
+                 (a.(SqlDateFn.add_pos) = b.(SqlDateFn.add_pos) or \
+                  a.(SqlDateFn.add_pos) in {dalias}/prevs[b.(SqlDateFn.add_pos)])"
+            ));
+        } else if sh == "neg" {
+            fields.push(format!("  add_neg: {dsig} -> one {dsig}"));
+            rules.push(format!(
+                "  all d: {dsig} | d.(SqlDateFn.add_neg) in {dalias}/prevs[d] or d.(SqlDateFn.add_neg) = {dalias}/first"
+            ));
+            rules.push(format!(
+                "  all a, b: {dsig} | a in {dalias}/prevs[b] implies \
+                 (a.(SqlDateFn.add_neg) = b.(SqlDateFn.add_neg) or \
+                  a.(SqlDateFn.add_neg) in {dalias}/prevs[b.(SqlDateFn.add_neg)])"
+            ));
+        } else if sh == "Int" {
+            fields.push(format!("  add_Int: {dsig} -> Int -> one {dsig}"));
+            rules.push(format!(
+                "  all d: {dsig}, n: Int | int[n] = 0 implies n.(d.(SqlDateFn.add_Int)) = d"
+            ));
+            rules.push(format!(
+                "  all d: {dsig}, n: Int | int[n] > 0 implies \
+                 (d in {dalias}/prevs[n.(d.(SqlDateFn.add_Int))] or n.(d.(SqlDateFn.add_Int)) = {dalias}/last)"
+            ));
+            rules.push(format!(
+                "  all a, b: {dsig}, n: Int | a in {dalias}/prevs[b] implies \
+                 (n.(a.(SqlDateFn.add_Int)) = n.(b.(SqlDateFn.add_Int)) or \
+                  n.(a.(SqlDateFn.add_Int)) in {dalias}/prevs[n.(b.(SqlDateFn.add_Int))])"
+            ));
+            rules.push(format!(
+                "  all d: {dsig}, n1, n2: Int | int[n1] < int[n2] implies \
+                 (n1.(d.(SqlDateFn.add_Int)) = n2.(d.(SqlDateFn.add_Int)) or \
+                  n1.(d.(SqlDateFn.add_Int)) in {dalias}/prevs[n2.(d.(SqlDateFn.add_Int))])"
+            ));
+        } else if let Some(sh_og) = ordered.iter().find(|og| &og.sig_name == sh) {
+            let salias = &sh_og.alias;
+            fields.push(format!("  add_{sh}: {dsig} -> {sh} -> one {dsig}"));
+            rules.push(format!(
+                "  all d: {dsig}, n: {sh} | d in {dalias}/prevs[n.(d.(SqlDateFn.add_{sh}))] or n.(d.(SqlDateFn.add_{sh})) = {dalias}/last"
+            ));
+            rules.push(format!(
+                "  all a, b: {dsig}, n: {sh} | a in {dalias}/prevs[b] implies \
+                 (n.(a.(SqlDateFn.add_{sh})) = n.(b.(SqlDateFn.add_{sh})) or \
+                  n.(a.(SqlDateFn.add_{sh})) in {dalias}/prevs[n.(b.(SqlDateFn.add_{sh}))])"
+            ));
+            rules.push(format!(
+                "  all d: {dsig}, n1, n2: {sh} | n1 in {salias}/prevs[n2] implies \
+                 (n1.(d.(SqlDateFn.add_{sh})) = n2.(d.(SqlDateFn.add_{sh})) or \
+                  n1.(d.(SqlDateFn.add_{sh})) in {dalias}/prevs[n2.(d.(SqlDateFn.add_{sh}))])"
+            ));
+        }
+    }
+
+    let mut s = format!("one sig SqlDateFn {{\n{}\n}}\n", fields.join(",\n"));
+    if !rules.is_empty() {
+        s.push_str(&format!(
+            "fact SqlDateFn_monotone {{\n{}\n}}\n",
+            rules.join("\n")
+        ));
+    }
+    Some(s)
+}
+
 /// Translates a `CREATE VIEW` / named `SELECT` query into `(col_types, alloy_expr)` (N22, B44).
+#[allow(clippy::too_many_arguments)]
 fn emit_view_query(
     q: &SqlViewQuery,
     tables: &[ResolvedTable],
@@ -7515,6 +7992,7 @@ fn emit_view_query(
     table_pks: &[Vec<usize>],
     ordered: &[OrderedGroup],
     params: &BTreeMap<String, (String, ParamKind)>,
+    date_fn: &mut DateFnSpec,
     all_int_lits: &mut Vec<i64>,
 ) -> Result<(Vec<String>, String), String> {
     match q {
@@ -7530,6 +8008,9 @@ fn emit_view_query(
                 tables,
                 table_by_lower,
                 ordered,
+                date_ord_gid: date_fn.date_ord_gid,
+                date_maps: BTreeSet::new(),
+                date_shifts: BTreeSet::new(),
                 quals: BTreeMap::new(),
                 default: None,
                 derived_cols: BTreeMap::new(),
@@ -7541,6 +8022,10 @@ fn emit_view_query(
             let (decls, mut cond, mut sub_ctx) = root_ctx.build_select_scope(&dummy)?;
             all_int_lits.extend(root_ctx.int_lits);
             all_int_lits.append(&mut sub_ctx.int_lits);
+            date_fn.maps.extend(root_ctx.date_maps);
+            date_fn.shifts.extend(root_ctx.date_shifts);
+            date_fn.maps.extend(sub_ctx.date_maps.iter().cloned());
+            date_fn.shifts.extend(sub_ctx.date_shifts.iter().cloned());
 
             match &vs.proj {
                 SqlViewProj::Star(qual) => {
@@ -7672,6 +8157,7 @@ fn emit_view_query(
                 table_pks,
                 ordered,
                 params,
+                date_fn,
                 all_int_lits,
             )?;
             let (rtys, rbody) = emit_view_query(
@@ -7681,6 +8167,7 @@ fn emit_view_query(
                 table_pks,
                 ordered,
                 params,
+                date_fn,
                 all_int_lits,
             )?;
             if ltys != rtys {
@@ -8304,6 +8791,9 @@ fn trigger_ctx<'a>(
         tables,
         table_by_lower,
         ordered,
+        date_ord_gid: None,
+        date_maps: BTreeSet::new(),
+        date_shifts: BTreeSet::new(),
         default: None,
         quals,
         derived_cols: BTreeMap::new(),
@@ -8324,6 +8814,7 @@ fn emit_trigger_fire_cond(
     has_old: bool,
     has_new: bool,
     int_lits: &mut Vec<i64>,
+    date_fn: &mut DateFnSpec,
 ) -> Result<AlloyF, String> {
     let mut cond = AlloyF::True;
     if let TriggerEvent::Update { cols } = &tr.event
@@ -8345,8 +8836,11 @@ fn emit_trigger_fire_cond(
     }
     if let Some(when) = &tr.when {
         let mut ctx = trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
+        ctx.date_ord_gid = date_fn.date_ord_gid;
         let tv = ctx.emit_tv(when)?;
         int_lits.extend(ctx.int_lits);
+        date_fn.maps.extend(ctx.date_maps);
+        date_fn.shifts.extend(ctx.date_shifts);
         cond = cond.and(tv.t);
     }
     Ok(cond)
@@ -8479,6 +8973,7 @@ fn emit_temporal_steps(
     triggers: &[ParsedTrigger],
     used_names: &mut BTreeSet<String>,
     all_int_lits: &mut Vec<i64>,
+    date_fn: &mut DateFnSpec,
     table_skipped: &mut [Vec<SqlSkipped>],
     top_skipped: &mut Vec<SqlSkipped>,
 ) -> Vec<String> {
@@ -8696,6 +9191,7 @@ fn emit_temporal_steps(
                                     has_old,
                                     has_new,
                                     all_int_lits,
+                                    date_fn,
                                 ) {
                                     Ok(f) => branch_guards.push(f.not()),
                                     Err(reason) => {
@@ -8735,6 +9231,7 @@ fn emit_temporal_steps(
                         has_old,
                         has_new,
                         all_int_lits,
+                        date_fn,
                     ) {
                         Ok(f) => f,
                         Err(reason) => {

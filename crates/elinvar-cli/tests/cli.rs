@@ -3810,3 +3810,110 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_strftime_and_ordered_date_strings_in_guards_n30() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n30_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact N30 pattern from ISSUES.md:
+    // - ordered text date comparison (`p.birth_month <= p.grad_month`)
+    // - `strftime('%Y-%m', NEW.started_at, 'unixepoch') <= strftime('%Y-%m', p.birth_month || '-01', '+' || age || ' years')`
+    // - constant shift `strftime('%Y-%m', p.birth_month || '-01', '+18 years')`
+    let schema = dir.join("age_guard.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           birth_month TEXT NOT NULL,\n\
+           grad_month TEXT,\n\
+           min_age INTEGER NOT NULL CHECK (min_age >= 0),\n\
+           CHECK (grad_month IS NULL OR birth_month <= grad_month)\n\
+         );\n\
+         CREATE TABLE memberships (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES people(id),\n\
+           started_at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER check_age BEFORE INSERT ON memberships\n\
+         WHEN EXISTS (\n\
+           SELECT 1 FROM people p\n\
+           WHERE p.id = NEW.person_id\n\
+             AND strftime('%Y-%m', NEW.started_at, 'unixepoch')\n\
+                 <= strftime('%Y-%m', p.birth_month || '-01', '+' || p.min_age || ' years')\n\
+         )\n\
+         BEGIN\n\
+           SELECT RAISE(ABORT, 'too young');\n\
+         END;\n",
+    )
+    .unwrap();
+
+    // 1. `import --temporal --strict` reads the schema + age trigger with ZERO skipped rules!
+    let (ic, i_out) = elinvar(&[
+        "import",
+        schema.to_str().unwrap(),
+        "--temporal",
+        "--from-empty",
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(ic, 0, "N30 strict import failed: {i_out}");
+    let iv: Value = serde_json::from_str(&i_out).unwrap();
+    assert_eq!(iv["skipped"].as_array().unwrap().len(), 0, "{i_out}");
+    let model_text = iv["model"].as_str().unwrap();
+    assert!(
+        model_text.contains("one sig SqlDateFn"),
+        "expected monotone SqlDateFn:\n{model_text}"
+    );
+    assert!(
+        model_text.contains("fact SqlDateFn_monotone"),
+        "expected monotonicity fact:\n{model_text}"
+    );
+
+    // 2. The generated model is satisfiable (non-vacuous!) and runs cleanly.
+    let (rc, r_out) = elinvar(&[
+        "run",
+        schema.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(rc, 0, "N30 generated model run failed: {r_out}");
+    let rv: Value = serde_json::from_str(&r_out).unwrap();
+    assert_eq!(rv["verdict"], "found", "{r_out}");
+
+    // 3. A promise verifying that the age trigger is non-trivially enforced holds.
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert NeverUnderAge {\n\
+           always (all m: memberships | not (\n\
+             m.started_at.(SqlDateFn.to_date_memberships_started_at_ord) =\n\
+               m.person_id.min_age.(m.person_id.birth_month.(SqlDateFn.add_Int))\n\
+           ))\n\
+         }\n\
+         check NeverUnderAge for 2 but 2 steps\n",
+    )
+    .unwrap();
+    let (cc, c_out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "N30 check failed: {c_out}");
+    let cv: Value = serde_json::from_str(&c_out).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{c_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
