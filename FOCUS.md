@@ -30,6 +30,35 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every remaining sixth- and seventh-pass item in `ISSUES.md`
+  (`B41`-`B46`, `W21`, `N24`, `N28`-`N32`):
+  - `B41`: matched database refusals against unread schema rules in `fuzz` (counted
+    under `explained_by_unread` instead of stopping on unread rules, with synthesized
+    sample strings for shape checks).
+  - `B42`, `B43`, `W21`: extracted `discover` minimal unsat cores without `fact StartEmpty`,
+    discovered composite `at_most_one_open` invariants from `CREATE UNIQUE INDEX ... WHERE col IS NULL`,
+    and added `--show-rejected` plus `rejected` counterexamples in `discover-v1.json`.
+  - `B44`, `B45`: supported parameterized named SQL queries (`:name`, `$name`, `$1`, `?1`, `?`)
+    emitting typed Alloy `fun`s, and unified cross-table ordered/time comparisons across views.
+  - `B46`: added `diff --ignore-unread` (CLI and MCP) to compare all read rules while
+    listing differing unread rules under `not_compared` with exit status `2`.
+  - `N30`: supported ordered date strings, `strftime` / `date` with `'unixepoch'`, and
+    date shifts (`+N years`/`months`/`days` or `'+' || col || ' years'`) via a monotone
+    `SqlDateFn` abstraction.
+  - `N24`: retired deleted row atoms into `T_retired` in `--temporal` SQL models so
+    deleted atoms are never reused by later `INSERT`s (documented in `docs/guide/cli.md`).
+  - `N28`, `N29`: supported SQL migrations (`ALTER TABLE` add/rename/drop column and
+    constraint, `DROP TRIGGER`/`INDEX`/`TABLE`, directory import `import migrations/`, and
+    `diff BASE --migration MIG.sql`) and `pg_dump` DDL (`CREATE TYPE ... AS ENUM`,
+    `ALTER TABLE ONLY ... ADD CONSTRAINT`, `::type` casts, `= ANY (ARRAY[...])`, `USING btree`,
+    and non-rule `SET`/`set_config`/`CREATE SEQUENCE`/`OWNER TO` under `ignored`).
+  - `N31`: added `elinvar ci [MANIFEST]` running repository manifests under one shared
+    `--timeout` with Markdown summary, JUnit XML (`--junit`), SARIF 2.1.0 (`--sarif`),
+    and JSON (`ci-v1.json`).
+  - `N32`: added `elinvar audit SCHEMA --data DUMP.sql [--with promises.als]` (plus MCP
+    `audit` and `audit-v1.json`) to audit database dump rows and single-state promises
+    directly without invoking the SAT solver (R7).
+
 - 2026-11-30: delivered the top five sixth-pass requirements in `ISSUES.md` (`N22`,
   `N23`, `N25`, `N26`, `N27`): imported SQL `CREATE VIEW` and named `-- name:` /
   `-- query:` `SELECT` queries as Alloy `fun`s (including `JOIN`, `WHERE`, derived

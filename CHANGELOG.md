@@ -43,35 +43,48 @@ All notable changes to Elinvar are documented in this file.
   `model.trivial_holds`, `model.vacuous_premise`), and SQL DDL schema import
   (`import_sql`, `import_sql_with`, `changed_sql_tables`) supporting 3-valued
   `CHECK` constraints, column `DEFAULT` literals, composite foreign keys,
-  partial unique indexes, `CREATE VIEW` and named `-- name:` / `-- query:`
-  `SELECT` queries imported as Alloy `fun`s (`views`), `--temporal` /
-  `--from-empty` stateful tables and `CREATE TRIGGER` translation (including
-  `AFTER` writing triggers, `JOIN`, subqueries, derived `FROM (SELECT ...)`
-  tables, `ORDER BY ... LIMIT 1`, `min`/`max`, `coalesce`/`ifnull`,
-  `CASE WHEN`, and `OR`-split guards), `--tables` / `--with-referencing` /
+  partial unique indexes, `CREATE TYPE ... AS ENUM`, `ALTER TABLE` migrations
+  (`ADD COLUMN`, `ADD CONSTRAINT`, `RENAME`, `DROP`, `ALTER COLUMN`, `ONLY`),
+  `DROP TRIGGER`/`INDEX`/`TABLE`, `pg_dump` DDL dialect (`::type` casts,
+  `= ANY (ARRAY[...])`, `USING btree`, `SET`/`set_config`/`SEQUENCE`/`OWNER TO`
+  ignored), `CREATE VIEW` and parameterized named `-- name:` / `-- query:`
+  `SELECT` queries (`:param`, `$1`, `?1`, `?`) imported as Alloy `fun`s (`views`)
+  with cross-table time/date comparisons, `--temporal` / `--from-empty` stateful
+  tables with retired-row non-reuse (`T_retired`) and `CREATE TRIGGER`
+  translation (including `AFTER` writing triggers, `JOIN`, subqueries, derived
+  `FROM (SELECT ...)` tables, `ORDER BY ... LIMIT 1`, `min`/`max`,
+  `coalesce`/`ifnull`, `CASE WHEN`, `strftime`/`date` with monotone `SqlDateFn`
+  and date shifts, and `OR`-split guards), `--tables` / `--with-referencing` /
   `--only-ruled` slicing with dropped-rule reporting, string-shape sample
   synthesis, and `--strict` mode.
 - **Command line and MCP server (`elinvar-cli`):** single binary `elinvar` with
-  repeatable `--with FILE` sidecars (`.als` promises and `.sql` views/queries),
-  `--timeout DUR` wall-clock limits alongside `--budget` plus a stderr progress
-  heartbeat for long runs, `check` (`--explain`, `--induction`, `--climb`,
-  `--summary`, `--brief`, `--tables`, `expect`-aware exit codes), `run` (`--all`
-  with canonical isomorphism deduplication, `--shrink`, `--brief`, `--tables`),
-  `tests` (`--sql`, `--tables`, `--with-referencing`, `--values`,
-  `--allow-dead`, streaming output, FK-depth default `--steps`), `accepts`
-  (trace JSON and SQL DML script verification with `AFTER` triggers, FK
-  validation, `DEFAULT` application, closed enum checks, `SET` arithmetic,
-  `BEFORE UPDATE OF` no-op triggers, unread-rule warnings, `sql.script` errors,
-  rollback on refusal, and line/guard pinpointing), `fuzz` (seeded differential
-  SQL testing via `--against CMD` against `sqlite3`, `psql`, or custom runners
-  with greedy shrinking and `sql.database` errors), `discover` (k-induction
-  discovery of proved SQL schema invariants in plain English with supporting
-  rules), `diff` (`--of FUN`, SQL schema diff with triggers and views, automatic
+  directory migration reading (`import migrations/`, etc.), repeatable `--with FILE`
+  sidecars (`.als` promises and `.sql` views/queries), `--timeout DUR` wall-clock
+  limits alongside `--budget` plus a stderr progress heartbeat for long runs,
+  `check` (`--explain`, `--induction`, `--climb`, `--summary`, `--brief`,
+  `--tables`, `expect`-aware exit codes), `run` (`--all` with canonical
+  isomorphism deduplication, `--shrink`, `--brief`, `--tables`), `tests`
+  (`--sql`, `--tables`, `--with-referencing`, `--values`, `--allow-dead`,
+  streaming output, FK-depth default `--steps`), `accepts` (trace JSON and SQL
+  DML script verification with `AFTER` triggers, FK validation, `DEFAULT`
+  application, closed enum checks, `SET` arithmetic, `BEFORE UPDATE OF` no-op
+  triggers, unread-rule warnings, `sql.script` errors, rollback on refusal, and
+  line/guard pinpointing), `fuzz` (seeded differential SQL testing via
+  `--against CMD` against `sqlite3`, `psql`, or custom runners with greedy
+  shrinking, `explained_by_unread` accounting, and `sql.database` errors),
+  `discover` (k-induction discovery of proved SQL schema invariants in plain
+  English with `StartEmpty`-free supporting rules, composite partial-unique
+  invariants, and `--show-rejected` counterexamples), `audit` (direct
+  single-state SQL dump and promise verification without the SAT solver), `ci`
+  (repository manifest runner under one shared timeout with Markdown, `--junit`,
+  `--sarif`, and `--json`), `diff` (`--of FUN`, `--migration FILE`,
+  `--ignore-unread`, SQL schema diff with triggers and views, automatic
   changed-table slicing, `--tables`, and unchanged skipped rule listing),
   `import`, `render` (`--dot`, `--mermaid`, `--sql`, model diagrams), `eval`
   (including integer expressions on integer-free results), `explain` (error
   codes, versioned JSON Schemas `schema:result` / `schema:diff` /
   `schema:import` / `schema:render` / `schema:eval` / `schema:tests` /
-  `schema:accepts` / `schema:fuzz` / `schema:discover` under `docs/schema/`,
-  and embedded `skill`), stdin (`-`) support, `--json`, and stateless MCP server
-  (`elinvar serve --mcp`, exposing `discover` and all schemas as MCP resources).
+  `schema:accepts` / `schema:fuzz` / `schema:discover` / `schema:ci` /
+  `schema:audit` under `docs/schema/`, and embedded `skill`), stdin (`-`)
+  support, `--json`, and stateless MCP server (`elinvar serve --mcp`, exposing
+  `discover`, `audit`, and all schemas as MCP resources).

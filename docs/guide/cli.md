@@ -9,8 +9,14 @@ machine-readable JSON output, or `--help` for full flag details.
 |---|---|
 | `elinvar check FILE [NAME]` | Check every assertion in `FILE`, or only the named command |
 | `elinvar run FILE [NAME]` | Find a valid example instance for a `run` command |
-| `elinvar diff OLD NEW` | Compare two models and show minimal cases allowed by only one |
-| `elinvar import FILE` | Convert a SQL DDL schema (`CREATE TABLE`) into an Alloy 6 model |
+| `elinvar tests FILE` | Generate step reachability and per-guard refusal tests |
+| `elinvar accepts FILE TRACE` | Check whether a model allows a trace JSON or SQL DML script |
+| `elinvar fuzz FILE --against CMD` | Run seeded random SQL scripts on both a real database and the model |
+| `elinvar discover FILE` | Discover and prove common invariants of a SQL schema by induction |
+| `elinvar audit FILE --data DUMP` | Check table rules and single-state promises directly on a SQL dump (no solver) |
+| `elinvar ci [MANIFEST]` | Run a repository manifest under one timeout (Markdown, JUnit, SARIF, JSON) |
+| `elinvar diff OLD NEW` | Compare two models or schemas (also `diff BASE --migration MIG.sql`, `--of FUN`, `--ignore-unread`) |
+| `elinvar import FILE\|DIR` | Convert SQL DDL (or a `migrations/` directory) into an Alloy 6 model |
 | `elinvar render RESULT` | Render a JSON result's instance or trace as Graphviz `dot` or Mermaid |
 | `elinvar eval FILE RESULT EXPR` | Evaluate an expression or formula on a saved result without re-solving |
 | `elinvar explain [SUBJECT]` | Explain an error code, print a JSON Schema (`schema[:NAME]`), print `skill`, or list all codes |
@@ -75,6 +81,6 @@ elinvar explain                   # list every error code
 elinvar explain arity.mismatch    # when a code triggers and how to fix it
 elinvar explain schema            # list every verb's JSON Schema
 elinvar explain schema:result     # print the JSON Schema (v1) for check/run results
-elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts
+elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit
 elinvar explain skill             # print the embedded agent skill guide
 ```

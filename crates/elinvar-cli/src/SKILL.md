@@ -17,13 +17,16 @@ reading them one at a time does not find.
 ## The loop
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
-   Or work directly on a SQL schema: `elinvar import schema.sql` turns tables, keys,
-   `CHECK` constraints, `CREATE VIEW` / `-- name:` `SELECT` queries (as Alloy `fun`s),
-   and triggers (`--temporal`, `--from-empty`) into an Alloy 6 model; add `--strict` to
-   fail on any unread rule, or `--tables a,b` with optional `--with-referencing` and
-   `--only-ruled` to narrow large schemas. Keep promises and queries in sidecar files
-   and pass them with `--with promises.als --with queries.sql` on `check`, `run`,
-   `tests`, `accepts`, `diff`, `fuzz`, and `discover` without editing generated models.
+   Or work directly on a SQL schema (a `.sql` file, a `pg_dump --schema-only` dump, or
+   a `migrations/` directory of ordered `*.sql` files): `elinvar import schema.sql`
+   turns tables, keys, `CREATE TYPE ... AS ENUM`, `ALTER TABLE` / `DROP` migrations,
+   `CHECK` constraints, `CREATE VIEW` / parameterized `-- name:` `SELECT` queries (as
+   Alloy `fun`s), and triggers (`--temporal`, `--from-empty`, with retired-row non-reuse
+   and `strftime`/date guards) into an Alloy 6 model; add `--strict` to fail on any
+   unread rule, or `--tables a,b` with optional `--with-referencing` and `--only-ruled`
+   to narrow large schemas. Keep promises and queries in sidecar files and pass them
+   with `--with promises.als --with queries.sql` on `check`, `run`, `tests`, `accepts`,
+   `diff`, `fuzz`, `discover`, and `audit` without editing generated models.
 2. `elinvar check model.als --json` (or `elinvar check schema.sql --with promises.als`,
    or `-` to read from stdin). One call per check; nothing is kept between calls.
    Useful flags: `--explain` (minimal unsat core of facts and step guards, cheap-first
@@ -42,10 +45,18 @@ reading them one at a time does not find.
    draw a model's signatures and steps with `elinvar render model.als --mermaid`.
 4. Verify and explore SQL schemas end to end:
    - `elinvar fuzz schema.sql --against sqlite3` runs seeded random SQL scripts on both
-     the real database and Elinvar's model, shrinking the first disagreement.
-   - `elinvar discover schema.sql` discovers and proves common invariants by induction
-     (append-only rows, FK delete protection, immutable / set-once columns, uniqueness,
-     at-most-one-open row) in plain English with the triggers and rules each rests on.
+     the real database and Elinvar's model, counting unread-rule refusals separately and
+     shrinking the first unexplained disagreement.
+   - `elinvar discover schema.sql [--show-rejected]` discovers and proves common
+     invariants by induction (append-only rows, FK delete protection, immutable /
+     set-once columns, uniqueness, composite at-most-one-open row) in plain English with
+     the triggers and rules each rests on.
+   - `elinvar audit schema.sql --data dump.sql --with promises.als` checks every table
+     rule and single-state promise directly on a real SQL dump without invoking the SAT
+     solver.
+   - `elinvar ci [elinvar.toml] [--timeout 60s] [--junit | --sarif | --json]` runs a
+     repository manifest under one shared timeout and writes Markdown, JUnit, SARIF, or
+     JSON.
    - `elinvar tests model.als --sql` generates step-reachability and per-guard refusal
      tests (with `--tables`, `--with-referencing`, `--values`, `--allow-dead`, and
      `-- expect-dead:` comments).
@@ -53,8 +64,9 @@ reading them one at a time does not find.
      the model (with rollback on refusal, `AFTER` triggers, FKs, defaults, and exact
      refused line/rule reporting).
    - `elinvar run model.als --all [--sql]` enumerates all non-isomorphic small instances
-     (or `--shrink` for one minimal instance), and `elinvar diff old.sql new.sql`
-     (with optional `--of FUN` for a view/query) compares two revisions.
+     (or `--shrink` for one minimal instance), and `elinvar diff old.sql new.sql` (or
+     `diff base.sql --migration m.sql`, `--of FUN`, `--ignore-unread`) compares two
+     revisions.
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.
@@ -75,7 +87,8 @@ Ask questions about a counterexample without solving again:
 `elinvar explain CODE` explains any error code; `elinvar explain schema` lists the
 versioned JSON Schemas for every verb (`schema:result`, `schema:diff`, `schema:import`,
 `schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`,
-`schema:discover`); `elinvar explain skill` prints this guide directly from the binary.
+`schema:discover`, `schema:ci`, `schema:audit`); `elinvar explain skill` prints this
+guide directly from the binary.
 
 ## Writing a model
 
