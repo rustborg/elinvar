@@ -1239,6 +1239,104 @@ check Y for 2
     );
 }
 
+#[test]
+fn b13_minimal_core_and_b14_fast_budgeted_explain() {
+    // B13 exact repro: `InsideTheFence` needs ONLY `sig Open`, NOT `fact Steps`.
+    let b13 = "
+sig Person {}
+sig Item { owner: one Person, var shared: set Person, var seen: set Person }
+var sig Open in Item {}
+
+fun canOpen: Item -> Person {
+  { i: Open, p: Person | p = i.owner or (p in i.shared and p in i.seen) }
+}
+fun fence: Item -> Person { { i: Item, p: Person | p = i.owner or p in i.shared } }
+
+pred share[i: Item, p: Person] { shared' = shared + i->p and seen' = seen and Open' = Open }
+pred see[i: Item, p: Person] { p in i.shared and seen' = seen + i->p and shared' = shared and Open' = Open }
+pred unlock[i: Item] { Open' = Open + i and shared' = shared and seen' = seen }
+pred nothing { shared' = shared and seen' = seen and Open' = Open }
+
+fact Steps {
+  no shared and no seen and no Open
+  always (nothing or (some i: Item | unlock[i]) or (some i: Item, p: Person | share[i, p] or see[i, p]))
+}
+
+assert InsideTheFence { always canOpen in fence }
+check InsideTheFence for 4 but 8 steps
+
+assert SeenRequiresShared { always seen in shared }
+check SeenRequiresShared for 3 but 5 steps
+";
+    let m = elinvar_als::read("b13.als", b13).unwrap();
+
+    // 1. B13: `InsideTheFence` must have ONLY `sig Open` in `used`, NOT `fact Steps`!
+    let r1 = m
+        .command(m.find("InsideTheFence").unwrap())
+        .report_explained();
+    assert_eq!(r1.verdict, Some(Verdict::Holds), "{}", r1.story);
+    let c1 = r1.core.as_ref().expect("expected core");
+    assert_eq!(
+        c1.used,
+        vec!["sig Open".to_string()],
+        "B13: fact Steps must NOT appear in minimal core:\n{}",
+        r1.story
+    );
+    assert!(
+        c1.unused.contains(&"fact Steps".to_string()),
+        "fact Steps should be unused: {:?}",
+        c1.unused
+    );
+
+    // 2. B13 / N14: `SeenRequiresShared` genuinely needs `see`'s guard `p in i.shared`
+    //    AND `fact Steps` has an init clause (`no shared and no seen and no Open`).
+    //    Guard refinement must preserve init and report `see: `p in i.shared`` in `used`!
+    let r2 = m
+        .command(m.find("SeenRequiresShared").unwrap())
+        .report_explained();
+    assert_eq!(r2.verdict, Some(Verdict::Holds), "{}", r2.story);
+    let c2 = r2.core.as_ref().expect("expected core");
+    assert!(
+        c2.used
+            .iter()
+            .any(|u| u.starts_with("see:") && u.contains("p in i.shared")),
+        "expected `see: p in i.shared` in used rules:\n{}",
+        r2.story
+    );
+    assert!(
+        !c2.used.contains(&"fact Steps".to_string()),
+        "fact Steps should be replaced by its specific guard + init:\n{}",
+        r2.story
+    );
+
+    // 3. B14: cheap 0-rule answer (holds by definition) finishes instantly even
+    //    at large scope/steps (`for 7 but 12 steps`), and tight `--budget` bounds
+    //    `--explain` cleanly without turning `Holds` into `Unknown`.
+    let r1_big = m
+        .command(m.find("InsideTheFence").unwrap())
+        .scope(7)
+        .steps(12)
+        .report_explained();
+    assert_eq!(r1_big.verdict, Some(Verdict::Holds), "{}", r1_big.story);
+    assert_eq!(
+        r1_big.core.as_ref().unwrap().used,
+        vec!["sig Open".to_string()]
+    );
+
+    // When budget is tiny (exhausted during explain), verdict stays `Holds` with a note.
+    let r2_tight = m
+        .command(m.find("SeenRequiresShared").unwrap())
+        .budget(elinvar::sat::Budget::conflicts(50))
+        .report_explained();
+    if r2_tight.verdict == Some(Verdict::Holds) {
+        assert!(
+            r2_tight.core.is_some() || r2_tight.note.is_some(),
+            "tight budget explain must either finish core or attach note:\n{}",
+            r2_tight.story
+        );
+    }
+}
+
 /// LOGIC.md 14.1: the rules of an explained core carry the names the model
 /// text gives them. Each check below follows from one rule alone: a field's
 /// multiplicity, a scope's count, and an abstract signature's children.

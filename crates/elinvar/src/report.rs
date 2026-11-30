@@ -568,19 +568,39 @@ impl Command<'_> {
         report
     }
 
-    /// Runs the command and, when a `check` concludes `holds` or `vacuous`,
-    /// also extracts the minimal unsatisfiable core of named rules that
-    /// established it (REQUIREMENTS.md section 8).
+    /// Runs the command and, when a `check` concludes `holds`, `proved`, or
+    /// `vacuous`, also extracts the minimal unsatisfiable core of named rules
+    /// that established it (REQUIREMENTS.md section 8, B13, B14). The command's
+    /// conflict budget covers both the check and the core extraction.
     pub fn report_explained(&self) -> Report {
         let mut report = self.report();
-        let explained = match report.verdict {
-            Some(Verdict::Vacuous) => self.explain_vacuous().ok().flatten(),
-            Some(Verdict::Holds | Verdict::Proved) => self.explain_assertion().ok().flatten(),
+        let total_budget = self
+            .options
+            .budget
+            .conflicts
+            .unwrap_or(crate::solve::DEFAULT_CONFLICTS);
+        let mut remaining = total_budget.saturating_sub(report.stats.conflicts);
+        let res = match report.verdict {
+            Some(Verdict::Vacuous) => self.explain_vacuous_budgeted(&mut remaining).ok(),
+            Some(Verdict::Holds | Verdict::Proved) => {
+                self.explain_assertion_budgeted(&mut remaining).ok()
+            }
             _ => None,
         };
-        if let Some(core) = explained {
-            report.core = Some(core);
-            report.story = story(&report);
+        match res {
+            Some(crate::solve::CoreResult::Complete(core)) => {
+                report.core = Some(core);
+                report.story = story(&report);
+            }
+            Some(crate::solve::CoreResult::Incomplete { core, note }) => {
+                report.core = core;
+                report.note = Some(match report.note.take() {
+                    Some(prev) => format!("{prev}; {note}"),
+                    None => note,
+                });
+                report.story = story(&report);
+            }
+            Some(crate::solve::CoreResult::NotUnsat) | None => {}
         }
         report
     }
@@ -909,6 +929,9 @@ fn format_story(r: &Report, brief: bool) -> String {
                 "  the rules allow no case at all up to {}, so nothing can break the promise.",
                 sizes_text(&r.scope)
             );
+            if let Some(n) = &r.note {
+                let _ = writeln!(out, "  note: {n}");
+            }
             if let Some(core) = &r.core
                 && !core.used.is_empty()
             {

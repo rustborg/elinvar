@@ -2,9 +2,7 @@
 //! subsets, relations and fields, facts, and commands.
 
 use crate::skolem::substitute_formula;
-use crate::solve::{
-    HoldsCore, Options, Outcome, StepLabel, check_with_solver, explain_core, run_with_solver,
-};
+use crate::solve::{HoldsCore, Options, Outcome, StepLabel, check_with_solver, run_with_solver};
 use elinvar_logic::{
     Bounds, Code, Decl, Error, Expr, ExprKind, Formula, Multiplicity, Place, Relation, Trace,
     TupleSet, Universe, Variable, evaluate_trace_at, evaluate_trace_expr_at,
@@ -2096,15 +2094,28 @@ impl<'m> Command<'m> {
         if !self.is_check {
             return Ok(None);
         }
-        if let Some(core) = self.explain_vacuous()? {
+        let mut remaining = self
+            .options
+            .budget
+            .conflicts
+            .unwrap_or(crate::solve::DEFAULT_CONFLICTS);
+        if let crate::solve::CoreResult::Complete(core) =
+            self.explain_vacuous_budgeted(&mut remaining)?
+        {
             return Ok(Some(core));
         }
-        self.explain_assertion()
+        match self.explain_assertion_budgeted(&mut remaining)? {
+            crate::solve::CoreResult::Complete(core) => Ok(Some(core)),
+            _ => Ok(None),
+        }
     }
 
-    pub(crate) fn explain_vacuous(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
+    pub(crate) fn explain_vacuous_budgeted(
+        &self,
+        remaining: &mut u64,
+    ) -> Result<crate::solve::CoreResult, Vec<Error>> {
         if !self.is_check {
-            return Ok(None);
+            return Ok(crate::solve::CoreResult::NotUnsat);
         }
         let bounds = self.bounds()?;
         let mut rules = self.model.named_facts();
@@ -2112,13 +2123,15 @@ impl<'m> Command<'m> {
         rules.extend(self.extra_facts.iter().cloned());
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
-        // `!falsity == truth`, so `explain_core` minimizes the conflicting rules alone.
-        explain_core(&bounds, &rules, &Formula::falsity(), &opts)
+        crate::solve::explain_core_budgeted(&bounds, &rules, &Formula::falsity(), &opts, remaining)
     }
 
-    pub(crate) fn explain_assertion(&self) -> Result<Option<HoldsCore>, Vec<Error>> {
+    pub(crate) fn explain_assertion_budgeted(
+        &self,
+        remaining: &mut u64,
+    ) -> Result<crate::solve::CoreResult, Vec<Error>> {
         if !self.is_check {
-            return Ok(None);
+            return Ok(crate::solve::CoreResult::NotUnsat);
         }
         let bounds = self.bounds()?;
         let mut rules = self.model.named_facts();
@@ -2126,13 +2139,25 @@ impl<'m> Command<'m> {
         rules.extend(self.extra_facts.iter().cloned());
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
-        let Some(mut core) = explain_core(&bounds, &rules, &self.formula, &opts)? else {
-            return Ok(None);
-        };
-        // N14: refine any transition fact in `core.used` down to individual
-        // step guards so the user sees `step: `guard`` instead of `fact Steps`.
-        self.refine_guard_core(&bounds, &rules, &opts, &mut core);
-        Ok(Some(core))
+        let res =
+            crate::solve::explain_core_budgeted(&bounds, &rules, &self.formula, &opts, remaining)?;
+        match res {
+            crate::solve::CoreResult::Complete(mut core) => {
+                // N14 & B13: refine any transition fact in `core.used` down to individual
+                // step guards under the same shared conflict budget.
+                if let Some(note) =
+                    self.refine_guard_core(&bounds, &rules, &opts, &mut core, remaining)
+                {
+                    Ok(crate::solve::CoreResult::Incomplete {
+                        core: Some(core),
+                        note,
+                    })
+                } else {
+                    Ok(crate::solve::CoreResult::Complete(core))
+                }
+            }
+            other => Ok(other),
+        }
     }
 
     fn refine_guard_core(
@@ -2141,9 +2166,21 @@ impl<'m> Command<'m> {
         rules: &[(String, Formula)],
         opts: &Options,
         core: &mut HoldsCore,
-    ) {
+        remaining: &mut u64,
+    ) -> Option<String> {
         if self.model.step_specs.is_empty() {
-            return;
+            return None;
+        }
+        fn extract_init_conjuncts(f: &Formula, out: &mut Vec<Formula>) {
+            match f.kind() {
+                elinvar_logic::FormulaKind::And(fs) => {
+                    for g in fs {
+                        extract_init_conjuncts(g, out);
+                    }
+                }
+                elinvar_logic::FormulaKind::Temporal(elinvar_logic::TemporalOp::Always, _) => {}
+                _ => out.push(f.clone()),
+            }
         }
         // Group step specs by their transition fact name.
         let mut by_fact: BTreeMap<String, Vec<&StepSpec>> = BTreeMap::new();
@@ -2162,6 +2199,12 @@ impl<'m> Command<'m> {
                 .filter(|(n, _)| n != &fact_name && core.used.contains(n))
                 .map(|(_, f)| f.clone())
                 .collect();
+            let mut init_conjuncts = Vec::new();
+            for (n, f) in rules {
+                if n == &fact_name {
+                    extract_init_conjuncts(f, &mut init_conjuncts);
+                }
+            }
             let extras = self
                 .model
                 .transition_extras
@@ -2169,34 +2212,56 @@ impl<'m> Command<'m> {
                 .cloned()
                 .unwrap_or_default();
 
-            let rebuild = |active: &[Vec<bool>]| -> Formula {
+            let rebuild = |active: &[Vec<bool>], include_init: bool| -> Formula {
                 let mut arms = extras.clone();
                 for (spec, flags) in specs.iter().zip(active) {
                     arms.push(spec.with_active_guards(flags));
                 }
-                Formula::or_all(arms).always()
+                let trans = Formula::or_all(arms).always();
+                if include_init && !init_conjuncts.is_empty() {
+                    let mut parts = init_conjuncts.clone();
+                    parts.push(trans);
+                    Formula::and_all(parts)
+                } else {
+                    trans
+                }
             };
 
             let mut active: Vec<Vec<bool>> =
                 specs.iter().map(|s| vec![true; s.guards.len()]).collect();
 
-            // Verify our reconstructed transition fact matches the UNSAT core
-            // before deleting guards (so extra unparsed arms never mislead).
+            let probe =
+                |parts: Vec<Formula>, remaining: &mut u64| -> Option<crate::solve::Verdict> {
+                    if *remaining == 0 {
+                        return Some(crate::solve::Verdict::Unknown);
+                    }
+                    let mut check_opts = *opts;
+                    check_opts.budget = crate::sat::Budget {
+                        conflicts: Some(*remaining),
+                        time: opts.budget.time,
+                    };
+                    let out = run_with_solver(
+                        bounds,
+                        &Formula::and_all(parts),
+                        &check_opts,
+                        crate::sat::Cdcl::new,
+                    )
+                    .ok()?;
+                    *remaining = remaining.saturating_sub(out.stats.conflicts);
+                    Some(out.verdict)
+                };
+
+            // Verify our reconstructed transition fact (with init conjuncts!)
+            // matches the UNSAT core before testing guards.
             let mut base_parts = other_used.clone();
-            base_parts.push(rebuild(&active));
+            base_parts.push(rebuild(&active, true));
             base_parts.push(self.formula.not());
-            let mut check_opts = *opts;
-            check_opts.symmetry_breaking = false;
-            let Ok(base_out) = run_with_solver(
-                bounds,
-                &Formula::and_all(base_parts),
-                &check_opts,
-                crate::sat::Cdcl::new,
-            ) else {
-                continue;
-            };
-            if base_out.verdict != crate::solve::Verdict::None {
-                continue;
+            match probe(base_parts, remaining) {
+                Some(crate::solve::Verdict::None) => {}
+                Some(crate::solve::Verdict::Unknown) => {
+                    return Some("guard core refinement did not finish within budget".to_string());
+                }
+                _ => continue,
             }
 
             let mut needed_guards = Vec::new();
@@ -2205,29 +2270,47 @@ impl<'m> Command<'m> {
                 for (gi, guard) in spec.guards.iter().enumerate() {
                     active[si][gi] = false;
                     let mut trial_parts = other_used.clone();
-                    trial_parts.push(rebuild(&active));
+                    trial_parts.push(rebuild(&active, true));
                     trial_parts.push(self.formula.not());
-                    let still_unsat = run_with_solver(
-                        bounds,
-                        &Formula::and_all(trial_parts),
-                        &check_opts,
-                        crate::sat::Cdcl::new,
-                    )
-                    .is_ok_and(|o| o.verdict == crate::solve::Verdict::None);
                     let label = format!("{}: `{}`", spec.name, guard.label);
-                    if still_unsat {
-                        unused_guards.push(label);
-                    } else {
-                        active[si][gi] = true;
-                        needed_guards.push(label);
+                    match probe(trial_parts, remaining) {
+                        Some(crate::solve::Verdict::None) => {
+                            unused_guards.push(label);
+                        }
+                        Some(crate::solve::Verdict::Unknown) => {
+                            active[si][gi] = true;
+                            return Some(
+                                "guard core refinement did not finish within budget".to_string(),
+                            );
+                        }
+                        _ => {
+                            active[si][gi] = true;
+                            needed_guards.push(label);
+                        }
                     }
                 }
             }
+            let init_needed = if !init_conjuncts.is_empty() && !needed_guards.is_empty() {
+                let mut trial_parts = other_used.clone();
+                trial_parts.push(rebuild(&active, false));
+                trial_parts.push(self.formula.not());
+                !matches!(
+                    probe(trial_parts, remaining),
+                    Some(crate::solve::Verdict::None)
+                )
+            } else {
+                false
+            };
             if !needed_guards.is_empty()
                 && let Some(pos) = core.used.iter().position(|n| n == &fact_name)
             {
                 core.used.remove(pos);
-                for (offset, g) in needed_guards.into_iter().enumerate() {
+                let mut replacements = Vec::new();
+                if init_needed {
+                    replacements.push(format!("{fact_name} (init)"));
+                }
+                replacements.extend(needed_guards);
+                for (offset, g) in replacements.into_iter().enumerate() {
                     core.used.insert(pos + offset, g);
                 }
             }
@@ -2237,6 +2320,7 @@ impl<'m> Command<'m> {
                 }
             }
         }
+        None
     }
 
     /// N13: checks whether a `holds` or `proved` check held without using any

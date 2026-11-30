@@ -7,8 +7,8 @@ use crate::skolem::skolemize;
 use crate::symmetry;
 use crate::translate::{Primary, Shape, Translator};
 use elinvar_logic::{
-    Against, Bounds, Error, ExprKind, Formula, FormulaKind, Instance, Relation, Trace, TupleSet,
-    check_formula, evaluate, evaluate_trace,
+    Against, Bounds, Error, Expr, ExprKind, Formula, FormulaKind, Instance, IntExpr, IntExprKind,
+    Relation, TemporalOp, Trace, TupleSet, check_formula, evaluate, evaluate_trace,
 };
 use serde::Serialize;
 use std::fmt;
@@ -1094,18 +1094,216 @@ impl fmt::Display for HoldsCore {
     }
 }
 
-/// Extracts a minimal subset of `rules` that suffices to rule out any
-/// counterexample to `assertion` within `bounds` (REQUIREMENTS.md section 8).
-///
-/// Returns `Ok(None)` if a counterexample exists or the budget runs out.
-/// Symmetry breaking is disabled during core extraction so the core reflects
-/// only the named rules.
-pub fn explain_core(
+/// Result of budget-bounded core extraction (B13, B14).
+pub(crate) enum CoreResult {
+    /// Core minimization completed cleanly across all trace lengths.
+    Complete(HoldsCore),
+    /// The conflict budget ran out before core extraction or minimization finished.
+    Incomplete {
+        core: Option<HoldsCore>,
+        note: String,
+    },
+    /// The negated assertion was satisfiable under the rules (not UNSAT).
+    NotUnsat,
+}
+
+fn expr_is_state_only(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Relation(_)
+        | ExprKind::Variable(_)
+        | ExprKind::None
+        | ExprKind::Univ
+        | ExprKind::Iden => true,
+        ExprKind::Prime(_) => false,
+        ExprKind::Unary(_, a) => expr_is_state_only(a),
+        ExprKind::Binary(_, a, b) => expr_is_state_only(a) && expr_is_state_only(b),
+        ExprKind::IfThenElse(c, a, b) => {
+            formula_is_state_only(c) && expr_is_state_only(a) && expr_is_state_only(b)
+        }
+        ExprKind::Comprehension(ds, body) => {
+            ds.iter().all(|d| expr_is_state_only(&d.expr)) && formula_is_state_only(body)
+        }
+        ExprKind::IntToSet(n) => int_is_state_only(n),
+    }
+}
+
+fn int_is_state_only(n: &IntExpr) -> bool {
+    match n.kind() {
+        IntExprKind::Constant(_) => true,
+        IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_is_state_only(e),
+        IntExprKind::Negate(a) => int_is_state_only(a),
+        IntExprKind::Binary(_, a, b) => int_is_state_only(a) && int_is_state_only(b),
+        IntExprKind::IfThenElse(c, a, b) => {
+            formula_is_state_only(c) && int_is_state_only(a) && int_is_state_only(b)
+        }
+        IntExprKind::SumOver(ds, body) => {
+            ds.iter().all(|d| expr_is_state_only(&d.expr)) && int_is_state_only(body)
+        }
+    }
+}
+
+fn formula_is_state_only(f: &Formula) -> bool {
+    match f.kind() {
+        FormulaKind::Constant(_) => true,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+            expr_is_state_only(a) && expr_is_state_only(b)
+        }
+        FormulaKind::Multiplicity(_, a) => expr_is_state_only(a),
+        FormulaKind::Not(g) => formula_is_state_only(g),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().all(formula_is_state_only),
+        FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            formula_is_state_only(a) && formula_is_state_only(b)
+        }
+        FormulaKind::Quantified(_, ds, body) => {
+            ds.iter().all(|d| expr_is_state_only(&d.expr)) && formula_is_state_only(body)
+        }
+        FormulaKind::Temporal(_, _) | FormulaKind::TemporalBinary(_, _, _) => false,
+        FormulaKind::IntCompare(_, a, b) => int_is_state_only(a) && int_is_state_only(b),
+    }
+}
+
+fn expr_mentions_changing(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Relation(r) => r.is_changing(),
+        ExprKind::Variable(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => false,
+        ExprKind::Prime(_) => true,
+        ExprKind::Unary(_, a) => expr_mentions_changing(a),
+        ExprKind::Binary(_, a, b) => expr_mentions_changing(a) || expr_mentions_changing(b),
+        ExprKind::IfThenElse(c, a, b) => {
+            formula_mentions_changing(c) || expr_mentions_changing(a) || expr_mentions_changing(b)
+        }
+        ExprKind::Comprehension(ds, body) => {
+            ds.iter().any(|d| expr_mentions_changing(&d.expr)) || formula_mentions_changing(body)
+        }
+        ExprKind::IntToSet(n) => int_mentions_changing(n),
+    }
+}
+
+fn int_mentions_changing(n: &IntExpr) -> bool {
+    match n.kind() {
+        IntExprKind::Constant(_) => false,
+        IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_mentions_changing(e),
+        IntExprKind::Negate(a) => int_mentions_changing(a),
+        IntExprKind::Binary(_, a, b) => int_mentions_changing(a) || int_mentions_changing(b),
+        IntExprKind::IfThenElse(c, a, b) => {
+            formula_mentions_changing(c) || int_mentions_changing(a) || int_mentions_changing(b)
+        }
+        IntExprKind::SumOver(ds, body) => {
+            ds.iter().any(|d| expr_mentions_changing(&d.expr)) || int_mentions_changing(body)
+        }
+    }
+}
+
+fn formula_mentions_changing(f: &Formula) -> bool {
+    match f.kind() {
+        FormulaKind::Constant(_) => false,
+        FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => {
+            expr_mentions_changing(a) || expr_mentions_changing(b)
+        }
+        FormulaKind::Multiplicity(_, a) => expr_mentions_changing(a),
+        FormulaKind::Not(g) => formula_mentions_changing(g),
+        FormulaKind::And(fs) | FormulaKind::Or(fs) => fs.iter().any(formula_mentions_changing),
+        FormulaKind::Implies(a, b) | FormulaKind::Iff(a, b) => {
+            formula_mentions_changing(a) || formula_mentions_changing(b)
+        }
+        FormulaKind::Quantified(_, ds, body) => {
+            ds.iter().any(|d| expr_mentions_changing(&d.expr)) || formula_mentions_changing(body)
+        }
+        FormulaKind::Temporal(_, g) => formula_mentions_changing(g),
+        FormulaKind::TemporalBinary(_, a, b) => {
+            formula_mentions_changing(a) || formula_mentions_changing(b)
+        }
+        FormulaKind::IntCompare(_, a, b) => int_mentions_changing(a) || int_mentions_changing(b),
+    }
+}
+
+fn unwrap_always_state_only(f: &Formula) -> Option<Formula> {
+    let mut cur = f;
+    while let FormulaKind::And(fs) = cur.kind()
+        && fs.len() == 1
+    {
+        cur = &fs[0];
+    }
+    match cur.kind() {
+        FormulaKind::Temporal(TemporalOp::Always, inner) if formula_is_state_only(inner) => {
+            Some(inner.clone())
+        }
+        _ if formula_is_state_only(cur) => Some(cur.clone()),
+        _ => None,
+    }
+}
+
+/// If `f` holds identically at every state of any trace, returns its single-state
+/// equivalent formula.
+fn every_state_rule(f: &Formula) -> Option<Formula> {
+    let mut cur = f;
+    while let FormulaKind::And(fs) = cur.kind()
+        && fs.len() == 1
+    {
+        cur = &fs[0];
+    }
+    match cur.kind() {
+        FormulaKind::Temporal(TemporalOp::Always, inner) if formula_is_state_only(inner) => {
+            Some(inner.clone())
+        }
+        FormulaKind::And(fs) => {
+            let mut parts = Vec::with_capacity(fs.len());
+            for g in fs {
+                parts.push(every_state_rule(g)?);
+            }
+            Some(Formula::and_all(parts))
+        }
+        _ if formula_is_state_only(cur) && !formula_mentions_changing(cur) => Some(cur.clone()),
+        _ => None,
+    }
+}
+
+fn build_holds_core(rules: &[(String, Formula)], used_indices: &[usize]) -> HoldsCore {
+    let mut used = Vec::new();
+    let mut unused = Vec::new();
+    for (i, (name, _)) in rules.iter().enumerate() {
+        if used_indices.contains(&i) {
+            if !used.contains(name) {
+                used.push(name.clone());
+            }
+        } else if !used.contains(name) && !unused.contains(name) {
+            unused.push(name.clone());
+        }
+    }
+    unused.retain(|n| !used.contains(n));
+    HoldsCore { used, unused }
+}
+
+fn solve_budgeted(
+    solver: &mut Cdcl,
+    assumptions: &[Lit],
+    remaining: &mut u64,
+    time_limit: Option<std::time::Duration>,
+) -> Solved {
+    if *remaining == 0 {
+        return Solved::Unknown;
+    }
+    let before = solver.conflicts();
+    let budget = Budget {
+        conflicts: Some(*remaining),
+        time: time_limit,
+    };
+    let res = solver.solve(assumptions, &budget);
+    let spent = solver.conflicts().saturating_sub(before);
+    *remaining = remaining.saturating_sub(spent);
+    res
+}
+
+/// Budget-bounded minimal unsatisfiable core extraction (B13, B14):
+/// tries cheap answers first (0 rules, then every-state static rules on 1 state),
+/// then minimizes globally across all trace lengths under one shared budget.
+pub(crate) fn explain_core_budgeted(
     bounds: &Bounds,
     rules: &[(String, Formula)],
     assertion: &Formula,
     options: &Options,
-) -> Result<Option<HoldsCore>, Vec<Error>> {
+    remaining: &mut u64,
+) -> Result<CoreResult, Vec<Error>> {
     let mut errors = check_formula(assertion, Against::Bounds(bounds));
     for (_, f) in rules {
         for e in check_formula(f, Against::Bounds(bounds)) {
@@ -1117,6 +1315,127 @@ pub fn explain_core(
     if !errors.is_empty() {
         return Err(errors);
     }
+    let time_limit = options.budget.time;
+
+    // Stage 0 & 1 (B14): for a state-only invariant `always P` (or static `P`),
+    // check 0 rules and then every-state static rules on a single state first!
+    // This answers tautologies and static-rule holds in milliseconds without
+    // unrolling the trace or ever touching `fact Steps` (B13).
+    if let Some(p) = unwrap_always_state_only(assertion) {
+        let sk_p = skolemize(&p.not(), bounds);
+        if higher_order(&sk_p.formula).is_empty() {
+            // Stage 0: 0 rules on 1 state.
+            let mut circuit0 = Circuit::new();
+            let mut solver0 = Cdcl::new();
+            let root0 = {
+                let (mut tr, _, _) = Translator::new(&mut circuit0, &sk_p.bounds, Shape::single(0));
+                tr.formula(&sk_p.formula)
+            };
+            if !circuit0.assert(&mut solver0, root0) {
+                return Ok(CoreResult::Complete(build_holds_core(rules, &[])));
+            }
+            match solve_budgeted(&mut solver0, &[], remaining, time_limit) {
+                Solved::Unsat => {
+                    return Ok(CoreResult::Complete(build_holds_core(rules, &[])));
+                }
+                Solved::Unknown => {
+                    return Ok(CoreResult::Incomplete {
+                        core: None,
+                        note: "core extraction did not finish within budget".to_string(),
+                    });
+                }
+                Solved::Sat => {}
+            }
+
+            // Stage 1: every-state static rules only on 1 state.
+            let static_pairs: Vec<(usize, Formula)> = rules
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, f))| every_state_rule(f).map(|sf| (i, sf)))
+                .collect();
+            if !static_pairs.is_empty() {
+                let mut cur_b = sk_p.bounds.clone();
+                let mut sk_static = Vec::with_capacity(static_pairs.len());
+                let mut static_ok = true;
+                for (orig_i, sf) in &static_pairs {
+                    let skr = skolemize(sf, &cur_b);
+                    if !higher_order(&skr.formula).is_empty() {
+                        static_ok = false;
+                        break;
+                    }
+                    cur_b = skr.bounds;
+                    sk_static.push((*orig_i, skr.formula));
+                }
+                if static_ok {
+                    let mut circuit1 = Circuit::new();
+                    let mut solver1 = Cdcl::new();
+                    let (root1, rbs) = {
+                        let (mut tr, _, _) =
+                            Translator::new(&mut circuit1, &cur_b, Shape::single(0));
+                        let r = tr.formula(&sk_p.formula);
+                        let bs: Vec<Bool> = sk_static.iter().map(|(_, f)| tr.formula(f)).collect();
+                        (r, bs)
+                    };
+                    if !circuit1.assert(&mut solver1, root1) {
+                        return Ok(CoreResult::Complete(build_holds_core(rules, &[])));
+                    }
+                    let mut lits = Vec::with_capacity(rbs.len());
+                    for rb in rbs {
+                        let act = Lit::positive(solver1.new_var());
+                        circuit1.assert_if(&mut solver1, act, rb);
+                        lits.push(act);
+                    }
+                    match solve_budgeted(&mut solver1, &lits, remaining, time_limit) {
+                        Solved::Unsat => {
+                            let init = solver1.unsat_core();
+                            let mut core_pos: Vec<usize> = (0..lits.len())
+                                .filter(|&k| init.contains(&lits[k]))
+                                .collect();
+                            let mut i = core_pos.len();
+                            while i > 0 {
+                                i -= 1;
+                                let without: Vec<Lit> = core_pos
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(j, _)| j != i)
+                                    .map(|(_, &k)| lits[k])
+                                    .collect();
+                                match solve_budgeted(&mut solver1, &without, remaining, time_limit)
+                                {
+                                    Solved::Unsat => {
+                                        let refined = solver1.unsat_core();
+                                        core_pos.retain(|&k| refined.contains(&lits[k]));
+                                        i = i.min(core_pos.len());
+                                    }
+                                    Solved::Unknown => {
+                                        let orig: Vec<usize> =
+                                            core_pos.iter().map(|&k| sk_static[k].0).collect();
+                                        return Ok(CoreResult::Incomplete {
+                                            core: Some(build_holds_core(rules, &orig)),
+                                            note: "core minimization did not finish within budget; used rules may not be minimal".to_string(),
+                                        });
+                                    }
+                                    Solved::Sat => {}
+                                }
+                            }
+                            let orig: Vec<usize> =
+                                core_pos.iter().map(|&k| sk_static[k].0).collect();
+                            return Ok(CoreResult::Complete(build_holds_core(rules, &orig)));
+                        }
+                        Solved::Unknown => {
+                            return Ok(CoreResult::Incomplete {
+                                core: None,
+                                note: "core extraction did not finish within budget".to_string(),
+                            });
+                        }
+                        Solved::Sat => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: full temporal (or non-invariant) global MUS across all shapes.
     let sk_assert = skolemize(&assertion.not(), bounds);
     let mut ho = higher_order(&sk_assert.formula);
     let mut sk_rules = Vec::with_capacity(rules.len());
@@ -1139,8 +1458,13 @@ pub fn explain_core(
     for f in &sk_rules {
         depth = depth.max(f.past_depth());
     }
-    let mut used_mask = vec![false; rules.len()];
-    for shape in shapes(temporal, options.steps, depth) {
+    // Check largest shapes first: they are the strongest filter for deletion probes.
+    let mut shape_list = shapes(temporal, options.steps, depth);
+    shape_list.reverse();
+
+    let mut active_solvers: Vec<(Cdcl, Vec<Lit>)> = Vec::new();
+    let mut union_mask = vec![false; rules.len()];
+    for shape in shape_list {
         let mut circuit = Circuit::new();
         let mut solver = Cdcl::new();
         let (root, rule_bools) = {
@@ -1154,7 +1478,6 @@ pub fn explain_core(
             (root, rbs)
         };
         if !circuit.assert(&mut solver, root) {
-            // `!assertion` is already identically false for this length; no rule needed.
             continue;
         }
         let mut lits = Vec::with_capacity(rule_bools.len());
@@ -1163,47 +1486,88 @@ pub fn explain_core(
             circuit.assert_if(&mut solver, act, rb);
             lits.push(act);
         }
-        match solver.solve(&lits, &options.budget) {
-            Solved::Sat | Solved::Unknown => return Ok(None),
-            Solved::Unsat => {}
-        }
-        let initial_core = solver.unsat_core();
-        let mut core: Vec<usize> = (0..lits.len())
-            .filter(|&i| initial_core.contains(&lits[i]))
-            .collect();
-        // Deterministic deletion-based minimization over the extracted core.
-        let mut i = core.len();
-        while i > 0 {
-            i -= 1;
-            let without: Vec<Lit> = core
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != i)
-                .map(|(_, &idx)| lits[idx])
-                .collect();
-            if solver.solve(&without, &options.budget) == Solved::Unsat {
-                let refined = solver.unsat_core();
-                core.retain(|&idx| refined.contains(&lits[idx]));
-                i = i.min(core.len());
+        match solve_budgeted(&mut solver, &lits, remaining, time_limit) {
+            Solved::Sat => return Ok(CoreResult::NotUnsat),
+            Solved::Unknown => {
+                return Ok(CoreResult::Incomplete {
+                    core: None,
+                    note: "core extraction did not finish within budget".to_string(),
+                });
+            }
+            Solved::Unsat => {
+                let init = solver.unsat_core();
+                for (i, lit) in lits.iter().enumerate() {
+                    if init.contains(lit) {
+                        union_mask[i] = true;
+                    }
+                }
+                active_solvers.push((solver, lits));
             }
         }
-        for idx in core {
-            used_mask[idx] = true;
-        }
     }
-    let mut used = Vec::new();
-    let mut unused = Vec::new();
-    for (i, (name, _)) in rules.iter().enumerate() {
-        if used_mask[i] {
-            if !used.contains(name) {
-                used.push(name.clone());
+
+    let mut core: Vec<usize> = (0..rules.len()).filter(|&i| union_mask[i]).collect();
+    // B13: global deletion-based MUS across ALL shapes together, trying to drop
+    // temporal transition rules first so unnecessary trace facts are always pruned.
+    let mut trial_order: Vec<usize> = core
+        .iter()
+        .copied()
+        .filter(|&i| every_state_rule(&rules[i].1).is_none())
+        .rev()
+        .collect();
+    trial_order.extend(
+        core.iter()
+            .copied()
+            .filter(|&i| every_state_rule(&rules[i].1).is_some())
+            .rev(),
+    );
+
+    for cand in trial_order {
+        if !core.contains(&cand) {
+            continue;
+        }
+        let without_idx: Vec<usize> = core.iter().copied().filter(|&i| i != cand).collect();
+        let mut all_unsat = true;
+        for (solver, lits) in &mut active_solvers {
+            let assumps: Vec<Lit> = without_idx.iter().map(|&i| lits[i]).collect();
+            match solve_budgeted(solver, &assumps, remaining, time_limit) {
+                Solved::Unsat => {}
+                Solved::Sat => {
+                    all_unsat = false;
+                    break;
+                }
+                Solved::Unknown => {
+                    return Ok(CoreResult::Incomplete {
+                        core: Some(build_holds_core(rules, &core)),
+                        note: "core minimization did not finish within budget; used rules may not be minimal".to_string(),
+                    });
+                }
             }
-        } else if !used.contains(name) && !unused.contains(name) {
-            unused.push(name.clone());
+        }
+        if all_unsat {
+            core = without_idx;
         }
     }
-    unused.retain(|n| !used.contains(n));
-    Ok(Some(HoldsCore { used, unused }))
+    Ok(CoreResult::Complete(build_holds_core(rules, &core)))
+}
+
+/// Extracts a minimal subset of `rules` that suffices to rule out any
+/// counterexample to `assertion` within `bounds` (REQUIREMENTS.md section 8).
+///
+/// Returns `Ok(None)` if a counterexample exists or the budget runs out.
+/// Symmetry breaking is disabled during core extraction so the core reflects
+/// only the named rules.
+pub fn explain_core(
+    bounds: &Bounds,
+    rules: &[(String, Formula)],
+    assertion: &Formula,
+    options: &Options,
+) -> Result<Option<HoldsCore>, Vec<Error>> {
+    let mut remaining = options.budget.conflicts.unwrap_or(DEFAULT_CONFLICTS);
+    match explain_core_budgeted(bounds, rules, assertion, options, &mut remaining)? {
+        CoreResult::Complete(core) => Ok(Some(core)),
+        CoreResult::Incomplete { .. } | CoreResult::NotUnsat => Ok(None),
+    }
 }
 
 /// The tuple set of a relation by name in an instance, for tests and
