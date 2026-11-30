@@ -419,6 +419,287 @@ struct FuzzPlan {
     requested_tables: Vec<String>,
     /// Known rule name -> `(canonical SQL table name, RuleKind)`.
     rule_targets: BTreeMap<String, (String, RuleKind)>,
+    /// Solver-synthesized CHECK-valid row templates per lowercase table name (B62).
+    row_templates: BTreeMap<String, Vec<RowTemplate>>,
+}
+
+/// One column's constraint in a solver-synthesized row template (B62).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TemplateCell {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Enum(String),
+    NonNull,
+}
+
+/// One CHECK-valid row pattern for a table synthesized by Elinvar's SAT solver (B62).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowTemplate {
+    /// Lowercased SQL column name -> value template.
+    cells: BTreeMap<String, TemplateCell>,
+}
+
+fn sanitize_enum_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, 'v');
+    }
+    out
+}
+
+/// Uses Elinvar's solver on a tiny static 1-table slice for each table that has
+/// `CHECK` constraints to synthesize up to 6 diverse CHECK-valid row templates
+/// (including a bootstrap template with NULL self-FKs when applicable, B62).
+fn solve_row_templates(
+    file: &str,
+    sql_text: &str,
+    imp: &SqlImport,
+    deadline: Option<Instant>,
+) -> BTreeMap<String, Vec<RowTemplate>> {
+    let mut out: BTreeMap<String, Vec<RowTemplate>> = BTreeMap::new();
+    for table in &imp.tables {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        let t_low = table.to_ascii_lowercase();
+        let t_alloy = imp
+            .sql_to_alloy_table
+            .get(table)
+            .cloned()
+            .unwrap_or_else(|| table.clone());
+        // Only spend solver time on tables that actually have CHECK constraints.
+        if !imp.model.contains(&format!("fact {t_alloy}_checks")) {
+            continue;
+        }
+        let Ok(imp_t) = elinvar_als::import_sql_with(
+            file,
+            sql_text,
+            &elinvar_als::SqlImportOptions::new()
+                .temporal(false)
+                .tables(vec![table.clone()]),
+        ) else {
+            continue;
+        };
+        let Some(cols) = imp_t.table_columns.get(table) else {
+            continue;
+        };
+        let t_alloy_s = imp_t
+            .sql_to_alloy_table
+            .get(table)
+            .cloned()
+            .unwrap_or_else(|| t_alloy.clone());
+        let t_alloy_low = t_alloy_s.to_ascii_lowercase();
+
+        // Map lowercased SQL column name -> Alloy field name in `imp_t`.
+        let mut sql_to_alloy_col: BTreeMap<String, String> = BTreeMap::new();
+        for ((ta, ca), csql) in &imp_t.alloy_to_sql_col {
+            if ta == &t_alloy_low {
+                sql_to_alloy_col.insert(csql.clone(), ca.clone());
+            }
+        }
+        for c in cols {
+            let cl = c.sql_name.to_ascii_lowercase();
+            sql_to_alloy_col
+                .entry(cl)
+                .or_insert_with(|| c.sql_name.clone());
+        }
+
+        // Nullable self-FK columns (must be NULL on the first bootstrap row).
+        let self_fks: Vec<String> = cols
+            .iter()
+            .filter(|c| {
+                let cl = c.sql_name.to_ascii_lowercase();
+                !c.not_null
+                    && imp_t
+                        .fk_targets
+                        .get(&(t_low.clone(), cl))
+                        .is_some_and(|fk| fk.target_table == t_low)
+            })
+            .filter_map(|c| {
+                sql_to_alloy_col
+                    .get(&c.sql_name.to_ascii_lowercase())
+                    .cloned()
+            })
+            .collect();
+
+        // Strip default `run Show` from static import so we can append our `run`.
+        let base_model: String = imp_t
+            .model
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("run Show {"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut found_templates: Vec<RowTemplate> = Vec::new();
+        let mut block_clauses: Vec<String> = Vec::new();
+        let max_templates = 6usize;
+
+        for round in 0..max_templates {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            let mut conds: Vec<String> = Vec::new();
+            if round == 0 && !self_fks.is_empty() {
+                for sfk in &self_fks {
+                    conds.push(format!("no r.{sfk}"));
+                }
+            }
+            for bc in &block_clauses {
+                conds.push(format!("not ({bc})"));
+            }
+            let body = if conds.is_empty() {
+                format!("some r: {t_alloy_s} | some r")
+            } else {
+                format!("some r: {t_alloy_s} | {}", conds.join(" and "))
+            };
+
+            let mut inst_opt = None;
+            for scope in [1usize, 2usize] {
+                let src = format!("{base_model}\nrun RowTpl {{ {body} }} for {scope}\n");
+                let Ok(als) = elinvar_als::read_with(
+                    file,
+                    &src,
+                    elinvar_als::ReadOptions::default().default_bitwidth(imp_t.bitwidth),
+                ) else {
+                    break;
+                };
+                let Some(spec) = als.commands.iter().find(|c| c.name == "RowTpl") else {
+                    break;
+                };
+                let mut cmd = als.command(spec);
+                let mut budget = elinvar::sat::Budget::conflicts(10_000);
+                budget.time = Some(Duration::from_millis(250));
+                cmd = cmd.options(elinvar::Options::default().budget(budget));
+                let Ok(outcome) = cmd.solve() else {
+                    break;
+                };
+                if outcome.verdict == elinvar::Verdict::Found
+                    && let Some(inst) = outcome.instance
+                {
+                    inst_opt = Some((als, inst));
+                    break;
+                }
+                if outcome.verdict == elinvar::Verdict::Unknown {
+                    break;
+                }
+            }
+            let Some((als, inst)) = inst_opt else {
+                if round == 0 && !self_fks.is_empty() {
+                    // Retry without the bootstrap self-FK restriction.
+                    continue;
+                }
+                break;
+            };
+
+            let u = inst.universe();
+            let n = u.size() as u64;
+            let rels = als.model.relations();
+            let Some(t_rel) = rels
+                .iter()
+                .find(|r| r.arity() == 1 && r.name() == t_alloy_s)
+            else {
+                break;
+            };
+            let Some(t_ts) = inst.get(t_rel) else {
+                break;
+            };
+            let Some(row_idx) = t_ts.indices().next() else {
+                break;
+            };
+
+            let mut cells = BTreeMap::new();
+            let mut block_parts = Vec::new();
+            for c in cols {
+                let cl = c.sql_name.to_ascii_lowercase();
+                let ca = sql_to_alloy_col
+                    .get(&cl)
+                    .map(String::as_str)
+                    .unwrap_or(c.sql_name.as_str());
+                let field_rel = rels.iter().find(|r| {
+                    r.arity() == 2
+                        && (r.name() == ca
+                            || r.name() == format!("{t_alloy_s}.{ca}")
+                            || r.name().ends_with(&format!(".{ca}")))
+                });
+                let mut val_atom_idx: Option<u64> = None;
+                if let Some(frel) = field_rel
+                    && let Some(fts) = inst.get(frel)
+                {
+                    for flat in fts.indices() {
+                        if flat / n == row_idx {
+                            val_atom_idx = Some(flat % n);
+                            break;
+                        }
+                    }
+                }
+                let cell = match val_atom_idx {
+                    None => {
+                        block_parts.push(format!("no r.{ca}"));
+                        TemplateCell::Null
+                    }
+                    Some(vidx) => {
+                        if let Some(iv) = u.int_of(vidx as usize) {
+                            TemplateCell::Int(iv)
+                        } else {
+                            let aname = u.atom(vidx as usize).unwrap_or("");
+                            if aname == "SqlTrue0" {
+                                block_parts.push(format!("r.{ca} = SqlTrue"));
+                                TemplateCell::Bool(true)
+                            } else if aname == "SqlFalse0" {
+                                block_parts.push(format!("r.{ca} = SqlFalse"));
+                                TemplateCell::Bool(false)
+                            } else if let Some(evals) =
+                                imp_t.enum_values.get(&(t_low.clone(), cl.clone()))
+                            {
+                                let bare = aname.strip_suffix('0').unwrap_or(aname);
+                                let matched = evals
+                                    .iter()
+                                    .filter(|ev| {
+                                        let san = sanitize_enum_ident(ev);
+                                        bare.ends_with(&format!("_{san}"))
+                                    })
+                                    .max_by_key(|ev| ev.len())
+                                    .cloned();
+                                if let Some(ev) = matched {
+                                    block_parts.push(format!("r.{ca} = {bare}"));
+                                    TemplateCell::Enum(ev)
+                                } else {
+                                    block_parts.push(format!("some r.{ca}"));
+                                    TemplateCell::NonNull
+                                }
+                            } else {
+                                block_parts.push(format!("some r.{ca}"));
+                                TemplateCell::NonNull
+                            }
+                        }
+                    }
+                };
+                cells.insert(cl, cell);
+            }
+
+            let tpl = RowTemplate { cells };
+            if !found_templates.contains(&tpl) {
+                found_templates.push(tpl);
+            }
+            if block_parts.is_empty() {
+                break;
+            }
+            block_clauses.push(block_parts.join(" and "));
+        }
+
+        if !found_templates.is_empty() {
+            out.insert(t_low, found_templates);
+        }
+    }
+    out
 }
 
 impl FuzzPlan {
@@ -554,6 +835,7 @@ impl FuzzPlan {
             fk_depth,
             requested_tables,
             rule_targets,
+            row_templates: BTreeMap::new(),
         }
     }
 
@@ -1278,9 +1560,11 @@ enum PendingEffect {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_insert_statement(
     rng: &mut Rng,
     imp: &SqlImport,
+    row_templates: &BTreeMap<String, Vec<RowTemplate>>,
     tracker: &mut ScriptTracker,
     table: &str,
     clean: bool,
@@ -1292,32 +1576,115 @@ fn build_insert_statement(
     let prefer_permissive_dates = is_setup && tracker.row_count(table) == 0;
     let mut row_map = BTreeMap::new();
     let mut chosen_cols = Vec::new();
-    for c in cols {
-        let c_low = c.sql_name.to_ascii_lowercase();
-        let has_default = imp
-            .col_defaults
-            .contains_key(&(t_low.clone(), c_low.clone()));
-        let is_fk = imp.fk_targets.contains_key(&(t_low.clone(), c_low));
-        // Sometimes omit columns with explicit DEFAULT or nullable non-FK non-PK columns.
-        if !c.primary_key
-            && !is_fk
-            && ((has_default && rng.percent(if clean { 35 } else { 25 }))
-                || (!c.not_null && rng.percent(if clean { 20 } else { 15 })))
-        {
-            continue;
+
+    // B62: when solver-synthesized CHECK-valid row templates exist for this table,
+    // use a compatible template (every NonNull FK has a live parent row) so tables
+    // with multi-column CHECK constraints accept rows reliably.
+    let chosen_tpl: Option<&RowTemplate> = row_templates
+        .get(&t_low)
+        .filter(|ts| !ts.is_empty() && (clean || rng.percent(80)))
+        .map(|ts| {
+            let compat: Vec<&RowTemplate> = ts
+                .iter()
+                .filter(|tpl| {
+                    tpl.cells.iter().all(|(cl, cell)| {
+                        if matches!(cell, TemplateCell::Null) {
+                            return true;
+                        }
+                        match imp.fk_targets.get(&(t_low.clone(), cl.clone())) {
+                            Some(fk) => !tracker
+                                .live_col_values(&fk.target_table, &fk.target_col)
+                                .is_empty(),
+                            None => true,
+                        }
+                    })
+                })
+                .collect();
+            if !compat.is_empty() {
+                compat[rng.range(compat.len())]
+            } else {
+                &ts[rng.range(ts.len())]
+            }
+        });
+
+    if let Some(tpl) = chosen_tpl {
+        for c in cols {
+            let c_low = c.sql_name.to_ascii_lowercase();
+            let val = match tpl.cells.get(&c_low) {
+                Some(TemplateCell::Null) if !c.primary_key => "NULL".to_string(),
+                Some(TemplateCell::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
+                Some(TemplateCell::Enum(s)) => sql_quote(s),
+                Some(TemplateCell::Int(n)) if !c.primary_key && !c.unique => n.to_string(),
+                _ => {
+                    // NonNull (or PK/unique): pick a clean value and never substitute NULL.
+                    let mut v = pick_value(
+                        rng,
+                        imp,
+                        tracker,
+                        table,
+                        c,
+                        true,
+                        true,
+                        prefer_permissive_dates,
+                    );
+                    if v == "NULL" {
+                        let key = format!("{t_low}.{c_low}");
+                        if let Some(fk) = imp.fk_targets.get(&(t_low.clone(), c_low.clone())) {
+                            let live = tracker.live_col_values(&fk.target_table, &fk.target_col);
+                            if !live.is_empty() {
+                                v = live[rng.range(live.len())].clone();
+                            }
+                        } else if let Some(evals) =
+                            imp.enum_values.get(&(t_low.clone(), c_low.clone()))
+                            && !evals.is_empty()
+                        {
+                            v = sql_quote(&evals[rng.range(evals.len())]);
+                        } else if let Some(samples) = imp.sample_values.get(&key)
+                            && !samples.is_empty()
+                        {
+                            v = sql_quote(&samples[rng.range(samples.len())]);
+                        } else {
+                            v = match c.kind {
+                                SqlColKind::Int => tracker.alloc_id().to_string(),
+                                SqlColKind::Bool => "1".to_string(),
+                                SqlColKind::Text | _ => "'a'".to_string(),
+                            };
+                        }
+                    }
+                    v
+                }
+            };
+            chosen_cols.push(c.sql_name.clone());
+            row_map.insert(c.sql_name.clone(), val);
         }
-        let val = pick_value(
-            rng,
-            imp,
-            tracker,
-            table,
-            c,
-            true,
-            true,
-            prefer_permissive_dates,
-        );
-        chosen_cols.push(c.sql_name.clone());
-        row_map.insert(c.sql_name.clone(), val);
+    } else {
+        for c in cols {
+            let c_low = c.sql_name.to_ascii_lowercase();
+            let has_default = imp
+                .col_defaults
+                .contains_key(&(t_low.clone(), c_low.clone()));
+            let is_fk = imp.fk_targets.contains_key(&(t_low.clone(), c_low));
+            // Sometimes omit columns with explicit DEFAULT or nullable non-FK non-PK columns.
+            if !c.primary_key
+                && !is_fk
+                && ((has_default && rng.percent(if clean { 35 } else { 25 }))
+                    || (!c.not_null && rng.percent(if clean { 20 } else { 15 })))
+            {
+                continue;
+            }
+            let val = pick_value(
+                rng,
+                imp,
+                tracker,
+                table,
+                c,
+                true,
+                true,
+                prefer_permissive_dates,
+            );
+            chosen_cols.push(c.sql_name.clone());
+            row_map.insert(c.sql_name.clone(), val);
+        }
     }
     if chosen_cols.is_empty() {
         let c = &cols[0];
@@ -1389,7 +1756,16 @@ fn generate_statement(
     if let Some(setup_table) =
         plan.next_setup_table(focus_table, tracker, failed_setup, true, &mut visited)
     {
-        return build_insert_statement(rng, imp, tracker, &setup_table, true, true, None);
+        return build_insert_statement(
+            rng,
+            imp,
+            &plan.row_templates,
+            tracker,
+            &setup_table,
+            true,
+            true,
+            None,
+        );
     }
 
     // Phase B: `focus_table` (and its parents) are populated; exercise trigger
@@ -1406,7 +1782,16 @@ fn generate_statement(
             .iter()
             .min_by_key(|t| plan.fk_depth.get(*t).copied().unwrap_or(0))
             .cloned()?;
-        return build_insert_statement(rng, imp, tracker, &root, true, true, None);
+        return build_insert_statement(
+            rng,
+            imp,
+            &plan.row_templates,
+            tracker,
+            &root,
+            true,
+            true,
+            None,
+        );
     }
 
     let active_table = if (tracker.row_count(focus_table) > 0 && rng.percent(65))
@@ -1453,6 +1838,7 @@ fn generate_statement(
         return build_insert_statement(
             rng,
             imp,
+            &plan.row_templates,
             tracker,
             &active_table,
             prefer_clean,
@@ -2052,7 +2438,8 @@ pub fn fuzz(
     let unread_rules = compiled.import.skipped.len();
     let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
     let mut cov = FuzzCoverage::new(&compiled);
-    let plan = FuzzPlan::build(&compiled, &opts.tables);
+    let mut plan = FuzzPlan::build(&compiled, &opts.tables);
+    plan.row_templates = solve_row_templates(file, sql_text, &compiled.import, deadline);
 
     let timeout_output = |scripts_run: usize,
                           statements_run: usize,

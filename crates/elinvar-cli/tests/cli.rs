@@ -6771,18 +6771,40 @@ fn w27_holds_warnings_fast_on_large_temporal_schema_at_scope_3() {
              or (some it: items | i = it and a = it.owner_id)\n\
            }\n\
          }\n\
+         fun manual_heard_reordered: set items_row -> accounts_row {\n\
+           { i: items_row, a: accounts_row |\n\
+             (i in items and a = i.owner_id)\n\
+             or (some f: followers | some s: shares |\n\
+               s.item_id = i and s.who = a and no s.ended\n\
+               and f.followed_id = s.sender_id and f.follower_id = a\n\
+               and ord_time_ord/lte[f.started_at, s.created_at])\n\
+           }\n\
+         }\n\
          assert ViewMatchesManual {\n\
            always (heard_shares = manual_heard)\n\
+         }\n\
+         assert ViewMatchesReordered {\n\
+           always (heard_shares = manual_heard_reordered)\n\
+         }\n\
+         assert ViewMatchesReorderedIff {\n\
+           always (all i: items_row, a: accounts_row | (i -> a in heard_shares) iff (i -> a in manual_heard_reordered))\n\
          }\n\
          assert ViewImpliesManual {\n\
            always (all i: items, a: accounts | (i -> a in heard_shares) implies (i -> a in manual_heard))\n\
          }\n\
          check ViewMatchesManual for 3\n\
+         check ViewMatchesReordered for 3\n\
+         check ViewMatchesReorderedIff for 3\n\
          check ViewImpliesManual for 3\n",
     )
     .unwrap();
 
-    for cmd in ["ViewMatchesManual", "ViewImpliesManual"] {
+    for cmd in [
+        "ViewMatchesManual",
+        "ViewMatchesReordered",
+        "ViewMatchesReorderedIff",
+        "ViewImpliesManual",
+    ] {
         let t0 = std::time::Instant::now();
         let (code, out) = elinvar(&[
             "check",
@@ -7008,6 +7030,72 @@ fn b61_ordered_time_column_plus_constant_offset_check() {
     assert_eq!(
         c_abad, 1,
         "B61 audit on > 28-day row must report violation: {o_abad}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b62_fuzz_synthesizes_rows_passing_multi_column_checks() {
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+    let dir = temp_dir("b62_fuzz_multi_col_checks");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE policies (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE accounts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           role TEXT NOT NULL CHECK (role IN ('listener', 'adult', 'student', 'client', 'child', 'school_admin')),\n\
+           sponsor_id INTEGER REFERENCES accounts(id),\n\
+           policy_id INTEGER REFERENCES policies(id),\n\
+           policy_since INTEGER,\n\
+           CHECK (role NOT IN ('student', 'client', 'child', 'school_admin') OR sponsor_id IS NOT NULL),\n\
+           CHECK ((sponsor_id IS NULL AND role <> 'listener') = (policy_id IS NOT NULL)),\n\
+           CHECK ((policy_id IS NULL) = (policy_since IS NULL))\n\
+         );\n\
+         CREATE TABLE takes (\n\
+           id INTEGER PRIMARY KEY,\n\
+           author_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           note TEXT NOT NULL\n\
+         );\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--tables",
+        "takes",
+        "--scripts",
+        "20",
+        "--length",
+        "10",
+        "--seed",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "B62 fuzz must agree with sqlite3: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "agreed", "{out}");
+    let acc_rows = v["rows_inserted"]["accounts"].as_u64().unwrap_or(0);
+    let takes_rows = v["rows_inserted"]["takes"].as_u64().unwrap_or(0);
+    assert!(
+        acc_rows > 0,
+        "B62 fuzz must insert rows into accounts past multi-column CHECKs: {out}"
+    );
+    assert!(
+        takes_rows > 0,
+        "B62 fuzz must reach child table takes below accounts: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

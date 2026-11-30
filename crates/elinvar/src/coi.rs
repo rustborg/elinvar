@@ -817,6 +817,169 @@ fn split_and(f: &Formula, out: &mut Vec<Formula>) {
 /// quantifiers (`all x: D | A and B` <=> `(all x: D | A) and (all x: D | B)`),
 /// so bundled per-table column constraints (`*_domain`, `*_checks`) separate
 /// into per-column conjuncts (W27).
+/// W27: Decomposes a single-state check assertion (`A = B`, `A in B`, `P iff Q`,
+/// `all x | (P1 or P2) implies Q`) into logically equivalent smaller obligations
+/// so negated set equalities over `Comprehension`s (such as SQL views compared
+/// against written-out queries) are Skolemized per arm instead of building an
+/// N^k disjunction grid.
+fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
+    use elinvar_logic::{Decl, DeclMult, Variable};
+
+    const MAX_OBLIGATIONS: usize = 32;
+
+    fn tuple_in_expr(vars: &[Variable], target: &Expr) -> Formula {
+        match target.kind() {
+            ExprKind::Binary(BinaryOp::Union, a, b) => {
+                tuple_in_expr(vars, a).or(&tuple_in_expr(vars, b))
+            }
+            ExprKind::Comprehension(decls, body)
+                if decls.len() == vars.len() && decls.iter().all(|d| d.mult == DeclMult::One) =>
+            {
+                let mut guards = Vec::with_capacity(decls.len() + 1);
+                let mut map = Vec::with_capacity(decls.len());
+                for (d, v) in decls.iter().zip(vars.iter()) {
+                    let ve = Expr::variable(v);
+                    guards.push(ve.is_in(&d.expr));
+                    map.push((d.var.clone(), ve));
+                }
+                let mut memo = BTreeMap::new();
+                let inst_body = crate::skolem::substitute_formula(body, &map, &mut memo);
+                guards.push(inst_body);
+                Formula::and_all(guards)
+            }
+            _ => {
+                let mut iter = vars.iter().map(Expr::variable);
+                let first = iter.next().expect("non-empty vars");
+                let tup = iter.fold(first, |acc, v| acc.product(&v));
+                tup.is_in(target)
+            }
+        }
+    }
+
+    fn has_comprehension(e: &Expr) -> bool {
+        match e.kind() {
+            ExprKind::Comprehension(_, _) => true,
+            ExprKind::Binary(BinaryOp::Union, a, b) => has_comprehension(a) || has_comprehension(b),
+            _ => false,
+        }
+    }
+
+    fn unfold_subset(lhs: &Expr, rhs: &Expr, out: &mut Vec<Formula>) {
+        if out.len() >= MAX_OBLIGATIONS {
+            out.push(lhs.is_in(rhs));
+            return;
+        }
+        match lhs.kind() {
+            ExprKind::Binary(BinaryOp::Union, a, b) => {
+                unfold_subset(a, rhs, out);
+                unfold_subset(b, rhs, out);
+            }
+            ExprKind::Comprehension(decls, body)
+                if !decls.is_empty() && decls.iter().all(|d| d.mult == DeclMult::One) =>
+            {
+                let fresh_vars: Vec<Variable> = decls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| Variable::new(format!("__eq{i}_{}", d.var.name())))
+                    .collect();
+                let mut map = Vec::with_capacity(decls.len());
+                let mut fresh_decls = Vec::with_capacity(decls.len());
+                for (d, fv) in decls.iter().zip(fresh_vars.iter()) {
+                    map.push((d.var.clone(), Expr::variable(fv)));
+                    fresh_decls.push(Decl::new(fv, &d.expr));
+                }
+                let mut memo = BTreeMap::new();
+                let lhs_body = crate::skolem::substitute_formula(body, &map, &mut memo);
+                let rhs_mem = tuple_in_expr(&fresh_vars, rhs);
+                let imp = Formula::all(fresh_decls, &lhs_body.implies(&rhs_mem));
+                decompose_inner(&imp, out);
+            }
+            _ => out.push(lhs.is_in(rhs)),
+        }
+    }
+
+    fn extract_var_tuple(e: &Expr, out: &mut Vec<Variable>) -> bool {
+        match e.kind() {
+            ExprKind::Variable(v) => {
+                out.push(v.clone());
+                true
+            }
+            ExprKind::Binary(BinaryOp::Product, a, b) => {
+                extract_var_tuple(a, out) && extract_var_tuple(b, out)
+            }
+            _ => false,
+        }
+    }
+
+    fn unfold_membership(f: &Formula) -> Formula {
+        if let FormulaKind::Subset(lhs, rhs) = f.kind()
+            && has_comprehension(rhs)
+        {
+            let mut vars = Vec::new();
+            if extract_var_tuple(lhs, &mut vars) && !vars.is_empty() {
+                return tuple_in_expr(&vars, rhs);
+            }
+        }
+        f.clone()
+    }
+
+    fn decompose_inner(f: &Formula, out: &mut Vec<Formula>) {
+        if out.len() >= MAX_OBLIGATIONS {
+            out.push(f.clone());
+            return;
+        }
+        match f.kind() {
+            FormulaKind::And(parts) => {
+                for p in parts {
+                    decompose_inner(p, out);
+                }
+            }
+            FormulaKind::Iff(a, b) => {
+                let ua = unfold_membership(a);
+                let ub = unfold_membership(b);
+                decompose_inner(&ua.implies(&ub), out);
+                decompose_inner(&ub.implies(&ua), out);
+            }
+            FormulaKind::Equal(a, b) if has_comprehension(a) || has_comprehension(b) => {
+                unfold_subset(a, b, out);
+                unfold_subset(b, a, out);
+            }
+            FormulaKind::Subset(a, b) if has_comprehension(a) => {
+                unfold_subset(a, b, out);
+            }
+            FormulaKind::Implies(a, b) => {
+                let ua = unfold_membership(a);
+                let ub = unfold_membership(b);
+                let mut lhs_arms = Vec::new();
+                split_or(&ua, &mut lhs_arms);
+                if lhs_arms.len() > 1 && out.len() + lhs_arms.len() <= MAX_OBLIGATIONS {
+                    for arm in lhs_arms {
+                        decompose_inner(&arm.implies(&ub), out);
+                    }
+                } else {
+                    out.push(ua.implies(&ub));
+                }
+            }
+            FormulaKind::Quantified(Quantifier::All, decls, body) => {
+                let mut sub = Vec::new();
+                decompose_inner(body, &mut sub);
+                if sub.len() > 1 && out.len() + sub.len() <= MAX_OBLIGATIONS {
+                    for s in sub {
+                        out.push(Formula::all(decls.clone(), &s));
+                    }
+                } else {
+                    out.push(f.clone());
+                }
+            }
+            _ => out.push(f.clone()),
+        }
+    }
+
+    let mut out = Vec::new();
+    decompose_inner(f, &mut out);
+    if out.is_empty() { vec![f.clone()] } else { out }
+}
+
 fn split_and_forall(f: &Formula, out: &mut Vec<Formula>) {
     match f.kind() {
         FormulaKind::And(fs) => {
@@ -1423,9 +1586,12 @@ where
         .filter(|i| !kept_var_rels.contains(i) && !fixed_const_rels.contains(i))
         .collect();
 
-    // Only engage when we actually drop unread relations or collapse a temporal
-    // check to 1 state.
-    if dropped_var_rels.is_empty() && !has_stutter_transition {
+    let obligations = decompose_check_obligations(&assert_body);
+
+    // Only engage when we actually drop unread relations, collapse a temporal
+    // check to 1 state, or decompose an equivalence/conjunction into smaller
+    // Skolemizable obligations (W27).
+    if dropped_var_rels.is_empty() && !has_stutter_transition && obligations.len() <= 1 {
         return Ok(None);
     }
 
@@ -1465,13 +1631,46 @@ where
     let mut single_opts = *opts;
     single_opts.steps = 1;
 
-    let mut reduced = check_with_solver(
-        &relaxed_bounds,
-        &relaxed_facts,
-        &assert_body,
-        &single_opts,
-        &mut *make_solver,
-    )?;
+    let mut reduced = if obligations.len() <= 1 {
+        let target = obligations.first().unwrap_or(&assert_body);
+        check_with_solver(
+            &relaxed_bounds,
+            &relaxed_facts,
+            target,
+            &single_opts,
+            &mut *make_solver,
+        )?
+    } else {
+        let mut combined_conflicts = 0u64;
+        let mut max_gates = 0usize;
+        let mut max_primary = 0u32;
+        let mut final_out: Option<Outcome> = None;
+        for ob in &obligations {
+            let mut out = check_with_solver(
+                &relaxed_bounds,
+                &relaxed_facts,
+                ob,
+                &single_opts,
+                &mut *make_solver,
+            )?;
+            combined_conflicts = combined_conflicts.saturating_add(out.stats.conflicts);
+            max_gates = max_gates.max(out.stats.gates);
+            max_primary = max_primary.max(out.stats.primary_variables);
+            if out.verdict != Verdict::Holds {
+                out.stats.conflicts = combined_conflicts;
+                out.stats.gates = max_gates;
+                out.stats.primary_variables = max_primary;
+                final_out = Some(out);
+                break;
+            }
+            final_out = Some(out);
+        }
+        let mut out = final_out.expect("obligations non-empty");
+        out.stats.conflicts = combined_conflicts;
+        out.stats.gates = max_gates;
+        out.stats.primary_variables = max_primary;
+        out
+    };
 
     let full_is_temporal = all_rels.iter().any(Relation::is_changing)
         || full_facts.is_temporal()

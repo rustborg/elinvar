@@ -30,6 +30,17 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed `B62` and `W27` (twelfth pass) in `ISSUES.md`:
+  - `B62`: added solver-guided row template synthesis (`solve_row_templates`) in
+    `elinvar fuzz`, using a tiny static 1-table slice per checked table (up to 6
+    diverse templates including a NULL-self-FK bootstrap template) so tables with
+    multi-column `CHECK` constraints accept rows reliably and fuzz reaches child
+    tables and guards below them.
+  - `W27`: added `decompose_check_obligations` in `try_check_single_state_relaxed`
+    to split set equalities (`A = B`), `iff`, and `UNION`-arm implications over
+    `Comprehension`s into Skolemizable per-arm obligations without building an
+    `N^k` comprehension grid.
+
 - 2026-11-30: closed `B61` in `ISSUES.md`:
   - `B61`: read constant integer offsets on ordered columns (`col + N` / `col - N`,
     including `CHECK (remove_after BETWEEN asked_at AND asked_at + 2419200)`) as
