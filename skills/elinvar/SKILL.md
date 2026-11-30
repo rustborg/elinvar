@@ -22,15 +22,24 @@ reading them one at a time does not find.
    fail on any unread rule; `--tables a,b` and `--only-ruled` to narrow large schemas).
 2. `elinvar check model.als --json` (pass `-` as any single file argument to read from
    stdin without writing a temp file). One call per check; nothing is kept between calls.
-   Add `--explain` to get the minimal unsatisfiable core of named facts when a check
-   gives `holds` or `vacuous`, or `--brief` to omit empty and ordering relations in text.
-3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`). On a
-   counterexample, read its `story`: the steps that break the promise, already shrunk to
-   the fewest atoms. Render it with `elinvar render result.json --mermaid` or replay a
-   schema counterexample on SQLite with `elinvar render result.json --sql`.
-4. Fix the design, or the model if it says something the design does not, and check
-   again. Compare two revisions directly with `elinvar diff old.als new.als --json`, or
-   two SQL schemas with `elinvar diff old.sql new.sql`.
+   Useful flags: `--explain` (minimal unsat core of facts and step guards, plus rules
+   unused by any check), `--induction [K]` (or `by induction [k] [using Q1, Q2]` in the
+   file, to prove `always P` for any number of steps within scope), `--climb --budget N`
+   (climb scopes automatically until a hole appears or budget runs out), `--summary`
+   (one compact table across all checks), and `--brief`.
+3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`,
+   `als.empty_by_type`, `model.trivial_holds`, `model.vacuous_premise`). On a
+   counterexample, read its `story`: the steps that break the promise and the failing
+   quantified witness, already shrunk to the fewest atoms. Render a result with
+   `elinvar render result.json --mermaid` or replay it on SQLite with
+   `elinvar render result.json --sql`, or draw a model's signatures and steps with
+   `elinvar render model.als --mermaid`.
+4. Generate step-reachability and per-guard refusal tests with
+   `elinvar tests model.als --sql`, verify real traces or SQL scripts against the model
+   with `elinvar accepts model.als trace.sql`, enumerate all non-isomorphic instances with
+   `elinvar run model.als --all` (or shrink one with `elinvar run model.als --shrink`),
+   and compare revisions with `elinvar diff old.als new.als` (or `--of FUN` to compare
+   one function/query, or `elinvar diff old.sql new.sql`).
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.
@@ -40,6 +49,7 @@ Ask questions about a counterexample without solving again:
 | Verdict | Means | Exit status |
 |---|---|---|
 | `holds` | no counterexample up to the scope searched. Evidence, not proof: a larger case might break it | 0 |
+| `proved` | proved for any number of steps within the scope by k-induction (`by induction` / `--induction`) | 0 |
 | `found` | `run` found an instance | 0 |
 | `counterexample` | a case that breaks the promise, refereed and shrunk | 1 |
 | `none` | `run` found no instance up to the scope | 1 |
@@ -82,14 +92,15 @@ check NoLeak for 3 but 6 steps
 The subset: signatures (`abstract`, `one`, `lone`, `some`, `extends`, `in`, `var`,
 `enum`), fields with multiplicities, arrows, sequences (`seq T`, `seq/Int`, `for N seq`),
 and type-resolved overloading, facts, predicates and functions, assertions, `run` and
-`check` with scopes, bitwidths (`for 5 Int`), steps, and `expect`; the operators of
+`check` with scopes, bitwidths (`for 5 Int`), steps, `by induction [k] [using Q1, Q2]`,
+and `expect` (exit status follows `expect` when set); the operators of
 relational logic (`. -> + - & ++ <: :> ~ ^ * []`), bounded wrapping integers (`#`, `Int`,
 `int`, `sum`, comparisons, `int/max`, `int/min`, `int/next`, `int/prev`, `prevs`,
 `nexts`, and `util/integer`), sequences (`util/sequniv` operations: `elems`, `inds`,
 `first`, `last`, `rest`, `butlast`, `add`, `delete`, `insert`, `setAt`, `subseq`,
 `append`, `hasDups`, `isEmpty`, `idxOf`, `lastIdxOf`, `indsOf`, `afterLastIdx`,
 `maxIdx`, `minIdx`), quantifiers, `let`, comprehension, `open` (`util/ordering`,
-`util/relation`, `util/graph`, `util/boolean`, `util/sequniv`, and local `.als` modules
+`util/relation`, `util/graph`, `util/boolean`, `util/history`, `util/sequniv`, and local `.als` modules
 beside the file), and the temporal operators (`always eventually after before
 historically once until releases since triggered` and `'`).
 Not read: strings, unbounded `1.. steps`, `sum disj`, recursive predicates or functions,

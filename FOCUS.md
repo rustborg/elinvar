@@ -30,6 +30,20 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-29: closed every second-pass item in `ISSUES.md` (`B8`-`B11`, `N9`-`N16`,
+  `W9`-`W16`): fixed single-state temporal checks (`1 steps`), SQL `enum` aliases,
+  and non-rule SQL statements (`ignored` vs `skipped`); added `als.empty_by_type`,
+  `model.trivial_holds`, and `model.vacuous_premise` warnings; extended SQL trigger
+  translation (`JOIN`, scalar subqueries, `IN (SELECT ...)`, `ORDER BY ... LIMIT 1`,
+  `min`/`max`, `ifnull`/`coalesce`, `CASE WHEN`, summed booleans, exact stop position);
+  added k-induction (`by induction [k] [using Q1, Q2]`, `Verdict::Proved`,
+  `check --induction`); added per-step / per-guard unsat cores and `unused by any check:`
+  summaries; added `same_T` frame helpers and sound cone-of-influence reduction; added
+  `elinvar tests` (step reachability and per-guard refusal test generation),
+  `elinvar accepts` (trace JSON and SQL DML replay), `elinvar run --all` / `--shrink`,
+  `elinvar diff --of FUN`, `elinvar check --climb` / `--summary`, `elinvar render model.als`,
+  failing witness reporting (`broken_witness`), `expect`-aware exit codes, and the
+  `util/history[Tick]` module and guide page.
 - 2026-11-29: closed every issue from first real SQLite schema use (`ISSUES.md`): fixed
   SQL 3-valued `CHECK` logic, paired-column string resolution, FK-vs-PK comparisons,
   auto-sized `Int` bitwidth and `util/ordering` promotion for comparison-only columns,

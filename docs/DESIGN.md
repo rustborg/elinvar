@@ -649,14 +649,23 @@ arguments (AGENTS.md law 32):
 ```
 elinvar check sharing.als                    every check in the file
 elinvar check sharing.als NotesNeedAccess    one of them
-elinvar check sharing.als --explain          with minimal unsat-core facts on holds/vacuous
-elinvar run sharing.als show --scope 4 --brief
-                                             find an instance, showing only non-empty relations
+elinvar check sharing.als --explain          with minimal unsat-core facts/guards on holds/proved/vacuous
+elinvar check sharing.als --induction        prove `always P` for any number of steps by k-induction
+elinvar check sharing.als --climb --budget 100000
+                                             climb scopes under budget until a hole or budget runs out
+elinvar check sharing.als --summary          one compact Markdown table across all checks
+elinvar run sharing.als show --shrink --brief
+                                             find a shrunk instance, omitting empty relations
+elinvar run sharing.als show --all --sql     enumerate all non-isomorphic instances up to scope
+elinvar tests sharing.als --sql              generate step reachability and per-guard refusal tests
+elinvar accepts sharing.als trace.sql        check whether a trace JSON or SQL script is allowed
 elinvar eval sharing.als result.json 'Item.shared' --state 2
 elinvar diff old.als new.als --json          compare two design revisions (or two `.sql` schemas)
+elinvar diff old.als new.als --of visible    compare one function or query between two models
 elinvar import schema.sql --strict --temporal
                                              turn SQL DDL (and triggers) into an Alloy 6 model
 elinvar render result.json --sql             render an instance or trace as DOT, Mermaid, or SQL
+elinvar render sharing.als --mermaid         render a model's signatures, fields, and steps
 elinvar explain arity.mismatch               an error code, in full
 elinvar explain schema:result                a schema
 elinvar serve --mcp                          the same verbs as MCP tools
@@ -832,7 +841,7 @@ shrunk to.
 ### 9.7 MCP
 
 `elinvar serve --mcp` offers the verbs of [section 9.3](#93-the-command-line) as tools over stdio:
-`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `explain`. On `initialize`, it returns
+`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `tests`, `accepts`, `explain`. On `initialize`, it returns
 concise `instructions` and advertises `resources` (`skill://elinvar/SKILL.md` and
 `elinvar://schema/result-v1.json`) served via `resources/list` and `resources/read` from the
 embedded copies in the binary. Each tool takes model text or result JSON and options and returns
