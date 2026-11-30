@@ -904,7 +904,7 @@ pub fn run_all(
     }
 }
 
-/// Options for `elinvar tests` (N11, B16, N21).
+/// Options for `elinvar tests` (N11, B16, N21, N23).
 #[derive(Clone, Debug, Default)]
 pub struct TestsOptions {
     pub as_sql: bool,
@@ -912,6 +912,8 @@ pub struct TestsOptions {
     pub with_referencing: bool,
     pub sample_values: std::collections::BTreeMap<String, Vec<String>>,
     pub allow_dead: Vec<String>,
+    /// Optional sidecar Alloy text (`--with promises.als`) appended after SQL import (N23).
+    pub extra_als: Option<String>,
 }
 
 /// Extracts `-- expect-dead: step1, step2` pragmas from Alloy or SQL comments (B16).
@@ -1091,12 +1093,20 @@ pub fn tests_with_options(
                 entry.push(tgt_alloy);
             }
         }
-        match read_model("tests", file, &imp.model, false) {
+        let combined_als = match &opts.extra_als {
+            Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
+            _ => imp.model,
+        };
+        match read_model("tests", file, &combined_als, false) {
             Ok(m) => m,
             Err(out) => return out,
         }
     } else {
-        match read_model("tests", file, text, allow_local_modules) {
+        let combined_als = match &opts.extra_als {
+            Some(extra) if !extra.trim().is_empty() => format!("{text}\n{extra}\n"),
+            _ => text.to_string(),
+        };
+        match read_model("tests", file, &combined_als, allow_local_modules) {
             Ok(m) => m,
             Err(out) => return out,
         }
@@ -1106,6 +1116,13 @@ pub fn tests_with_options(
         sample_values.insert(k.to_ascii_lowercase(), v.clone());
     }
     let mut allow_dead = parse_expect_dead_pragmas(text);
+    if let Some(extra) = &opts.extra_als {
+        for d in parse_expect_dead_pragmas(extra) {
+            if !allow_dead.iter().any(|x| x == &d) {
+                allow_dead.push(d);
+            }
+        }
+    }
     for d in &opts.allow_dead {
         if !allow_dead.iter().any(|x| x == d) {
             allow_dead.push(d.clone());
@@ -1229,12 +1246,34 @@ pub fn tests_with_options(
 /// `accepts`: checks whether a trace JSON or SQL DML script is allowed by the
 /// model and whether every `check` promise holds along it (N12).
 pub fn accepts(file: &str, text: &str, trace_text: &str) -> Output {
-    accepts_with_modules(file, text, trace_text, true)
+    accepts_with_modules(file, text, trace_text, true, None, &[], false)
 }
 
 /// `accepts` on inline model text (stdin or MCP), without reading local modules.
 pub fn accepts_inline(file: &str, text: &str, trace_text: &str) -> Output {
-    accepts_with_modules(file, text, trace_text, false)
+    accepts_with_modules(file, text, trace_text, false, None, &[], false)
+}
+
+/// `accepts` with optional sidecar Alloy promises (`--with`) and SQL `--tables`
+/// slicing (N23).
+pub fn accepts_with_options(
+    file: &str,
+    text: &str,
+    trace_text: &str,
+    allow_local_modules: bool,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
+) -> Output {
+    accepts_with_modules(
+        file,
+        text,
+        trace_text,
+        allow_local_modules,
+        extra_als,
+        tables,
+        with_referencing,
+    )
 }
 
 #[derive(Default)]
@@ -1254,17 +1293,27 @@ fn accepts_with_modules(
     text: &str,
     trace_text: &str,
     allow_local_modules: bool,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
 ) -> Output {
     let (model, meta) = if file.ends_with(".sql") {
         let imp = match elinvar_als::import_sql_with(
             file,
             text,
-            &elinvar_als::SqlImportOptions::new().temporal(true),
+            &elinvar_als::SqlImportOptions::new()
+                .temporal(true)
+                .tables(tables.to_vec())
+                .with_referencing(with_referencing),
         ) {
             Ok(i) => i,
             Err(errors) => return error_output("accepts", errors),
         };
-        let m = match read_model("accepts", file, &imp.model, false) {
+        let combined = match extra_als {
+            Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
+            _ => imp.model,
+        };
+        let m = match read_model("accepts", file, &combined, false) {
             Ok(m) => m,
             Err(out) => return out,
         };
@@ -1280,7 +1329,11 @@ fn accepts_with_modules(
         };
         (m, meta)
     } else {
-        let m = match read_model("accepts", file, text, allow_local_modules) {
+        let combined = match extra_als {
+            Some(extra) if !extra.trim().is_empty() => format!("{text}\n{extra}\n"),
+            _ => text.to_string(),
+        };
+        let m = match read_model("accepts", file, &combined, allow_local_modules) {
             Ok(m) => m,
             Err(out) => return out,
         };
@@ -3288,6 +3341,59 @@ pub fn diff_inline(
     diff_with_modules(old_file, old_text, false, new_file, new_text, false, over)
 }
 
+/// Imports a `.sql` schema (with optional `--tables` / `--with-referencing`
+/// slicing) and appends sidecar Alloy text (`--with promises.als`), stripping
+/// the auto-generated `run Show {}` line when the sidecar provides its own
+/// commands (N23).
+pub fn compose_sql_model_text(
+    verb: &'static str,
+    file: &str,
+    sql: &str,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
+) -> Result<String, Output> {
+    let als_uses_time = extra_als.is_some_and(|s| {
+        s.contains("always")
+            || s.contains("eventually")
+            || s.contains("after")
+            || s.contains(" steps")
+            || s.contains("induction")
+            || s.contains('\'')
+            || s.contains("insert_")
+            || s.contains("update_")
+            || s.contains("delete_")
+    });
+    let temporal = sql_has_triggers(sql) || als_uses_time;
+    let imp = elinvar_als::import_sql_with(
+        file,
+        sql,
+        &elinvar_als::SqlImportOptions::new()
+            .temporal(temporal)
+            .from_empty(temporal)
+            .tables(tables.to_vec())
+            .with_referencing(with_referencing),
+    )
+    .map_err(|e| error_output(verb, e))?;
+    let mut body = imp.model;
+    if let Some(extra) = extra_als
+        && !extra.trim().is_empty()
+    {
+        if extra.contains("run ") || extra.contains("check ") {
+            let trimmed: Vec<&str> = body
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("run Show {"))
+                .collect();
+            body = trimmed.join("\n");
+            body.push('\n');
+        }
+        body.push('\n');
+        body.push_str(extra);
+        body.push('\n');
+    }
+    Ok(body)
+}
+
 fn is_sql_path(path: &str) -> bool {
     path.rsplit('.')
         .next()
@@ -3312,7 +3418,7 @@ fn sql_has_triggers(sql: &str) -> bool {
 /// - compares unread (`skipped`) rules as normalized text: rules identical in both
 ///   schemas are returned in `unchanged_skipped` instead of stopping the diff;
 /// - stops with `sql.skipped` only on unread rules that differ between schemas.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn import_sql_pair_for_diff(
     old_file: &str,
     old_sql: &str,
@@ -3320,6 +3426,7 @@ fn import_sql_pair_for_diff(
     new_sql: &str,
     tables: &[String],
     with_referencing: bool,
+    extra_als: Option<&str>,
 ) -> Result<
     (
         AlsModel,
@@ -3466,10 +3573,16 @@ fn import_sql_pair_for_diff(
         return Err(error_output("diff", differing_errors));
     }
 
-    let old_model =
-        elinvar_als::read(old_file, &old_imp.model).map_err(|e| error_output("diff", e))?;
-    let new_model =
-        elinvar_als::read(new_file, &new_imp.model).map_err(|e| error_output("diff", e))?;
+    let old_als = match extra_als {
+        Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", old_imp.model),
+        _ => old_imp.model,
+    };
+    let new_als = match extra_als {
+        Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", new_imp.model),
+        _ => new_imp.model,
+    };
+    let old_model = elinvar_als::read(old_file, &old_als).map_err(|e| error_output("diff", e))?;
+    let new_model = elinvar_als::read(new_file, &new_als).map_err(|e| error_output("diff", e))?;
     let mut sample_values = old_imp.sample_values;
     for (k, v) in new_imp.sample_values {
         sample_values.entry(k).or_insert(v);
@@ -3515,7 +3628,7 @@ pub fn diff_with_modules(
 }
 
 /// Like [`diff_with_modules`], supporting `--tables` / `--with-referencing`
-/// when comparing two `.sql` schemas (N20).
+/// when comparing two `.sql` schemas (N20) and optional `--with` Alloy text (N23).
 #[allow(clippy::too_many_arguments)]
 pub fn diff_with_options(
     old_file: &str,
@@ -3528,6 +3641,35 @@ pub fn diff_with_options(
     with_referencing: bool,
     over: Overrides,
 ) -> Output {
+    diff_with_options_and_extra(
+        old_file,
+        old_text,
+        old_local,
+        new_file,
+        new_text,
+        new_local,
+        tables,
+        with_referencing,
+        None,
+        over,
+    )
+}
+
+/// Like [`diff_with_options`], also appending optional `--with` Alloy sidecar
+/// text to both models (N23).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_with_options_and_extra(
+    old_file: &str,
+    old_text: &str,
+    old_local: bool,
+    new_file: &str,
+    new_text: &str,
+    new_local: bool,
+    tables: &[String],
+    with_referencing: bool,
+    extra_als: Option<&str>,
+    over: Overrides,
+) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
     let (old_model, new_model, unchanged_skipped, sample_values, sliced_tables) = if sql_mode {
         match import_sql_pair_for_diff(
@@ -3537,16 +3679,25 @@ pub fn diff_with_options(
             new_text,
             tables,
             with_referencing,
+            extra_als,
         ) {
             Ok(res) => res,
             Err(out) => return out,
         }
     } else {
-        let om = match read_model("diff", old_file, old_text, old_local) {
+        let o_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
+            _ => old_text.to_string(),
+        };
+        let n_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
+            _ => new_text.to_string(),
+        };
+        let om = match read_model("diff", old_file, &o_src, old_local) {
             Ok(m) => m,
             Err(out) => return out,
         };
-        let nm = match read_model("diff", new_file, new_text, new_local) {
+        let nm = match read_model("diff", new_file, &n_src, new_local) {
             Ok(m) => m,
             Err(out) => return out,
         };
@@ -3656,6 +3807,25 @@ pub fn diff_of_with_modules(
     fun_name: &str,
     over: Overrides,
 ) -> Output {
+    diff_of_with_extra(
+        old_file, old_text, old_local, new_file, new_text, new_local, fun_name, None, over,
+    )
+}
+
+/// Like [`diff_of_with_modules`], also appending optional `--with` Alloy sidecar
+/// text to both models (N23).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_of_with_extra(
+    old_file: &str,
+    old_text: &str,
+    old_local: bool,
+    new_file: &str,
+    new_text: &str,
+    new_local: bool,
+    fun_name: &str,
+    extra_als: Option<&str>,
+    over: Overrides,
+) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
     let mut sample_values = std::collections::BTreeMap::new();
     let (old_model, old_expr, new_model, new_expr) = if sql_mode {
@@ -3677,16 +3847,32 @@ pub fn diff_of_with_modules(
         for (k, v) in new_imp.sample_values {
             sample_values.entry(k).or_insert(v);
         }
-        let (om, oe) = match elinvar_als::read_with_function(old_file, &old_imp.model, fun_name) {
+        let o_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", old_imp.model),
+            _ => old_imp.model,
+        };
+        let n_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", new_imp.model),
+            _ => new_imp.model,
+        };
+        let (om, oe) = match elinvar_als::read_with_function(old_file, &o_src, fun_name) {
             Ok(pair) => pair,
             Err(e) => return error_output("diff", e),
         };
-        let (nm, ne) = match elinvar_als::read_with_function(new_file, &new_imp.model, fun_name) {
+        let (nm, ne) = match elinvar_als::read_with_function(new_file, &n_src, fun_name) {
             Ok(pair) => pair,
             Err(e) => return error_output("diff", e),
         };
         (om, oe, nm, ne)
     } else {
+        let o_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
+            _ => old_text.to_string(),
+        };
+        let n_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
+            _ => new_text.to_string(),
+        };
         let read_side = |file: &str, text: &str, local: bool| {
             if local {
                 let loader = |module: &str| {
@@ -3699,11 +3885,11 @@ pub fn diff_of_with_modules(
                     .map_err(|e| error_output("diff", e))
             }
         };
-        let (om, oe) = match read_side(old_file, old_text, old_local) {
+        let (om, oe) = match read_side(old_file, &o_src, old_local) {
             Ok(pair) => pair,
             Err(out) => return out,
         };
-        let (nm, ne) = match read_side(new_file, new_text, new_local) {
+        let (nm, ne) = match read_side(new_file, &n_src, new_local) {
             Ok(pair) => pair,
             Err(out) => return out,
         };

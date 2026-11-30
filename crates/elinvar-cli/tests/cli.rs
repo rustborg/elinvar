@@ -3002,3 +3002,135 @@ fn sql_views_and_named_queries_as_functions_and_diff_of_n22() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sidecar_promises_and_queries_with_flag_n23() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n23_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1)));\n\
+         CREATE TRIGGER no_reopen BEFORE UPDATE ON accounts WHEN OLD.closed = 1 AND NEW.closed = 0 BEGIN\n\
+           SELECT RAISE(ABORT, 'cannot reopen');\n\
+         END;\n\
+         CREATE TRIGGER no_del BEFORE DELETE ON accounts BEGIN\n\
+           SELECT RAISE(ABORT, 'append only');\n\
+         END;\n",
+    )
+    .unwrap();
+
+    let queries = dir.join("queries.sql");
+    std::fs::write(
+        &queries,
+        "-- name: open_accounts\n\
+         SELECT id FROM accounts WHERE closed = 0;\n",
+    )
+    .unwrap();
+
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "-- expect-dead: delete_accounts\n\
+         assert ClosedStaysClosed {\n\
+           always (all a: accounts | int[a.closed] = 1 implies (a in accounts' and int[a.closed'] = 1))\n\
+         }\n\
+         assert OpenViewConsistent {\n\
+           always (all a: open_accounts | int[a.closed] = 0)\n\
+         }\n\
+         check ClosedStaysClosed for 2 but 4 steps\n\
+         check OpenViewConsistent for 2 but 4 steps\n",
+    )
+    .unwrap();
+
+    // 1. `check schema.sql --with queries.sql --with promises.als` holds without saving any .als!
+    let (cc, chk_out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        queries.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "N23 check --with failed: {chk_out}");
+    let cv: Value = serde_json::from_str(&chk_out).unwrap();
+    let arr = cv.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{chk_out}");
+    assert_eq!(arr[0]["verdict"], "holds");
+    assert_eq!(arr[1]["verdict"], "holds");
+
+    // 2. `tests schema.sql --with queries.sql --with promises.als` reads `-- expect-dead: delete_accounts` from sidecar!
+    let (tc, t_out) = elinvar(&[
+        "tests",
+        schema.to_str().unwrap(),
+        "--with",
+        queries.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(tc, 0, "N23 tests --with failed: {t_out}");
+    let tv: Value = serde_json::from_str(&t_out).unwrap();
+    assert_eq!(
+        tv["expected_dead_steps"],
+        serde_json::json!(["delete_accounts"]),
+        "{t_out}"
+    );
+
+    // 3. `accepts schema.sql flow.sql --with queries.sql --with promises.als` checks the sidecar promises!
+    let flow = dir.join("flow.sql");
+    std::fs::write(
+        &flow,
+        "INSERT INTO accounts (id, closed) VALUES (1, 0);\n\
+         UPDATE accounts SET closed = 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (ac, a_out) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        flow.to_str().unwrap(),
+        "--with",
+        queries.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac, 0, "N23 accepts --with failed: {a_out}");
+    let av: Value = serde_json::from_str(&a_out).unwrap();
+    assert_eq!(av["allowed"], true);
+    assert_eq!(av["all_checks_hold"], true);
+    assert_eq!(av["checks"].as_array().unwrap().len(), 2, "{a_out}");
+
+    // 4. `run schema.sql --with queries.sql --all --sql --limit 3` enumerates small SQL DBs!
+    let (rc, r_out) = elinvar(&[
+        "run",
+        schema.to_str().unwrap(),
+        "--with",
+        queries.to_str().unwrap(),
+        "--all",
+        "--sql",
+        "--scope",
+        "1",
+        "--steps",
+        "2",
+        "--limit",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(rc, 0, "N23 run --all --sql on schema.sql failed: {r_out}");
+    let rv: Value = serde_json::from_str(&r_out).unwrap();
+    assert!(rv["count"].as_u64().unwrap() >= 1, "{r_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

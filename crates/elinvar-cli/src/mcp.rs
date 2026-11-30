@@ -303,6 +303,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 with_referencing: opt_bool(args, "with_referencing")?,
                 sample_values: std::collections::BTreeMap::new(),
                 allow_dead,
+                extra_als: None,
             };
             Ok(verbs::tests_with_options(
                 fname,

@@ -37,10 +37,11 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N]
+    "elinvar check FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N]
 
-Runs every `check` command of FILE, an Alloy 6 model in the subset of LOGIC.md
-section 15, or only the one named NAME (its label, or the assertion it checks).
+Runs every `check` command of FILE (an Alloy 6 model, or a `.sql` schema paired
+with `--with promises.als`), or only the one named NAME (its label, or the
+assertion it checks).
 
 Each result says one of:
   holds           no counterexample up to the scope searched; a larger case might
@@ -52,29 +53,33 @@ Each result says one of:
   unknown         the budget ran out first; the note says what is known
 
 flags:
-  --json          print the result as JSON (schema: `elinvar explain schema:result`);
-                  one result is an object, several are an array
-  --explain       on holds, proved, or vacuous checks, extract the minimal unsat core
-                  of rules that established the verdict
-  --brief         omit empty relations and ordering helpers from text output
-  --summary       print one compact Markdown table across all checks (and JSON summary)
-  --climb         climb scopes automatically under the conflict budget until a hole is
-                  found or the budget runs out
-  --induction [K] prove `always P` for any number of steps by k-induction (default K=1);
-                  falls back to bounded traces if the inductive step does not close
-  --scope N       the scope of every top-level signature the command does not name
-  --steps N       at most N states in a trace
-  --budget N      at most N solver conflicts per solve (default 10000000)
+  --with FILE          append sidecar `.als` promises or `.sql` views/queries (repeatable)
+  --tables A,B         for a `.sql` schema, import only these tables and their FK targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --json               print the result as JSON (schema: `elinvar explain schema:result`);
+                       one result is an object, several are an array
+  --explain            on holds, proved, or vacuous checks, extract the minimal unsat core
+                       of rules that established the verdict
+  --brief              omit empty relations and ordering helpers from text output
+  --summary            print one compact Markdown table across all checks (and JSON summary)
+  --climb              climb scopes automatically under the conflict budget until a hole is
+                       found or the budget runs out
+  --induction [K]      prove `always P` for any number of steps by k-induction (default K=1);
+                       falls back to bounded traces if the inductive step does not close
+  --scope N            the scope of every top-level signature the command does not name
+  --steps N            at most N states in a trace
+  --budget N           at most N solver conflicts per solve (default 10000000)
 
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
+    "elinvar run FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
 
-Runs every `run` command of FILE, or only the one named NAME (its label, or the
-predicate it runs), and shows an instance of the facts and the predicate, or says
-there is none up to the scope.
+Runs every `run` command of FILE (an Alloy 6 model or `.sql` schema), or only
+the one named NAME (its label, or the predicate it runs), and shows an instance
+of the facts and the predicate, or says there is none up to the scope.
 
+With `--with FILE`, appends sidecar `.als` predicates/commands or `.sql` views.
 With `--shrink`, shrinks the found instance to the fewest atoms and tuples.
 With `--all`, enumerates every non-isomorphic instance up to the scope (capped at
 `--limit N`, default 1000). With `--sql`, renders each instance as SQL inserts.
@@ -82,7 +87,7 @@ With `--all`, enumerates every non-isomorphic instance up to the scope (capped a
 exit status: 0 found; 1 none; 2 unknown; 3 errors.";
 
 const TESTS_HELP: &str =
-    "elinvar tests FILE [--json] [--sql] [--tables A,B [--with-referencing]] [--values SPEC] [--allow-dead S1,S2] [--scope N] [--steps N] [--budget N]
+    "elinvar tests FILE [--with FILE] [--json] [--sql] [--tables A,B [--with-referencing]] [--values SPEC] [--allow-dead S1,S2] [--scope N] [--steps N] [--budget N]
 
 Generates step reachability and per-guard refusal tests from a model with steps
 (or a `.sql` schema, imported with `--temporal --from-empty`):
@@ -94,6 +99,7 @@ In text mode, each test is printed as soon as it finishes; `--budget N` bounds
 each test individually and names any unfinished tests at the end.
 
 flags:
+  --with FILE          append sidecar `.als` promises/pragmas or `.sql` views (repeatable)
   --sql                render each test case as an executable SQL replay script
   --tables A,B         for a `.sql` schema, test only these tables and their FK targets
   --with-referencing   with `--tables`, also include tables pointing into the slice
@@ -106,23 +112,24 @@ flags:
 
 exit status: 0 all steps reachable (or expected dead) and all guards decide; 1 unexpected dead step or unreachable guard; 2 not reached within steps or unknown; 3 errors.";
 
-const ACCEPTS_HELP: &str = "elinvar accepts FILE TRACE [--json]
+const ACCEPTS_HELP: &str =
+    "elinvar accepts FILE TRACE [--with FILE] [--tables A,B [--with-referencing]] [--json]
 
 Checks whether TRACE (a result/trace JSON file, or a SQL script of INSERT/UPDATE/DELETE
 statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether every
-`check` promise in FILE holds along it.
+`check` promise in FILE (and any `--with` sidecar) holds along it.
 
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N]
+    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
-`.sql` schemas (including triggers when present; unread rules identical on both
-sides are listed once under `unchanged_skipped`, while changed unread rules stop
-with `sql.skipped`). Finds a minimal shrunk instance or trace allowed by OLD and
-forbidden by NEW (tightened), and one allowed by NEW and forbidden by OLD
-(loosened).
+`.sql` schemas (including triggers and views when present; unread rules identical
+on both sides are listed once under `unchanged_skipped`, while changed unread
+rules stop with `sql.skipped`). Finds a minimal shrunk instance or trace allowed
+by OLD and forbidden by NEW (tightened), and one allowed by NEW and forbidden by
+OLD (loosened).
 
 With `--of FUN`, compares the tuples returned by function or query FUN across
 cases allowed by both models, showing tuples lost or gained by NEW.
@@ -135,7 +142,8 @@ Verdicts:
   unknown     the budget ran out first
 
 flags:
-  --of FUN             compare one function, parameterized predicate, or expression
+  --with FILE          append sidecar `.als` or `.sql` views/queries to both sides (repeatable)
+  --of FUN             compare one function, view, parameterized predicate, or expression
   --tables A,B         for `.sql` schemas, compare only these tables plus their FK
                        and trigger targets
   --with-referencing   with `--tables`, also include tables pointing into the slice
@@ -147,7 +155,7 @@ flags:
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 
 const IMPORT_HELP: &str =
-    "elinvar import FILE [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
+    "elinvar import FILE [--with FILE] [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
 
 Reads SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL,
 UNIQUE, FOREIGN KEY / REFERENCES, CHECK constraints, and with `--temporal`,
@@ -225,6 +233,7 @@ struct Args {
     temporal: bool,
     from_empty: bool,
     tables: Vec<String>,
+    with_files: Vec<String>,
     with_referencing: bool,
     only_ruled: bool,
     values: Vec<String>,
@@ -248,6 +257,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         temporal: false,
         from_empty: false,
         tables: Vec::new(),
+        with_files: Vec::new(),
         with_referencing: false,
         only_ruled: false,
         values: Vec::new(),
@@ -287,6 +297,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--strict" => a.strict = true,
             "--temporal" => a.temporal = true,
             "--from-empty" => a.from_empty = true,
+            "--with" => {
+                let path = it.next().ok_or("--with needs a file path")?;
+                a.with_files.push(path.clone());
+            }
             "--with-referencing" => a.with_referencing = true,
             "--only-ruled" => a.only_ruled = true,
             "--values" => {
@@ -430,11 +444,23 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--strict`, `--temporal`, `--from-empty`, and `--only-ruled` are only valid for `import`, not `{verb}`"
         ));
     }
-    if (!a.tables.is_empty() || a.with_referencing) && !matches!(verb, "import" | "tests" | "diff")
+    if (!a.tables.is_empty() || a.with_referencing)
+        && !matches!(
+            verb,
+            "import" | "tests" | "diff" | "check" | "run" | "accepts"
+        )
     {
         return Err(format!(
-            "`--tables` and `--with-referencing` are only valid for `import`, `tests`, and `diff`, not `{verb}`"
+            "`--tables` and `--with-referencing` are not valid for `{verb}`"
         ));
+    }
+    if !a.with_files.is_empty()
+        && !matches!(
+            verb,
+            "check" | "run" | "tests" | "diff" | "accepts" | "import"
+        )
+    {
+        return Err(format!("`--with` is not valid for `{verb}`"));
     }
     if !a.values.is_empty() && !matches!(verb, "tests" | "render") {
         return Err(format!(
@@ -527,6 +553,31 @@ fn display_path(path: &str) -> &str {
     if path == "-" { "<stdin>" } else { path }
 }
 
+/// Loads `--with FILE` sidecars, separating `.sql` query/view files from `.als`
+/// promise/predicate files (N23).
+fn load_sidecars(paths: &[String]) -> Result<(String, Option<String>), String> {
+    let mut extra_sql = String::new();
+    let mut extra_als = String::new();
+    for path in paths {
+        let body = read(path)?;
+        if path.ends_with(".sql") {
+            extra_sql.push('\n');
+            extra_sql.push_str(&body);
+            extra_sql.push('\n');
+        } else {
+            extra_als.push('\n');
+            extra_als.push_str(&body);
+            extra_als.push('\n');
+        }
+    }
+    let als = if extra_als.trim().is_empty() {
+        None
+    } else {
+        Some(extra_als)
+    };
+    Ok((extra_sql, als))
+}
+
 fn read_pair(a: &str, b: &str) -> Result<(String, String), String> {
     if a == "-" && b == "-" {
         return Err("cannot read both inputs from stdin (`-`)".to_string());
@@ -615,11 +666,38 @@ fn main() -> ExitCode {
                 [f, n] => (f, Some(n)),
                 _ => return usage("expected FILE and an optional NAME", help, a.json),
             };
-            let text = match read(file) {
+            let raw_text = match read(file) {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
             };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
+            let text = if file.ends_with(".sql") {
+                let full_sql = if extra_sql.is_empty() {
+                    raw_text
+                } else {
+                    format!("{raw_text}\n{extra_sql}")
+                };
+                match verbs::compose_sql_model_text(
+                    verb,
+                    display_path(file),
+                    &full_sql,
+                    extra_als.as_deref(),
+                    &a.tables,
+                    a.with_referencing,
+                ) {
+                    Ok(m) => m,
+                    Err(out) => return print(&out, a.json),
+                }
+            } else if let Some(extra) = extra_als {
+                format!("{raw_text}\n{extra}\n")
+            } else {
+                raw_text
+            };
+            let allow_local = file != "-" && !file.ends_with(".sql");
             let out = if verb == "run" && a.all {
                 let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
                 verbs::run_all(
@@ -629,9 +707,9 @@ fn main() -> ExitCode {
                     a.over,
                     as_sql,
                     a.limit.unwrap_or(1000),
-                    file != "-",
+                    allow_local,
                 )
-            } else if file == "-" {
+            } else if !allow_local {
                 verbs::solve_inline(verb, display_path(file), &text, name, a.over)
             } else {
                 verbs::solve(verb, display_path(file), &text, name, a.over)
@@ -642,9 +720,18 @@ fn main() -> ExitCode {
             let [file] = p[..] else {
                 return usage("expected FILE", help, a.json);
             };
-            let text = match read(file) {
+            let raw_text = match read(file) {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
+            };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let text = if file.ends_with(".sql") && !extra_sql.is_empty() {
+                format!("{raw_text}\n{extra_sql}")
+            } else {
+                raw_text
             };
             let sample_values = match parse_sample_values(&a.values) {
                 Ok(v) => v,
@@ -657,6 +744,7 @@ fn main() -> ExitCode {
                 with_referencing: a.with_referencing,
                 sample_values,
                 allow_dead: a.allow_dead,
+                extra_als,
             };
             if a.json {
                 let out = verbs::tests_with_options(
@@ -693,27 +781,54 @@ fn main() -> ExitCode {
             let [file, trace_file] = p[..] else {
                 return usage("expected FILE and TRACE", help, a.json);
             };
-            let (text, trace_text) = match read_pair(file, trace_file) {
+            let (raw_text, trace_text) = match read_pair(file, trace_file) {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let out = if file == "-" {
-                verbs::accepts_inline(display_path(file), &text, &trace_text)
-            } else {
-                verbs::accepts(display_path(file), &text, &trace_text)
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
             };
+            let text = if file.ends_with(".sql") && !extra_sql.is_empty() {
+                format!("{raw_text}\n{extra_sql}")
+            } else {
+                raw_text
+            };
+            let out = verbs::accepts_with_options(
+                display_path(file),
+                &text,
+                &trace_text,
+                file != "-",
+                extra_als.as_deref(),
+                &a.tables,
+                a.with_referencing,
+            );
             print(&out, a.json)
         }
         "diff" => {
             let [old_file, new_file] = p[..] else {
                 return usage("expected OLD and NEW model files", help, a.json);
             };
-            let (old_text, new_text) = match read_pair(old_file, new_file) {
+            let (raw_old, raw_new) = match read_pair(old_file, new_file) {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let old_text = if old_file.ends_with(".sql") && !extra_sql.is_empty() {
+                format!("{raw_old}\n{extra_sql}")
+            } else {
+                raw_old
+            };
+            let new_text = if new_file.ends_with(".sql") && !extra_sql.is_empty() {
+                format!("{raw_new}\n{extra_sql}")
+            } else {
+                raw_new
+            };
             let out = if let Some(fun_name) = a.diff_of.as_deref() {
-                verbs::diff_of_with_modules(
+                verbs::diff_of_with_extra(
                     display_path(old_file),
                     &old_text,
                     old_file != "-",
@@ -721,10 +836,11 @@ fn main() -> ExitCode {
                     &new_text,
                     new_file != "-",
                     fun_name,
+                    extra_als.as_deref(),
                     a.over,
                 )
             } else {
-                verbs::diff_with_options(
+                verbs::diff_with_options_and_extra(
                     display_path(old_file),
                     &old_text,
                     old_file != "-",
@@ -733,6 +849,7 @@ fn main() -> ExitCode {
                     new_file != "-",
                     &a.tables,
                     a.with_referencing,
+                    extra_als.as_deref(),
                     a.over,
                 )
             };
@@ -742,9 +859,18 @@ fn main() -> ExitCode {
             let [file] = p[..] else {
                 return usage("expected FILE (a SQL DDL schema)", help, a.json);
             };
-            let sql = match read(file) {
+            let raw_sql = match read(file) {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
+            };
+            let (extra_sql, _) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let sql = if extra_sql.is_empty() {
+                raw_sql
+            } else {
+                format!("{raw_sql}\n{extra_sql}")
             };
             let opts = elinvar_als::SqlImportOptions::new()
                 .temporal(a.temporal)
