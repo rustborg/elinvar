@@ -4431,3 +4431,240 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn accepts_fuzz_and_audit_preserve_ordered_values_and_real_dates_b47_b48() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b47_b48_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. B47 single-table CHECK on two ordered columns: `remove_after >= asked_at`.
+    let job_sql = dir.join("job.sql");
+    std::fs::write(
+        &job_sql,
+        "CREATE TABLE job (\n\
+           id INTEGER PRIMARY KEY,\n\
+           asked_at INTEGER NOT NULL,\n\
+           remove_after INTEGER NOT NULL,\n\
+           CHECK (remove_after >= asked_at)\n\
+         );\n",
+    )
+    .unwrap();
+    let bad_job = dir.join("bad_job.sql");
+    std::fs::write(
+        &bad_job,
+        "INSERT INTO job (id, asked_at, remove_after) VALUES (1, 2, 1);\n",
+    )
+    .unwrap();
+    let (c1, out1) = elinvar(&[
+        "accepts",
+        job_sql.to_str().unwrap(),
+        bad_job.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c1, 1, "B47: (2, 1) must be refused: {out1}");
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["allowed"], false, "{out1}");
+
+    let good_job = dir.join("good_job.sql");
+    std::fs::write(
+        &good_job,
+        "INSERT INTO job (id, asked_at, remove_after) VALUES (1, 2, 2), (2, 1, 10);\n",
+    )
+    .unwrap();
+    // Single-row inserts for accepts:
+    std::fs::write(
+        &good_job,
+        "INSERT INTO job (id, asked_at, remove_after) VALUES (1, 2, 2);\n\
+         INSERT INTO job (id, asked_at, remove_after) VALUES (2, 1, 10);\n",
+    )
+    .unwrap();
+    let (c2, out2) = elinvar(&[
+        "accepts",
+        job_sql.to_str().unwrap(),
+        good_job.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c2, 0, "B47: (2, 2) and (1, 10) must be allowed: {out2}");
+
+    // 2. B47 cross-table trigger comparing ordered columns: `f.since > NEW.created_at`.
+    let follow_sql = dir.join("follow.sql");
+    std::fs::write(
+        &follow_sql,
+        "CREATE TABLE follow (id INTEGER PRIMARY KEY, since INTEGER NOT NULL);\n\
+         CREATE TABLE share (\n\
+           id INTEGER PRIMARY KEY,\n\
+           follow_id INTEGER NOT NULL REFERENCES follow(id),\n\
+           created_at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER share_after BEFORE INSERT ON share\n\
+         WHEN EXISTS (SELECT 1 FROM follow f WHERE f.id = NEW.follow_id AND f.since > NEW.created_at)\n\
+         BEGIN\n\
+           SELECT RAISE(ABORT, 'sent before the follow began');\n\
+         END;\n",
+    )
+    .unwrap();
+    let bad_share = dir.join("bad_share.sql");
+    std::fs::write(
+        &bad_share,
+        "INSERT INTO follow (id, since) VALUES (1, 10);\n\
+         INSERT INTO share (id, follow_id, created_at) VALUES (1, 1, 5);\n",
+    )
+    .unwrap();
+    let (c3, out3) = elinvar(&[
+        "accepts",
+        follow_sql.to_str().unwrap(),
+        bad_share.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c3, 1,
+        "B47 cross-table: share at 5 < follow since 10 must be refused: {out3}"
+    );
+
+    let good_share = dir.join("good_share.sql");
+    std::fs::write(
+        &good_share,
+        "INSERT INTO follow (id, since) VALUES (1, 10);\n\
+         INSERT INTO share (id, follow_id, created_at) VALUES (1, 1, 10);\n\
+         INSERT INTO share (id, follow_id, created_at) VALUES (2, 1, 25);\n",
+    )
+    .unwrap();
+    let (c4, out4) = elinvar(&[
+        "accepts",
+        follow_sql.to_str().unwrap(),
+        good_share.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c4, 0,
+        "B47 cross-table: share at 10 and 25 must be allowed: {out4}"
+    );
+
+    // 3. B48: schema with a date guard (`strftime` + `+16 years`):
+    //    - plain insert into `person` must be allowed,
+    //    - born 2000-01 visiting at 1700000000 (2023-11) must be allowed,
+    //    - born 2010-01 visiting at 1700000000 (2023-11) must be refused!
+    let date_sql = dir.join("dates.sql");
+    std::fs::write(
+        &date_sql,
+        "CREATE TABLE person (id INTEGER PRIMARY KEY, born TEXT NOT NULL);\n\
+         CREATE TABLE visit (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES person(id),\n\
+           at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER visit_age BEFORE INSERT ON visit\n\
+         WHEN EXISTS (SELECT 1 FROM person p WHERE p.id = NEW.person_id\n\
+           AND strftime('%Y-%m', NEW.at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+16 years'))\n\
+         BEGIN\n\
+           SELECT RAISE(ABORT, 'too young');\n\
+         END;\n",
+    )
+    .unwrap();
+
+    let plain_person = dir.join("plain_person.sql");
+    std::fs::write(
+        &plain_person,
+        "INSERT INTO person (id, born) VALUES (3, '2010-01');\n",
+    )
+    .unwrap();
+    let (c5, out5) = elinvar(&[
+        "accepts",
+        date_sql.to_str().unwrap(),
+        plain_person.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c5, 0, "B48: plain person insert must be allowed: {out5}");
+
+    let adult_visit = dir.join("adult_visit.sql");
+    std::fs::write(
+        &adult_visit,
+        "INSERT INTO person (id, born) VALUES (1, '2000-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1700000000);\n",
+    )
+    .unwrap();
+    let (c6, out6) = elinvar(&[
+        "accepts",
+        date_sql.to_str().unwrap(),
+        adult_visit.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c6, 0,
+        "B48: person born 2000-01 visiting in 2023-11 must be allowed: {out6}"
+    );
+
+    let young_visit = dir.join("young_visit.sql");
+    std::fs::write(
+        &young_visit,
+        "INSERT INTO person (id, born) VALUES (3, '2010-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 3, 1700000000);\n",
+    )
+    .unwrap();
+    let (c7, out7) = elinvar(&[
+        "accepts",
+        date_sql.to_str().unwrap(),
+        young_visit.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c7, 1,
+        "B48: person born 2010-01 visiting in 2023-11 must be refused: {out7}"
+    );
+
+    // 4. B48 in `audit`: dump with valid person + visit must be clean (not fail SqlDateFn_monotone).
+    let (c8, out8) = elinvar(&[
+        "audit",
+        date_sql.to_str().unwrap(),
+        "--data",
+        adult_visit.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c8, 0,
+        "B48 audit on date-guard schema must be clean: {out8}"
+    );
+
+    // 5. B47 + B48 in `fuzz` against real `sqlite3`: must agree on both follow/share and date-guard schemas!
+    let (c9, out9) = elinvar(&[
+        "fuzz",
+        follow_sql.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "15",
+        "--length",
+        "6",
+        "--seed",
+        "42",
+        "--json",
+    ]);
+    assert_eq!(c9, 0, "B47 fuzz against sqlite3 must agree: {out9}");
+
+    let (c10, out10) = elinvar(&[
+        "fuzz",
+        date_sql.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "15",
+        "--length",
+        "6",
+        "--seed",
+        "7",
+        "--json",
+    ]);
+    assert_eq!(
+        c10, 0,
+        "B48 fuzz on date-guard schema against sqlite3 must agree: {out10}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -804,7 +804,7 @@ fn evaluate_dump_on_model(
     let mut field_range_sig: BTreeMap<String, String> = BTreeMap::new();
     let sn = su.size() as u64;
     for rel in &relations {
-        if rel.arity() != 2 || rel.name().ends_with("/next") || rel.name() == "next" {
+        if rel.arity() < 2 || rel.name().ends_with("/next") || rel.name() == "next" {
             continue;
         }
         if let Some(up) = schema_bounds.upper(rel)
@@ -935,16 +935,90 @@ fn evaluate_dump_on_model(
         }
     }
 
+    // B48: when `SqlDateFn` is present, expand the date ordered sig with real
+    // calendar conversions (`strftime(..., 'unixepoch')`) and real shifted dates.
+    let date_sig_opt = crate::dates::detect_date_sig_from_relations(&relations, &field_range_sig);
+    let date_fmt = imp.date_format.as_deref().unwrap_or("%Y-%m");
+    if let Some(date_sig) = &date_sig_opt {
+        let mut src_unix_vals: Vec<i64> = Vec::new();
+        let mut ord_shift_vals: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for rel in &relations {
+            let short = rel.name().rsplit('.').next().unwrap_or(rel.name());
+            if let Some(src_sig) = short.strip_prefix("to_date_") {
+                if src_sig == "Int" {
+                    src_unix_vals.extend(int_vals.iter().copied());
+                } else if let Some(vs) = ordered_vals.get(src_sig) {
+                    for v in vs {
+                        if let DumpVal::Int(n) = v {
+                            src_unix_vals.push(*n);
+                        }
+                    }
+                }
+            } else if let Some(ord_sig) = short.strip_prefix("add_")
+                && rel.arity() == 4
+                && ord_sig != "Int"
+                && let Some(vs) = ordered_vals.get(ord_sig)
+            {
+                let nums: Vec<i64> = vs
+                    .iter()
+                    .filter_map(|v| match v {
+                        DumpVal::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                ord_shift_vals.insert(ord_sig.to_string(), nums);
+            }
+        }
+        let mut base_dates: BTreeSet<String> = ordered_vals
+            .get(date_sig)
+            .map(|vs| {
+                vs.iter()
+                    .filter_map(|v| match v {
+                        DumpVal::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::dates::expand_date_domain(
+            date_fmt,
+            &imp.date_shifts,
+            &src_unix_vals,
+            &int_vals,
+            &ord_shift_vals,
+            &mut base_dates,
+        );
+        let entry = ordered_vals.entry(date_sig.clone()).or_default();
+        for d in base_dates {
+            entry.insert(DumpVal::Str(d));
+        }
+    }
+
     // Allocate ordered atoms in natural sorted order (`DumpVal` derives Ord so Ints sort numerically and Strs sort lexicographically!).
     let mut ordered_atom_map: BTreeMap<(String, DumpVal), String> = BTreeMap::new();
     let mut ordered_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ordered_int_pairs: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+    let mut ordered_str_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (osig, vals) in &ordered_vals {
         let mut chain = Vec::with_capacity(vals.len());
+        let mut ipairs = Vec::new();
+        let mut svals = Vec::new();
         for (i, v) in vals.iter().enumerate() {
             let atom = format!("{osig}_v{i}");
             add_atom(atom.clone());
             ordered_atom_map.insert((osig.clone(), v.clone()), atom.clone());
+            match v {
+                DumpVal::Int(n) => ipairs.push((atom.clone(), *n)),
+                DumpVal::Str(s) => svals.push(s.clone()),
+                _ => {}
+            }
             chain.push(atom);
+        }
+        if !ipairs.is_empty() {
+            ordered_int_pairs.insert(osig.clone(), ipairs);
+        }
+        if !svals.is_empty() {
+            ordered_str_values.insert(osig.clone(), svals);
         }
         ordered_chain.insert(osig.clone(), chain);
     }
@@ -1106,9 +1180,42 @@ fn evaluate_dump_on_model(
             let ts = u.tuple_set(2, &refs).map_err(|e| e.message)?;
             fixed.set(rel, ts).map_err(|e| e.message)?;
         } else {
-            let ts = u.tuple_set(rel.arity(), &[]).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let short = rname.rsplit('.').next().unwrap_or(rname);
+            let is_date_fn_rel = date_sig_opt.is_some()
+                && singleton_atoms.contains_key("SqlDateFn")
+                && (rel.arity() == 3 || rel.arity() == 4)
+                && (short.starts_with("to_date_") || short.starts_with("add_"));
+            if !is_date_fn_rel {
+                let ts = u.tuple_set(rel.arity(), &[]).map_err(|e| e.message)?;
+                fixed.set(rel, ts).map_err(|e| e.message)?;
+            }
         }
+    }
+
+    // B48: populate `SqlDateFn` relations with exact real Gregorian calendar maps.
+    if let Some(date_sig) = &date_sig_opt
+        && let Some(fn_atom) = singleton_atoms.get("SqlDateFn")
+    {
+        let date_strings = ordered_str_values
+            .get(date_sig)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let date_atoms = ordered_chain
+            .get(date_sig)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        crate::dates::populate_sql_date_fn(
+            &mut fixed,
+            &u,
+            &relations,
+            fn_atom,
+            date_fmt,
+            &imp.date_shifts,
+            date_strings,
+            date_atoms,
+            &ordered_int_pairs,
+            &int_atom_pairs,
+        )?;
     }
 
     // Populate state 0 (changing table sets `T`, empty `T_retired`, and all 2-ary fields).

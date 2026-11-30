@@ -460,6 +460,17 @@ fn pick_value(
                     let choices = [1, 2, 3];
                     choices[rng.range(choices.len())].to_string()
                 }
+            } else if imp.date_format.is_some() && !col.is_alloy_int {
+                // B48: ordered time column in a schema with date guards: generate
+                // realistic Unix timestamps spanning decades so age/date guards
+                // exercise both allow and refuse branches against SQLite.
+                let choices = [
+                    1_200_000_000i64,
+                    1_500_000_000,
+                    1_700_000_000,
+                    1_850_000_000,
+                ];
+                choices[rng.range(choices.len())].to_string()
             } else {
                 let choices = [-1, 0, 1, 2, 3, 5, 18, 20];
                 choices[rng.range(choices.len())].to_string()
@@ -475,6 +486,20 @@ fn pick_value(
                     let choices = ["'k1'", "'k2'", "'k3'"];
                     choices[rng.range(choices.len())].to_string()
                 }
+            } else if let Some(fmt) = imp.date_format.as_deref() {
+                let choices: &[&str] = if fmt.contains("%d") {
+                    &[
+                        "'2000-01-01'",
+                        "'2006-06-15'",
+                        "'2012-01-01'",
+                        "'2020-03-01'",
+                    ]
+                } else if fmt.contains("%m") {
+                    &["'2000-01'", "'2006-06'", "'2012-01'", "'2020-03'"]
+                } else {
+                    &["'2000'", "'2006'", "'2012'", "'2020'"]
+                };
+                choices[rng.range(choices.len())].to_string()
             } else {
                 let choices = ["'a'", "'b'", "'c'"];
                 choices[rng.range(choices.len())].to_string()

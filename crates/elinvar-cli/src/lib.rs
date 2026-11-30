@@ -9,6 +9,7 @@
 pub mod audit;
 #[doc(hidden)]
 pub mod ci;
+pub(crate) mod dates;
 #[doc(hidden)]
 pub mod discover;
 #[doc(hidden)]

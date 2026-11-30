@@ -1392,6 +1392,8 @@ struct SqlAcceptsMeta {
     col_defaults: std::collections::BTreeMap<(String, String), elinvar_als::SqlDefault>,
     enum_values: std::collections::BTreeMap<(String, String), Vec<String>>,
     before_update_of_triggers: Vec<elinvar_als::SqlBeforeUpdateOfTrigger>,
+    date_format: Option<String>,
+    date_shifts: Vec<elinvar_als::SqlDateShift>,
     unread_rules: usize,
 }
 
@@ -1433,6 +1435,8 @@ pub(crate) fn compile_sql_for_fuzz(
         col_defaults: imp.col_defaults.clone(),
         enum_values: imp.enum_values.clone(),
         before_update_of_triggers: imp.before_update_of_triggers.clone(),
+        date_format: imp.date_format.clone(),
+        date_shifts: imp.date_shifts.clone(),
         unread_rules: imp.skipped.len(),
     };
     Ok(CompiledSqlModel {
@@ -1503,6 +1507,8 @@ fn accepts_with_modules(
             col_defaults: imp.col_defaults,
             enum_values: imp.enum_values,
             before_update_of_triggers: imp.before_update_of_triggers,
+            date_format: imp.date_format,
+            date_shifts: imp.date_shifts,
             unread_rules: imp.skipped.len(),
         };
         (m, meta)
@@ -1702,12 +1708,12 @@ struct DmlStmt {
     sql: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DmlVal {
     Null,
+    Bool(bool),
     Int(i64),
     Str(String),
-    Bool(bool),
 }
 
 fn parse_dml_val_strict(raw: &str, line: usize) -> Result<DmlVal, String> {
@@ -2632,19 +2638,25 @@ fn apply_parsed_dml(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Resolved direct-universe lookup tables for `evaluate_sql_script` (B47, B48).
+struct SqlScriptUniverseMaps {
+    field_range_sig: std::collections::BTreeMap<String, String>,
+    ordered_aliases: std::collections::BTreeMap<String, String>,
+    ordered_atom_map: std::collections::BTreeMap<(String, DmlVal), String>,
+    domain_atom_map: std::collections::BTreeMap<(String, String), String>,
+    singleton_atoms: std::collections::BTreeMap<String, String>,
+    sql_to_alloy_table: std::collections::BTreeMap<String, String>,
+    /// Owner alloy table name (lowercase) for each 2-ary changing field relation.
+    field_owner_table: std::collections::BTreeMap<String, String>,
+}
+
 fn build_sql_instance(
     snap: &DmlSnap,
     retired: &std::collections::BTreeMap<String, Vec<String>>,
     u: &elinvar::logic::Universe,
-    bounds: &elinvar::logic::Bounds,
     relations: &[elinvar::logic::Relation],
-    enum_by_suffix: &std::collections::BTreeMap<String, String>,
-    singleton_atoms: &std::collections::BTreeSet<String>,
-    sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
+    maps: &SqlScriptUniverseMaps,
     meta: &SqlAcceptsMeta,
-    domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
-    domain_next: &mut std::collections::BTreeMap<String, usize>,
 ) -> Result<Instance, BuildSqlError> {
     use std::collections::BTreeMap;
 
@@ -2658,7 +2670,8 @@ fn build_sql_instance(
         if !rel.is_changing() {
             continue;
         }
-        let rname_low = rel.name().to_ascii_lowercase();
+        let rname = rel.name();
+        let rname_low = rname.to_ascii_lowercase();
         if rel.arity() == 1 {
             let atoms: Vec<&str> =
                 if let Some(sql_tname) = meta.alloy_retired_to_sql_table.get(&rname_low) {
@@ -2686,15 +2699,20 @@ fn build_sql_instance(
             // when looking up the SQL column and verify ownership.
             let (owner_hint, col_alloy) = match rname_low.rsplit_once('.') {
                 Some((owner, col)) => (Some(owner), col),
-                None => (None, rname_low.as_str()),
+                None => (
+                    maps.field_owner_table.get(rname).map(String::as_str),
+                    rname_low.as_str(),
+                ),
             };
-            let Some(up) = bounds.upper(rel) else {
-                continue;
-            };
-            let n = u.size() as u64;
+            let range_sig = maps
+                .field_range_sig
+                .get(rname)
+                .map(String::as_str)
+                .unwrap_or("");
             let mut pairs: Vec<(String, String)> = Vec::new();
             for (t_sql, rows) in snap {
-                let t_alloy = sql_to_alloy_table
+                let t_alloy = maps
+                    .sql_to_alloy_table
                     .get(t_sql)
                     .map(String::as_str)
                     .unwrap_or(t_sql.as_str());
@@ -2725,20 +2743,9 @@ fn build_sql_instance(
                     if matches!(val, DmlVal::Null) {
                         continue;
                     }
-                    let Some(r_idx) = u.index_of(row_atom) else {
-                        continue;
-                    };
-                    // Verify `row_atom` is in the domain of `rel`.
-                    let dom_ok = up.indices().any(|flat| flat / n == r_idx as u64);
-                    if !dom_ok {
+                    if u.index_of(row_atom).is_none() {
                         continue;
                     }
-                    // Collect range atom candidates for this row from `up`.
-                    let range_atoms: Vec<String> = up
-                        .indices()
-                        .filter(|&flat| flat / n == r_idx as u64)
-                        .filter_map(|flat| u.atom((flat % n) as usize).map(str::to_string))
-                        .collect();
 
                     // B29: for foreign-key columns, strictly require an active
                     // row in the target table whose referenced column matches
@@ -2747,9 +2754,7 @@ fn build_sql_instance(
                     let val_atom = if let Some(fk) = meta.fk_targets.get(&fk_key) {
                         let matched = snap.get(&fk.target_table).and_then(|trows| {
                             trows.iter().find_map(|(ratom, rcols)| {
-                                (range_atoms.contains(ratom)
-                                    && rcols.get(&fk.target_col) == Some(val))
-                                .then(|| ratom.clone())
+                                (rcols.get(&fk.target_col) == Some(val)).then(|| ratom.clone())
                             })
                         });
                         match matched {
@@ -2776,31 +2781,94 @@ fn build_sql_instance(
                                 "fact {t_alloy}_checks ({t_sql}.{col_sql} = '{text}' not in allowed list)"
                             )));
                         }
-                        resolve_dml_atom(
-                            t_alloy,
-                            col_alloy,
-                            &DmlVal::Str(text),
-                            &range_atoms,
-                            enum_by_suffix,
-                            singleton_atoms,
-                            snap,
-                            domain_alloc,
-                            domain_next,
-                        )
-                        .map_err(BuildSqlError::Parse)?
+                        maps.domain_atom_map
+                            .get(&(range_sig.to_string(), text.clone()))
+                            .cloned()
+                            .ok_or_else(|| {
+                                BuildSqlError::Parse(format!(
+                                    "enum value `{text}` for `{t_sql}.{col_sql}` has no atom in `{range_sig}`"
+                                ))
+                            })?
+                    } else if range_sig == "Int" {
+                        match val {
+                            DmlVal::Int(n) => u
+                                .atom_of_int(*n)
+                                .and_then(|i| u.atom(i).map(str::to_string))
+                                .ok_or_else(|| {
+                                    BuildSqlError::Parse(format!(
+                                        "integer `{n}` for `{t_sql}.{col_sql}` does not fit Int"
+                                    ))
+                                })?,
+                            _ => {
+                                return Err(BuildSqlError::Parse(format!(
+                                    "non-integer value `{val:?}` for Int column `{t_sql}.{col_sql}`"
+                                )));
+                            }
+                        }
+                    } else if range_sig == "SqlBool" {
+                        let is_true = match val {
+                            DmlVal::Bool(b) => *b,
+                            DmlVal::Int(n) => *n != 0,
+                            DmlVal::Str(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+                            DmlVal::Null => false,
+                        };
+                        let key = if is_true { "SqlTrue" } else { "SqlFalse" };
+                        maps.singleton_atoms.get(key).cloned().ok_or_else(|| {
+                            BuildSqlError::Parse(format!(
+                                "boolean value has no atom for `{t_sql}.{col_sql}`"
+                            ))
+                        })?
+                    } else if maps.ordered_aliases.contains_key(range_sig) {
+                        // B47: use the sorted ordered atom so real `<` / `<=` / `>` / `>=`
+                        // order is preserved exactly.
+                        maps.ordered_atom_map
+                            .get(&(range_sig.to_string(), val.clone()))
+                            .cloned()
+                            .ok_or_else(|| {
+                                BuildSqlError::Parse(format!(
+                                    "ordered value `{val:?}` for `{t_sql}.{col_sql}` was not pre-allocated"
+                                ))
+                            })?
+                    } else if range_sig.ends_with("_row")
+                        || meta
+                            .alloy_to_sql_table
+                            .contains_key(&range_sig.to_ascii_lowercase())
+                    {
+                        let target_alloy = range_sig
+                            .strip_suffix("_row")
+                            .unwrap_or(range_sig)
+                            .to_ascii_lowercase();
+                        let target_sql = meta
+                            .alloy_to_sql_table
+                            .get(&target_alloy)
+                            .map(String::as_str)
+                            .unwrap_or(target_alloy.as_str());
+                        snap.get(target_sql)
+                            .and_then(|trows| {
+                                trows.iter().find_map(|(ratom, rcols)| {
+                                    (rcols.get("id") == Some(val)).then(|| ratom.clone())
+                                })
+                            })
+                            .ok_or_else(|| {
+                                BuildSqlError::Refused(format!(
+                                    "foreign key {t_sql}.{col_sql} -> {target_sql}.id"
+                                ))
+                            })?
                     } else {
-                        resolve_dml_atom(
-                            t_alloy,
-                            col_alloy,
-                            val,
-                            &range_atoms,
-                            enum_by_suffix,
-                            singleton_atoms,
-                            snap,
-                            domain_alloc,
-                            domain_next,
-                        )
-                        .map_err(BuildSqlError::Parse)?
+                        let sval = match val {
+                            DmlVal::Str(s) => s.clone(),
+                            DmlVal::Int(n) => n.to_string(),
+                            DmlVal::Bool(b) => b.to_string(),
+                            DmlVal::Null => unreachable!("filtered above"),
+                        };
+                        maps.domain_atom_map
+                            .get(&(range_sig.to_string(), sval.clone()))
+                            .cloned()
+                            .ok_or_else(|| {
+                                BuildSqlError::Parse(format!(
+                                    "value `{sval}` for `{t_sql}.{col_sql}` could not be mapped to an atom"
+                                ))
+                            })?
                     };
                     pairs.push((row_atom.clone(), val_atom));
                 }
@@ -2973,42 +3041,23 @@ fn evaluate_sql_script(
     max_int_seen = max_int_seen.saturating_add(arith_delta);
     min_int_seen = min_int_seen.saturating_sub(arith_delta);
 
-    // Build bounds large enough to cover all rows and integer values in the script.
-    let max_rows = inserts_per_table
-        .values()
-        .copied()
-        .max()
-        .unwrap_or(1)
-        .max(3);
-    let mut base_cmd = model
+    // Inspect schema relation metadata with a tiny scope-2 probe (<1ms), then
+    // construct a tight direct Universe with sorted ordered atoms (B47), real
+    // calendar `SqlDateFn` maps (B48), and sparse 32-bit Ints.
+    let schema_bounds = model
         .model
         .run(&elinvar::logic::Formula::truth())
-        .scope(max_rows);
-    let model_bw = model
-        .commands
-        .iter()
-        .filter_map(|c| c.bitwidth())
-        .max()
-        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
-    let mut bw = model_bw;
-    while bw < 10 {
-        let lo = -(1i64 << (bw - 1));
-        let hi = (1i64 << (bw - 1)) - 1;
-        if min_int_seen >= lo && max_int_seen <= hi {
-            break;
-        }
-        bw += 1;
-    }
-    base_cmd = base_cmd.bitwidth(bw);
-    let bounds = base_cmd.bounds().map_err(|es| {
-        SqlScriptEvalError::Parse(
-            es.into_iter()
-                .map(|e| e.message)
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    })?;
-    let u = bounds.universe();
+        .scope(2)
+        .bounds()
+        .map_err(|es| {
+            SqlScriptEvalError::Parse(
+                es.into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+    let su = schema_bounds.universe();
     let relations = model.model.relations();
 
     let mut sql_to_alloy_table: BTreeMap<String, String> = BTreeMap::new();
@@ -3016,75 +3065,657 @@ fn evaluate_sql_script(
         sql_to_alloy_table.insert(s.clone(), a.clone());
     }
 
-    // Collect pool row atoms per changing 1-ary table relation.
-    let mut table_row_pool: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let is_parent_container = |rname: &str| {
+        rname == "SqlBool"
+            || rname.ends_with("_enum")
+            || rname.ends_with("_val")
+            || rname.ends_with("_row")
+            || rname.ends_with("_ord")
+    };
+
+    let mut atom_sig_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut container_atoms: Vec<(String, BTreeSet<String>)> = Vec::new();
     for rel in &relations {
-        if rel.is_changing()
-            && rel.arity() == 1
-            && let Some(up) = bounds.upper(rel)
+        if rel.is_changing() || rel.arity() != 1 {
+            continue;
+        }
+        let rname = rel.name();
+        if rname == "Int" || rname == "first" || rname.ends_with("/first") {
+            continue;
+        }
+        if is_parent_container(rname)
+            && let Some(up) = schema_bounds.upper(rel)
         {
-            let atoms: Vec<String> = up
-                .indices()
-                .filter_map(|idx| u.atom(idx as usize).map(str::to_string))
-                .collect();
-            table_row_pool.insert(rel.name().to_ascii_lowercase(), atoms);
+            let mut set = BTreeSet::new();
+            for idx in up.indices() {
+                if let Some(aname) = su.atom(idx as usize) {
+                    atom_sig_name.insert(aname.to_string(), rname.to_string());
+                    set.insert(aname.to_string());
+                }
+            }
+            container_atoms.push((rname.to_string(), set));
         }
     }
 
-    // Populate fixed relations from bounds (full pool sigs, enum singletons, Int, orderings).
-    let mut fixed = Instance::new(u);
-    let mut enum_by_suffix: BTreeMap<String, String> = BTreeMap::new();
+    let mut singleton_rel_names: BTreeSet<String> = BTreeSet::new();
+    let mut sig_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in &relations {
+        if rel.is_changing() || rel.arity() != 1 {
+            continue;
+        }
+        let rname = rel.name();
+        if rname == "Int"
+            || rname == "first"
+            || rname.ends_with("/first")
+            || is_parent_container(rname)
+        {
+            continue;
+        }
+        let Some(up) = schema_bounds.upper(rel) else {
+            continue;
+        };
+        let up_atoms: Vec<String> = up
+            .indices()
+            .filter_map(|idx| su.atom(idx as usize).map(str::to_string))
+            .collect();
+        let parent_match = container_atoms
+            .iter()
+            .find(|(_, cset)| !up_atoms.is_empty() && up_atoms.iter().all(|a| cset.contains(a)))
+            .map(|(pname, _)| pname.clone());
+        let is_one = up_atoms.len() == 1
+            || schema_bounds.lower(rel).is_some_and(|lo| lo.len() == 1)
+            || parent_match.is_some();
+        if is_one {
+            singleton_rel_names.insert(rname.to_string());
+            if let Some(pname) = parent_match {
+                sig_children
+                    .entry(pname)
+                    .or_default()
+                    .push(rname.to_string());
+            } else {
+                for a in &up_atoms {
+                    atom_sig_name
+                        .entry(a.clone())
+                        .or_insert_with(|| rname.to_string());
+                }
+            }
+        } else {
+            for a in &up_atoms {
+                atom_sig_name
+                    .entry(a.clone())
+                    .or_insert_with(|| rname.to_string());
+            }
+        }
+    }
+
+    let mut ordered_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut enum_order_aliases: BTreeMap<String, String> = BTreeMap::new();
+    for rel in &relations {
+        if !rel.is_changing()
+            && rel.arity() == 1
+            && let Some(alias) = rel.name().strip_suffix("/first")
+            && let Some(up) = schema_bounds.upper(rel)
+            && let Some(idx) = up.indices().next()
+            && let Some(aname) = su.atom(idx as usize)
+            && let Some(parent_sig) = atom_sig_name.get(aname)
+        {
+            if sig_children.contains_key(parent_sig) {
+                enum_order_aliases.insert(parent_sig.clone(), alias.to_string());
+            } else {
+                ordered_aliases.insert(parent_sig.clone(), alias.to_string());
+            }
+        }
+    }
+
+    let mut field_range_sig: BTreeMap<String, String> = BTreeMap::new();
+    let mut field_owner_table: BTreeMap<String, String> = BTreeMap::new();
+    let sn = su.size() as u64;
+    for rel in &relations {
+        if rel.arity() < 2 || rel.name().ends_with("/next") || rel.name() == "next" {
+            continue;
+        }
+        if let Some(up) = schema_bounds.upper(rel)
+            && let Some(flat) = up.indices().next()
+        {
+            let ran_idx = (flat % sn) as usize;
+            if let Some(ran_atom) = su.atom(ran_idx) {
+                let range_sig = if su.int_of(ran_idx).is_some() {
+                    "Int".to_string()
+                } else {
+                    atom_sig_name
+                        .get(ran_atom)
+                        .cloned()
+                        .unwrap_or_else(|| "Unknown".to_string())
+                };
+                field_range_sig.insert(rel.name().to_string(), range_sig);
+            }
+            if rel.arity() == 2
+                && rel.is_changing()
+                && let Some(dom_atom) = su.atom((flat / sn) as usize)
+                && let Some(dom_sig) = atom_sig_name.get(dom_atom)
+            {
+                let owner_alloy = dom_sig
+                    .strip_suffix("_row")
+                    .unwrap_or(dom_sig)
+                    .to_ascii_lowercase();
+                field_owner_table.insert(rel.name().to_string(), owner_alloy);
+            }
+        }
+    }
+
+    // Build exact row atom pools for every table in the model.
+    let mut table_row_pool: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_atoms: Vec<String> = Vec::new();
+    let mut atom_seen: BTreeSet<String> = BTreeSet::new();
+    let mut add_atom = |a: String| {
+        if atom_seen.insert(a.clone()) {
+            all_atoms.push(a);
+        }
+    };
+    for rel in &relations {
+        if rel.is_changing() && rel.arity() == 1 {
+            let rlow = rel.name().to_ascii_lowercase();
+            if meta.alloy_retired_to_sql_table.contains_key(&rlow) {
+                continue;
+            }
+            let t_sql = meta
+                .alloy_to_sql_table
+                .get(&rlow)
+                .map(String::as_str)
+                .unwrap_or(rlow.as_str());
+            let count = inserts_per_table.get(t_sql).copied().unwrap_or(0).max(1);
+            let mut pool = Vec::with_capacity(count);
+            for i in 0..count {
+                let a = format!("{rlow}_row{i}");
+                add_atom(a.clone());
+                pool.push(a);
+            }
+            table_row_pool.insert(rlow, pool);
+        }
+    }
+
+    // Allocate singleton atoms (`SqlTrue`, `SqlFalse`, enum members, `SqlDateFn`, domain literals).
+    let mut singleton_atoms: BTreeMap<String, String> = BTreeMap::new();
+    for srel in &singleton_rel_names {
+        let a = format!("{srel}0");
+        add_atom(a.clone());
+        singleton_atoms.insert(srel.clone(), a);
+    }
+
+    // Collect every concrete `(table_sql, col_sql) -> BTreeSet<DmlVal>` that can appear
+    // across the script (raw literals, defaults, trigger inserts, AND a dry-run pass for
+    // arithmetic `UPDATE SET col = col + k`).
+    let mut vals_by_col: BTreeMap<(String, String), BTreeSet<DmlVal>> = BTreeMap::new();
+    for ((dt, dc), def) in &meta.col_defaults {
+        vals_by_col
+            .entry((dt.clone(), dc.clone()))
+            .or_default()
+            .insert(sql_default_to_dml_val(def));
+    }
+    for p in &parsed_stmts {
+        match p {
+            ParsedDml::Insert { table, cols, vals } => {
+                for (c, v) in cols.iter().zip(vals.iter()) {
+                    if !matches!(v, DmlVal::Null) {
+                        vals_by_col
+                            .entry((table.clone(), c.clone()))
+                            .or_default()
+                            .insert(v.clone());
+                    }
+                }
+            }
+            ParsedDml::Update { table, assigns, .. } => {
+                for (c, expr) in assigns {
+                    if let DmlSetExpr::Lit(v) = expr
+                        && !matches!(v, DmlVal::Null)
+                    {
+                        vals_by_col
+                            .entry((table.clone(), c.clone()))
+                            .or_default()
+                            .insert(v.clone());
+                    }
+                }
+            }
+            ParsedDml::Delete { .. } => {}
+        }
+    }
+    {
+        let mut dry_snap: DmlSnap = BTreeMap::new();
+        let mut dry_retired: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut dry_next: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &parsed_stmts {
+            let _ = apply_parsed_dml(
+                &mut dry_snap,
+                &mut dry_retired,
+                p,
+                &mut dry_next,
+                &sql_to_alloy_table,
+                &table_row_pool,
+                meta,
+            );
+            for (t_sql, rows) in &dry_snap {
+                for (_, rcols) in rows {
+                    for (c, v) in rcols {
+                        if !matches!(v, DmlVal::Null) {
+                            vals_by_col
+                                .entry((t_sql.clone(), c.clone()))
+                                .or_default()
+                                .insert(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Partition collected values into `Int`, sorted ordered sigs (B47), and domain sigs.
+    let mut ordered_vals: BTreeMap<String, BTreeSet<DmlVal>> = BTreeMap::new();
+    let mut domain_vals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut int_vals: BTreeSet<i64> = (-16..=64).collect();
+    if min_int_seen >= -256 && max_int_seen <= 256 {
+        for n in min_int_seen..=max_int_seen {
+            int_vals.insert(n);
+        }
+    }
+    for rel in &relations {
+        if !rel.is_changing() || rel.arity() != 2 {
+            continue;
+        }
+        let rname = rel.name();
+        let Some(range_sig) = field_range_sig.get(rname) else {
+            continue;
+        };
+        let rname_low = rname.to_ascii_lowercase();
+        let (owner_hint, col_alloy) = match rname_low.rsplit_once('.') {
+            Some((o, c)) => (Some(o), c),
+            None => (
+                field_owner_table.get(rname).map(String::as_str),
+                rname_low.as_str(),
+            ),
+        };
+        for ((t_sql, col_sql), vals) in &vals_by_col {
+            let t_alloy = sql_to_alloy_table
+                .get(t_sql)
+                .map(String::as_str)
+                .unwrap_or(t_sql.as_str());
+            if let Some(oh) = owner_hint
+                && oh != t_alloy
+                && oh != t_sql.as_str()
+            {
+                continue;
+            }
+            let expected_sql = meta
+                .alloy_to_sql_col
+                .get(&(t_alloy.to_string(), col_alloy.to_string()))
+                .map(String::as_str)
+                .or_else(|| col_alloy.strip_suffix("_sql"))
+                .unwrap_or(col_alloy);
+            if col_sql != expected_sql && col_sql != col_alloy {
+                continue;
+            }
+            for v in vals {
+                if range_sig == "Int" {
+                    if let DmlVal::Int(n) = v {
+                        int_vals.insert(*n);
+                    }
+                } else if ordered_aliases.contains_key(range_sig) {
+                    ordered_vals
+                        .entry(range_sig.clone())
+                        .or_default()
+                        .insert(v.clone());
+                } else if range_sig != "SqlBool"
+                    && !range_sig.ends_with("_row")
+                    && !meta
+                        .alloy_to_sql_table
+                        .contains_key(&range_sig.to_ascii_lowercase())
+                {
+                    let sval = match v {
+                        DmlVal::Str(s) => s.clone(),
+                        DmlVal::Int(n) => n.to_string(),
+                        DmlVal::Bool(b) => b.to_string(),
+                        DmlVal::Null => continue,
+                    };
+                    domain_vals
+                        .entry(range_sig.clone())
+                        .or_default()
+                        .insert(sval);
+                }
+            }
+        }
+    }
+
+    // B48: expand the date order with real Gregorian calendar conversions and shifts.
+    let date_sig_opt = crate::dates::detect_date_sig_from_relations(&relations, &field_range_sig);
+    let date_fmt = meta.date_format.as_deref().unwrap_or("%Y-%m");
+    if let Some(date_sig) = &date_sig_opt {
+        let mut src_unix_vals: Vec<i64> = Vec::new();
+        let mut ord_shift_vals: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for rel in &relations {
+            let short = rel.name().rsplit('.').next().unwrap_or(rel.name());
+            if let Some(src_sig) = short.strip_prefix("to_date_") {
+                if src_sig == "Int" {
+                    src_unix_vals.extend(int_vals.iter().copied());
+                } else if let Some(vs) = ordered_vals.get(src_sig) {
+                    for v in vs {
+                        if let DmlVal::Int(n) = v {
+                            src_unix_vals.push(*n);
+                        }
+                    }
+                }
+            } else if let Some(ord_sig) = short.strip_prefix("add_")
+                && rel.arity() == 4
+                && ord_sig != "Int"
+                && let Some(vs) = ordered_vals.get(ord_sig)
+            {
+                let nums: Vec<i64> = vs
+                    .iter()
+                    .filter_map(|v| match v {
+                        DmlVal::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                ord_shift_vals.insert(ord_sig.to_string(), nums);
+            }
+        }
+        let mut base_dates: BTreeSet<String> = ordered_vals
+            .get(date_sig)
+            .map(|vs| {
+                vs.iter()
+                    .filter_map(|v| match v {
+                        DmlVal::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::dates::expand_date_domain(
+            date_fmt,
+            &meta.date_shifts,
+            &src_unix_vals,
+            &int_vals,
+            &ord_shift_vals,
+            &mut base_dates,
+        );
+        let entry = ordered_vals.entry(date_sig.clone()).or_default();
+        for d in base_dates {
+            entry.insert(DmlVal::Str(d));
+        }
+    }
+
+    // Ensure every ordered sig has at least one atom so `first` is well-defined if empty.
+    for osig in ordered_aliases.keys() {
+        let entry = ordered_vals.entry(osig.clone()).or_default();
+        if entry.is_empty() {
+            entry.insert(DmlVal::Int(0));
+        }
+    }
+
+    // Allocate ordered atoms in natural sorted order (`DmlVal` derives Ord: Ints numerically, Strs lexicographically).
+    let mut ordered_atom_map: BTreeMap<(String, DmlVal), String> = BTreeMap::new();
+    let mut ordered_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ordered_int_pairs: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+    let mut ordered_str_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (osig, vals) in &ordered_vals {
+        let mut chain = Vec::with_capacity(vals.len());
+        let mut ipairs = Vec::new();
+        let mut svals = Vec::new();
+        for (i, v) in vals.iter().enumerate() {
+            let atom = format!("{osig}_v{i}");
+            add_atom(atom.clone());
+            ordered_atom_map.insert((osig.clone(), v.clone()), atom.clone());
+            match v {
+                DmlVal::Int(n) => ipairs.push((atom.clone(), *n)),
+                DmlVal::Str(s) => svals.push(s.clone()),
+                _ => {}
+            }
+            chain.push(atom);
+        }
+        if !ipairs.is_empty() {
+            ordered_int_pairs.insert(osig.clone(), ipairs);
+        }
+        if !svals.is_empty() {
+            ordered_str_values.insert(osig.clone(), svals);
+        }
+        ordered_chain.insert(osig.clone(), chain);
+    }
+
+    // Allocate domain atoms, matching singleton sub-sigs first.
+    let mut domain_atom_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut domain_extra_atoms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (dsig, vals) in &domain_vals {
+        let children = sig_children.get(dsig).cloned().unwrap_or_default();
+        let mut extra = Vec::new();
+        for (i, v) in vals.iter().enumerate() {
+            let v_low = v.to_ascii_lowercase();
+            let clean: String = v_low
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let matched_child = children.iter().find(|ch| {
+                let ch_low = ch.to_ascii_lowercase();
+                let ch_trimmed = ch_low.strip_suffix("_sql").unwrap_or(&ch_low);
+                ch_low == v_low
+                    || ch_trimmed == v_low
+                    || ch_low.ends_with(&format!("_{v_low}"))
+                    || ch_trimmed.ends_with(&format!("_{v_low}"))
+                    || ch_low.ends_with(&format!("_{clean}"))
+                    || ch_trimmed.ends_with(&format!("_{clean}"))
+            });
+            if let Some(ch) = matched_child
+                && let Some(satom) = singleton_atoms.get(ch)
+            {
+                domain_atom_map.insert((dsig.clone(), v.clone()), satom.clone());
+            } else {
+                let atom = format!("{dsig}_d{i}");
+                add_atom(atom.clone());
+                domain_atom_map.insert((dsig.clone(), v.clone()), atom.clone());
+                extra.push(atom);
+            }
+        }
+        domain_extra_atoms.insert(dsig.clone(), extra);
+    }
+
+    // Allocate sparse 32-bit Int atoms if the model uses Int.
+    let has_int_rel = relations.iter().any(|r| r.name() == "Int");
+    let mut int_atom_pairs: Vec<(String, i64)> = Vec::new();
+    if has_int_rel {
+        for &n in &int_vals {
+            if (i32::MIN as i64..=i32::MAX as i64).contains(&n) {
+                let name = n.to_string();
+                add_atom(name.clone());
+                int_atom_pairs.push((name, n));
+            }
+        }
+    }
+
+    if all_atoms.is_empty() {
+        all_atoms.push("_empty".to_string());
+    }
+
+    let base_u = elinvar::logic::Universe::new(all_atoms.iter().map(String::as_str))
+        .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+    let u = if has_int_rel && !int_atom_pairs.is_empty() {
+        let refs: Vec<(&str, i64)> = int_atom_pairs
+            .iter()
+            .map(|(s, n)| (s.as_str(), *n))
+            .collect();
+        base_u
+            .with_ints(32, &refs)
+            .map_err(|e| SqlScriptEvalError::Parse(e.message))?
+    } else {
+        base_u
+    };
+
+    // Populate fixed relations (`T_row`, singletons, enums, domains, orderings, Int, `SqlDateFn`).
+    let mut fixed = Instance::new(&u);
     for rel in &relations {
         if rel.is_changing() {
             continue;
         }
         let rname = rel.name();
-        if let Some(lo) = bounds.lower(rel)
-            && !lo.is_empty()
-        {
-            fixed
-                .set(rel, lo.clone())
-                .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
-            if lo.len() == 1
-                && rel.arity() == 1
-                && let Some(idx) = lo.indices().next()
-                && let Some(aname) = u.atom(idx as usize)
+        if rel.arity() == 1 {
+            let atoms: Vec<String> = if rname == "Int" {
+                int_atom_pairs.iter().map(|(s, _)| s.clone()).collect()
+            } else if let Some(t_alloy) = rname.to_ascii_lowercase().strip_suffix("_row")
+                && let Some(pool) = table_row_pool.get(t_alloy)
             {
-                enum_by_suffix.insert(rname.to_ascii_lowercase(), aname.to_string());
-            }
-        } else if let Some(up) = bounds.upper(rel) {
-            fixed
-                .set(rel, up.clone())
+                pool.clone()
+            } else if let Some(satom) = singleton_atoms.get(rname) {
+                vec![satom.clone()]
+            } else if let Some(chain) = ordered_chain.get(rname) {
+                chain.clone()
+            } else if let Some(alias) = rname.strip_suffix("/first") {
+                if let Some((osig, _)) = ordered_aliases.iter().find(|(_, a)| a.as_str() == alias) {
+                    ordered_chain
+                        .get(osig)
+                        .and_then(|c| c.first())
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                } else if let Some((esig, _)) =
+                    enum_order_aliases.iter().find(|(_, a)| a.as_str() == alias)
+                {
+                    sig_children
+                        .get(esig)
+                        .and_then(|chs| chs.first())
+                        .and_then(|ch| singleton_atoms.get(ch))
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let mut combined = Vec::new();
+                if let Some(chs) = sig_children.get(rname) {
+                    for ch in chs {
+                        if let Some(a) = singleton_atoms.get(ch) {
+                            combined.push(a.clone());
+                        }
+                    }
+                }
+                if let Some(ex) = domain_extra_atoms.get(rname) {
+                    combined.extend(ex.iter().cloned());
+                }
+                combined
+            };
+            let slices: Vec<[&str; 1]> = atoms.iter().map(|a| [a.as_str()]).collect();
+            let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
+            let ts = u
+                .tuple_set(1, &refs)
                 .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
-            if up.len() == 1
-                && rel.arity() == 1
-                && let Some(idx) = up.indices().next()
-                && let Some(aname) = u.atom(idx as usize)
-            {
-                enum_by_suffix.insert(rname.to_ascii_lowercase(), aname.to_string());
+            fixed
+                .set(rel, ts)
+                .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+        } else if rel.arity() == 2 {
+            let pairs: Vec<(String, String)> = if let Some(alias) = rname.strip_suffix("/next") {
+                if let Some((osig, _)) = ordered_aliases.iter().find(|(_, a)| a.as_str() == alias) {
+                    ordered_chain
+                        .get(osig)
+                        .map(|chain| {
+                            chain
+                                .windows(2)
+                                .map(|w| (w[0].clone(), w[1].clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else if let Some((esig, _)) =
+                    enum_order_aliases.iter().find(|(_, a)| a.as_str() == alias)
+                {
+                    sig_children
+                        .get(esig)
+                        .map(|chs| {
+                            chs.windows(2)
+                                .filter_map(|w| {
+                                    Some((
+                                        singleton_atoms.get(&w[0])?.clone(),
+                                        singleton_atoms.get(&w[1])?.clone(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let slices: Vec<[&str; 2]> = pairs
+                .iter()
+                .map(|(a, b)| [a.as_str(), b.as_str()])
+                .collect();
+            let refs: Vec<&[&str]> = slices.iter().map(|p| p.as_slice()).collect();
+            let ts = u
+                .tuple_set(2, &refs)
+                .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+            fixed
+                .set(rel, ts)
+                .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+        } else {
+            let short = rname.rsplit('.').next().unwrap_or(rname);
+            let is_date_fn_rel = date_sig_opt.is_some()
+                && singleton_atoms.contains_key("SqlDateFn")
+                && (rel.arity() == 3 || rel.arity() == 4)
+                && (short.starts_with("to_date_") || short.starts_with("add_"));
+            if !is_date_fn_rel {
+                let ts = u
+                    .tuple_set(rel.arity(), &[])
+                    .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+                fixed
+                    .set(rel, ts)
+                    .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
             }
         }
     }
 
-    let singleton_atoms: BTreeSet<String> = enum_by_suffix.values().cloned().collect();
+    // B48: populate `SqlDateFn` relations with exact real Gregorian calendar maps.
+    if let Some(date_sig) = &date_sig_opt
+        && let Some(fn_atom) = singleton_atoms.get("SqlDateFn")
+    {
+        let date_strings = ordered_str_values
+            .get(date_sig)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let date_atoms = ordered_chain
+            .get(date_sig)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        crate::dates::populate_sql_date_fn(
+            &mut fixed,
+            &u,
+            &relations,
+            fn_atom,
+            date_fmt,
+            &meta.date_shifts,
+            date_strings,
+            date_atoms,
+            &ordered_int_pairs,
+            &int_atom_pairs,
+        )
+        .map_err(SqlScriptEvalError::Parse)?;
+    }
 
-    let mut domain_alloc: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut domain_next: BTreeMap<String, usize> = BTreeMap::new();
+    let maps = SqlScriptUniverseMaps {
+        field_range_sig,
+        ordered_aliases,
+        ordered_atom_map,
+        domain_atom_map,
+        singleton_atoms,
+        sql_to_alloy_table: sql_to_alloy_table.clone(),
+        field_owner_table,
+    };
+
     let mut accepted_snap: DmlSnap = BTreeMap::new();
     let mut accepted_retired: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut next_row_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut accepted_inst = match build_sql_instance(
         &accepted_snap,
         &accepted_retired,
-        u,
-        &bounds,
+        &u,
         &relations,
-        &enum_by_suffix,
-        &singleton_atoms,
-        &sql_to_alloy_table,
+        &maps,
         meta,
-        &mut domain_alloc,
-        &mut domain_next,
     ) {
         Ok(inst) => inst,
         Err(BuildSqlError::Parse(m) | BuildSqlError::Refused(m)) => {
@@ -3113,31 +3744,18 @@ fn evaluate_sql_script(
             meta,
         )
         .map_err(SqlScriptEvalError::Parse)?;
-        let mut cand_domain_alloc = domain_alloc.clone();
-        let mut cand_domain_next = domain_next.clone();
-        let cand_inst = match build_sql_instance(
-            &cand_snap,
-            &cand_retired,
-            u,
-            &bounds,
-            &relations,
-            &enum_by_suffix,
-            &singleton_atoms,
-            &sql_to_alloy_table,
-            meta,
-            &mut cand_domain_alloc,
-            &mut cand_domain_next,
-        ) {
-            Ok(inst) => inst,
-            Err(BuildSqlError::Refused(reason)) => {
-                if !failed_rules.contains(&reason) {
-                    failed_rules.push(reason.clone());
+        let cand_inst =
+            match build_sql_instance(&cand_snap, &cand_retired, &u, &relations, &maps, meta) {
+                Ok(inst) => inst,
+                Err(BuildSqlError::Refused(reason)) => {
+                    if !failed_rules.contains(&reason) {
+                        failed_rules.push(reason.clone());
+                    }
+                    refused_by_stmt.insert(si, vec![reason]);
+                    continue;
                 }
-                refused_by_stmt.insert(si, vec![reason]);
-                continue;
-            }
-            Err(BuildSqlError::Parse(m)) => return Err(SqlScriptEvalError::Parse(m)),
-        };
+                Err(BuildSqlError::Parse(m)) => return Err(SqlScriptEvalError::Parse(m)),
+            };
 
         let step_trace = Trace::new(
             fixed.clone(),
@@ -3218,8 +3836,6 @@ fn evaluate_sql_script(
             accepted_snap = cand_snap;
             accepted_retired = cand_retired;
             next_row_id = cand_next_row;
-            domain_alloc = cand_domain_alloc;
-            domain_next = cand_domain_next;
             accepted_inst = cand_inst;
             accepted_states.push(accepted_inst.clone());
         } else {
@@ -3303,134 +3919,6 @@ fn row_matches(
 
 type DmlRow = (String, std::collections::BTreeMap<String, DmlVal>);
 type DmlSnap = std::collections::BTreeMap<String, Vec<DmlRow>>;
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_dml_atom(
-    table: &str,
-    col: &str,
-    val: &DmlVal,
-    range_atoms: &[String],
-    enum_by_suffix: &std::collections::BTreeMap<String, String>,
-    singleton_atoms: &std::collections::BTreeSet<String>,
-    snap: &DmlSnap,
-    domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
-    domain_next: &mut std::collections::BTreeMap<String, usize>,
-) -> Result<String, String> {
-    match val {
-        DmlVal::Int(n) => {
-            let s = n.to_string();
-            if range_atoms.contains(&s) {
-                return Ok(s);
-            }
-            if *n == 0
-                && let Some(a) = enum_by_suffix.get("sqlfalse")
-                && range_atoms.contains(a)
-            {
-                return Ok(a.clone());
-            }
-            if *n == 1
-                && let Some(a) = enum_by_suffix.get("sqltrue")
-                && range_atoms.contains(a)
-            {
-                return Ok(a.clone());
-            }
-            // Match FK integer id against target table rows or domain atoms.
-            if let Some(a) = find_fk_or_domain(
-                val,
-                range_atoms,
-                singleton_atoms,
-                snap,
-                domain_alloc,
-                domain_next,
-            ) {
-                return Ok(a);
-            }
-            Err(format!(
-                "integer `{n}` for `{table}.{col}` does not fit the model's bounds"
-            ))
-        }
-        DmlVal::Bool(b) => {
-            let key = if *b { "sqltrue" } else { "sqlfalse" };
-            enum_by_suffix
-                .get(key)
-                .cloned()
-                .ok_or_else(|| format!("boolean `{b}` has no atom in `{table}.{col}`"))
-        }
-        DmlVal::Str(s) => {
-            // Check exact enum/literal singleton `{table}_{col}_{s}`.
-            let clean: String = s
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            let key = format!("{table}_{col}_{clean}").to_ascii_lowercase();
-            if let Some(a) = enum_by_suffix.get(&key)
-                && range_atoms.contains(a)
-            {
-                return Ok(a.clone());
-            }
-            // Check if string matches an atom name directly (e.g. `users_row0`).
-            if range_atoms.contains(s) {
-                return Ok(s.clone());
-            }
-            if let Some(a) = find_fk_or_domain(
-                val,
-                range_atoms,
-                singleton_atoms,
-                snap,
-                domain_alloc,
-                domain_next,
-            ) {
-                return Ok(a);
-            }
-            Err(format!(
-                "value `{s}` for `{table}.{col}` could not be mapped to an atom"
-            ))
-        }
-        DmlVal::Null => Err("unexpected NULL".to_string()),
-    }
-}
-
-fn find_fk_or_domain(
-    val: &DmlVal,
-    range_atoms: &[String],
-    singleton_atoms: &std::collections::BTreeSet<String>,
-    snap: &DmlSnap,
-    domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
-    domain_next: &mut std::collections::BTreeMap<String, usize>,
-) -> Option<String> {
-    // 1. Check if any target table row in `snap` has a matching `id` column and is in `range_atoms`.
-    for rows in snap.values() {
-        for (ratom, cols) in rows {
-            if range_atoms.contains(ratom) && cols.get("id") == Some(val) {
-                return Some(ratom.clone());
-            }
-        }
-    }
-    // 2. Otherwise allocate deterministically from the domain's non-singleton atoms
-    //    so arbitrary strings do not accidentally collide with literal singletons.
-    let free_atoms: Vec<&String> = range_atoms
-        .iter()
-        .filter(|a| !singleton_atoms.contains(a.as_str()))
-        .collect();
-    let pool: Vec<&String> = if free_atoms.is_empty() {
-        range_atoms.iter().collect()
-    } else {
-        free_atoms
-    };
-    let prefix = pool
-        .first()?
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .to_string();
-    let vkey = format!("{val:?}");
-    if let Some(existing) = domain_alloc.get(&(prefix.clone(), vkey.clone())) {
-        return Some(existing.clone());
-    }
-    let idx = *domain_next.entry(prefix.clone()).or_insert(0);
-    let chosen = (*pool.get(idx)?).clone();
-    domain_next.insert(prefix.clone(), idx + 1);
-    domain_alloc.insert((prefix, vkey), chosen.clone());
-    Some(chosen)
-}
 
 /// `eval`: an expression or formula on a result's instance or trace, at a
 /// state, without solving again (DESIGN.md 9.1). Loads local `.als` modules

@@ -269,6 +269,18 @@ pub struct SqlPartialUnique {
     pub null_col: String,
 }
 
+/// Metadata for one date-shift field on `SqlDateFn` (B48, N30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlDateShift {
+    /// Field name on `SqlDateFn` (for example `"add_pos"`, `"add_neg"`, `"add_Int"`).
+    pub field: String,
+    /// Constant shift amount when fixed (`Some(16)` for `'+16 years'`), or `None` for dynamic shifts.
+    pub amount: Option<i64>,
+    /// Calendar unit: `"years"`, `"months"`, or `"days"`.
+    pub unit: String,
+}
+
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -324,6 +336,11 @@ pub struct SqlImport {
     /// Map from lowercase retired-row Alloy sig name (`t_retired`) to lowercase
     /// SQL table name in `--temporal` mode (N24).
     pub alloy_retired_to_sql_table: BTreeMap<String, String>,
+    /// Date format string (`"%Y-%m"`, `"%Y-%m-%d"`, `"%Y"`) when `strftime` / `date`
+    /// is used in the schema (B48, N30).
+    pub date_format: Option<String>,
+    /// Shift fields emitted on `SqlDateFn` with their real calendar units/amounts (B48, N30).
+    pub date_shifts: Vec<SqlDateShift>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -896,6 +913,7 @@ enum SqlExpr {
         base: Box<SqlExpr>,
         unixepoch: bool,
         shift: Option<Box<SqlExpr>>,
+        shift_unit: Option<String>,
     },
     Lit(SqlLit),
 }
@@ -2202,6 +2220,7 @@ impl<'a> Parser<'a> {
 
         let mut unixepoch = false;
         let mut shift: Option<Box<SqlExpr>> = None;
+        let mut shift_unit: Option<String> = None;
         while self.eat_sym(",") {
             let mod_parts = self.parse_concat_parts()?;
             match mod_parts.as_slice() {
@@ -2215,8 +2234,9 @@ impl<'a> Parser<'a> {
                     ) {
                         // Formatting/calendar modifier compatible with monotone abstraction.
                     } else {
-                        let n = parse_date_shift_literal(&low)?;
+                        let (n, unit) = parse_date_shift_literal(&low)?;
                         shift = Some(Box::new(SqlExpr::Lit(SqlLit::Num(n))));
+                        shift_unit = Some(unit);
                     }
                 }
                 [
@@ -2225,6 +2245,7 @@ impl<'a> Parser<'a> {
                     SqlExpr::Lit(SqlLit::Str(unit)),
                 ] if sign.trim() == "+" && is_date_unit(unit) => {
                     shift = Some(Box::new(amt.clone()));
+                    shift_unit = Some(normalize_date_unit(unit));
                 }
                 _ => return None,
             }
@@ -2237,6 +2258,7 @@ impl<'a> Parser<'a> {
             base: Box::new(base),
             unixepoch,
             shift,
+            shift_unit,
         })
     }
 
@@ -4479,7 +4501,15 @@ fn is_date_unit(raw: &str) -> bool {
     )
 }
 
-fn parse_date_shift_literal(low: &str) -> Option<i64> {
+fn normalize_date_unit(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "year" | "years" => "years".to_string(),
+        "month" | "months" => "months".to_string(),
+        _ => "days".to_string(),
+    }
+}
+
+fn parse_date_shift_literal(low: &str) -> Option<(i64, String)> {
     let mut parts = low.split_whitespace();
     let num_s = parts.next()?;
     let unit = parts.next()?;
@@ -4487,7 +4517,7 @@ fn parse_date_shift_literal(low: &str) -> Option<i64> {
         return None;
     }
     let clean = num_s.strip_prefix('+').unwrap_or(num_s);
-    clean.parse::<i64>().ok()
+    Some((clean.parse::<i64>().ok()?, normalize_date_unit(unit)))
 }
 
 struct EmitCtx<'a> {
@@ -4496,10 +4526,12 @@ struct EmitCtx<'a> {
     ordered: &'a [OrderedGroup],
     /// Index of the shared ordered date/month group when `strftime` is used (N30).
     date_ord_gid: Option<usize>,
+    /// Date format string (`"%Y-%m"`, `"%Y-%m-%d"`, etc.) seen in `strftime` (B48).
+    date_format: Option<String>,
     /// Source sig names mapped to the date order via `unixepoch` (`"Int"` or ordered sig name, N30).
     date_maps: BTreeSet<String>,
-    /// Shift kinds applied to dates (`"pos"`, `"neg"`, `"Int"`, or ordered sig name, N30).
-    date_shifts: BTreeSet<String>,
+    /// Shift kinds applied to dates: key -> `(constant amount if fixed, unit)` (B48, N30).
+    date_shifts: BTreeMap<String, (Option<i64>, String)>,
     /// Default row binding for unqualified column names (e.g. `this` or subquery row).
     default: Option<RowBinding>,
     /// Named qualifier bindings (lowercased), such as `"new"`, `"old"`, table name, or alias.
@@ -4539,8 +4571,9 @@ impl<'a> EmitCtx<'a> {
             table_by_lower,
             ordered,
             date_ord_gid: None,
+            date_format: None,
             date_maps: BTreeSet::new(),
-            date_shifts: BTreeSet::new(),
+            date_shifts: BTreeMap::new(),
             default: Some(binding),
             quals,
             derived_cols: BTreeMap::new(),
@@ -5172,8 +5205,9 @@ impl<'a> EmitCtx<'a> {
             table_by_lower: self.table_by_lower,
             ordered: self.ordered,
             date_ord_gid: self.date_ord_gid,
+            date_format: None,
             date_maps: BTreeSet::new(),
-            date_shifts: BTreeSet::new(),
+            date_shifts: BTreeMap::new(),
             default,
             quals: sub_quals,
             derived_cols: sub_derived,
@@ -5191,8 +5225,15 @@ impl<'a> EmitCtx<'a> {
         if let Some(f) = &sel.filter {
             cond = cond.and(sub_ctx.emit_tv(f)?.t);
         }
+        if self.date_format.is_none() {
+            self.date_format = sub_ctx.date_format.clone();
+        }
         self.date_maps.extend(sub_ctx.date_maps.iter().cloned());
-        self.date_shifts.extend(sub_ctx.date_shifts.iter().cloned());
+        for (k, v) in &sub_ctx.date_shifts {
+            self.date_shifts
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
         Ok((decls, cond, sub_ctx))
     }
 
@@ -5714,11 +5755,16 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             SqlExpr::Strftime {
+                format,
                 base,
                 unixepoch,
                 shift,
-                ..
+                shift_unit,
             } => {
+                if self.date_format.is_none() {
+                    self.date_format = Some(format.clone());
+                }
+                let unit = shift_unit.clone().unwrap_or_else(|| "years".to_string());
                 let (mut nn, mut cur) = match base.as_ref() {
                     SqlExpr::Col { qual, name } => {
                         let cr = self.resolve_col(qual, name)?;
@@ -5755,12 +5801,33 @@ impl<'a> EmitCtx<'a> {
                     match sh.as_ref() {
                         SqlExpr::Lit(SqlLit::Num(0)) => {}
                         SqlExpr::Lit(SqlLit::Num(n)) if *n > 0 => {
-                            self.date_shifts.insert("pos".to_string());
-                            cur = format!("({cur}).(SqlDateFn.add_pos)");
+                            let key = if let Some((Some(prev_n), prev_u)) =
+                                self.date_shifts.get("pos")
+                                && (*prev_n != *n || prev_u != &unit)
+                            {
+                                format!("pos_{n}_{unit}")
+                            } else {
+                                "pos".to_string()
+                            };
+                            self.date_shifts
+                                .entry(key.clone())
+                                .or_insert((Some(*n), unit.clone()));
+                            cur = format!("({cur}).(SqlDateFn.add_{key})");
                         }
-                        SqlExpr::Lit(SqlLit::Num(_)) => {
-                            self.date_shifts.insert("neg".to_string());
-                            cur = format!("({cur}).(SqlDateFn.add_neg)");
+                        SqlExpr::Lit(SqlLit::Num(n)) => {
+                            let abs_n = n.unsigned_abs();
+                            let key = if let Some((Some(prev_n), prev_u)) =
+                                self.date_shifts.get("neg")
+                                && (*prev_n != *n || prev_u != &unit)
+                            {
+                                format!("neg_{abs_n}_{unit}")
+                            } else {
+                                "neg".to_string()
+                            };
+                            self.date_shifts
+                                .entry(key.clone())
+                                .or_insert((Some(*n), unit.clone()));
+                            cur = format!("({cur}).(SqlDateFn.add_{key})");
                         }
                         SqlExpr::Col { qual, name } => {
                             let cr = self.resolve_col(qual, name)?;
@@ -5776,7 +5843,9 @@ impl<'a> EmitCtx<'a> {
                                     ));
                                 }
                             };
-                            self.date_shifts.insert(sh_sig.clone());
+                            self.date_shifts
+                                .entry(sh_sig.clone())
+                                .or_insert((None, unit.clone()));
                             nn = nn.and(sh_nn);
                             cur = format!("({sh_expr}).(({cur}).(SqlDateFn.add_{sh_sig}))");
                         }
@@ -6216,6 +6285,7 @@ fn rewrite_sql_expr_quals(
             base,
             unixepoch,
             shift,
+            shift_unit,
         } => SqlExpr::Strftime {
             format: format.clone(),
             base: Box::new(rewrite_sql_expr_quals(base, remap, default_qual)),
@@ -6223,6 +6293,7 @@ fn rewrite_sql_expr_quals(
             shift: shift
                 .as_ref()
                 .map(|s| Box::new(rewrite_sql_expr_quals(s, remap, default_qual))),
+            shift_unit: shift_unit.clone(),
         },
         SqlExpr::Lit(l) => SqlExpr::Lit(l.clone()),
     }
@@ -7481,8 +7552,9 @@ pub fn import_sql_with(
     };
     let mut date_fn = DateFnSpec {
         date_ord_gid,
+        format: None,
         maps: BTreeSet::new(),
-        shifts: BTreeSet::new(),
+        shifts: BTreeMap::new(),
     };
     if uses_strftime {
         used_top.insert("SqlDateFn".to_string());
@@ -7641,9 +7713,8 @@ pub fn import_sql_with(
             match ctx.emit_tv(&chk.expr) {
                 Ok(tv) => {
                     let rule = tv.f.not();
-                    all_int_lits.extend(ctx.int_lits);
-                    date_fn.maps.extend(ctx.date_maps);
-                    date_fn.shifts.extend(ctx.date_shifts);
+                    all_int_lits.extend(ctx.int_lits.iter().copied());
+                    date_fn.merge_from_ctx(&ctx);
                     if rule != AlloyF::True {
                         table_checks_alloy[ti].push(rule.render());
                     }
@@ -8490,6 +8561,16 @@ pub fn import_sql_with(
         }
     }
 
+    let date_shifts: Vec<SqlDateShift> = date_fn
+        .shifts
+        .iter()
+        .map(|(k, (amount, unit))| SqlDateShift {
+            field: format!("add_{k}"),
+            amount: *amount,
+            unit: unit.clone(),
+        })
+        .collect();
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -8511,6 +8592,8 @@ pub fn import_sql_with(
         sql_to_alloy_table,
         partial_unique_indexes,
         alloy_retired_to_sql_table,
+        date_format: date_fn.format,
+        date_shifts,
     })
 }
 
@@ -8843,12 +8926,25 @@ fn infer_view_params(
     }
 }
 
-/// Collected monotone date-map and date-shift helpers for `strftime` (N30).
+/// Collected monotone date-map and date-shift helpers for `strftime` (N30, B48).
 #[derive(Default)]
 struct DateFnSpec {
     date_ord_gid: Option<usize>,
+    format: Option<String>,
     maps: BTreeSet<String>,
-    shifts: BTreeSet<String>,
+    shifts: BTreeMap<String, (Option<i64>, String)>,
+}
+
+impl DateFnSpec {
+    fn merge_from_ctx(&mut self, ctx: &EmitCtx<'_>) {
+        if self.format.is_none() {
+            self.format = ctx.date_format.clone();
+        }
+        self.maps.extend(ctx.date_maps.iter().cloned());
+        for (k, v) in &ctx.date_shifts {
+            self.shifts.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
 }
 
 /// Emits `one sig SqlDateFn` and its monotonicity fact when `strftime` is used (N30).
@@ -8880,26 +8976,26 @@ fn emit_date_fn_block(spec: &DateFnSpec, ordered: &[OrderedGroup]) -> Option<Str
         }
     }
 
-    for sh in &spec.shifts {
-        if sh == "pos" {
-            fields.push(format!("  add_pos: {dsig} -> one {dsig}"));
+    for sh in spec.shifts.keys() {
+        if sh == "pos" || sh.starts_with("pos_") {
+            fields.push(format!("  add_{sh}: {dsig} -> one {dsig}"));
             rules.push(format!(
-                "  all d: {dsig} | d in {dalias}/prevs[d.(SqlDateFn.add_pos)] or d.(SqlDateFn.add_pos) = {dalias}/last"
+                "  all d: {dsig} | d in {dalias}/prevs[d.(SqlDateFn.add_{sh})] or d.(SqlDateFn.add_{sh}) = {dalias}/last"
             ));
             rules.push(format!(
                 "  all a, b: {dsig} | a in {dalias}/prevs[b] implies \
-                 (a.(SqlDateFn.add_pos) = b.(SqlDateFn.add_pos) or \
-                  a.(SqlDateFn.add_pos) in {dalias}/prevs[b.(SqlDateFn.add_pos)])"
+                 (a.(SqlDateFn.add_{sh}) = b.(SqlDateFn.add_{sh}) or \
+                  a.(SqlDateFn.add_{sh}) in {dalias}/prevs[b.(SqlDateFn.add_{sh})])"
             ));
-        } else if sh == "neg" {
-            fields.push(format!("  add_neg: {dsig} -> one {dsig}"));
+        } else if sh == "neg" || sh.starts_with("neg_") {
+            fields.push(format!("  add_{sh}: {dsig} -> one {dsig}"));
             rules.push(format!(
-                "  all d: {dsig} | d.(SqlDateFn.add_neg) in {dalias}/prevs[d] or d.(SqlDateFn.add_neg) = {dalias}/first"
+                "  all d: {dsig} | d.(SqlDateFn.add_{sh}) in {dalias}/prevs[d] or d.(SqlDateFn.add_{sh}) = {dalias}/first"
             ));
             rules.push(format!(
                 "  all a, b: {dsig} | a in {dalias}/prevs[b] implies \
-                 (a.(SqlDateFn.add_neg) = b.(SqlDateFn.add_neg) or \
-                  a.(SqlDateFn.add_neg) in {dalias}/prevs[b.(SqlDateFn.add_neg)])"
+                 (a.(SqlDateFn.add_{sh}) = b.(SqlDateFn.add_{sh}) or \
+                  a.(SqlDateFn.add_{sh}) in {dalias}/prevs[b.(SqlDateFn.add_{sh})])"
             ));
         } else if sh == "Int" {
             fields.push(format!("  add_Int: {dsig} -> Int -> one {dsig}"));
@@ -8975,8 +9071,9 @@ fn emit_view_query(
                 table_by_lower,
                 ordered,
                 date_ord_gid: date_fn.date_ord_gid,
+                date_format: None,
                 date_maps: BTreeSet::new(),
-                date_shifts: BTreeSet::new(),
+                date_shifts: BTreeMap::new(),
                 quals: BTreeMap::new(),
                 default: None,
                 derived_cols: BTreeMap::new(),
@@ -8986,12 +9083,10 @@ fn emit_view_query(
                 int_lits: Vec::new(),
             };
             let (decls, mut cond, mut sub_ctx) = root_ctx.build_select_scope(&dummy)?;
-            all_int_lits.extend(root_ctx.int_lits);
+            all_int_lits.extend(root_ctx.int_lits.iter().copied());
             all_int_lits.append(&mut sub_ctx.int_lits);
-            date_fn.maps.extend(root_ctx.date_maps);
-            date_fn.shifts.extend(root_ctx.date_shifts);
-            date_fn.maps.extend(sub_ctx.date_maps.iter().cloned());
-            date_fn.shifts.extend(sub_ctx.date_shifts.iter().cloned());
+            date_fn.merge_from_ctx(&root_ctx);
+            date_fn.merge_from_ctx(&sub_ctx);
 
             match &vs.proj {
                 SqlViewProj::Star(qual) => {
@@ -9761,8 +9856,9 @@ fn trigger_ctx<'a>(
         table_by_lower,
         ordered,
         date_ord_gid: None,
+        date_format: None,
         date_maps: BTreeSet::new(),
-        date_shifts: BTreeSet::new(),
+        date_shifts: BTreeMap::new(),
         default: None,
         quals,
         derived_cols: BTreeMap::new(),
@@ -9807,9 +9903,8 @@ fn emit_trigger_fire_cond(
         let mut ctx = trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
         ctx.date_ord_gid = date_fn.date_ord_gid;
         let tv = ctx.emit_tv(when)?;
-        int_lits.extend(ctx.int_lits);
-        date_fn.maps.extend(ctx.date_maps);
-        date_fn.shifts.extend(ctx.date_shifts);
+        int_lits.extend(ctx.int_lits.iter().copied());
+        date_fn.merge_from_ctx(&ctx);
         cond = cond.and(tv.t);
     }
     Ok(cond)
