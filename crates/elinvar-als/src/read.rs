@@ -324,8 +324,8 @@ struct Env {
 struct Reader<'t> {
     file: &'t str,
     m: Model,
-    /// Open orderings: alias and ordering (LOGIC.md 15.1).
-    orderings: Vec<(String, elinvar::Ordering)>,
+    /// Open orderings: alias, ordering, and whether opened implicitly by an `enum` (LOGIC.md 15.1, B27).
+    orderings: Vec<(String, elinvar::Ordering, bool)>,
     /// With several orderings open, the one an unqualified `first` or
     /// `next` means where the context's type says so.
     prefer: Option<usize>,
@@ -459,17 +459,28 @@ pub fn read_with_function_loader(
     for (alias, (elem, pos)) in &tree.orderings {
         match r.sig(elem) {
             Some(set) => {
-                let o = match r.orderings.iter().find(|(_, o)| o.set.same_node(&set)) {
-                    Some((_, o)) => o.clone(),
+                let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
+                    Some((_, o, _)) => o.clone(),
                     None => r.m.ordering(&set),
                 };
-                r.orderings.push((alias.clone(), o));
+                r.orderings.push((alias.clone(), o, false));
             }
             None => r.err(
                 "als.unknown_name",
                 format!("`{elem}` is not a signature"),
                 *pos,
             ),
+        }
+    }
+    for (elem, _) in &tree.enum_orderings {
+        if let Some(set) = r.sig(elem) {
+            let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
+                Some((_, o, _)) => o.clone(),
+                None => r.m.enum_ordering(&set),
+            };
+            if !r.orderings.iter().any(|(_, x, _)| x.set.same_node(&set)) {
+                r.orderings.push((format!("{elem}/ord"), o, true));
+            }
         }
     }
     r.field_decls(&tree.sigs);
@@ -858,6 +869,7 @@ fn merge_local_modules(
             tree.asserts.extend(part.asserts);
             tree.opens.extend(part.opens);
             tree.orderings.extend(part.orderings);
+            tree.enum_orderings.extend(part.enum_orderings);
             tree.unsupported.extend(part.unsupported);
         }
     }
@@ -992,17 +1004,28 @@ fn read_inner(
                 // One ordering per set: Alloy makes one instance of a module
                 // for each list of arguments, so two opens of
                 // util/ordering[S] share theirs (LOGIC.md 15.1).
-                let o = match r.orderings.iter().find(|(_, o)| o.set.same_node(&set)) {
-                    Some((_, o)) => o.clone(),
+                let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
+                    Some((_, o, _)) => o.clone(),
                     None => r.m.ordering(&set),
                 };
-                r.orderings.push((alias.clone(), o));
+                r.orderings.push((alias.clone(), o, false));
             }
             None => r.err(
                 "als.unknown_name",
                 format!("`{elem}` is not a signature"),
                 *pos,
             ),
+        }
+    }
+    for (elem, _) in &tree.enum_orderings {
+        if let Some(set) = r.sig(elem) {
+            let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
+                Some((_, o, _)) => o.clone(),
+                None => r.m.enum_ordering(&set),
+            };
+            if !r.orderings.iter().any(|(_, x, _)| x.set.same_node(&set)) {
+                r.orderings.push((format!("{elem}/ord"), o, true));
+            }
         }
     }
     r.field_decls(&tree.sigs);
@@ -1700,7 +1723,7 @@ impl<'t> Reader<'t> {
             .orderings
             .iter()
             .enumerate()
-            .filter(|(_, (_, o))| self.top_name(&o.set).is_some_and(|t| sigs.contains(&t)))
+            .filter(|(_, (_, o, _))| self.top_name(&o.set).is_some_and(|t| sigs.contains(&t)))
             .map(|(i, _)| i)
             .collect();
         match found.as_slice() {
@@ -1850,10 +1873,16 @@ impl<'t> Reader<'t> {
                     this_fields: self.fields_of(name),
                 };
                 if let Some(f) = self.formula(body, &env) {
-                    self.m.fact_named(
-                        format!("sig {name} fact"),
-                        Formula::all(vec![Decl::new(&this, &owner)], &f),
-                    );
+                    let f = Formula::all(vec![Decl::new(&this, &owner)], &f);
+                    // TranslateAlloyToKodkod.java (lines 303-309): a signature
+                    // fact mentioning a changing relation or temporal operator
+                    // holds in every state (`always`), not just the first (B28).
+                    let f = if f.is_temporal() || Self::formula_mentions_changing(&f) {
+                        f.always()
+                    } else {
+                        f
+                    };
+                    self.m.fact_named(format!("sig {name} fact"), f);
                 }
             }
         }
@@ -2936,10 +2965,31 @@ impl<'t> Reader<'t> {
     /// A function or predicate of util/integer (`util/integer.als` at
     /// `59ba203`), in Elinvar's own statement of it (LOGIC.md 15.1).
     fn int_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
+        let qualified = name.starts_with("int/") || name.starts_with("integer/");
         let bare = name
             .strip_prefix("int/")
             .or_else(|| name.strip_prefix("integer/"))
             .unwrap_or(name);
+        if !qualified {
+            for a in args {
+                if let Val::E(e) = a
+                    && let Some(cols) = self.col_types(e)
+                    && cols.len() == 1
+                    && !cols[0].is_empty()
+                    && !cols[0].iter().any(|t| t == "Int")
+                {
+                    let place = self.place(pos);
+                    self.warnings.push(als_error(
+                        "als.empty_by_type",
+                        format!(
+                            "integer helper `{name}` given expression of type {}; did you mean `util/ordering` or an `enum` ordering?",
+                            cols[0].join("+")
+                        ),
+                        place,
+                    ));
+                }
+            }
+        }
         self.ints();
         if matches!(bare, "max" | "min" | "prevs" | "nexts") && args.len() == 1 {
             let es = self.as_expr(args[0].clone(), pos)?;
@@ -3148,6 +3198,65 @@ impl<'t> Reader<'t> {
             || self.ordering_fn(name).is_some()
     }
 
+    /// Alloy's `*e` is `^e + iden` restricted to declared signatures' `univ`
+    /// (`TranslateAlloyToKodkod.java`, `case RCLOSURE`), so an empty-scope
+    /// placeholder atom (`unused`) never leaks into `*e` (B26).
+    fn rclosure(&self, e: Expr) -> Expr {
+        e.closure().union(&self.m.iden())
+    }
+
+    fn formula_mentions_changing(f: &Formula) -> bool {
+        use elinvar::logic::{ExprKind, FormulaKind, IntExprKind};
+        fn expr_ch(e: &Expr) -> bool {
+            match e.kind() {
+                ExprKind::Relation(r) => r.is_changing(),
+                ExprKind::Variable(_) | ExprKind::None | ExprKind::Univ | ExprKind::Iden => false,
+                ExprKind::Unary(_, a) | ExprKind::Prime(a) => expr_ch(a),
+                ExprKind::Binary(_, a, b) => expr_ch(a) || expr_ch(b),
+                ExprKind::Comprehension(decls, body) => {
+                    decls.iter().any(|d| expr_ch(&d.expr))
+                        || Reader::formula_mentions_changing(body)
+                }
+                ExprKind::IfThenElse(c, a, b) => {
+                    Reader::formula_mentions_changing(c) || expr_ch(a) || expr_ch(b)
+                }
+                ExprKind::IntToSet(i) => int_ch(i),
+            }
+        }
+        fn int_ch(i: &IntExpr) -> bool {
+            match i.kind() {
+                IntExprKind::Constant(_) => false,
+                IntExprKind::Count(e) | IntExprKind::Sum(e) => expr_ch(e),
+                IntExprKind::Binary(_, a, b) => int_ch(a) || int_ch(b),
+                IntExprKind::Negate(a) => int_ch(a),
+                IntExprKind::IfThenElse(c, a, b) => {
+                    Reader::formula_mentions_changing(c) || int_ch(a) || int_ch(b)
+                }
+                IntExprKind::SumOver(decls, body) => {
+                    decls.iter().any(|d| expr_ch(&d.expr)) || int_ch(body)
+                }
+            }
+        }
+        match f.kind() {
+            FormulaKind::Constant(_) => false,
+            FormulaKind::Subset(a, b) | FormulaKind::Equal(a, b) => expr_ch(a) || expr_ch(b),
+            FormulaKind::Multiplicity(_, e) => expr_ch(e),
+            FormulaKind::Not(a) | FormulaKind::Temporal(_, a) => Self::formula_mentions_changing(a),
+            FormulaKind::And(fs) | FormulaKind::Or(fs) => {
+                fs.iter().any(Self::formula_mentions_changing)
+            }
+            FormulaKind::Implies(a, b)
+            | FormulaKind::Iff(a, b)
+            | FormulaKind::TemporalBinary(_, a, b) => {
+                Self::formula_mentions_changing(a) || Self::formula_mentions_changing(b)
+            }
+            FormulaKind::Quantified(_, decls, body) => {
+                decls.iter().any(|d| expr_ch(&d.expr)) || Self::formula_mentions_changing(body)
+            }
+            FormulaKind::IntCompare(_, a, b) => int_ch(a) || int_ch(b),
+        }
+    }
+
     /// A function of `util/ordering`: `o/next` for the ordering with alias
     /// `o`, or `next` when one ordering is open (LOGIC.md 15.1).
     fn ordering_fn(&self, name: &str) -> Option<(usize, usize)> {
@@ -3157,9 +3266,24 @@ impl<'t> Reader<'t> {
         };
         let k = ORDERING_FNS.iter().position(|(n, _)| *n == f)?;
         let o = match alias {
-            Some(a) => self.orderings.iter().position(|(x, _)| x == a)?,
+            Some(a) => self.orderings.iter().position(|(x, _, _)| x == a)?,
             None if self.orderings.len() == 1 => 0,
-            None => self.prefer?,
+            None => match self.prefer {
+                Some(p) => p,
+                None => {
+                    let explicit: Vec<usize> = self
+                        .orderings
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, is_enum))| !*is_enum)
+                        .map(|(i, _)| i)
+                        .collect();
+                    match explicit.as_slice() {
+                        [one] => *one,
+                        _ => return None,
+                    }
+                }
+            },
         };
         Some((o, k))
     }
@@ -3559,7 +3683,10 @@ impl<'t> Reader<'t> {
                 }
                 "~" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Transpose)),
                 "^" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Closure)),
-                "*" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::ReflexiveClosure)),
+                "*" => {
+                    let e = self.expr(a, env)?;
+                    Val::E(self.rclosure(e))
+                }
                 "no" | "some" | "one" | "lone" => {
                     Val::F(self.expr(a, env)?.apply_multiplicity(mult(op)))
                 }
@@ -3598,7 +3725,7 @@ impl<'t> Reader<'t> {
                         let field = self.pick_field(f, &sigs, tr != Some("~"), b.pos)?;
                         let field = match tr {
                             Some("^") => field.closure(),
-                            Some("*") => field.reflexive_closure(),
+                            Some("*") => self.rclosure(field),
                             Some("~") => field.transpose(),
                             _ => field,
                         };
@@ -3620,7 +3747,7 @@ impl<'t> Reader<'t> {
                         let field = self.pick_field(f, &sigs, tr == Some("~"), a.pos)?;
                         let field = match tr {
                             Some("^") => field.closure(),
-                            Some("*") => field.reflexive_closure(),
+                            Some("*") => self.rclosure(field),
                             Some("~") => field.transpose(),
                             _ => field,
                         };

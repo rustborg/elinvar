@@ -1366,3 +1366,84 @@ check Covered { Animal in Cat + Dog } for 3
         }
     }
 }
+
+/// LOGIC.md sections 10 and 15.1 / B26, B27, B28, B36:
+/// - `*r` is restricted to `^r + iden` over `univ` (never includes `unused`);
+/// - `enum` opens `util/ordering` in declaration order (`Red.next = Green`,
+///   `lt[Red, Green]`, `first = Red`, `last = Blue`);
+/// - a signature fact mentioning a changing relation holds `always`;
+/// - `but 0 steps` returns `model.invalid_steps` instead of `holds`.
+#[test]
+fn alloy_soundness_rclosure_enum_ordering_temporal_sig_fact_and_zero_steps_b26_b27_b28_b36() {
+    // B26: `*r in ^r + iden` holds even when signature `A` is empty.
+    let m26 = elinvar_als::read(
+        "b26.als",
+        "sig A { r: set A }\n\
+         check RClosureMatchesIden { *r in ^r + iden } for 3\n\
+         run NoExtraRClosure { some *r - (^r + iden) } for 3\n",
+    )
+    .unwrap();
+    let r26 = m26
+        .command(m26.find("RClosureMatchesIden").unwrap())
+        .report();
+    assert_eq!(r26.verdict, Some(Verdict::Holds), "{}", r26.story);
+    let r26_run = m26.command(m26.find("NoExtraRClosure").unwrap()).report();
+    assert_eq!(r26_run.verdict, Some(Verdict::None), "{}", r26_run.story);
+
+    // B27: `enum` is ordered in declaration order (`CompModule.java`, `addEnum`).
+    let m27 = elinvar_als::read(
+        "b27.als",
+        "enum Color { Red, Green, Blue }\n\
+         check N { Red.next = Green } for 3\n\
+         check L { lt[Red, Green] } for 3\n\
+         check F { first = Red } for 3\n\
+         check Last { last = Blue } for 3\n\
+         check NotWrap { no Blue.next } for 3\n",
+    )
+    .unwrap();
+    for name in ["N", "L", "F", "Last", "NotWrap"] {
+        let rep = m27.command(m27.find(name).unwrap()).report();
+        assert_eq!(rep.verdict, Some(Verdict::Holds), "{name}: {}", rep.story);
+    }
+
+    // B27 + explicit `util/ordering`: bare `first` still picks explicit ordering,
+    // while `Red.next` and `lt[Red, Green]` use `Color`'s ordering.
+    let m27_both = elinvar_als::read(
+        "b27_both.als",
+        "open util/ordering[Tick]\n\
+         sig Tick {}\n\
+         enum Color { Red, Green, Blue }\n\
+         check Both { some first and first in Tick and Red.next = Green and lt[Red, Green] } for 3\n",
+    )
+    .unwrap();
+    let r27_both = m27_both.command(m27_both.find("Both").unwrap()).report();
+    assert_eq!(r27_both.verdict, Some(Verdict::Holds), "{}", r27_both.story);
+
+    // B28: signature fact over a changing relation holds in every state (`always`).
+    let m28 = elinvar_als::read(
+        "b28.als",
+        "sig N { var on: lone N } { no on }\n\
+         run Reach { eventually some on } for 3 but 4 steps\n\
+         check AlwaysOff { always all n: N | no n.on } for 3 but 4 steps\n",
+    )
+    .unwrap();
+    let r28_run = m28.command(m28.find("Reach").unwrap()).report();
+    assert_eq!(r28_run.verdict, Some(Verdict::None), "{}", r28_run.story);
+    let r28_chk = m28.command(m28.find("AlwaysOff").unwrap()).report();
+    assert_eq!(r28_chk.verdict, Some(Verdict::Holds), "{}", r28_chk.story);
+
+    // B36: `but 0 steps` returns `model.invalid_steps` error instead of `holds`.
+    let m36 = elinvar_als::read(
+        "b36.als",
+        "sig A { var r: set A }\n\
+         check Zero { always r = r } for 2 but 0 steps\n",
+    )
+    .unwrap();
+    let r36 = m36.command(m36.find("Zero").unwrap()).report();
+    assert_eq!(r36.verdict, None, "{}", r36.story);
+    assert!(
+        r36.errors.iter().any(|e| e.code == "model.invalid_steps"),
+        "expected model.invalid_steps: {:?}",
+        r36.errors
+    );
+}

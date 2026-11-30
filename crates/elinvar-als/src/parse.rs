@@ -268,6 +268,8 @@ pub struct FileT {
     pub unsupported: Vec<(String, Pos)>,
     /// `open util/ordering[S] as alias`: (alias, S).
     pub orderings: Vec<(String, (String, Pos))>,
+    /// `enum E { ... }` implicit `util/ordering[E]` declarations (B27).
+    pub enum_orderings: Vec<(String, Pos)>,
     /// `open util/relation`, `util/graph[S]`, `util/boolean`: the module,
     /// its arguments, and its alias.
     pub opens: Vec<(String, Vec<String>, String)>,
@@ -578,6 +580,9 @@ impl<'f> Parser<'f> {
                                 fact: None,
                             });
                         }
+                        // CompModule.java (`addEnum`): every `enum` opens
+                        // `util/ordering` on itself in declaration order (B27).
+                        f.enum_orderings.push((name, npos));
                     }
                     "sig" | "abstract" | "one" | "lone" | "some" | "var" | "private" => {
                         f.sigs.push(self.sig()?);

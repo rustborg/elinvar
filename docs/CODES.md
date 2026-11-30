@@ -48,6 +48,7 @@ fix, and its place (AGENTS.md law 21).
 | `model.diff_mismatch` | two models being compared with `diff` do not declare the same signatures and fields with the same arities and mutability | compare models that share the same signatures, fields, arities, and `var` declarations |
 | `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | check whether the promise is a tautology or restates a definition rather than testing a rule |
 | `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | increase the scope or steps, or inspect why the premise can never happen |
+| `model.invalid_steps` | a command asks for 0 steps; a trace needs at least 1 state | use at least 1 step (`but 1 steps` or `--steps 1`) |
 | `als.syntax` | text that is not Alloy, or not this subset's grammar | write the model in the subset of Alloy 6 that LOGIC.md section 15 lists |
 | `als.unknown_name` | a name that is no signature, field, predicate, function, parameter, or variable in scope | declare the name, or fix its spelling |
 | `als.unsupported` | a construct outside the subset of LOGIC.md section 15.2 | rewrite the model without it; LOGIC.md section 15.2 lists what is not read |

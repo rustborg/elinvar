@@ -51,6 +51,11 @@ pub const MODEL_CODES: &[Code] = &[
         "an implication promise's premise is never satisfied in any allowed case within the scope",
         "increase the scope or steps, or inspect why the premise can never happen",
     ),
+    Code::new(
+        "model.invalid_steps",
+        "a command asks for 0 steps; a trace needs at least 1 state",
+        "use at least 1 step (`but 1 steps` or `--steps 1`)",
+    ),
 ];
 
 pub(crate) fn model_error(code: &'static str, message: String) -> Error {
@@ -286,8 +291,9 @@ pub struct Model {
     /// Unmodified/stutter arms per transition fact name (such as `nothing`),
     /// preserved when rebuilding a transition fact during guard refinement.
     transition_extras: BTreeMap<String, Vec<Formula>>,
-    /// Orderings: the set, and its `first` and `next` (LOGIC.md 12.9).
-    orderings: Vec<(usize, Relation, Relation)>,
+    /// Orderings: the set, its `first` and `next`, and whether it is an enum
+    /// ordering whose `one` extensions follow declaration order (LOGIC.md 12.9, B27).
+    orderings: Vec<(usize, Relation, Relation, bool)>,
     errors: Vec<Error>,
 }
 
@@ -494,7 +500,7 @@ impl Model {
             .chain(
                 self.orderings
                     .iter()
-                    .flat_map(|(_, f, n)| [f.clone(), n.clone()]),
+                    .flat_map(|(_, f, n, _)| [f.clone(), n.clone()]),
             )
             .collect()
     }
@@ -522,7 +528,7 @@ impl Model {
                 })
                 .collect();
         }
-        self.orderings.iter().find_map(|(i, f, n)| {
+        self.orderings.iter().find_map(|(i, f, n, _)| {
             if f == r {
                 Some(vec![top(*i)])
             } else if n == r {
@@ -571,6 +577,16 @@ impl Model {
     ///
     /// If `set` is not a set of this model.
     pub fn ordering(&mut self, set: &Expr) -> Ordering {
+        self.add_ordering(set, false)
+    }
+
+    /// An ordering for an `enum` set whose `one` extensions are fixed in
+    /// declaration order (`BoundsComputer.java`, `isEnum`, B27).
+    pub fn enum_ordering(&mut self, set: &Expr) -> Ordering {
+        self.add_ordering(set, true)
+    }
+
+    fn add_ordering(&mut self, set: &Expr, is_enum: bool) -> Ordering {
         let i = self.parent(set);
         let name = self.sets[i].relation.name().to_string();
         let first = Relation::unary(format!("{name}/first"));
@@ -581,7 +597,8 @@ impl Model {
                 format!("an ordering on `{name}`, which is not a top-level set"),
             ));
         }
-        self.orderings.push((i, first.clone(), next.clone()));
+        self.orderings
+            .push((i, first.clone(), next.clone(), is_enum));
         Ordering {
             set: set.clone(),
             first: Expr::relation(&first),
@@ -590,7 +607,13 @@ impl Model {
     }
 
     fn is_ordered(&self, i: usize) -> bool {
-        self.orderings.iter().any(|(j, _, _)| *j == i)
+        self.orderings.iter().any(|(j, _, _, _)| *j == i)
+    }
+
+    fn is_non_enum_ordered(&self, i: usize) -> bool {
+        self.orderings
+            .iter()
+            .any(|(j, _, _, is_enum)| *j == i && !*is_enum)
     }
 
     pub(crate) fn has_changing(&self) -> bool {
@@ -1549,6 +1572,12 @@ impl<'m> Command<'m> {
                 ),
             ));
         }
+        if self.options.steps == 0 {
+            errors.push(model_error(
+                "model.invalid_steps",
+                "a command asks for 0 steps; a trace needs at least 1 state".to_string(),
+            ));
+        }
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -1602,7 +1631,7 @@ impl<'m> Command<'m> {
             .map(|i| ranges[m.top(i)].clone().collect())
             .collect();
         for (top, s) in m.sets.iter().enumerate() {
-            if matches!(s.kind, SetKind::Sub { .. }) || m.is_ordered(top) || s.ints {
+            if matches!(s.kind, SetKind::Sub { .. }) || m.is_non_enum_ordered(top) || s.ints {
                 continue;
             }
             if let Some((lo, hi)) = self.extends_bounds(top, ranges[top].clone(), sizes[top].1) {
@@ -1670,7 +1699,7 @@ impl<'m> Command<'m> {
                 .map_err(at_place(&r.place))?;
         }
         // LOGIC.md 12.9: an ordering follows its set's atoms in order.
-        for (i, first, next) in &m.orderings {
+        for (i, first, next, _) in &m.orderings {
             let place = &m.sets[*i].place;
             let atoms: Vec<u64> = ranges[*i].clone().collect();
             let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
