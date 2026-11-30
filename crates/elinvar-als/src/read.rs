@@ -152,6 +152,8 @@ pub struct AlsModel {
     int_literals: Vec<(i64, Place)>,
     /// Model-wide warnings (such as `als.unframed_var`).
     warnings: Vec<Error>,
+    /// Default `Int` bitwidth for commands that do not specify `N Int` (B53).
+    default_bitwidth: Option<u32>,
 }
 
 fn wrap_signed(k: i64, bw: u32) -> i64 {
@@ -178,7 +180,8 @@ impl AlsModel {
         if let Some(n) = spec.steps {
             cmd = cmd.steps(n);
         }
-        if let Some(w) = spec.bitwidth {
+        let effective_bw = spec.bitwidth.or(self.default_bitwidth);
+        if let Some(w) = effective_bw {
             cmd = cmd.bitwidth(w);
         }
         if let Some(e) = spec.expect {
@@ -193,7 +196,7 @@ impl AlsModel {
         for (sname, vars, ranges, formula) in &spec.step_labels {
             cmd = cmd.with_step_label(sname, vars.clone(), ranges.clone(), formula.clone());
         }
-        let bw = spec.bitwidth.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+        let bw = effective_bw.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
         if let Some((ints, seq_int)) = &self.seq_int {
             let max_pos = (1i64 << (bw.max(1) - 1)) as usize;
             let limit = spec.seq_scope.unwrap_or(4).min(max_pos) as i64;
@@ -546,6 +549,7 @@ pub fn read_with_function_loader(
                 seq_int,
                 int_literals: r.int_literals,
                 warnings: r.warnings,
+                default_bitwidth: None,
             },
             expr,
         ))
@@ -743,6 +747,9 @@ pub struct ReadOptions {
     /// every command's universe, so `univ`, `iden`, and `*` range over what
     /// they range over in Alloy (LOGIC.md 10 and 15.1). Off by default.
     pub alloy_int_atoms: bool,
+    /// Default `Int` bitwidth for commands that do not explicitly write `N Int`
+    /// (used when checking `.sql` schemas with sidecar `.als` promises, B53).
+    pub default_bitwidth: Option<u32>,
 }
 
 impl ReadOptions {
@@ -750,6 +757,13 @@ impl ReadOptions {
     #[must_use]
     pub fn alloy_int_atoms(mut self, on: bool) -> ReadOptions {
         self.alloy_int_atoms = on;
+        self
+    }
+
+    /// Sets the default `Int` bitwidth for commands that omit `N Int` (B53).
+    #[must_use]
+    pub fn default_bitwidth(mut self, bits: u32) -> ReadOptions {
+        self.default_bitwidth = Some(bits);
         self
     }
 }
@@ -1093,6 +1107,7 @@ fn read_inner(
                 seq_int,
                 int_literals: r.int_literals,
                 warnings: r.warnings,
+                default_bitwidth: options.default_bitwidth,
             },
             term,
         ))

@@ -886,21 +886,26 @@ fn run_single_entry(
             let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
             let cmd_name = field_str(entry, "command")?;
             let verb_static: &'static str = if kind == "check" { "check" } else { "run" };
+            let mut over = over;
             let text = if is_sql {
                 let full_sql = if extra_sql.is_empty() {
                     raw_text
                 } else {
                     format!("{raw_text}\n{extra_sql}")
                 };
-                match verbs::compose_sql_model_text(
+                match verbs::compose_sql_model_with_bitwidth(
                     verb_static,
                     &disp,
                     &full_sql,
                     extra_als.as_deref(),
                     &tables,
                     with_ref,
+                    !over.from_any,
                 ) {
-                    Ok(m) => m,
+                    Ok((m, bw)) => {
+                        over.default_bitwidth = Some(bw);
+                        m
+                    }
                     Err(out) => {
                         return Ok(EntryResult {
                             name: name.to_string(),

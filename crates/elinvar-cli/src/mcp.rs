@@ -311,6 +311,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         ignore_unread: opt_bool(args, "ignore_unread")?,
         from_any: opt_bool(args, "from_any")?,
         from_empty: opt_bool(args, "from_empty")?,
+        default_bitwidth: None,
     };
     match name {
         "check" | "run" => {

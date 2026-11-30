@@ -5180,3 +5180,98 @@ BEGIN SELECT RAISE(ABORT, 'sent before follow'); END;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_check_run_and_diff_use_schema_bitwidth_b53() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b53_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact B53 repro: CHECK (age BETWEEN 13 AND 18) needs 6-bit Int (-32..31).
+    let schema = dir.join("ages.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE ages (\n\
+           id INTEGER PRIMARY KEY,\n\
+           age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18)\n\
+         );\n",
+    )
+    .unwrap();
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert AgeAtLeast13 {\n\
+           all a: ages | int[a.age] >= 13 and int[a.age] <= 18\n\
+         }\n\
+         check AgeAtLeast13 for 2\n",
+    )
+    .unwrap();
+
+    // `check schema.sql --with promises.als` MUST use 6-bit Int (Int = 64) with zero `als.int_wrap` warnings!
+    let (cc, c_out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "B53 check failed: {c_out}");
+    let cv: Value = serde_json::from_str(&c_out).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{c_out}");
+    assert_eq!(cv["scope"]["Int"], 64, "B53 must use 6-bit Int: {c_out}");
+    assert!(
+        cv["warnings"]
+            .as_array()
+            .is_none_or(|ws| ws.iter().all(|w| w["code"] != "als.int_wrap")),
+        "B53 must not emit als.int_wrap when schema bitwidth fits: {c_out}"
+    );
+
+    // `run schema.sql` with a sidecar run omitting `Int` also uses 6-bit Int.
+    let run_sidecar = dir.join("run.als");
+    std::fs::write(&run_sidecar, "run SomeAge { some ages } for 2\n").unwrap();
+    let (rc, r_out) = elinvar(&[
+        "run",
+        schema.to_str().unwrap(),
+        "--with",
+        run_sidecar.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rc, 0, "B53 run failed: {r_out}");
+    let rv: Value = serde_json::from_str(&r_out).unwrap();
+    assert_eq!(rv["verdict"], "found", "{r_out}");
+    assert_eq!(
+        rv["scope"]["Int"], 64,
+        "B53 run must use 6-bit Int: {r_out}"
+    );
+
+    // `diff` tightening `BETWEEN 13 AND 18` to `BETWEEN 14 AND 18` works cleanly with 6-bit Int.
+    let schema2 = dir.join("ages2.sql");
+    std::fs::write(
+        &schema2,
+        "CREATE TABLE ages (\n\
+           id INTEGER PRIMARY KEY,\n\
+           age INTEGER NOT NULL CHECK (age BETWEEN 14 AND 18)\n\
+         );\n",
+    )
+    .unwrap();
+    let (dc, d_out) = elinvar(&[
+        "diff",
+        schema.to_str().unwrap(),
+        schema2.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(dc, 1, "B53 diff failed: {d_out}");
+    let dv: Value = serde_json::from_str(&d_out).unwrap();
+    assert_eq!(dv["verdict"], "tightened", "{d_out}");
+    assert_eq!(dv["only_in_old"]["scope"]["Int"], 64, "{d_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

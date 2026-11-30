@@ -994,7 +994,7 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let a = match parse(&args[1..]) {
+    let mut a = match parse(&args[1..]) {
         Ok(a) => a,
         Err(m) => return usage(&m, HELP, wants_json),
     };
@@ -1037,7 +1037,7 @@ fn main() -> ExitCode {
                 } else {
                     format!("{raw_text}\n{extra_sql}")
                 };
-                match verbs::compose_sql_model_text_with_start(
+                match verbs::compose_sql_model_with_bitwidth(
                     verb,
                     &file_disp,
                     &full_sql,
@@ -1046,7 +1046,10 @@ fn main() -> ExitCode {
                     a.with_referencing,
                     !a.from_any,
                 ) {
-                    Ok(m) => m,
+                    Ok((m, bw)) => {
+                        a.over.default_bitwidth = Some(bw);
+                        m
+                    }
                     Err(out) => return print(&out, a.json),
                 }
             } else if let Some(extra) = extra_als {

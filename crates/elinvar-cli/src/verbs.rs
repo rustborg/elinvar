@@ -48,6 +48,9 @@ pub struct Overrides {
     /// On SQL `check`, `run`, or `diff`, explicitly require tables to start
     /// empty (N33, B49).
     pub from_empty: bool,
+    /// Minimum default `Int` bitwidth inferred from a `.sql` schema so
+    /// commands without an explicit `N Int` scope do not wrap schema literals (B53).
+    pub default_bitwidth: Option<u32>,
 }
 
 /// Parses a human-friendly duration string (`500ms`, `30s`, `2m`, `1h`, or
@@ -174,12 +177,27 @@ fn read_model(
     text: &str,
     allow_local_modules: bool,
 ) -> Result<AlsModel, Output> {
+    read_model_with_bw(verb, file, text, allow_local_modules, None)
+}
+
+fn read_model_with_bw(
+    verb: &'static str,
+    file: &str,
+    text: &str,
+    allow_local_modules: bool,
+    default_bitwidth: Option<u32>,
+) -> Result<AlsModel, Output> {
+    let mut opts = elinvar_als::ReadOptions::default();
+    if let Some(bw) = default_bitwidth {
+        opts = opts.default_bitwidth(bw);
+    }
     if !allow_local_modules {
-        return elinvar_als::read(file, text).map_err(|errors| error_output(verb, errors));
+        return elinvar_als::read_with(file, text, opts)
+            .map_err(|errors| error_output(verb, errors));
     }
     let loader =
         |module: &str| std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok();
-    elinvar_als::read_with_loader(file, text, Default::default(), &loader)
+    elinvar_als::read_with_loader(file, text, opts, &loader)
         .map_err(|errors| error_output(verb, errors))
 }
 
@@ -238,10 +256,11 @@ fn solve_with_modules(
     allow_local_modules: bool,
     on_progress: Option<&(dyn Fn(&str) + Sync)>,
 ) -> Output {
-    let model = match read_model(verb, file, text, allow_local_modules) {
-        Ok(m) => m,
-        Err(out) => return out,
-    };
+    let model =
+        match read_model_with_bw(verb, file, text, allow_local_modules, over.default_bitwidth) {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
     let check = verb == "check";
     let chosen: Vec<_> = model
         .commands
@@ -878,7 +897,13 @@ pub fn run_all(
     limit: usize,
     allow_local_modules: bool,
 ) -> Output {
-    let model = match read_model("run", file, text, allow_local_modules) {
+    let model = match read_model_with_bw(
+        "run",
+        file,
+        text,
+        allow_local_modules,
+        over.default_bitwidth,
+    ) {
         Ok(m) => m,
         Err(out) => return out,
     };
@@ -1209,7 +1234,7 @@ pub fn tests_with_options(
             Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
             _ => imp.model,
         };
-        match read_model("tests", file, &combined_als, false) {
+        match read_model_with_bw("tests", file, &combined_als, false, Some(imp.bitwidth)) {
             Ok(m) => m,
             Err(out) => return out,
         }
@@ -4010,6 +4035,29 @@ pub fn compose_sql_model_text_with_start(
     with_referencing: bool,
     from_empty: bool,
 ) -> Result<String, Output> {
+    compose_sql_model_with_bitwidth(
+        verb,
+        file,
+        sql,
+        extra_als,
+        tables,
+        with_referencing,
+        from_empty,
+    )
+    .map(|(text, _)| text)
+}
+
+/// Like [`compose_sql_model_text_with_start`], also returning the minimum `Int`
+/// bitwidth required to represent every integer literal in the SQL schema (B53).
+pub fn compose_sql_model_with_bitwidth(
+    verb: &'static str,
+    file: &str,
+    sql: &str,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
+    from_empty: bool,
+) -> Result<(String, u32), Output> {
     let als_uses_time = extra_als.is_some_and(|s| {
         s.contains("always")
             || s.contains("eventually")
@@ -4032,6 +4080,7 @@ pub fn compose_sql_model_text_with_start(
             .with_referencing(with_referencing),
     )
     .map_err(|e| error_output(verb, e))?;
+    let bw = imp.bitwidth;
     let mut body = imp.model;
     if let Some(extra) = extra_als
         && !extra.trim().is_empty()
@@ -4048,7 +4097,7 @@ pub fn compose_sql_model_text_with_start(
         body.push_str(extra);
         body.push('\n');
     }
-    Ok(body)
+    Ok((body, bw))
 }
 
 fn is_sql_path(path: &str) -> bool {
@@ -4095,6 +4144,7 @@ fn import_sql_pair_for_diff(
         std::collections::BTreeMap<String, Vec<String>>,
         Vec<String>,
         Vec<(String, String)>,
+        u32,
     ),
     Output,
 > {
@@ -4247,8 +4297,12 @@ fn import_sql_pair_for_diff(
         Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", new_imp.model),
         _ => new_imp.model,
     };
-    let old_model = elinvar_als::read(old_file, &old_als).map_err(|e| error_output("diff", e))?;
-    let new_model = elinvar_als::read(new_file, &new_als).map_err(|e| error_output("diff", e))?;
+    let sql_bw = old_imp.bitwidth.max(new_imp.bitwidth);
+    let read_opts = elinvar_als::ReadOptions::default().default_bitwidth(sql_bw);
+    let old_model = elinvar_als::read_with(old_file, &old_als, read_opts)
+        .map_err(|e| error_output("diff", e))?;
+    let new_model = elinvar_als::read_with(new_file, &new_als, read_opts)
+        .map_err(|e| error_output("diff", e))?;
     let mut sample_values = old_imp.sample_values;
     for (k, v) in new_imp.sample_values {
         sample_values.entry(k).or_insert(v);
@@ -4266,6 +4320,7 @@ fn import_sql_pair_for_diff(
         sample_values,
         sliced_tables,
         changed_trigger_steps,
+        sql_bw,
     ))
 }
 
@@ -4351,6 +4406,7 @@ pub fn diff_with_options_and_extra(
         sample_values,
         sliced_tables,
         changed_trigger_steps,
+        sql_min_bw,
     ) = if sql_mode {
         match import_sql_pair_for_diff(
             old_file,
@@ -4391,6 +4447,7 @@ pub fn diff_with_options_and_extra(
             std::collections::BTreeMap::new(),
             Vec::new(),
             Vec::new(),
+            elinvar::logic::DEFAULT_BITWIDTH,
         )
     };
     let scope = over.scope.unwrap_or(3);
@@ -4425,7 +4482,7 @@ pub fn diff_with_options_and_extra(
         .filter_map(|c| c.bitwidth())
         .max()
         .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
-    let bw = old_bw.max(new_bw);
+    let bw = old_bw.max(new_bw).max(sql_min_bw);
     let report = diff_models_with_bitwidth(&old_model.model, &new_model.model, scope, bw, &opts);
 
     // B49: never claim `equivalent` (exit 0) if a changed trigger's step was
@@ -4596,6 +4653,7 @@ pub fn diff_of_with_extra(
 ) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
     let mut sample_values = std::collections::BTreeMap::new();
+    let mut sql_min_bw = elinvar::logic::DEFAULT_BITWIDTH;
     let (old_model, old_expr, new_model, new_expr) = if sql_mode {
         // N22: import both SQL schemas (with triggers when present) and extract
         // the view/query function `fun_name` from each side.
@@ -4608,6 +4666,7 @@ pub fn diff_of_with_extra(
                 Ok(pair) => pair,
                 Err(e) => return error_output("diff", e),
             };
+        sql_min_bw = old_imp.bitwidth.max(new_imp.bitwidth);
         sample_values = old_imp.sample_values;
         for (k, v) in new_imp.sample_values {
             sample_values.entry(k).or_insert(v);
@@ -4693,7 +4752,7 @@ pub fn diff_of_with_extra(
         .filter_map(|c| c.bitwidth())
         .max()
         .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
-    let bw = old_bw.max(new_bw);
+    let bw = old_bw.max(new_bw).max(sql_min_bw);
     let report = diff_functions(
         &old_model.model,
         &old_expr,

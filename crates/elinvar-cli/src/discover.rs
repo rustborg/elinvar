@@ -447,11 +447,12 @@ pub fn discover(
         opts.scope,
     );
 
-    let model = match elinvar_als::read(file, &combined) {
+    let read_opts = elinvar_als::ReadOptions::default().default_bitwidth(imp.bitwidth);
+    let model = match elinvar_als::read_with(file, &combined, read_opts) {
         Ok(m) => m,
         Err(errors) => return error_output("discover", errors),
     };
-    let explain_model = match elinvar_als::read(file, &combined_no_empty) {
+    let explain_model = match elinvar_als::read_with(file, &combined_no_empty, read_opts) {
         Ok(m) => m,
         Err(errors) => return error_output("discover", errors),
     };

@@ -341,6 +341,9 @@ pub struct SqlImport {
     pub date_format: Option<String>,
     /// Shift fields emitted on `SqlDateFn` with their real calendar units/amounts (B48, N30).
     pub date_shifts: Vec<SqlDateShift>,
+    /// Minimum `Int` bitwidth needed to represent every integer literal in the
+    /// schema without wrapping (at least 4, B53).
+    pub bitwidth: u32,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -8917,6 +8920,11 @@ fn import_sql_with_peer(
         alloy_retired_to_sql_table,
         date_format: date_fn.format,
         date_shifts,
+        bitwidth: if uses_int {
+            bw
+        } else {
+            elinvar::logic::DEFAULT_BITWIDTH
+        },
     })
 }
 
