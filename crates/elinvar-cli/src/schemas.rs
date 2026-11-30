@@ -765,6 +765,82 @@ pub const FUZZ_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for `elinvar discover --json` (version 1).
+pub const DISCOVER_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/discover-v1.json",
+  "title": "Elinvar discover response, version 1",
+  "description": "The JSON output of `elinvar discover` (proved SQL schema invariants and the rules they rest on).",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "tables", "scope", "candidates_checked", "candidates_unfinished", "unread_rules", "invariants", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "discover" },
+        "tables": { "type": "array", "items": { "type": "string" } },
+        "scope": { "type": "integer", "minimum": 1 },
+        "candidates_checked": { "type": "integer", "minimum": 0 },
+        "candidates_unfinished": { "type": "integer", "minimum": 0 },
+        "unread_rules": { "type": "integer", "minimum": 0 },
+        "invariants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["table", "column", "kind", "sentence", "formula", "rules"],
+            "additionalProperties": false,
+            "properties": {
+              "table": { "type": "string" },
+              "column": { "type": ["string", "null"] },
+              "kind": { "type": "string" },
+              "sentence": { "type": "string" },
+              "formula": { "type": "string" },
+              "rules": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "story": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "errors", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "discover" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/error" }, "minItems": 1 },
+        "story": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "place": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": { "oneOf": [{ "$ref": "#/$defs/place" }, { "type": "null" }] }
+      }
+    }
+  }
+}
+"##;
+
 /// All versioned JSON Schemas exposed by `elinvar explain schema:<name>`,
 /// MCP `resources/list`, and `cargo x generate`.
 pub const SCHEMAS: &[SchemaSpec] = &[
@@ -839,6 +915,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar Fuzz JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for random SQL differential fuzzing responses.",
         text: FUZZ_SCHEMA,
+    },
+    SchemaSpec {
+        name: "discover",
+        subject: "schema:discover",
+        file: "docs/schema/discover-v1.json",
+        uri: "elinvar://schema/discover-v1.json",
+        title: "Elinvar Discover JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for discovered and proved SQL schema invariants.",
+        text: DISCOVER_SCHEMA,
     },
 ];
 

@@ -303,6 +303,7 @@ fn mcp_session() {
             "eval",
             "tests",
             "accepts",
+            "discover",
             "explain"
         ]
     );
@@ -327,7 +328,8 @@ fn mcp_session() {
             "elinvar://schema/eval-v1.json",
             "elinvar://schema/tests-v1.json",
             "elinvar://schema/accepts-v1.json",
-            "elinvar://schema/fuzz-v1.json"
+            "elinvar://schema/fuzz-v1.json",
+            "elinvar://schema/discover-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2063,12 +2065,12 @@ fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> 
 /// responses (success and error) validate against their schemas.
 #[test]
 fn all_verb_schemas_validate_real_outputs() {
-    // 1. `explain schema` lists all 8 schemas, each `schema:<name>` is valid JSON,
+    // 1. `explain schema` lists all 9 schemas, each `schema:<name>` is valid JSON,
     //    and unknown `schema:nope` returns exit 3.
     let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
     assert_eq!(c_list, 0, "{out_list}");
     let v_list: Value = serde_json::from_str(&out_list).unwrap();
-    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 8);
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 9);
 
     let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
     assert_eq!(c_bad, 3);
@@ -2085,6 +2087,7 @@ fn all_verb_schemas_validate_real_outputs() {
     let s_tests = load_schema("schema:tests");
     let s_accepts = load_schema("schema:accepts");
     let s_fuzz = load_schema("schema:fuzz");
+    let s_discover = load_schema("schema:discover");
     let _ = load_schema("schema:result");
 
     let check = |name: &str, schema: &Value, raw: &str| {
@@ -2252,7 +2255,7 @@ fn all_verb_schemas_validate_real_outputs() {
     ]);
     check("accepts err", &s_accepts, &a_err);
 
-    // 7b. `fuzz` (error variant validates against `fuzz-v1.json`).
+    // 7b. `fuzz` and `discover` (error variants validate against their schemas).
     let (_, f_err) = elinvar(&[
         "fuzz",
         empty_sql.to_str().unwrap(),
@@ -2261,8 +2264,10 @@ fn all_verb_schemas_validate_real_outputs() {
         "--json",
     ]);
     check("fuzz err", &s_fuzz, &f_err);
+    let (_, d_err) = elinvar(&["discover", empty_sql.to_str().unwrap(), "--json"]);
+    check("discover err", &s_discover, &d_err);
 
-    // 8. MCP `resources/list` exposes skill + all 8 schemas, and `resources/read` serves them.
+    // 8. MCP `resources/list` exposes skill + all 9 schemas, and `resources/read` serves them.
     let mcp_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
@@ -2274,7 +2279,7 @@ fn all_verb_schemas_validate_real_outputs() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(res_arr.len(), 9, "expected skill + 8 schemas: {res_arr:?}");
+    assert_eq!(res_arr.len(), 10, "expected skill + 9 schemas: {res_arr:?}");
     let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
@@ -3349,6 +3354,127 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     let v3: Value = serde_json::from_str(&out3).unwrap();
     validate_json_schema(&fuzz_schema, &fuzz_schema, &v3, "$").unwrap();
     assert_eq!(v3["verdict"], "unknown");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discover_proves_schema_invariants_and_names_rules_n27() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n27_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (_, schema_out) = elinvar(&["explain", "schema:discover"]);
+    let discover_schema: Value = serde_json::from_str(&schema_out).unwrap();
+
+    let schema = dir.join("ledger.sql");
+    let sql_body = "\
+CREATE TABLE owners (
+  id INTEGER PRIMARY KEY
+);
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY,
+  owner_id INTEGER NOT NULL REFERENCES owners(id),
+  code TEXT NOT NULL,
+  closed_at INTEGER,
+  note TEXT
+);
+CREATE UNIQUE INDEX one_open_job ON jobs(owner_id) WHERE closed_at IS NULL;
+CREATE TRIGGER jobs_no_delete BEFORE DELETE ON jobs BEGIN
+  SELECT RAISE(ABORT, 'jobs are append-only');
+END;
+CREATE TRIGGER jobs_code_immutable BEFORE UPDATE OF code ON jobs WHEN NEW.code != OLD.code BEGIN
+  SELECT RAISE(ABORT, 'code cannot change');
+END;
+CREATE TRIGGER jobs_closed_once BEFORE UPDATE OF closed_at ON jobs WHEN OLD.closed_at IS NOT NULL AND NEW.closed_at IS NOT OLD.closed_at BEGIN
+  SELECT RAISE(ABORT, 'closed_at is set once');
+END;
+";
+    std::fs::write(&schema, sql_body).unwrap();
+
+    // 1. CLI `elinvar discover ledger.sql --scope 2 --json`
+    let (c, out) = elinvar(&[
+        "discover",
+        schema.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(c, 0, "discover failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    validate_json_schema(&discover_schema, &discover_schema, &v, "$").unwrap();
+    assert_eq!(v["candidates_unfinished"], 0);
+
+    let invs = v["invariants"].as_array().unwrap();
+    let has = |table: &str, col: Option<&str>, kind: &str| {
+        invs.iter().any(|i| {
+            i["table"].as_str() == Some(table)
+                && i["column"].as_str() == col
+                && i["kind"].as_str() == Some(kind)
+        })
+    };
+
+    // Proved real invariants:
+    assert!(
+        has("owners", None, "protected_by_reference"),
+        "expected owners FK delete protection: {out}"
+    );
+    assert!(
+        has("jobs", None, "never_deleted"),
+        "expected jobs never_deleted: {out}"
+    );
+    assert!(
+        has("jobs", Some("code"), "immutable"),
+        "expected jobs.code immutable: {out}"
+    );
+    assert!(
+        has("jobs", Some("closed_at"), "immutable_once_set"),
+        "expected jobs.closed_at immutable_once_set: {out}"
+    );
+    assert!(
+        has("jobs", Some("closed_at"), "at_most_one_open"),
+        "expected jobs at_most_one_open: {out}"
+    );
+
+    // Must NOT claim false invariants:
+    assert!(
+        !has("owners", None, "never_deleted"),
+        "owners CAN be deleted when unreferenced: {out}"
+    );
+    assert!(
+        !has("jobs", Some("closed_at"), "immutable"),
+        "closed_at CAN change from NULL to non-NULL: {out}"
+    );
+    assert!(
+        !has("jobs", Some("note"), "immutable"),
+        "jobs.note is mutable: {out}"
+    );
+
+    // Every proved invariant carries non-empty supporting rules (N14).
+    for inv in invs {
+        let rules = inv["rules"].as_array().unwrap();
+        assert!(!rules.is_empty(), "expected supporting rules on {inv}");
+    }
+
+    // 2. MCP `discover` tool returns valid JSON matching discover-v1.json.
+    let mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"discover\",\"arguments\":{{\"sql\":{},\"tables\":[\"jobs\"],\"scope\":2}}}}}}\n",
+        serde_json::to_string(sql_body).unwrap()
+    );
+    let (mc, mcp_out) = elinvar_stdin(&["serve", "--mcp"], &mcp_req);
+    assert_eq!(mc, 0, "{mcp_out}");
+    let resp: Value = serde_json::from_str(mcp_out.trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], false, "{mcp_out}");
+    let body_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let body_val: Value = serde_json::from_str(body_text).unwrap();
+    validate_json_schema(&discover_schema, &discover_schema, &body_val, "$").unwrap();
+    assert_eq!(body_val["tables"], serde_json::json!(["jobs"]));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

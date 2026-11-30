@@ -2,7 +2,7 @@
 //! is a verb, modes are flags, subjects are arguments (AGENTS.md law 32).
 //! This is the one crate that reads files and stdin (AGENTS.md law 8).
 
-use elinvar_cli::{fuzz, mcp, verbs};
+use elinvar_cli::{discover, fuzz, mcp, verbs};
 
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
@@ -20,6 +20,7 @@ verbs:
   tests FILE               generate step reachability and per-guard refusal tests from a model
   accepts FILE TRACE       check whether a model allows a trace JSON or SQL DML script
   fuzz FILE --against CMD  run seeded random SQL scripts on both a real database and the model
+  discover FILE            discover and prove common invariants of a `.sql` schema by induction
   diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
   import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
   render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
@@ -145,6 +146,31 @@ flags:
 
 exit status: 0 all scripts agreed; 1 shrunk disagreement found; 2 timeout reached; 3 errors.";
 
+const DISCOVER_HELP: &str =
+    "elinvar discover FILE [--with FILE] [--tables A,B [--with-referencing]] [--scope N] [--budget N] [--timeout DUR] [--json]
+
+Tries common database invariants on each table of FILE (a `.sql` schema):
+  - rows never deleted (append-only)
+  - rows never deleted while referenced by a child table
+  - columns never changing after insert, never changing once set, never cleared,
+    always present, non-decreasing, or unique across live rows
+  - at most one open/active row per key (nullable marker column unset)
+
+Keeps only the invariants proved for any number of steps within scope by
+k-induction, and prints each in plain English together with the triggers and
+rules it rests on.
+
+flags:
+  --with FILE          append sidecar `.als` rules or `.sql` views/queries (repeatable)
+  --tables A,B         discover invariants only on these tables (importing their FK targets)
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --scope N            scope per top-level signature (default 3)
+  --budget N           at most N solver conflicts per candidate (default 200000)
+  --timeout DUR        wall-clock time limit for the discovery run (e.g. `30s`, `2m`)
+  --json               print the result as JSON (schema: `elinvar explain schema:discover`)
+
+exit status: 0 all candidates finished; 2 some candidates did not finish within budget/timeout; 3 errors.";
+
 const DIFF_HELP: &str =
     "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
@@ -238,14 +264,14 @@ const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema[:NAME] | skill] [--js
 
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
 With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:render`,
-`schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`), prints that verb's JSON Schema;
-with `schema`, lists all schemas. With `skill`, prints the embedded agent guide
-(SKILL.md). With nothing, lists every code.";
+`schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`, `schema:discover`), prints
+that verb's JSON Schema; with `schema`, lists all schemas. With `skill`, prints the embedded
+agent guide (SKILL.md). With nothing, lists every code.";
 
 const SERVE_HELP: &str = "elinvar serve --mcp
 
 Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
-line. Exposes tools (check, run, tests, accepts, diff, import_sql, render, eval,
+line. Exposes tools (check, run, tests, accepts, discover, diff, import_sql, render, eval,
 explain), server instructions on initialize, and resources (`skill://elinvar/SKILL.md`
 and `elinvar://schema/<verb>-v1.json`). The server keeps no state between calls.";
 
@@ -458,14 +484,22 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--brief` is only valid for `check` and `run`, not `{verb}`"
         ));
     }
-    if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())
-        && !matches!(verb, "check" | "run" | "diff" | "tests")
+    if (a.over.scope.is_some() || a.over.budget.is_some())
+        && !matches!(verb, "check" | "run" | "diff" | "tests" | "discover")
     {
         return Err(format!(
-            "`--scope`, `--steps`, and `--budget` are not valid for `{verb}`"
+            "`--scope` and `--budget` are not valid for `{verb}`"
         ));
     }
-    if a.over.timeout_ms.is_some() && !matches!(verb, "check" | "run" | "diff" | "tests" | "fuzz") {
+    if a.over.steps.is_some() && !matches!(verb, "check" | "run" | "diff" | "tests") {
+        return Err(format!("`--steps` is not valid for `{verb}`"));
+    }
+    if a.over.timeout_ms.is_some()
+        && !matches!(
+            verb,
+            "check" | "run" | "diff" | "tests" | "fuzz" | "discover"
+        )
+    {
         return Err(format!("`--timeout` is not valid for `{verb}`"));
     }
     if (a.against.is_some() || a.seed.is_some() || a.scripts.is_some() || a.length.is_some())
@@ -505,7 +539,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if (!a.tables.is_empty() || a.with_referencing)
         && !matches!(
             verb,
-            "import" | "tests" | "diff" | "check" | "run" | "accepts" | "fuzz"
+            "import" | "tests" | "diff" | "check" | "run" | "accepts" | "fuzz" | "discover"
         )
     {
         return Err(format!(
@@ -515,7 +549,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if !a.with_files.is_empty()
         && !matches!(
             verb,
-            "check" | "run" | "tests" | "diff" | "accepts" | "import" | "fuzz"
+            "check" | "run" | "tests" | "diff" | "accepts" | "import" | "fuzz" | "discover"
         )
     {
         return Err(format!("`--with` is not valid for `{verb}`"));
@@ -598,6 +632,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
         "tests" => TESTS_HELP,
         "accepts" => ACCEPTS_HELP,
         "fuzz" => FUZZ_HELP,
+        "discover" => DISCOVER_HELP,
         "diff" => DIFF_HELP,
         "import" => IMPORT_HELP,
         "render" => RENDER_HELP,
@@ -967,6 +1002,41 @@ fn main() -> ExitCode {
             };
             let progress = ProgressReporter::start(format!("fuzz {}", display_path(file)));
             let out = fuzz::fuzz(
+                display_path(file),
+                &full_sql,
+                &opts,
+                Some(&|m| progress.set(m)),
+            );
+            drop(progress);
+            print(&out, a.json)
+        }
+        "discover" => {
+            let [file] = p[..] else {
+                return usage("expected FILE (a `.sql` schema)", help, a.json);
+            };
+            let raw_sql = match read(file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let full_sql = if extra_sql.is_empty() {
+                raw_sql
+            } else {
+                format!("{raw_sql}\n{extra_sql}")
+            };
+            let opts = discover::DiscoverOptions {
+                tables: a.tables,
+                with_referencing: a.with_referencing,
+                extra_als,
+                scope: a.over.scope.unwrap_or(3),
+                budget: a.over.budget,
+                timeout_ms: a.over.timeout_ms,
+            };
+            let progress = ProgressReporter::start(format!("discover {}", display_path(file)));
+            let out = discover::discover(
                 display_path(file),
                 &full_sql,
                 &opts,

@@ -189,8 +189,24 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "discover",
+            "description": "Discover and prove common invariants of a SQL schema by k-induction, listing each proved invariant in plain English together with the triggers and rules it rests on.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "SQL DDL schema text" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "discover invariants only on these tables (plus their FK targets)" },
+                    "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
+                    "scope": { "type": "integer", "minimum": 1, "description": "scope per top-level signature (default 3)" },
+                    "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per candidate" },
+                    "timeout": { "type": "string", "description": "wall-clock time limit for discovery (e.g. `30s`, `2m`)" }
+                },
+                "required": ["sql"]
+            }
+        },
+        {
             "name": "explain",
-            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
+            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }
@@ -327,6 +343,20 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 .as_str()
                 .ok_or("`trace` must be a JSON string or SQL DML script")?;
             Ok(verbs::accepts_inline("model.als", model()?, trace))
+        }
+        "discover" => {
+            let sql = args["sql"]
+                .as_str()
+                .ok_or("`sql` must be the SQL DDL text")?;
+            let opts = crate::discover::DiscoverOptions {
+                tables: opt_str_list(args, "tables")?,
+                with_referencing: opt_bool(args, "with_referencing")?,
+                extra_als: None,
+                scope: over.scope.unwrap_or(3),
+                budget: over.budget,
+                timeout_ms: over.timeout_ms,
+            };
+            Ok(crate::discover::discover("schema.sql", sql, &opts, None))
         }
         "diff" => {
             let old = args["old_model"]

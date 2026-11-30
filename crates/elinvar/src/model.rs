@@ -1963,19 +1963,20 @@ impl<'m> Command<'m> {
     {
         use crate::solve::{Next, Stats, Verdict, solve_fixed_states};
 
-        let Some((extra_init, prop)) = extract_always_state(&self.formula) else {
+        let Some((extra_init, prop, is_transition)) = extract_always_inductive(&self.formula)
+        else {
             return Ok(Err(
-                "induction applies only to promises of the form `always P` (where P reads one state); fell back to bounded traces"
+                "induction applies only to promises of the form `always P` (where P reads one state or one transition); fell back to bounded traces"
                     .to_string(),
             ));
         };
 
-        let mut joint_parts = vec![prop];
+        let mut helper_parts = Vec::new();
         for h in &self.using_invariants {
-            if let Some((None, hp)) = extract_always_state(h) {
-                joint_parts.push(hp);
+            if let Some((None, hp, false)) = extract_always_inductive(h) {
+                helper_parts.push(hp);
             } else if !h.is_temporal() {
-                joint_parts.push(h.clone());
+                helper_parts.push(h.clone());
             } else {
                 return Ok(Err(
                     "helper invariant in `using` must be a state invariant `always Q`; fell back to bounded traces"
@@ -1983,7 +1984,18 @@ impl<'m> Command<'m> {
                 ));
             }
         }
-        let joint = Formula::and_all(joint_parts);
+        let joint = if is_transition {
+            prop.clone()
+        } else {
+            let mut all = vec![prop.clone()];
+            all.extend(helper_parts.iter().cloned());
+            Formula::and_all(all)
+        };
+        let helpers_joint = if helper_parts.is_empty() {
+            None
+        } else {
+            Some(Formula::and_all(helper_parts))
+        };
 
         let mut static_facts = Vec::new();
         let mut init_only = Vec::new();
@@ -2039,20 +2051,28 @@ impl<'m> Command<'m> {
 
         let mut total_stats = Stats::default();
 
-        // Step 1: Base case over states 0..k.
+        // Step 1: Base case. State invariants need `k` states (`0..k`);
+        // 1-step transition invariants need `k + 1` states (`0..=k`) to cover `k` transitions.
+        let base_states = if is_transition { k + 1 } else { k };
         let mut base_parts = vec![static_f.clone(), init_f.clone()];
-        for t in 0..k {
+        for t in 0..base_states {
             base_parts.push(after_n(&state_inv, t));
         }
-        for t in 0..k.saturating_sub(1) {
+        for t in 0..base_states.saturating_sub(1) {
             base_parts.push(after_n(&step_rel, t));
         }
         let base_facts = Formula::and_all(base_parts);
-        let base_bad = Formula::or_all((0..k).map(|t| after_n(&joint, t).not()));
+        let mut base_bad_arms: Vec<Formula> = (0..k).map(|t| after_n(&joint, t).not()).collect();
+        if is_transition && let Some(h) = &helpers_joint {
+            for t in 0..base_states {
+                base_bad_arms.push(after_n(h, t).not());
+            }
+        }
+        let base_bad = Formula::or_all(base_bad_arms);
         let (base_next, st1) = solve_fixed_states(
             bounds,
             &base_facts.and(&base_bad),
-            k,
+            base_states,
             opts,
             &mut *make_solver,
         )?;
@@ -2076,8 +2096,9 @@ impl<'m> Command<'m> {
             Next::Done => {}
         }
 
-        // Verify initial state (0..k prefix) is satisfiable so Vacuous is never masked.
-        let (vac_next, st_v) = solve_fixed_states(bounds, &base_facts, k, opts, &mut *make_solver)?;
+        // Verify initial prefix is satisfiable so Vacuous is never masked.
+        let (vac_next, st_v) =
+            solve_fixed_states(bounds, &base_facts, base_states, opts, &mut *make_solver)?;
         total_stats.conflicts += st_v.conflicts;
         match vac_next {
             Next::Done if k == 1 => {
@@ -2106,10 +2127,26 @@ impl<'m> Command<'m> {
         }
         for t in 0..k {
             step_parts.push(after_n(&step_rel, t));
-            step_parts.push(after_n(&joint, t));
         }
+        let step_bad = if is_transition {
+            for t in 0..(k - 1) {
+                step_parts.push(after_n(&joint, t));
+            }
+            let mut bad_arms = vec![after_n(&joint, k - 1).not()];
+            if let Some(h) = &helpers_joint {
+                for t in 0..k {
+                    step_parts.push(after_n(h, t));
+                }
+                bad_arms.push(after_n(h, k).not());
+            }
+            Formula::or_all(bad_arms)
+        } else {
+            for t in 0..k {
+                step_parts.push(after_n(&joint, t));
+            }
+            after_n(&joint, k).not()
+        };
         let step_facts = Formula::and_all(step_parts);
-        let step_bad = after_n(&joint, k).not();
         let (step_next, st2) = solve_fixed_states(
             bounds,
             &step_facts.and(&step_bad),
@@ -2620,20 +2657,23 @@ fn size_fact(s: &Expr, k: usize, exact: bool) -> Formula {
     }
 }
 
-fn extract_always_state(f: &Formula) -> Option<(Option<Formula>, Formula)> {
+fn extract_always_inductive(f: &Formula) -> Option<(Option<Formula>, Formula, bool)> {
     use elinvar_logic::{FormulaKind, TemporalOp};
     match f.kind() {
         FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
-            Some((None, inner.clone()))
+            Some((None, inner.clone(), false))
         }
-        FormulaKind::And(fs) if fs.len() == 1 => extract_always_state(&fs[0]),
+        FormulaKind::Temporal(TemporalOp::Always, inner) if is_one_step_formula(inner) => {
+            Some((None, inner.clone(), true))
+        }
+        FormulaKind::And(fs) if fs.len() == 1 => extract_always_inductive(&fs[0]),
         FormulaKind::Implies(a, b) if !a.is_temporal() => {
-            let (extra, p) = extract_always_state(b)?;
+            let (extra, p, is_trans) = extract_always_inductive(b)?;
             let init = match extra {
                 Some(e) => a.and(&e),
                 None => a.clone(),
             };
-            Some((Some(init), p))
+            Some((Some(init), p, is_trans))
         }
         _ => None,
     }

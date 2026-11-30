@@ -1,0 +1,549 @@
+//! `elinvar discover`: discover and prove common schema invariants via
+//! k-induction, reporting each proved invariant in plain English together with
+//! the triggers and rules it rests on (N27).
+
+use crate::verbs::{Output, error_output};
+use elinvar::Verdict;
+use elinvar::sat::Budget;
+use elinvar_als::{SqlColInfo, SqlImportOptions};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// Default per-candidate conflict budget so `discover` stays responsive.
+const DEFAULT_DISCOVER_CONFLICTS: u64 = 200_000;
+/// Cap on conflict budget spent extracting the unsat core for one proved invariant.
+const EXPLAIN_CAP_CONFLICTS: u64 = 100_000;
+
+/// Options for `elinvar discover` (N27).
+#[derive(Clone, Debug)]
+pub struct DiscoverOptions {
+    /// Optional `--tables` slice (discover invariants only on these tables).
+    pub tables: Vec<String>,
+    /// With `--tables`, include tables pointing into the slice via FKs.
+    pub with_referencing: bool,
+    /// Optional sidecar `.als` rules/helpers.
+    pub extra_als: Option<String>,
+    /// Scope per top-level signature (default 3).
+    pub scope: usize,
+    /// Optional per-candidate conflict budget.
+    pub budget: Option<u64>,
+    /// Optional wall-clock time limit in milliseconds for the whole run.
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for DiscoverOptions {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            with_referencing: false,
+            extra_als: None,
+            scope: 3,
+            budget: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    name: String,
+    table: String,
+    column: Option<String>,
+    /// Optional secondary key column for `at_most_one_open`.
+    key_column: Option<String>,
+    kind: &'static str,
+    sentence: String,
+    formula: String,
+}
+
+fn looks_like_end_marker(col_name: &str) -> bool {
+    let low = col_name.to_ascii_lowercase();
+    [
+        "ended",
+        "closed",
+        "revoked",
+        "deleted",
+        "archived",
+        "completed",
+        "cancelled",
+        "canceled",
+        "expired",
+        "removed",
+        "finished",
+        "stopped",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    let mut next_id = 0usize;
+    let mut push = |table: &str,
+                    column: Option<String>,
+                    key_column: Option<String>,
+                    kind: &'static str,
+                    sentence: String,
+                    formula: String| {
+        let name = format!("__discover_{next_id}");
+        next_id += 1;
+        out.push(Candidate {
+            name,
+            table: table.to_string(),
+            column,
+            key_column,
+            kind,
+            sentence,
+            formula,
+        });
+    };
+
+    // Index incoming FKs: target_table_lower -> Vec<(child_table_sql, child_alloy, fk_col_sql, fk_col_alloy)>
+    let mut incoming_fks: BTreeMap<String, Vec<(String, String, String, String)>> = BTreeMap::new();
+    for ((child_low, fk_col_low), target) in &imp.fk_targets {
+        let Some(child_sql) = imp
+            .tables
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(child_low))
+        else {
+            continue;
+        };
+        let Some(child_alloy) = imp.sql_to_alloy_table.get(child_sql) else {
+            continue;
+        };
+        let Some(child_cols) = imp.table_columns.get(child_sql) else {
+            continue;
+        };
+        let Some(fk_col) = child_cols
+            .iter()
+            .find(|c| c.sql_name.eq_ignore_ascii_case(fk_col_low))
+        else {
+            continue;
+        };
+        incoming_fks
+            .entry(target.target_table.to_ascii_lowercase())
+            .or_default()
+            .push((
+                child_sql.clone(),
+                child_alloy.clone(),
+                fk_col.sql_name.clone(),
+                fk_col.alloy_name.clone(),
+            ));
+    }
+
+    for table in target_tables {
+        let Some(a_sig) = imp.sql_to_alloy_table.get(table) else {
+            continue;
+        };
+        let cols: &[SqlColInfo] = imp
+            .table_columns
+            .get(table)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let t_low = table.to_ascii_lowercase();
+
+        // 1. Dead insert (table is always empty).
+        push(
+            table,
+            None,
+            None,
+            "never_populated",
+            format!("Table `{table}` never holds any rows (inserts are always blocked)."),
+            format!("always (no {a_sig})"),
+        );
+
+        // 2. Append-only (rows are never deleted).
+        push(
+            table,
+            None,
+            None,
+            "never_deleted",
+            format!("A row of `{table}` is never deleted."),
+            format!("always (all r: {a_sig} | r in {a_sig}')"),
+        );
+
+        // 3. Delete protection by referencing child tables.
+        if let Some(refs) = incoming_fks.get(&t_low) {
+            for (child_sql, child_alloy, fk_sql, fk_alloy) in refs {
+                push(
+                    table,
+                    None,
+                    None,
+                    "protected_by_reference",
+                    format!(
+                        "A row of `{table}` is never deleted while referenced by `{child_sql}.{fk_sql}`."
+                    ),
+                    format!(
+                        "always (all p: {a_sig} | (some c: {child_alloy} | c.{fk_alloy} = p) implies p in {a_sig}')"
+                    ),
+                );
+            }
+        }
+
+        // 4. Per-column invariants.
+        for c in cols {
+            let ca = &c.alloy_name;
+            let cs = &c.sql_name;
+            let c_low = cs.to_ascii_lowercase();
+            let is_fk = imp.fk_targets.contains_key(&(t_low.clone(), c_low));
+
+            if !c.not_null {
+                push(
+                    table,
+                    Some(cs.clone()),
+                    None,
+                    "always_present",
+                    format!("`{table}.{cs}` is always present (never NULL)."),
+                    format!("always (all r: {a_sig} | some r.{ca})"),
+                );
+            }
+
+            push(
+                table,
+                Some(cs.clone()),
+                None,
+                "immutable",
+                format!("`{table}.{cs}` never changes after insert."),
+                format!("always (all r: {a_sig} | r in {a_sig}' implies (r.{ca})' = r.{ca})"),
+            );
+
+            if !c.not_null {
+                push(
+                    table,
+                    Some(cs.clone()),
+                    None,
+                    "immutable_once_set",
+                    format!("`{table}.{cs}` never changes once set."),
+                    format!(
+                        "always (all r: {a_sig} | (r in {a_sig}' and some r.{ca}) implies (r.{ca})' = r.{ca})"
+                    ),
+                );
+                push(
+                    table,
+                    Some(cs.clone()),
+                    None,
+                    "never_cleared",
+                    format!("`{table}.{cs}` is set once and never cleared."),
+                    format!(
+                        "always (all r: {a_sig} | (r in {a_sig}' and some r.{ca}) implies some (r.{ca})')"
+                    ),
+                );
+            }
+
+            if c.is_alloy_int && !c.primary_key && !is_fk {
+                push(
+                    table,
+                    Some(cs.clone()),
+                    None,
+                    "non_decreasing",
+                    format!("`{table}.{cs}` never decreases."),
+                    format!(
+                        "always (all r: {a_sig} | (r in {a_sig}' and some r.{ca} and some (r.{ca})') implies int[(r.{ca})'] >= int[r.{ca}])"
+                    ),
+                );
+            }
+
+            if !c.primary_key {
+                push(
+                    table,
+                    Some(cs.clone()),
+                    None,
+                    "unique",
+                    format!("`{table}.{cs}` is unique across live rows."),
+                    format!(
+                        "always (all disj r1, r2: {a_sig} | (some r1.{ca} and some r2.{ca}) implies r1.{ca} != r2.{ca})"
+                    ),
+                );
+            }
+        }
+
+        // 5. At most one active/open row per key when a nullable marker column exists.
+        let marker_cols: Vec<&SqlColInfo> = cols
+            .iter()
+            .filter(|c| !c.not_null && (cols.len() <= 6 || looks_like_end_marker(&c.sql_name)))
+            .collect();
+        let key_cols: Vec<&SqlColInfo> = cols
+            .iter()
+            .filter(|c| !c.primary_key && !c.unique)
+            .collect();
+        for m in &marker_cols {
+            for k in &key_cols {
+                if m.sql_name == k.sql_name {
+                    continue;
+                }
+                push(
+                    table,
+                    Some(m.sql_name.clone()),
+                    Some(k.sql_name.clone()),
+                    "at_most_one_open",
+                    format!(
+                        "At most one row of `{table}` per `{}` has `{}` unset.",
+                        k.sql_name, m.sql_name
+                    ),
+                    format!(
+                        "always (all disj r1, r2: {a_sig} | (no r1.{} and no r2.{} and some r1.{}) implies r1.{} != r2.{})",
+                        m.alloy_name, m.alloy_name, k.alloy_name, k.alloy_name, k.alloy_name
+                    ),
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// Discovers and proves schema invariants by k-induction (N27).
+pub fn discover(
+    file: &str,
+    sql_text: &str,
+    opts: &DiscoverOptions,
+    on_progress: Option<&dyn Fn(&str)>,
+) -> Output {
+    let imp = match elinvar_als::import_sql_with(
+        file,
+        sql_text,
+        &SqlImportOptions::new()
+            .temporal(true)
+            .from_empty(true)
+            .tables(opts.tables.clone())
+            .with_referencing(opts.with_referencing),
+    ) {
+        Ok(i) => i,
+        Err(errors) => return error_output("discover", errors),
+    };
+
+    let target_tables: Vec<String> = if opts.tables.is_empty() {
+        imp.tables.clone()
+    } else {
+        imp.tables
+            .iter()
+            .filter(|t| opts.tables.iter().any(|req| req.eq_ignore_ascii_case(t)))
+            .cloned()
+            .collect()
+    };
+
+    let candidates = generate_candidates(&imp, &target_tables);
+    let mut combined = imp.model.clone();
+    if let Some(extra) = opts.extra_als.as_deref()
+        && !extra.trim().is_empty()
+    {
+        combined.push('\n');
+        combined.push_str(extra);
+        combined.push('\n');
+    }
+    for c in &candidates {
+        combined.push_str(&format!(
+            "\nassert {} {{ {} }}\ncheck {} for {}\n",
+            c.name, c.formula, c.name, opts.scope
+        ));
+    }
+
+    let model = match elinvar_als::read(file, &combined) {
+        Ok(m) => m,
+        Err(errors) => return error_output("discover", errors),
+    };
+
+    let spec_by_name: BTreeMap<&str, &elinvar_als::CommandSpec> = model
+        .commands
+        .iter()
+        .filter(|c| c.check)
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+
+    let per_cand_conflicts = opts.budget.unwrap_or(DEFAULT_DISCOVER_CONFLICTS);
+    let deadline = opts
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+    let mut dead_tables: BTreeSet<String> = BTreeSet::new();
+    let mut never_deleted_tables: BTreeSet<String> = BTreeSet::new();
+    let mut immutable_cols: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut immutable_once_cols: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unique_cols: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let mut proved = Vec::new();
+    let mut candidates_checked = 0usize;
+    let mut candidates_unfinished = 0usize;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        // Subsumption skips: avoid redundant or vacuous invariants when a stronger one was proved.
+        if cand.kind != "never_populated" && dead_tables.contains(&cand.table) {
+            continue;
+        }
+        if cand.kind == "protected_by_reference" && never_deleted_tables.contains(&cand.table) {
+            continue;
+        }
+        if let Some(col) = &cand.column {
+            let key = (cand.table.clone(), col.clone());
+            if matches!(
+                cand.kind,
+                "immutable_once_set" | "never_cleared" | "non_decreasing"
+            ) && immutable_cols.contains(&key)
+            {
+                continue;
+            }
+            if cand.kind == "never_cleared" && immutable_once_cols.contains(&key) {
+                continue;
+            }
+        }
+        if cand.kind == "at_most_one_open"
+            && let Some(kcol) = &cand.key_column
+            && unique_cols.contains(&(cand.table.clone(), kcol.clone()))
+        {
+            continue;
+        }
+
+        let Some(&spec) = spec_by_name.get(cand.name.as_str()) else {
+            continue;
+        };
+
+        let mut cand_budget = Budget::conflicts(per_cand_conflicts);
+        if let Some(d) = deadline {
+            let Some(rem) = d.checked_duration_since(Instant::now()) else {
+                candidates_unfinished += 1;
+                continue;
+            };
+            cand_budget = cand_budget.with_time(rem);
+        }
+
+        if let Some(cb) = on_progress {
+            cb(&format!(
+                "discover {file}: `{}` ({}/{})",
+                cand.table,
+                idx + 1,
+                candidates.len()
+            ));
+        }
+
+        candidates_checked += 1;
+        // `by_induction(1)` proves for any number of steps without depending on `steps`.
+        // Keeping `steps(2)` ensures non-inductive candidates fall back and finish quickly.
+        let rep = model
+            .command(spec)
+            .scope(opts.scope)
+            .steps(2)
+            .by_induction(1)
+            .budget(cand_budget)
+            .report();
+
+        match rep.verdict {
+            Some(Verdict::Proved) => {
+                match cand.kind {
+                    "never_populated" => {
+                        dead_tables.insert(cand.table.clone());
+                    }
+                    "never_deleted" => {
+                        never_deleted_tables.insert(cand.table.clone());
+                    }
+                    "immutable" => {
+                        if let Some(col) = &cand.column {
+                            immutable_cols.insert((cand.table.clone(), col.clone()));
+                        }
+                    }
+                    "immutable_once_set" => {
+                        if let Some(col) = &cand.column {
+                            immutable_once_cols.insert((cand.table.clone(), col.clone()));
+                        }
+                    }
+                    "unique" => {
+                        if let Some(col) = &cand.column {
+                            unique_cols.insert((cand.table.clone(), col.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Extract the minimal unsat core (N14) naming the triggers/rules it rests on.
+                let mut explain_budget =
+                    Budget::conflicts(per_cand_conflicts.min(EXPLAIN_CAP_CONFLICTS));
+                if let Some(d) = deadline {
+                    if let Some(rem) = d.checked_duration_since(Instant::now()) {
+                        explain_budget = explain_budget.with_time(rem);
+                    } else {
+                        explain_budget = explain_budget.with_time(Duration::ZERO);
+                    }
+                }
+                let rules = model
+                    .command(spec)
+                    .scope(opts.scope)
+                    .steps(2)
+                    .budget(explain_budget)
+                    .explain_holds()
+                    .ok()
+                    .flatten()
+                    .map(|core| core.used)
+                    .unwrap_or_default();
+
+                proved.push(json!({
+                    "table": cand.table,
+                    "column": cand.column,
+                    "kind": cand.kind,
+                    "sentence": cand.sentence,
+                    "formula": cand.formula,
+                    "rules": rules,
+                }));
+            }
+            Some(Verdict::Unknown) => {
+                candidates_unfinished += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let unread_rules = imp.skipped.len();
+    let mut story = format!(
+        "discover: proved {} invariant(s) across {} table(s) (scope {}; checked {candidates_checked} candidate(s))\n",
+        proved.len(),
+        target_tables.len(),
+        opts.scope
+    );
+    if unread_rules > 0 {
+        story.push_str(&format!(
+            "  note: {unread_rules} rule(s) of the schema were not read; invariants depending on them may not appear\n"
+        ));
+    }
+    if candidates_unfinished > 0 {
+        story.push_str(&format!(
+            "  note: {candidates_unfinished} candidate(s) did not finish within budget/timeout\n"
+        ));
+    }
+
+    for table in &target_tables {
+        let items: Vec<&serde_json::Value> = proved
+            .iter()
+            .filter(|v| v["table"].as_str() == Some(table.as_str()))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        story.push_str(&format!("\n{table}:\n"));
+        for item in items {
+            let sent = item["sentence"].as_str().unwrap_or("");
+            story.push_str(&format!("  - {sent}\n"));
+            if let Some(rules) = item["rules"].as_array()
+                && !rules.is_empty()
+            {
+                let names: Vec<&str> = rules.iter().filter_map(serde_json::Value::as_str).collect();
+                story.push_str(&format!("    rests on: {}\n", names.join(", ")));
+            }
+        }
+    }
+
+    let status = if candidates_unfinished > 0 { 2 } else { 0 };
+    Output {
+        json: json!({
+            "elinvar": 1,
+            "command": "discover",
+            "tables": target_tables,
+            "scope": opts.scope,
+            "candidates_checked": candidates_checked,
+            "candidates_unfinished": candidates_unfinished,
+            "unread_rules": unread_rules,
+            "invariants": proved,
+            "story": story,
+        }),
+        text: story,
+        status,
+    }
+}
