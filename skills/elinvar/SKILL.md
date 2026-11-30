@@ -45,8 +45,9 @@ reading them one at a time does not find.
    draw a model's signatures and steps with `elinvar render model.als --mermaid`.
 4. Verify and explore SQL schemas end to end:
    - `elinvar fuzz schema.sql --against sqlite3` runs seeded random SQL scripts on both
-     the real database and Elinvar's model, counting unread-rule refusals separately and
-     shrinking the first unexplained disagreement.
+     the real database and Elinvar's model, reporting per-side allowed/refused counts,
+     per-table inserts, rule refusals, and rules that never fired, counting unread-rule
+     refusals separately, and shrinking the first unexplained disagreement.
    - `elinvar discover schema.sql [--show-rejected]` discovers and proves common
      invariants by induction (append-only rows, FK delete protection, immutable /
      set-once columns, uniqueness, composite at-most-one-open row) in plain English with
@@ -61,12 +62,16 @@ reading them one at a time does not find.
      tests (with `--tables`, `--with-referencing`, `--values`, `--allow-dead`, and
      `-- expect-dead:` comments).
    - `elinvar accepts model.als trace.sql` checks real traces or SQL DML scripts against
-     the model (with rollback on refusal, `AFTER` triggers, FKs, defaults, and exact
-     refused line/rule reporting).
-   - `elinvar run model.als --all [--sql]` enumerates all non-isomorphic small instances
-     (or `--shrink` for one minimal instance), and `elinvar diff old.sql new.sql` (or
-     `diff base.sql --migration m.sql`, `--of FUN`, `--ignore-unread`) compares two
-     revisions.
+     the model (with sorted ordered values, real calendar date shifts, rollback on
+     refusal, `AFTER` triggers, FKs, defaults, and exact refused line/rule reporting).
+   - `elinvar check schema.sql --with promises.als [--from-any]` checks SQL schemas from
+     empty tables by default (pass `--from-any` for any allowed state), `elinvar import`
+     accepts `--with` `.sql` and `.als` sidecars, `elinvar run model.als --all [--sql]`
+     enumerates all non-isomorphic small instances (or `--shrink` for one minimal
+     instance), and `elinvar diff old.sql new.sql` (default `--from-any` in 2 steps,
+     optional `--from-empty`, `--migration m.sql`, `--of FUN`, `--ignore-unread`)
+     compares two revisions and refuses to claim `equivalent` if a changed rule was
+     never reached.
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.

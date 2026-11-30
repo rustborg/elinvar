@@ -30,6 +30,36 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every eighth-pass item in `ISSUES.md` (`B47`-`B51`, `N30`,
+  `N33`, `W22`-`W24`):
+  - `B47`, `B48`: replaced fixed-scope bounds construction in `accepts`, `fuzz`,
+    and `audit` with a tight direct universe preserving natural sorted order on
+    ordered columns (`DmlVal` / `Ord`) and evaluating real Gregorian calendar
+    dates, Unix-epoch conversions, and date shifts for `SqlDateFn`.
+  - `N30`, `W24`: supported complex looked-up integer expressions (`ifnull`,
+    `coalesce`, scalar subqueries, `CASE`, parameters) as `strftime` date shifts
+    with full dependency traversal in `--tables` slicing, and named shared
+    multi-column ordered groups `time_ord` / `date_ord` instead of whichever
+    column happened to be first.
+  - `B51`, `N33`: appended `.als` sidecars passed via `import --with FILE.als`
+    (matching `check`), added `--from-any` and `--from-empty` on `check`, `run`,
+    and `diff` (and MCP), and documented each verb's default start state.
+  - `B49`, `B50`: removed 160-character truncation in SQL statement comparison so
+    rewritten triggers are never dropped from `diff`'s auto-slice, defaulted SQL
+    `diff` to `--from-any` (2 steps), printed searched step counts in temporal
+    `diff` verdicts, verified reachability of every changed trigger step before
+    returning `equivalent` (returning `unknown` with exit `2` and
+    `unreached_rules` when unreached), and aligned both sides of SQL `diff` with
+    the union of cross-column comparisons (`import_sql_pair`) so merged time
+    orders share matching signatures.
+  - `W22`: reported per-side allowed/refused statement counts, per-table inserted
+    row counts, per-rule refusal counts, and `rules_never_fired` in `fuzz` text
+    output and `docs/schema/fuzz-v1.json`.
+  - `W23`: added `Command::prove_by_induction` so `discover` skips bounded trace
+    fallback and counterexample shrinking unless `--show-rejected` is set, ran
+    inductive steps before non-vacuity witness checks, and extracted unsat cores
+    at scope `<= 2` with a `50_000` conflict cap.
+
 - 2026-11-30: closed every remaining sixth- and seventh-pass item in `ISSUES.md`
   (`B41`-`B46`, `W21`, `N24`, `N28`-`N32`):
   - `B41`: matched database refusals against unread schema rules in `fuzz` (counted

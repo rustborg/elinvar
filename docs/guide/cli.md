@@ -48,6 +48,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `--explain` | `check` | Extract minimal unsatisfiable core of rules on `holds` or `vacuous` |
 | `--scope N` | `check`, `run`, `diff` | Override the default atom limit per top-level signature |
 | `--steps N` | `check`, `run`, `diff` | Override the maximum trace length in states |
+| `--from-any` / `--from-empty` | `check`, `run`, `diff`, `import` | For `.sql` schemas, start from any allowed state (`diff` and `import` default) or empty tables (`check` and `run` default) |
 | `--budget N` | `check`, `run`, `diff` | Maximum solver conflicts per solve (default `10000000`) |
 | `--dot` / `--mermaid` / `--format FMT` | `render` | Output format: `dot` (default) or `mermaid` |
 | `--state K` | `eval`, `render` | Pick one state `K` (0-indexed) of a trace |
