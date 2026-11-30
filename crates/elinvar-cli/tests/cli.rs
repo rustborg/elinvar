@@ -2415,3 +2415,269 @@ fn sql_after_trigger_auto_slice_table_filter_and_refusal_args_b24_b25_b40() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn accepts_sql_fidelity_b29_b30_b31_b32_b33() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b29_b33_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // B29: missing FK target on INSERT, UPDATE, and self-reference must be refused.
+    let fk_schema = dir.join("fk.sql");
+    std::fs::write(
+        &fk_schema,
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE job (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES owner(id));\n\
+         CREATE TABLE emp (id INTEGER PRIMARY KEY, boss INTEGER REFERENCES emp(id));\n",
+    )
+    .unwrap();
+    let fk_bad_insert = dir.join("fk_bad_insert.sql");
+    std::fs::write(
+        &fk_bad_insert,
+        "INSERT INTO owner (id) VALUES (1);\n\
+         INSERT INTO job (id, owner_id) VALUES (1, 3);\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        fk_schema.to_str().unwrap(),
+        fk_bad_insert.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 1, "B29 missing FK on INSERT must be refused: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["allowed"], false, "{out}");
+    assert_eq!(v["refused_statements"][0]["line"], 2, "{out}");
+
+    let fk_bad_self = dir.join("fk_bad_self.sql");
+    std::fs::write(&fk_bad_self, "INSERT INTO emp (id, boss) VALUES (1, 2);\n").unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        fk_schema.to_str().unwrap(),
+        fk_bad_self.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 1, "B29 missing self-FK must be refused: {out}");
+
+    let fk_bad_upd = dir.join("fk_bad_upd.sql");
+    std::fs::write(
+        &fk_bad_upd,
+        "INSERT INTO owner (id) VALUES (1);\n\
+         INSERT INTO job (id, owner_id) VALUES (1, 1);\n\
+         UPDATE job SET owner_id = 3 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        fk_schema.to_str().unwrap(),
+        fk_bad_upd.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 1, "B29 missing FK on UPDATE must be refused: {out}");
+
+    // B30 + B31 + B32 + B33: DEFAULT, closed enum CHECK IN, SET arithmetic,
+    // unsupported SET/INSERT forms, BEFORE UPDATE OF no-op, and unread-rule warning.
+    let rich_schema = dir.join("rich.sql");
+    std::fs::write(
+        &rich_schema,
+        "CREATE TABLE owner (\n\
+           id INTEGER PRIMARY KEY,\n\
+           name TEXT NOT NULL,\n\
+           level INTEGER NOT NULL DEFAULT 1 CHECK (level >= 0 AND level <= 2),\n\
+           kind TEXT NOT NULL DEFAULT 'plain' CHECK (kind IN ('plain', 'gold'))\n\
+         );\n",
+    )
+    .unwrap();
+
+    // B30: omitted columns with DEFAULTs succeed.
+    let def_flow = dir.join("def_flow.sql");
+    std::fs::write(
+        &def_flow,
+        "INSERT INTO owner (id, name) VALUES (1, 'Ann');\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        def_flow.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "B30 DEFAULT columns must be applied: {out}");
+
+    // B31: text outside CHECK (kind IN ('plain', 'gold')) must be refused.
+    let enum_bad = dir.join("enum_bad.sql");
+    std::fs::write(
+        &enum_bad,
+        "INSERT INTO owner (id, name, kind) VALUES (1, 'Ann', 'silver');\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        enum_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 1, "B31 out-of-enum string must be refused: {out}");
+
+    // B32: arithmetic `SET level = level + 1` works when valid and refuses when > 2.
+    let arith_ok = dir.join("arith_ok.sql");
+    std::fs::write(
+        &arith_ok,
+        "INSERT INTO owner (id, name) VALUES (1, 'Ann');\n\
+         UPDATE owner SET level = level + 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        arith_ok.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c, 0,
+        "B32 SET level = level + 1 (1 -> 2) should be allowed: {out}"
+    );
+
+    let arith_bad = dir.join("arith_bad.sql");
+    std::fs::write(
+        &arith_bad,
+        "INSERT INTO owner (id, name) VALUES (1, 'Ann');\n\
+         UPDATE owner SET level = level + 1 WHERE id = 1;\n\
+         UPDATE owner SET level = level + 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        arith_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c, 1,
+        "B32 SET level = level + 1 (2 -> 3) should be refused: {out}"
+    );
+
+    let arith_unsup = dir.join("arith_unsup.sql");
+    std::fs::write(
+        &arith_unsup,
+        "INSERT INTO owner (id, name) VALUES (1, 'Ann');\n\
+         UPDATE owner SET level = coalesce(level, 0) WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        arith_unsup.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 3, "B32 unsupported SET expr must exit 3: {out}");
+    let uv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(uv["errors"][0]["code"], "sql.script", "{out}");
+
+    // B33(a): multi-row INSERT and INSERT ... SELECT return clear sql.script errors.
+    let multi_ins = dir.join("multi_ins.sql");
+    std::fs::write(
+        &multi_ins,
+        "INSERT INTO owner (id, name) VALUES (1, 'Ann'), (2, 'Bob');\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        multi_ins.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 3, "B33 multi-row INSERT must exit 3: {out}");
+    let mv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(mv["errors"][0]["code"], "sql.script", "{out}");
+    assert!(
+        mv["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("multi-row"),
+        "{out}"
+    );
+
+    let sel_ins = dir.join("sel_ins.sql");
+    std::fs::write(
+        &sel_ins,
+        "INSERT INTO owner (id, name) SELECT id, name FROM owner;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        rich_schema.to_str().unwrap(),
+        sel_ins.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 3, "B33 INSERT ... SELECT must exit 3: {out}");
+    let sv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(sv["errors"][0]["code"], "sql.script", "{out}");
+    assert!(
+        sv["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("INSERT ... SELECT"),
+        "{out}"
+    );
+
+    // B33(b): BEFORE UPDATE OF level fires even on no-op `SET level = 1` when level is 1.
+    let upd_of_schema = dir.join("upd_of.sql");
+    std::fs::write(
+        &upd_of_schema,
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 1);\n\
+         CREATE TRIGGER no_touch_level BEFORE UPDATE OF level ON owner BEGIN\n\
+           SELECT RAISE(ABORT, 'level is immutable');\n\
+         END;\n",
+    )
+    .unwrap();
+    let noop_upd = dir.join("noop_upd.sql");
+    std::fs::write(
+        &noop_upd,
+        "INSERT INTO owner (id, level) VALUES (1, 1);\n\
+         UPDATE owner SET level = 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        upd_of_schema.to_str().unwrap(),
+        noop_upd.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 1, "B33 BEFORE UPDATE OF must fire on no-op SET: {out}");
+
+    // B33(c): unread rules in schema emit a warning and `unread_rules` count.
+    let glob_schema = dir.join("glob.sql");
+    std::fs::write(
+        &glob_schema,
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (name GLOB '[a-z]*'));\n",
+    )
+    .unwrap();
+    let (c, text_out) = elinvar(&[
+        "accepts",
+        glob_schema.to_str().unwrap(),
+        def_flow.to_str().unwrap(),
+    ]);
+    assert_eq!(c, 0, "{text_out}");
+    assert!(
+        text_out.contains("rule of the schema are not read"),
+        "B33 expected unread-rule warning: {text_out}"
+    );
+    let (c, json_out) = elinvar(&[
+        "accepts",
+        glob_schema.to_str().unwrap(),
+        def_flow.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c, 0, "{json_out}");
+    let jv: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(jv["unread_rules"], 1, "{json_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

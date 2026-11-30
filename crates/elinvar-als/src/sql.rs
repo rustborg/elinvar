@@ -113,20 +113,92 @@ pub enum SqlTriggerValue {
     Null,
 }
 
-/// Simple `WHEN` condition for an `AFTER` writing trigger (B24).
+/// Simple `WHEN` condition for a trigger evaluated by `accepts` (B24, B33).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SqlTriggerWhen {
     /// Fires unconditionally.
     Always,
+    /// Condition too complex for direct row evaluation (falls back to Alloy).
+    Unknown,
     /// Fires when `NEW.<col>` differs from `OLD.<col>`.
     NewNeqOld(String),
     /// Fires when `NEW.<col>` is not `NULL`.
     NewIsNotNull(String),
     /// Fires when `NEW.<col>` is `NULL`.
     NewIsNull(String),
+    /// Fires when `OLD.<col>` is not `NULL`.
+    OldIsNotNull(String),
+    /// Fires when `OLD.<col>` is `NULL`.
+    OldIsNull(String),
+    /// Comparison between two row values (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`).
+    Cmp {
+        /// Left-hand operand.
+        lhs: SqlTriggerValue,
+        /// SQL comparison operator.
+        op: String,
+        /// Right-hand operand.
+        rhs: SqlTriggerValue,
+    },
     /// Fires when all sub-conditions hold.
     And(Vec<SqlTriggerWhen>),
+    /// Fires when any sub-condition holds.
+    Or(Vec<SqlTriggerWhen>),
+    /// Negation of a sub-condition.
+    Not(Box<SqlTriggerWhen>),
+}
+
+/// Foreign-key `ON DELETE` action exposed for SQL script replay (B29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlOnDelete {
+    /// Refuse parent deletion while referencing child rows exist.
+    Restrict,
+    /// Delete referencing child rows automatically.
+    Cascade,
+    /// Set referencing child foreign-key column to `NULL`.
+    SetNull,
+}
+
+/// Single-column foreign-key target exposed for SQL script replay (B29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlFkTarget {
+    /// Lowercase SQL target table name.
+    pub target_table: String,
+    /// Lowercase SQL target column name.
+    pub target_col: String,
+    /// `ON DELETE` action.
+    pub on_delete: SqlOnDelete,
+}
+
+/// Column `DEFAULT` literal exposed for SQL script replay (B30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlDefault {
+    /// Integer default literal.
+    Int(i64),
+    /// Text default literal.
+    Str(String),
+    /// Boolean default literal.
+    Bool(bool),
+    /// Explicit `NULL` default.
+    Null,
+}
+
+/// A refusing `BEFORE UPDATE OF col, ...` trigger exposed so `accepts`
+/// fires it even on no-op updates (`SET col = same_val`), matching SQLite (B33).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SqlBeforeUpdateOfTrigger {
+    /// Trigger name.
+    pub name: String,
+    /// Lowercase SQL table name.
+    pub table: String,
+    /// Lowercase column names listed in `UPDATE OF`.
+    pub cols: Vec<String>,
+    /// Condition guarding whether the trigger fires.
+    pub when: SqlTriggerWhen,
 }
 
 /// An `AFTER` trigger that automatically inserts a row into `target_table`
@@ -186,6 +258,14 @@ pub struct SqlImport {
     pub max_fk_depth: usize,
     /// `AFTER` triggers that automatically write a row into another table (B24).
     pub after_triggers: Vec<SqlAfterTrigger>,
+    /// Single-column foreign-key targets keyed by `(lowercase SQL table, lowercase SQL col)` (B29).
+    pub fk_targets: BTreeMap<(String, String), SqlFkTarget>,
+    /// Literal column `DEFAULT` values keyed by `(lowercase SQL table, lowercase SQL col)` (B30).
+    pub col_defaults: BTreeMap<(String, String), SqlDefault>,
+    /// Closed `CHECK (col IN (...))` string domains keyed by `(lowercase SQL table, lowercase SQL col)` (B31).
+    pub enum_values: BTreeMap<(String, String), Vec<String>>,
+    /// Refusing `BEFORE UPDATE OF col, ...` triggers (B33).
+    pub before_update_of_triggers: Vec<SqlBeforeUpdateOfTrigger>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -442,6 +522,7 @@ struct ParsedCol {
     unique: bool,
     primary_key: bool,
     inline_fk: Option<ParsedFk>,
+    default_val: Option<SqlDefault>,
 }
 
 #[derive(Clone, Debug)]
@@ -1890,6 +1971,7 @@ impl<'a> Parser<'a> {
                 let mut unique = false;
                 let mut primary_key = false;
                 let mut inline_fk = None;
+                let mut default_val = None;
                 while !self.is_sym(",") && !self.is_sym(")") && self.pos < self.toks.len() {
                     let clause_start = self.pos;
                     if self.eat_kw("CONSTRAINT") {
@@ -1934,11 +2016,25 @@ impl<'a> Parser<'a> {
                         }
                     } else if self.eat_kw("DEFAULT") {
                         if self.is_sym("(") {
-                            self.skip_parens();
-                        } else if self.pos < self.toks.len() {
+                            let saved = self.pos;
                             self.pos += 1;
-                            if self.is_sym("(") {
+                            let neg = self.eat_sym("-");
+                            let inner = self.parse_default_atom(neg);
+                            if inner.is_some() && self.eat_sym(")") {
+                                default_val = inner;
+                            } else {
+                                self.pos = saved;
                                 self.skip_parens();
+                            }
+                        } else {
+                            let neg = self.eat_sym("-");
+                            if let Some(d) = self.parse_default_atom(neg) {
+                                default_val = Some(d);
+                            } else if self.pos < self.toks.len() {
+                                self.pos += 1;
+                                if self.is_sym("(") {
+                                    self.skip_parens();
+                                }
                             }
                         }
                     } else if self.eat_kw("GENERATED") {
@@ -1969,6 +2065,7 @@ impl<'a> Parser<'a> {
                     unique,
                     primary_key,
                     inline_fk,
+                    default_val,
                 });
             }
             if !self.eat_sym(",") {
@@ -1994,6 +2091,45 @@ impl<'a> Parser<'a> {
             checks,
             skipped,
         })
+    }
+
+    fn parse_default_atom(&mut self, neg: bool) -> Option<SqlDefault> {
+        let t = self.toks.get(self.pos)?;
+        match &t.tok {
+            Tok::Num(n) => {
+                let val = if neg { n.saturating_neg() } else { *n };
+                self.pos += 1;
+                Some(SqlDefault::Int(val))
+            }
+            Tok::Str(s) if !neg => {
+                let s = s.clone();
+                self.pos += 1;
+                Some(SqlDefault::Str(s))
+            }
+            Tok::Word(w) if !neg => {
+                let up = w.to_ascii_uppercase();
+                match up.as_str() {
+                    "TRUE" => {
+                        self.pos += 1;
+                        Some(SqlDefault::Bool(true))
+                    }
+                    "FALSE" => {
+                        self.pos += 1;
+                        Some(SqlDefault::Bool(false))
+                    }
+                    "NULL" => {
+                        self.pos += 1;
+                        Some(SqlDefault::Null)
+                    }
+                    "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" => {
+                        self.pos += 1;
+                        Some(SqlDefault::Str("2025-01-01T00:00:00Z".to_string()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn skip_item_tail(&mut self) {
@@ -6083,7 +6219,7 @@ pub fn import_sql_with(
             let when = tr
                 .when
                 .as_ref()
-                .map_or(SqlTriggerWhen::Always, expr_to_trigger_when);
+                .map_or(SqlTriggerWhen::Always, |w| expr_to_trigger_when(w, true));
             after_triggers.push(SqlAfterTrigger {
                 name: tr.name.clone(),
                 source_table: src_low,
@@ -6093,6 +6229,81 @@ pub fn import_sql_with(
                 update_cols,
                 when,
             });
+        }
+    }
+
+    // B29: expose single-column foreign-key targets and ON DELETE actions.
+    let mut fk_targets_map: BTreeMap<(String, String), SqlFkTarget> = BTreeMap::new();
+    for (&(ti, ci), &(target_ti, target_ci, ref on_del)) in &single_fks {
+        let src_t = resolved_tables[ti].sql_name.to_ascii_lowercase();
+        let src_c = resolved_tables[ti].columns[ci]
+            .sql_name
+            .to_ascii_lowercase();
+        let tgt_t = resolved_tables[target_ti].sql_name.to_ascii_lowercase();
+        let tgt_c = resolved_tables[target_ti].columns[target_ci]
+            .sql_name
+            .to_ascii_lowercase();
+        let on_delete = match on_del {
+            FkDeleteAction::Cascade => SqlOnDelete::Cascade,
+            FkDeleteAction::SetNull => SqlOnDelete::SetNull,
+            FkDeleteAction::Restrict => SqlOnDelete::Restrict,
+        };
+        fk_targets_map.insert(
+            (src_t, src_c),
+            SqlFkTarget {
+                target_table: tgt_t,
+                target_col: tgt_c,
+                on_delete,
+            },
+        );
+    }
+
+    // B30: expose literal column DEFAULT values.
+    let mut col_defaults: BTreeMap<(String, String), SqlDefault> = BTreeMap::new();
+    for t in &raw_tables {
+        let t_low = t.name.to_ascii_lowercase();
+        for c in &t.columns {
+            if let Some(d) = &c.default_val {
+                col_defaults.insert((t_low.clone(), c.name.to_ascii_lowercase()), d.clone());
+            }
+        }
+    }
+
+    // B31: expose closed enum value lists (`CHECK (col IN (...))`).
+    let mut enum_values: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for t in &resolved_tables {
+        let t_low = t.sql_name.to_ascii_lowercase();
+        for c in &t.columns {
+            if let ResolvedKind::Enum { values, .. } = &c.kind {
+                enum_values.insert(
+                    (t_low.clone(), c.sql_name.to_ascii_lowercase()),
+                    values.keys().cloned().collect(),
+                );
+            }
+        }
+    }
+
+    // B33: expose refusing `BEFORE UPDATE OF col, ...` triggers so `accepts`
+    // fires them even when `SET col = same_val` does not change the value.
+    let mut before_update_of_triggers: Vec<SqlBeforeUpdateOfTrigger> = Vec::new();
+    for tr in &raw_triggers {
+        if matches!(tr.action, TriggerAction::Raise)
+            && let TriggerEvent::Update { cols } = &tr.event
+            && !cols.is_empty()
+        {
+            let src_low = tr.table.to_ascii_lowercase();
+            if table_by_lower.contains_key(&src_low) {
+                let when = tr
+                    .when
+                    .as_ref()
+                    .map_or(SqlTriggerWhen::Always, |w| expr_to_trigger_when(w, false));
+                before_update_of_triggers.push(SqlBeforeUpdateOfTrigger {
+                    name: tr.name.clone(),
+                    table: src_low,
+                    cols: cols.iter().map(|c| c.to_ascii_lowercase()).collect(),
+                    when,
+                });
+            }
         }
     }
 
@@ -6108,6 +6319,10 @@ pub fn import_sql_with(
         alloy_to_sql_col,
         max_fk_depth,
         after_triggers,
+        fk_targets: fk_targets_map,
+        col_defaults,
+        enum_values,
+        before_update_of_triggers,
     })
 }
 
@@ -6128,13 +6343,19 @@ fn expr_to_trigger_value(e: &SqlExpr) -> Option<SqlTriggerValue> {
     }
 }
 
-fn expr_to_trigger_when(e: &SqlExpr) -> SqlTriggerWhen {
+fn expr_to_trigger_when(e: &SqlExpr, default_always: bool) -> SqlTriggerWhen {
+    let fallback = if default_always {
+        SqlTriggerWhen::Always
+    } else {
+        SqlTriggerWhen::Unknown
+    };
     match e {
         SqlExpr::And(a, b) => {
             let mut parts = Vec::new();
             for sub in [a.as_ref(), b.as_ref()] {
-                match expr_to_trigger_when(sub) {
+                match expr_to_trigger_when(sub, default_always) {
                     SqlTriggerWhen::Always => {}
+                    SqlTriggerWhen::Unknown => return fallback,
                     SqlTriggerWhen::And(more) => parts.extend(more),
                     other => parts.push(other),
                 }
@@ -6145,9 +6366,29 @@ fn expr_to_trigger_when(e: &SqlExpr) -> SqlTriggerWhen {
                 SqlTriggerWhen::And(parts)
             }
         }
-        SqlExpr::Cmp(a, op, b) if op == "!=" || op == "<>" => {
-            if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
-                (a.as_ref(), b.as_ref())
+        SqlExpr::Or(a, b) => {
+            let mut parts = Vec::new();
+            for sub in [a.as_ref(), b.as_ref()] {
+                match expr_to_trigger_when(sub, default_always) {
+                    SqlTriggerWhen::Unknown => return fallback,
+                    SqlTriggerWhen::Or(more) => parts.extend(more),
+                    other => parts.push(other),
+                }
+            }
+            if parts.is_empty() {
+                fallback
+            } else {
+                SqlTriggerWhen::Or(parts)
+            }
+        }
+        SqlExpr::Not(inner) => match expr_to_trigger_when(inner, default_always) {
+            SqlTriggerWhen::Unknown => fallback,
+            other => SqlTriggerWhen::Not(Box::new(other)),
+        },
+        SqlExpr::Cmp(a, op, b) => {
+            if (op == "!=" || op == "<>")
+                && let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
+                    (a.as_ref(), b.as_ref())
                 && na.eq_ignore_ascii_case(nb)
             {
                 let qal = qa.as_deref().map(str::to_ascii_lowercase);
@@ -6158,38 +6399,63 @@ fn expr_to_trigger_when(e: &SqlExpr) -> SqlTriggerWhen {
                     return SqlTriggerWhen::NewNeqOld(na.to_ascii_lowercase());
                 }
             }
-            SqlTriggerWhen::Always
-        }
-        SqlExpr::Is(a, b, negated) if *negated => {
-            if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
-                (a.as_ref(), b.as_ref())
-                && na.eq_ignore_ascii_case(nb)
-            {
-                let qal = qa.as_deref().map(str::to_ascii_lowercase);
-                let qbl = qb.as_deref().map(str::to_ascii_lowercase);
-                if (qal.as_deref() == Some("new") && qbl.as_deref() == Some("old"))
-                    || (qal.as_deref() == Some("old") && qbl.as_deref() == Some("new"))
-                {
-                    return SqlTriggerWhen::NewNeqOld(na.to_ascii_lowercase());
-                }
-            }
-            SqlTriggerWhen::Always
-        }
-        SqlExpr::IsNull(a, negated) => {
-            if let SqlExpr::Col { qual, name } = a.as_ref()
-                && qual
-                    .as_deref()
-                    .is_none_or(|q| q.eq_ignore_ascii_case("new"))
-            {
-                return if *negated {
-                    SqlTriggerWhen::NewIsNotNull(name.to_ascii_lowercase())
-                } else {
-                    SqlTriggerWhen::NewIsNull(name.to_ascii_lowercase())
+            if let (Some(lhs), Some(rhs)) = (expr_to_trigger_value(a), expr_to_trigger_value(b)) {
+                return SqlTriggerWhen::Cmp {
+                    lhs,
+                    op: op.clone(),
+                    rhs,
                 };
             }
-            SqlTriggerWhen::Always
+            fallback
         }
-        _ => SqlTriggerWhen::Always,
+        SqlExpr::Is(a, b, negated) => {
+            if *negated
+                && let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
+                    (a.as_ref(), b.as_ref())
+                && na.eq_ignore_ascii_case(nb)
+            {
+                let qal = qa.as_deref().map(str::to_ascii_lowercase);
+                let qbl = qb.as_deref().map(str::to_ascii_lowercase);
+                if (qal.as_deref() == Some("new") && qbl.as_deref() == Some("old"))
+                    || (qal.as_deref() == Some("old") && qbl.as_deref() == Some("new"))
+                {
+                    return SqlTriggerWhen::NewNeqOld(na.to_ascii_lowercase());
+                }
+            }
+            if let (Some(lhs), Some(rhs)) = (expr_to_trigger_value(a), expr_to_trigger_value(b)) {
+                return SqlTriggerWhen::Cmp {
+                    lhs,
+                    op: if *negated {
+                        "IS NOT".to_string()
+                    } else {
+                        "IS".to_string()
+                    },
+                    rhs,
+                };
+            }
+            fallback
+        }
+        SqlExpr::IsNull(a, negated) => {
+            if let SqlExpr::Col { qual, name } = a.as_ref() {
+                let qlow = qual.as_deref().map(str::to_ascii_lowercase);
+                let cname = name.to_ascii_lowercase();
+                if qlow.as_deref() == Some("old") {
+                    return if *negated {
+                        SqlTriggerWhen::OldIsNotNull(cname)
+                    } else {
+                        SqlTriggerWhen::OldIsNull(cname)
+                    };
+                }
+                return if *negated {
+                    SqlTriggerWhen::NewIsNotNull(cname)
+                } else {
+                    SqlTriggerWhen::NewIsNull(cname)
+                };
+            }
+            fallback
+        }
+        SqlExpr::Lit(SqlLit::Bool(true)) => SqlTriggerWhen::Always,
+        _ => fallback,
     }
 }
 

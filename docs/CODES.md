@@ -58,6 +58,7 @@ fix, and its place (AGENTS.md law 21).
 | `als.no_command` | a command name the file does not have | name a command of the file, or give none to run them all |
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | give the JSON of one result of `elinvar check --json` or `elinvar run --json` for this model |
 | `sql.skipped` | SQL import with `--strict` encountered a statement or constraint it does not read | rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments |
+| `sql.script` | `elinvar accepts` is given a SQL DML script containing a statement or expression it cannot read | use single-row `INSERT INTO t (cols) VALUES (...)`, `UPDATE t SET ... WHERE ...`, and `DELETE FROM t WHERE ...` statements with literal or simple arithmetic values |
 | `als.int_wrap` | warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps | increase the command's `Int` bitwidth (for example `but 6 Int`), or use a smaller literal |
 | `als.unframed_var` | warning: a step predicate updates some changing (`var`) relations while leaving others unconstrained | add `r' = r` (or another constraint) in the step predicate for each changing relation it should leave unchanged |
 | `als.empty_by_type` | warning: a join, intersection, or comparison combines expressions whose column types never overlap | check the column types on both sides; the join or intersection is always empty, or the comparison is trivially decided by types |

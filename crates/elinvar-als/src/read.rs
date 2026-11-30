@@ -55,6 +55,11 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
         "rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments",
     ),
     elinvar::logic::Code::new(
+        "sql.script",
+        "`elinvar accepts` is given a SQL DML script containing a statement or expression it cannot read",
+        "use single-row `INSERT INTO t (cols) VALUES (...)`, `UPDATE t SET ... WHERE ...`, and `DELETE FROM t WHERE ...` statements with literal or simple arithmetic values",
+    ),
+    elinvar::logic::Code::new(
         "als.int_wrap",
         "warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps",
         "increase the command's `Int` bitwidth (for example `but 6 Int`), or use a smaller literal",

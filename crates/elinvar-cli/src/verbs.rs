@@ -377,6 +377,21 @@ fn eval_error(message: String) -> Output {
     }
 }
 
+fn sql_script_error(message: String) -> Output {
+    let e = coded("sql.script", message);
+    let text = format!("error[{}]: {}\n  fix: {}\n", e.code, e.message, e.fix);
+    Output {
+        json: json!({
+            "elinvar": 1,
+            "command": "accepts",
+            "errors": [e],
+            "story": text,
+        }),
+        text,
+        status: 3,
+    }
+}
+
 /// The atom names of a JSON array; `missing` when it is not one. A name
 /// that is not a string is an error, never left out (AGENTS.md law 20).
 fn atom_names<'v>(v: &'v Value, missing: &str) -> Result<Vec<&'v str>, String> {
@@ -939,13 +954,25 @@ pub fn accepts_inline(file: &str, text: &str, trace_text: &str) -> Output {
     accepts_with_modules(file, text, trace_text, false)
 }
 
+#[derive(Default)]
+struct SqlAcceptsMeta {
+    alloy_to_sql_table: std::collections::BTreeMap<String, String>,
+    alloy_to_sql_col: std::collections::BTreeMap<(String, String), String>,
+    after_triggers: Vec<elinvar_als::SqlAfterTrigger>,
+    fk_targets: std::collections::BTreeMap<(String, String), elinvar_als::SqlFkTarget>,
+    col_defaults: std::collections::BTreeMap<(String, String), elinvar_als::SqlDefault>,
+    enum_values: std::collections::BTreeMap<(String, String), Vec<String>>,
+    before_update_of_triggers: Vec<elinvar_als::SqlBeforeUpdateOfTrigger>,
+    unread_rules: usize,
+}
+
 fn accepts_with_modules(
     file: &str,
     text: &str,
     trace_text: &str,
     allow_local_modules: bool,
 ) -> Output {
-    let (model, alloy_to_sql_table, alloy_to_sql_col, after_triggers) = if file.ends_with(".sql") {
+    let (model, meta) = if file.ends_with(".sql") {
         let imp = match elinvar_als::import_sql_with(
             file,
             text,
@@ -958,23 +985,23 @@ fn accepts_with_modules(
             Ok(m) => m,
             Err(out) => return out,
         };
-        (
-            m,
-            imp.alloy_to_sql_table,
-            imp.alloy_to_sql_col,
-            imp.after_triggers,
-        )
+        let meta = SqlAcceptsMeta {
+            alloy_to_sql_table: imp.alloy_to_sql_table,
+            alloy_to_sql_col: imp.alloy_to_sql_col,
+            after_triggers: imp.after_triggers,
+            fk_targets: imp.fk_targets,
+            col_defaults: imp.col_defaults,
+            enum_values: imp.enum_values,
+            before_update_of_triggers: imp.before_update_of_triggers,
+            unread_rules: imp.skipped.len(),
+        };
+        (m, meta)
     } else {
         let m = match read_model("accepts", file, text, allow_local_modules) {
             Ok(m) => m,
             Err(out) => return out,
         };
-        (
-            m,
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-            Vec::new(),
-        )
+        (m, SqlAcceptsMeta::default())
     };
     let relations = model.model.relations();
     let trimmed = trace_text.trim();
@@ -1002,15 +1029,9 @@ fn accepts_with_modules(
             std::collections::BTreeMap::new(),
         )
     } else {
-        match evaluate_sql_script(
-            &model,
-            trace_text,
-            &alloy_to_sql_table,
-            &alloy_to_sql_col,
-            &after_triggers,
-        ) {
+        match evaluate_sql_script(&model, trace_text, &meta) {
             Ok(res) => res,
-            Err(SqlScriptEvalError::Parse(m)) => return eval_error(m),
+            Err(SqlScriptEvalError::Parse(m)) => return sql_script_error(m),
             Err(SqlScriptEvalError::Logic(errors)) => return error_output("accepts", errors),
         }
     };
@@ -1039,6 +1060,17 @@ fn accepts_with_modules(
             ));
         }
         out_text.push_str(&format!("  failed rules: {}\n", failed_rules.join(", ")));
+    }
+    if meta.unread_rules > 0 {
+        let noun = if meta.unread_rules == 1 {
+            "rule"
+        } else {
+            "rules"
+        };
+        out_text.push_str(&format!(
+            "warning: {} {noun} of the schema are not read; a statement they refuse is allowed here\n",
+            meta.unread_rules
+        ));
     }
     for spec in &model.commands {
         if !spec.check {
@@ -1077,6 +1109,9 @@ fn accepts_with_modules(
         "checks": checks_json,
         "all_checks_hold": all_checks_hold,
     });
+    if meta.unread_rules > 0 {
+        json["unread_rules"] = json!(meta.unread_rules);
+    }
     if !refused_json.is_empty() {
         json["refused_statements"] = json!(refused_json);
     }
@@ -1161,27 +1196,375 @@ enum DmlVal {
     Bool(bool),
 }
 
-fn parse_dml_val(raw: &str) -> DmlVal {
+fn parse_dml_val_strict(raw: &str, line: usize) -> Result<DmlVal, String> {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("null") {
-        DmlVal::Null
+        Ok(DmlVal::Null)
     } else if t.eq_ignore_ascii_case("true") {
-        DmlVal::Bool(true)
+        Ok(DmlVal::Bool(true))
     } else if t.eq_ignore_ascii_case("false") {
-        DmlVal::Bool(false)
+        Ok(DmlVal::Bool(false))
     } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        DmlVal::Str(t[1..t.len() - 1].replace("''", "'"))
+        // Ensure there is no unescaped single quote splitting two strings.
+        let inner = &t[1..t.len() - 1];
+        let mut chars = inner.chars().peekable();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Err(format!(
+                        "line {line}: unsupported value expression `{t}` in SQL script"
+                    ));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(DmlVal::Str(out))
     } else if let Ok(n) = t.parse::<i64>() {
-        DmlVal::Int(n)
+        Ok(DmlVal::Int(n))
     } else {
-        DmlVal::Str(t.trim_matches('"').to_string())
+        Err(format!(
+            "line {line}: unsupported value expression `{t}` in SQL script"
+        ))
     }
+}
+
+/// Right-hand side of a `SET col = expr` assignment in `UPDATE` (B32).
+#[derive(Clone, Debug)]
+enum DmlSetExpr {
+    Lit(DmlVal),
+    Col(String),
+    Add(Box<DmlSetExpr>, Box<DmlSetExpr>),
+    Sub(Box<DmlSetExpr>, Box<DmlSetExpr>),
+    Mul(Box<DmlSetExpr>, Box<DmlSetExpr>),
+}
+
+impl DmlSetExpr {
+    fn collect_int_deltas(&self, max_delta: &mut i64) {
+        match self {
+            DmlSetExpr::Lit(DmlVal::Int(n)) => {
+                *max_delta = (*max_delta).saturating_add(n.saturating_abs());
+            }
+            DmlSetExpr::Add(a, b) | DmlSetExpr::Sub(a, b) | DmlSetExpr::Mul(a, b) => {
+                a.collect_int_deltas(max_delta);
+                b.collect_int_deltas(max_delta);
+            }
+            _ => {}
+        }
+    }
+
+    fn eval(
+        &self,
+        row: &std::collections::BTreeMap<String, DmlVal>,
+        line: usize,
+    ) -> Result<DmlVal, String> {
+        match self {
+            DmlSetExpr::Lit(v) => Ok(v.clone()),
+            DmlSetExpr::Col(c) => Ok(row.get(c).cloned().unwrap_or(DmlVal::Null)),
+            DmlSetExpr::Add(a, b) | DmlSetExpr::Sub(a, b) | DmlSetExpr::Mul(a, b) => {
+                let lv = a.eval(row, line)?;
+                let rv = b.eval(row, line)?;
+                if matches!(lv, DmlVal::Null) || matches!(rv, DmlVal::Null) {
+                    return Ok(DmlVal::Null);
+                }
+                let (DmlVal::Int(x), DmlVal::Int(y)) = (lv, rv) else {
+                    return Err(format!(
+                        "line {line}: arithmetic in SET requires integer operands"
+                    ));
+                };
+                let res = match self {
+                    DmlSetExpr::Add(_, _) => x.checked_add(y),
+                    DmlSetExpr::Sub(_, _) => x.checked_sub(y),
+                    DmlSetExpr::Mul(_, _) => x.checked_mul(y),
+                    _ => unreachable!(),
+                };
+                res.map(DmlVal::Int)
+                    .ok_or_else(|| format!("line {line}: integer overflow in SET expression"))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SetTok {
+    Ident(String),
+    Num(i64),
+    Plus,
+    Minus,
+    Star,
+    LParen,
+    RParen,
+}
+
+fn tokenize_set_arith(raw: &str) -> Option<Vec<SetTok>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'+' => {
+                out.push(SetTok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                out.push(SetTok::Minus);
+                i += 1;
+            }
+            b'*' => {
+                out.push(SetTok::Star);
+                i += 1;
+            }
+            b'(' => {
+                out.push(SetTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(SetTok::RParen);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i >= bytes.len() || i == start {
+                    return None;
+                }
+                out.push(SetTok::Ident(raw[start..i].to_ascii_lowercase()));
+                i += 1;
+            }
+            _ if b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let n = raw[start..i].parse::<i64>().ok()?;
+                out.push(SetTok::Num(n));
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(SetTok::Ident(raw[start..i].to_ascii_lowercase()));
+            }
+            _ => return None,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_set_add(toks: &[SetTok], pos: &mut usize) -> Option<DmlSetExpr> {
+    let mut lhs = parse_set_mul(toks, pos)?;
+    while let Some(tok) = toks.get(*pos) {
+        match tok {
+            SetTok::Plus => {
+                *pos += 1;
+                let rhs = parse_set_mul(toks, pos)?;
+                lhs = DmlSetExpr::Add(Box::new(lhs), Box::new(rhs));
+            }
+            SetTok::Minus => {
+                *pos += 1;
+                let rhs = parse_set_mul(toks, pos)?;
+                lhs = DmlSetExpr::Sub(Box::new(lhs), Box::new(rhs));
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_set_mul(toks: &[SetTok], pos: &mut usize) -> Option<DmlSetExpr> {
+    let mut lhs = parse_set_primary(toks, pos)?;
+    while matches!(toks.get(*pos), Some(SetTok::Star)) {
+        *pos += 1;
+        let rhs = parse_set_primary(toks, pos)?;
+        lhs = DmlSetExpr::Mul(Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn parse_set_primary(toks: &[SetTok], pos: &mut usize) -> Option<DmlSetExpr> {
+    match toks.get(*pos)? {
+        SetTok::Minus => {
+            *pos += 1;
+            let inner = parse_set_primary(toks, pos)?;
+            Some(DmlSetExpr::Sub(
+                Box::new(DmlSetExpr::Lit(DmlVal::Int(0))),
+                Box::new(inner),
+            ))
+        }
+        SetTok::Num(n) => {
+            *pos += 1;
+            Some(DmlSetExpr::Lit(DmlVal::Int(*n)))
+        }
+        SetTok::Ident(name) => {
+            // Reject function calls such as `coalesce(...)` so they are errors, not columns.
+            if matches!(toks.get(*pos + 1), Some(SetTok::LParen)) {
+                return None;
+            }
+            *pos += 1;
+            Some(DmlSetExpr::Col(name.clone()))
+        }
+        SetTok::LParen => {
+            *pos += 1;
+            let inner = parse_set_add(toks, pos)?;
+            if !matches!(toks.get(*pos), Some(SetTok::RParen)) {
+                return None;
+            }
+            *pos += 1;
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+fn parse_dml_set_expr(raw: &str, line: usize) -> Result<DmlSetExpr, String> {
+    if let Ok(lit) = parse_dml_val_strict(raw, line) {
+        return Ok(DmlSetExpr::Lit(lit));
+    }
+    if let Some(toks) = tokenize_set_arith(raw) {
+        let mut pos = 0;
+        if let Some(expr) = parse_set_add(&toks, &mut pos)
+            && pos == toks.len()
+        {
+            return Ok(expr);
+        }
+    }
+    Err(format!(
+        "line {line}: unsupported SET expression `{}` in SQL script",
+        raw.trim()
+    ))
+}
+
+/// Splits `s` on the first top-level occurrence of ASCII keyword `kw` outside
+/// single-quoted strings and on word boundaries.
+fn split_once_kw<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let klen = kw.len();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0 && i + klen <= bytes.len() {
+            let before_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_ok = i + klen == bytes.len()
+                || !(bytes[i + klen].is_ascii_alphanumeric() || bytes[i + klen] == b'_');
+            if before_ok && after_ok && s[i..i + klen].eq_ignore_ascii_case(kw) {
+                return Some((&s[..i], &s[i + klen..]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits top-level parenthesized tuple groups in `VALUES (...), (...)`.
+fn split_value_tuples(s: &str) -> Option<Vec<&str>> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'(' {
+            return None;
+        }
+        let start = i + 1;
+        let mut depth = 1usize;
+        let mut in_str = false;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if in_str {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_str = true;
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&s[start..i]);
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b',' {
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn split_csv_values(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
+    let mut depth = 0usize;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if in_str {
@@ -1196,7 +1579,13 @@ fn split_csv_values(s: &str) -> Vec<String> {
         } else if c == '\'' {
             in_str = true;
             cur.push(c);
-        } else if c == ',' {
+        } else if c == '(' {
+            depth += 1;
+            cur.push(c);
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+            cur.push(c);
+        } else if c == ',' && depth == 0 {
             out.push(cur.trim().to_string());
             cur.clear();
         } else {
@@ -1214,6 +1603,11 @@ enum SqlScriptEvalError {
     Logic(Vec<Error>),
 }
 
+enum BuildSqlError {
+    Refused(String),
+    Parse(String),
+}
+
 enum ParsedDml {
     Insert {
         table: String,
@@ -1221,8 +1615,9 @@ enum ParsedDml {
         vals: Vec<DmlVal>,
     },
     Update {
+        line: usize,
         table: String,
-        assigns: Vec<(String, DmlVal)>,
+        assigns: Vec<(String, DmlSetExpr)>,
         filters: Vec<(String, DmlVal)>,
     },
     Delete {
@@ -1235,15 +1630,21 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
     let stmt = dstmt.sql.as_str();
     let up = stmt.to_ascii_uppercase();
     if up.starts_with("INSERT") {
-        let after_into = stmt
-            .split_once("INTO")
-            .or_else(|| stmt.split_once("into"))
+        let after_into = split_once_kw(stmt, "INTO")
             .map(|(_, r)| r.trim())
             .ok_or_else(|| format!("line {}: malformed INSERT statement: `{stmt}`", dstmt.line))?;
-        let (before_vals, vals_part) = after_into
-            .split_once("VALUES")
-            .or_else(|| after_into.split_once("values"))
-            .ok_or_else(|| format!("line {}: INSERT is missing VALUES: `{stmt}`", dstmt.line))?;
+        let Some((before_vals, vals_part)) = split_once_kw(after_into, "VALUES") else {
+            if split_once_kw(after_into, "SELECT").is_some() {
+                return Err(format!(
+                    "line {}: INSERT ... SELECT is not supported; write explicit INSERT ... VALUES (...) statements",
+                    dstmt.line
+                ));
+            }
+            return Err(format!(
+                "line {}: INSERT is missing VALUES: `{stmt}`",
+                dstmt.line
+            ));
+        };
         let (tname, cols) = if let Some((tn, rest)) = before_vals.split_once('(') {
             let clist = rest
                 .trim()
@@ -1259,15 +1660,24 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
                 dstmt.line
             ));
         };
-        let vinner = vals_part
-            .trim()
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
+        let tuples = split_value_tuples(vals_part.trim())
             .ok_or_else(|| format!("line {}: malformed VALUES(...) in `{stmt}`", dstmt.line))?;
+        if tuples.len() > 1 {
+            return Err(format!(
+                "line {}: multi-row INSERT ... VALUES (...), (...) is not supported; split into one INSERT per row",
+                dstmt.line
+            ));
+        }
+        let Some(vinner) = tuples.first() else {
+            return Err(format!(
+                "line {}: malformed VALUES(...) in `{stmt}`",
+                dstmt.line
+            ));
+        };
         let vals: Vec<DmlVal> = split_csv_values(vinner)
             .into_iter()
-            .map(|v| parse_dml_val(&v))
-            .collect();
+            .map(|v| parse_dml_val_strict(&v, dstmt.line))
+            .collect::<Result<_, _>>()?;
         if cols.len() != vals.len() {
             return Err(format!(
                 "line {}: INSERT column count != VALUES count in `{stmt}`",
@@ -1281,18 +1691,14 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
         })
     } else if up.starts_with("UPDATE") {
         let rest = stmt[6..].trim();
-        let (tname_raw, after_set) = rest
-            .split_once("SET")
-            .or_else(|| rest.split_once("set"))
+        let (tname_raw, after_set) = split_once_kw(rest, "SET")
             .ok_or_else(|| format!("line {}: UPDATE is missing SET: `{stmt}`", dstmt.line))?;
         let tname = tname_raw.trim().trim_matches('"').to_ascii_lowercase();
-        let (set_part, where_part) = after_set
-            .split_once("WHERE")
-            .or_else(|| after_set.split_once("where"))
+        let (set_part, where_part) = split_once_kw(after_set, "WHERE")
             .map_or((after_set.trim(), None), |(a, b)| {
                 (a.trim(), Some(b.trim()))
             });
-        let assigns: Vec<(String, DmlVal)> = split_csv_values(set_part)
+        let assigns: Vec<(String, DmlSetExpr)> = split_csv_values(set_part)
             .into_iter()
             .map(|a| {
                 let (k, v) = a.split_once('=').ok_or_else(|| {
@@ -1300,30 +1706,27 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
                 })?;
                 Ok((
                     k.trim().trim_matches('"').to_ascii_lowercase(),
-                    parse_dml_val(v),
+                    parse_dml_set_expr(v, dstmt.line)?,
                 ))
             })
             .collect::<Result<_, String>>()?;
-        let filters = parse_simple_where(where_part)?;
+        let filters = parse_simple_where(where_part, dstmt.line)?;
         Ok(ParsedDml::Update {
+            line: dstmt.line,
             table: tname,
             assigns,
             filters,
         })
     } else if up.starts_with("DELETE") {
-        let after_from = stmt
-            .split_once("FROM")
-            .or_else(|| stmt.split_once("from"))
+        let after_from = split_once_kw(stmt, "FROM")
             .map(|(_, r)| r.trim())
             .ok_or_else(|| format!("line {}: DELETE is missing FROM: `{stmt}`", dstmt.line))?;
-        let (tname_raw, where_part) = after_from
-            .split_once("WHERE")
-            .or_else(|| after_from.split_once("where"))
+        let (tname_raw, where_part) = split_once_kw(after_from, "WHERE")
             .map_or((after_from.trim(), None), |(a, b)| {
                 (a.trim(), Some(b.trim()))
             });
         let tname = tname_raw.trim().trim_matches('"').to_ascii_lowercase();
-        let filters = parse_simple_where(where_part)?;
+        let filters = parse_simple_where(where_part, dstmt.line)?;
         Ok(ParsedDml::Delete {
             table: tname,
             filters,
@@ -1336,13 +1739,70 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
     }
 }
 
+fn eval_trigger_value(
+    v: &elinvar_als::SqlTriggerValue,
+    old_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+    new_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+) -> DmlVal {
+    match v {
+        elinvar_als::SqlTriggerValue::NewCol(c) => new_row
+            .and_then(|r| r.get(c))
+            .cloned()
+            .unwrap_or(DmlVal::Null),
+        elinvar_als::SqlTriggerValue::OldCol(c) => old_row
+            .and_then(|r| r.get(c))
+            .cloned()
+            .unwrap_or(DmlVal::Null),
+        elinvar_als::SqlTriggerValue::Int(n) => DmlVal::Int(*n),
+        elinvar_als::SqlTriggerValue::Str(s) => DmlVal::Str(s.clone()),
+        elinvar_als::SqlTriggerValue::Bool(b) => DmlVal::Bool(*b),
+        elinvar_als::SqlTriggerValue::Null | _ => DmlVal::Null,
+    }
+}
+
+fn dml_cmp(lhs: &DmlVal, op: &str, rhs: &DmlVal) -> bool {
+    if op == "IS" {
+        return lhs == rhs;
+    }
+    if op == "IS NOT" {
+        return lhs != rhs;
+    }
+    if matches!(lhs, DmlVal::Null) || matches!(rhs, DmlVal::Null) {
+        return false;
+    }
+    match op {
+        "=" => lhs == rhs,
+        "!=" | "<>" => lhs != rhs,
+        "<" | "<=" | ">" | ">=" => match (lhs, rhs) {
+            (DmlVal::Int(a), DmlVal::Int(b)) => match op {
+                "<" => a < b,
+                "<=" => a <= b,
+                ">" => a > b,
+                ">=" => a >= b,
+                _ => false,
+            },
+            (DmlVal::Str(a), DmlVal::Str(b)) => match op {
+                "<" => a < b,
+                "<=" => a <= b,
+                ">" => a > b,
+                ">=" => a >= b,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn trigger_when_holds(
     when: &elinvar_als::SqlTriggerWhen,
     old_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
     new_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+    unknown_value: bool,
 ) -> bool {
     match when {
         elinvar_als::SqlTriggerWhen::Always => true,
+        elinvar_als::SqlTriggerWhen::Unknown => unknown_value,
         elinvar_als::SqlTriggerWhen::NewNeqOld(c) => {
             new_row.and_then(|r| r.get(c)) != old_row.and_then(|r| r.get(c))
         }
@@ -1352,10 +1812,48 @@ fn trigger_when_holds(
         elinvar_als::SqlTriggerWhen::NewIsNull(c) => new_row
             .and_then(|r| r.get(c))
             .is_none_or(|v| matches!(v, DmlVal::Null)),
+        elinvar_als::SqlTriggerWhen::OldIsNotNull(c) => old_row
+            .and_then(|r| r.get(c))
+            .is_some_and(|v| !matches!(v, DmlVal::Null)),
+        elinvar_als::SqlTriggerWhen::OldIsNull(c) => old_row
+            .and_then(|r| r.get(c))
+            .is_none_or(|v| matches!(v, DmlVal::Null)),
+        elinvar_als::SqlTriggerWhen::Cmp { lhs, op, rhs } => {
+            let lv = eval_trigger_value(lhs, old_row, new_row);
+            let rv = eval_trigger_value(rhs, old_row, new_row);
+            dml_cmp(&lv, op, &rv)
+        }
         elinvar_als::SqlTriggerWhen::And(parts) => parts
             .iter()
-            .all(|p| trigger_when_holds(p, old_row, new_row)),
-        _ => true,
+            .all(|p| trigger_when_holds(p, old_row, new_row, unknown_value)),
+        elinvar_als::SqlTriggerWhen::Or(parts) => parts
+            .iter()
+            .any(|p| trigger_when_holds(p, old_row, new_row, unknown_value)),
+        elinvar_als::SqlTriggerWhen::Not(inner) => {
+            !trigger_when_holds(inner, old_row, new_row, !unknown_value)
+        }
+        _ => unknown_value,
+    }
+}
+
+fn sql_default_to_dml_val(d: &elinvar_als::SqlDefault) -> DmlVal {
+    match d {
+        elinvar_als::SqlDefault::Int(n) => DmlVal::Int(*n),
+        elinvar_als::SqlDefault::Str(s) => DmlVal::Str(s.clone()),
+        elinvar_als::SqlDefault::Bool(b) => DmlVal::Bool(*b),
+        elinvar_als::SqlDefault::Null | _ => DmlVal::Null,
+    }
+}
+
+fn apply_col_defaults(
+    table: &str,
+    row: &mut std::collections::BTreeMap<String, DmlVal>,
+    col_defaults: &std::collections::BTreeMap<(String, String), elinvar_als::SqlDefault>,
+) {
+    for ((t, c), def) in col_defaults {
+        if t == table && !row.contains_key(c) {
+            row.insert(c.clone(), sql_default_to_dml_val(def));
+        }
     }
 }
 
@@ -1367,12 +1865,12 @@ fn fire_after_triggers(
     updated_cols: &[String],
     old_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
     new_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
-    after_triggers: &[elinvar_als::SqlAfterTrigger],
+    meta: &SqlAcceptsMeta,
     next_row_id: &mut std::collections::BTreeMap<String, usize>,
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
     table_row_pool: &std::collections::BTreeMap<String, Vec<String>>,
 ) {
-    for tr in after_triggers {
+    for tr in &meta.after_triggers {
         if tr.source_table != source_table || tr.event != event {
             continue;
         }
@@ -1385,7 +1883,7 @@ fn fire_after_triggers(
         {
             continue;
         }
-        if !trigger_when_holds(&tr.when, old_row, new_row) {
+        if !trigger_when_holds(&tr.when, old_row, new_row, true) {
             continue;
         }
         let target = &tr.target_table;
@@ -1402,22 +1900,9 @@ fn fire_after_triggers(
             .unwrap_or_else(|| format!("{t_alloy}_row{idx}"));
         let mut row = std::collections::BTreeMap::new();
         for (col, val_expr) in &tr.assignments {
-            let v = match val_expr {
-                elinvar_als::SqlTriggerValue::NewCol(c) => new_row
-                    .and_then(|r| r.get(c))
-                    .cloned()
-                    .unwrap_or(DmlVal::Null),
-                elinvar_als::SqlTriggerValue::OldCol(c) => old_row
-                    .and_then(|r| r.get(c))
-                    .cloned()
-                    .unwrap_or(DmlVal::Null),
-                elinvar_als::SqlTriggerValue::Int(n) => DmlVal::Int(*n),
-                elinvar_als::SqlTriggerValue::Str(s) => DmlVal::Str(s.clone()),
-                elinvar_als::SqlTriggerValue::Bool(b) => DmlVal::Bool(*b),
-                elinvar_als::SqlTriggerValue::Null | _ => DmlVal::Null,
-            };
-            row.insert(col.clone(), v);
+            row.insert(col.clone(), eval_trigger_value(val_expr, old_row, new_row));
         }
+        apply_col_defaults(target, &mut row, &meta.col_defaults);
         // Synthesize a fresh integer PK `id` when the trigger INSERT omits `id`
         // (matching SQLite autoincrement rowid behavior on `id INTEGER PRIMARY KEY`).
         if !row.contains_key("id") {
@@ -1439,14 +1924,84 @@ fn fire_after_triggers(
     }
 }
 
+fn propagate_on_delete(
+    state: &mut DmlSnap,
+    deleted_table: &str,
+    deleted_rows: &[std::collections::BTreeMap<String, DmlVal>],
+    fk_targets: &std::collections::BTreeMap<(String, String), elinvar_als::SqlFkTarget>,
+) {
+    if deleted_rows.is_empty() {
+        return;
+    }
+    let mut cascade_queue: Vec<(String, Vec<std::collections::BTreeMap<String, DmlVal>>)> =
+        vec![(deleted_table.to_string(), deleted_rows.to_vec())];
+    while let Some((parent_table, parent_rows)) = cascade_queue.pop() {
+        for ((child_table, child_col), fk) in fk_targets {
+            if fk.target_table != parent_table {
+                continue;
+            }
+            let deleted_keys: Vec<&DmlVal> = parent_rows
+                .iter()
+                .filter_map(|r| r.get(&fk.target_col))
+                .filter(|v| !matches!(v, DmlVal::Null))
+                .collect();
+            if deleted_keys.is_empty() {
+                continue;
+            }
+            match fk.on_delete {
+                elinvar_als::SqlOnDelete::Cascade => {
+                    let mut cascaded = Vec::new();
+                    if let Some(crows) = state.get_mut(child_table) {
+                        crows.retain(|(_, crow)| {
+                            let hit = crow
+                                .get(child_col)
+                                .is_some_and(|v| deleted_keys.contains(&v));
+                            if hit {
+                                cascaded.push(crow.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if !cascaded.is_empty() {
+                        cascade_queue.push((child_table.clone(), cascaded));
+                    }
+                }
+                elinvar_als::SqlOnDelete::SetNull => {
+                    if let Some(crows) = state.get_mut(child_table) {
+                        for (_, crow) in crows.iter_mut() {
+                            if crow
+                                .get(child_col)
+                                .is_some_and(|v| deleted_keys.contains(&v))
+                            {
+                                crow.insert(child_col.clone(), DmlVal::Null);
+                            }
+                        }
+                    }
+                }
+                elinvar_als::SqlOnDelete::Restrict | _ => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn apply_parsed_dml(
     state: &mut DmlSnap,
     parsed: &ParsedDml,
     next_row_id: &mut std::collections::BTreeMap<String, usize>,
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
     table_row_pool: &std::collections::BTreeMap<String, Vec<String>>,
-    after_triggers: &[elinvar_als::SqlAfterTrigger],
-) {
+    meta: &SqlAcceptsMeta,
+) -> Result<
+    Vec<(
+        String,
+        std::collections::BTreeMap<String, DmlVal>,
+        std::collections::BTreeMap<String, DmlVal>,
+    )>,
+    String,
+> {
     match parsed {
         ParsedDml::Insert { table, cols, vals } => {
             let idx = *next_row_id.entry(table.clone()).or_insert(0);
@@ -1464,6 +2019,8 @@ fn apply_parsed_dml(
             for (c, v) in cols.iter().zip(vals.iter()) {
                 row.insert(c.clone(), v.clone());
             }
+            // B30: fill omitted columns from schema DEFAULT literals.
+            apply_col_defaults(table, &mut row, &meta.col_defaults);
             let new_row = row.clone();
             state.entry(table.clone()).or_default().push((atom, row));
             fire_after_triggers(
@@ -1473,13 +2030,15 @@ fn apply_parsed_dml(
                 &[],
                 None,
                 Some(&new_row),
-                after_triggers,
+                meta,
                 next_row_id,
                 sql_to_alloy_table,
                 table_row_pool,
             );
+            Ok(Vec::new())
         }
         ParsedDml::Update {
+            line,
             table,
             assigns,
             filters,
@@ -1487,17 +2046,21 @@ fn apply_parsed_dml(
             let mut changed_rows = Vec::new();
             let updated_cols: Vec<String> = assigns.iter().map(|(k, _)| k.clone()).collect();
             if let Some(rows) = state.get_mut(table) {
-                for (_, row) in rows.iter_mut() {
+                for (ratom, row) in rows.iter_mut() {
                     if row_matches(row, filters) {
                         let old_row = row.clone();
-                        for (k, v) in assigns {
-                            row.insert(k.clone(), v.clone());
+                        let mut evaluated = Vec::with_capacity(assigns.len());
+                        for (k, expr) in assigns {
+                            evaluated.push((k.clone(), expr.eval(&old_row, *line)?));
                         }
-                        changed_rows.push((old_row, row.clone()));
+                        for (k, v) in evaluated {
+                            row.insert(k, v);
+                        }
+                        changed_rows.push((ratom.clone(), old_row, row.clone()));
                     }
                 }
             }
-            for (old_row, new_row) in &changed_rows {
+            for (_, old_row, new_row) in &changed_rows {
                 fire_after_triggers(
                     state,
                     table,
@@ -1505,12 +2068,13 @@ fn apply_parsed_dml(
                     &updated_cols,
                     Some(old_row),
                     Some(new_row),
-                    after_triggers,
+                    meta,
                     next_row_id,
                     sql_to_alloy_table,
                     table_row_pool,
                 );
             }
+            Ok(changed_rows)
         }
         ParsedDml::Delete { table, filters } => {
             let mut deleted_rows = Vec::new();
@@ -1524,6 +2088,7 @@ fn apply_parsed_dml(
                     }
                 });
             }
+            propagate_on_delete(state, table, &deleted_rows, &meta.fk_targets);
             for old_row in &deleted_rows {
                 fire_after_triggers(
                     state,
@@ -1532,12 +2097,13 @@ fn apply_parsed_dml(
                     &[],
                     Some(old_row),
                     None,
-                    after_triggers,
+                    meta,
                     next_row_id,
                     sql_to_alloy_table,
                     table_row_pool,
                 );
             }
+            Ok(Vec::new())
         }
     }
 }
@@ -1549,12 +2115,12 @@ fn build_sql_instance(
     bounds: &elinvar::logic::Bounds,
     relations: &[elinvar::logic::Relation],
     enum_by_suffix: &std::collections::BTreeMap<String, String>,
+    singleton_atoms: &std::collections::BTreeSet<String>,
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
-    alloy_to_sql_table: &std::collections::BTreeMap<String, String>,
-    alloy_to_sql_col: &std::collections::BTreeMap<(String, String), String>,
+    meta: &SqlAcceptsMeta,
     domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
     domain_next: &mut std::collections::BTreeMap<String, usize>,
-) -> Result<Instance, String> {
+) -> Result<Instance, BuildSqlError> {
     use std::collections::BTreeMap;
 
     let mut st = Instance::new(u);
@@ -1569,14 +2135,18 @@ fn build_sql_instance(
         }
         let rname_low = rel.name().to_ascii_lowercase();
         if rel.arity() == 1 {
-            let sql_tname = alloy_to_sql_table
+            let sql_tname = meta
+                .alloy_to_sql_table
                 .get(&rname_low)
                 .map(String::as_str)
                 .unwrap_or(rname_low.as_str());
             let atoms = active_by_table.get(sql_tname).cloned().unwrap_or_default();
             let refs: Vec<&[&str]> = atoms.iter().map(std::slice::from_ref).collect();
-            let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
-            st.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u
+                .tuple_set(1, &refs)
+                .map_err(|e| BuildSqlError::Parse(e.message))?;
+            st.set(rel, ts)
+                .map_err(|e| BuildSqlError::Parse(e.message))?;
         } else if rel.arity() == 2 {
             // B15: overloaded fields (such as `id` on two tables) are named
             // `{table}.{col}` by `elinvar-als`, so strip the table prefix
@@ -1604,7 +2174,8 @@ fn build_sql_instance(
                 for (row_atom, cols) in rows {
                     // B18: resolve columns renamed by SQL import (e.g. `marks` ->
                     // `marks_sql` when a table `marks` exists) back to their SQL names.
-                    let col_sql = alloy_to_sql_col
+                    let col_sql = meta
+                        .alloy_to_sql_col
                         .get(&(t_alloy.to_string(), col_alloy.to_string()))
                         .map(String::as_str)
                         .or_else(|| {
@@ -1635,16 +2206,69 @@ fn build_sql_instance(
                         .filter(|&flat| flat / n == r_idx as u64)
                         .filter_map(|flat| u.atom((flat % n) as usize).map(str::to_string))
                         .collect();
-                    let val_atom = resolve_dml_atom(
-                        t_alloy,
-                        col_alloy,
-                        val,
-                        &range_atoms,
-                        enum_by_suffix,
-                        snap,
-                        domain_alloc,
-                        domain_next,
-                    )?;
+
+                    // B29: for foreign-key columns, strictly require an active
+                    // row in the target table whose referenced column matches
+                    // `val`; never fall back to allocating an arbitrary row atom.
+                    let fk_key = (t_sql.clone(), col_sql.to_string());
+                    let val_atom = if let Some(fk) = meta.fk_targets.get(&fk_key) {
+                        let matched = snap.get(&fk.target_table).and_then(|trows| {
+                            trows.iter().find_map(|(ratom, rcols)| {
+                                (range_atoms.contains(ratom)
+                                    && rcols.get(&fk.target_col) == Some(val))
+                                .then(|| ratom.clone())
+                            })
+                        });
+                        match matched {
+                            Some(atom) => atom,
+                            None => {
+                                return Err(BuildSqlError::Refused(format!(
+                                    "foreign key {t_sql}.{col_sql} -> {}.{}",
+                                    fk.target_table, fk.target_col
+                                )));
+                            }
+                        }
+                    } else if let Some(allowed) = meta.enum_values.get(&fk_key) {
+                        // B31: for closed `CHECK (col IN (...))` enum columns,
+                        // refuse any value outside the allowed list instead of
+                        // mapping it to an arbitrary enum atom.
+                        let text = match val {
+                            DmlVal::Str(s) => s.clone(),
+                            DmlVal::Int(n) => n.to_string(),
+                            DmlVal::Bool(b) => b.to_string(),
+                            DmlVal::Null => unreachable!("filtered above"),
+                        };
+                        if !allowed.iter().any(|a| a == &text) {
+                            return Err(BuildSqlError::Refused(format!(
+                                "fact {t_alloy}_checks ({t_sql}.{col_sql} = '{text}' not in allowed list)"
+                            )));
+                        }
+                        resolve_dml_atom(
+                            t_alloy,
+                            col_alloy,
+                            &DmlVal::Str(text),
+                            &range_atoms,
+                            enum_by_suffix,
+                            singleton_atoms,
+                            snap,
+                            domain_alloc,
+                            domain_next,
+                        )
+                        .map_err(BuildSqlError::Parse)?
+                    } else {
+                        resolve_dml_atom(
+                            t_alloy,
+                            col_alloy,
+                            val,
+                            &range_atoms,
+                            enum_by_suffix,
+                            singleton_atoms,
+                            snap,
+                            domain_alloc,
+                            domain_next,
+                        )
+                        .map_err(BuildSqlError::Parse)?
+                    };
                     pairs.push((row_atom.clone(), val_atom));
                 }
             }
@@ -1653,8 +2277,11 @@ fn build_sql_instance(
                 .map(|(a, b)| [a.as_str(), b.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|p| p.as_slice()).collect();
-            let ts = u.tuple_set(2, &refs).map_err(|e| e.message)?;
-            st.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u
+                .tuple_set(2, &refs)
+                .map_err(|e| BuildSqlError::Parse(e.message))?;
+            st.set(rel, ts)
+                .map_err(|e| BuildSqlError::Parse(e.message))?;
         }
     }
     Ok(st)
@@ -1669,9 +2296,7 @@ fn build_sql_instance(
 fn evaluate_sql_script(
     model: &AlsModel,
     script: &str,
-    alloy_to_sql_table: &std::collections::BTreeMap<String, String>,
-    alloy_to_sql_col: &std::collections::BTreeMap<(String, String), String>,
-    after_triggers: &[elinvar_als::SqlAfterTrigger],
+    meta: &SqlAcceptsMeta,
 ) -> Result<
     (
         Trace,
@@ -1681,7 +2306,7 @@ fn evaluate_sql_script(
     ),
     SqlScriptEvalError,
 > {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     // Split on `;` outside single-quoted strings while preserving exact 1-based line numbers.
     let mut stmts: Vec<DmlStmt> = Vec::new();
@@ -1750,12 +2375,18 @@ fn evaluate_sql_script(
     let mut inserts_per_table: BTreeMap<String, usize> = BTreeMap::new();
     let mut max_int_seen: i64 = 0;
     let mut min_int_seen: i64 = 0;
+    let mut arith_delta: i64 = 0;
     let mut note_val = |v: &DmlVal| {
         if let DmlVal::Int(n) = v {
             max_int_seen = max_int_seen.max(*n);
             min_int_seen = min_int_seen.min(*n);
         }
     };
+    for def in meta.col_defaults.values() {
+        if let elinvar_als::SqlDefault::Int(n) = def {
+            note_val(&DmlVal::Int(*n));
+        }
+    }
     for dstmt in &stmts {
         let p = parse_dml_stmt(dstmt).map_err(SqlScriptEvalError::Parse)?;
         let (src_table, ev) = match &p {
@@ -1770,9 +2401,13 @@ fn evaluate_sql_script(
                 table,
                 assigns,
                 filters,
+                ..
             } => {
-                for (_, v) in assigns {
-                    note_val(v);
+                for (_, expr) in assigns {
+                    match expr {
+                        DmlSetExpr::Lit(v) => note_val(v),
+                        other => other.collect_int_deltas(&mut arith_delta),
+                    }
                 }
                 for (_, v) in filters {
                     note_val(v);
@@ -1786,7 +2421,7 @@ fn evaluate_sql_script(
                 (table.as_str(), elinvar_als::SqlTriggerEvent::Delete)
             }
         };
-        for tr in after_triggers {
+        for tr in &meta.after_triggers {
             if tr.source_table == src_table && tr.event == ev {
                 let c = inserts_per_table
                     .entry(tr.target_table.clone())
@@ -1802,6 +2437,8 @@ fn evaluate_sql_script(
         }
         parsed_stmts.push(p);
     }
+    max_int_seen = max_int_seen.saturating_add(arith_delta);
+    min_int_seen = min_int_seen.saturating_sub(arith_delta);
 
     // Build bounds large enough to cover all rows and integer values in the script.
     let max_rows = inserts_per_table
@@ -1842,7 +2479,7 @@ fn evaluate_sql_script(
     let relations = model.model.relations();
 
     let mut sql_to_alloy_table: BTreeMap<String, String> = BTreeMap::new();
-    for (a, s) in alloy_to_sql_table {
+    for (a, s) in &meta.alloy_to_sql_table {
         sql_to_alloy_table.insert(s.clone(), a.clone());
     }
 
@@ -1896,23 +2533,29 @@ fn evaluate_sql_script(
         }
     }
 
+    let singleton_atoms: BTreeSet<String> = enum_by_suffix.values().cloned().collect();
+
     let mut domain_alloc: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut domain_next: BTreeMap<String, usize> = BTreeMap::new();
     let mut accepted_snap: DmlSnap = BTreeMap::new();
     let mut next_row_id: BTreeMap<String, usize> = BTreeMap::new();
-    let mut accepted_inst = build_sql_instance(
+    let mut accepted_inst = match build_sql_instance(
         &accepted_snap,
         u,
         &bounds,
         &relations,
         &enum_by_suffix,
+        &singleton_atoms,
         &sql_to_alloy_table,
-        alloy_to_sql_table,
-        alloy_to_sql_col,
+        meta,
         &mut domain_alloc,
         &mut domain_next,
-    )
-    .map_err(SqlScriptEvalError::Parse)?;
+    ) {
+        Ok(inst) => inst,
+        Err(BuildSqlError::Parse(m) | BuildSqlError::Refused(m)) => {
+            return Err(SqlScriptEvalError::Parse(m));
+        }
+    };
     let mut accepted_states: Vec<Instance> = vec![accepted_inst.clone()];
 
     let all_facts = model.model.all_facts_named();
@@ -1924,29 +2567,39 @@ fn evaluate_sql_script(
     for (si, parsed) in parsed_stmts.iter().enumerate() {
         let mut cand_snap = accepted_snap.clone();
         let mut cand_next_row = next_row_id.clone();
-        apply_parsed_dml(
+        let updated_rows = apply_parsed_dml(
             &mut cand_snap,
             parsed,
             &mut cand_next_row,
             &sql_to_alloy_table,
             &table_row_pool,
-            after_triggers,
-        );
+            meta,
+        )
+        .map_err(SqlScriptEvalError::Parse)?;
         let mut cand_domain_alloc = domain_alloc.clone();
         let mut cand_domain_next = domain_next.clone();
-        let cand_inst = build_sql_instance(
+        let cand_inst = match build_sql_instance(
             &cand_snap,
             u,
             &bounds,
             &relations,
             &enum_by_suffix,
+            &singleton_atoms,
             &sql_to_alloy_table,
-            alloy_to_sql_table,
-            alloy_to_sql_col,
+            meta,
             &mut cand_domain_alloc,
             &mut cand_domain_next,
-        )
-        .map_err(SqlScriptEvalError::Parse)?;
+        ) {
+            Ok(inst) => inst,
+            Err(BuildSqlError::Refused(reason)) => {
+                if !failed_rules.contains(&reason) {
+                    failed_rules.push(reason.clone());
+                }
+                refused_by_stmt.insert(si, vec![reason]);
+                continue;
+            }
+            Err(BuildSqlError::Parse(m)) => return Err(SqlScriptEvalError::Parse(m)),
+        };
 
         let step_trace = Trace::new(
             fixed.clone(),
@@ -1956,6 +2609,42 @@ fn evaluate_sql_script(
         .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
 
         let mut stmt_reasons: Vec<String> = Vec::new();
+
+        // B33: SQLite fires `BEFORE UPDATE OF col` whenever `col` appears in
+        // `SET` on a matched row, even when the value does not change.
+        if let ParsedDml::Update { table, assigns, .. } = parsed
+            && !updated_rows.is_empty()
+        {
+            let t_alloy = sql_to_alloy_table
+                .get(table)
+                .map(String::as_str)
+                .unwrap_or(table.as_str());
+            for tr in &meta.before_update_of_triggers {
+                if tr.table != *table {
+                    continue;
+                }
+                let touches_col = tr
+                    .cols
+                    .iter()
+                    .any(|c| assigns.iter().any(|(ac, _)| ac == c));
+                if !touches_col {
+                    continue;
+                }
+                let fires_on_noop = updated_rows.iter().any(|(_, old_row, new_row)| {
+                    tr.cols.iter().all(|c| old_row.get(c) == new_row.get(c))
+                        && trigger_when_holds(&tr.when, Some(old_row), Some(new_row), false)
+                });
+                if fires_on_noop {
+                    let desc = format!("update_{t_alloy}: `{}`", tr.name);
+                    if !failed_rules.contains(&desc) {
+                        failed_rules.push(desc.clone());
+                    }
+                    if !stmt_reasons.contains(&desc) {
+                        stmt_reasons.push(desc);
+                    }
+                }
+            }
+        }
         for (rname, rformula) in &all_facts {
             if let elinvar::logic::FormulaKind::Temporal(
                 elinvar::logic::TemporalOp::Always,
@@ -2025,23 +2714,40 @@ fn evaluate_sql_script(
     Ok((trace, stmts, failed_rules, refused_by_stmt))
 }
 
-fn parse_simple_where(clause: Option<&str>) -> Result<Vec<(String, DmlVal)>, String> {
+fn parse_simple_where(clause: Option<&str>, line: usize) -> Result<Vec<(String, DmlVal)>, String> {
     let Some(w) = clause else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    for part in w.split("AND").flat_map(|p| p.split("and")) {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
+    let mut rest = w;
+    loop {
+        let (part, next) = match split_once_kw(rest, "AND") {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (rest.trim(), None),
+        };
+        if !part.is_empty() {
+            if let Some((col_raw, rhs_raw)) = part.split_once('=') {
+                out.push((
+                    col_raw.trim().trim_matches('"').to_ascii_lowercase(),
+                    parse_dml_val_strict(rhs_raw, line)?,
+                ));
+            } else if let Some((col_raw, rhs_raw)) = split_once_kw(part, "IS")
+                && rhs_raw.trim().eq_ignore_ascii_case("null")
+            {
+                out.push((
+                    col_raw.trim().trim_matches('"').to_ascii_lowercase(),
+                    DmlVal::Null,
+                ));
+            } else {
+                return Err(format!(
+                    "line {line}: unsupported WHERE condition `{part}` in SQL trace"
+                ));
+            }
         }
-        let (k, v) = p
-            .split_once('=')
-            .ok_or_else(|| format!("unsupported WHERE condition `{p}` in SQL trace"))?;
-        out.push((
-            k.trim().trim_matches('"').to_ascii_lowercase(),
-            parse_dml_val(v),
-        ));
+        match next {
+            Some(n) => rest = n,
+            None => break,
+        }
     }
     Ok(out)
 }
@@ -2050,9 +2756,10 @@ fn row_matches(
     row: &std::collections::BTreeMap<String, DmlVal>,
     filters: &[(String, DmlVal)],
 ) -> bool {
-    filters
-        .iter()
-        .all(|(k, v)| row.get(k).is_some_and(|rv| rv == v))
+    filters.iter().all(|(k, v)| match v {
+        DmlVal::Null => row.get(k).is_none_or(|rv| matches!(rv, DmlVal::Null)),
+        _ => row.get(k).is_some_and(|rv| rv == v),
+    })
 }
 
 type DmlRow = (String, std::collections::BTreeMap<String, DmlVal>);
@@ -2065,6 +2772,7 @@ fn resolve_dml_atom(
     val: &DmlVal,
     range_atoms: &[String],
     enum_by_suffix: &std::collections::BTreeMap<String, String>,
+    singleton_atoms: &std::collections::BTreeSet<String>,
     snap: &DmlSnap,
     domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
     domain_next: &mut std::collections::BTreeMap<String, usize>,
@@ -2088,7 +2796,14 @@ fn resolve_dml_atom(
                 return Ok(a.clone());
             }
             // Match FK integer id against target table rows or domain atoms.
-            if let Some(a) = find_fk_or_domain(val, range_atoms, snap, domain_alloc, domain_next) {
+            if let Some(a) = find_fk_or_domain(
+                val,
+                range_atoms,
+                singleton_atoms,
+                snap,
+                domain_alloc,
+                domain_next,
+            ) {
                 return Ok(a);
             }
             Err(format!(
@@ -2118,7 +2833,14 @@ fn resolve_dml_atom(
             if range_atoms.contains(s) {
                 return Ok(s.clone());
             }
-            if let Some(a) = find_fk_or_domain(val, range_atoms, snap, domain_alloc, domain_next) {
+            if let Some(a) = find_fk_or_domain(
+                val,
+                range_atoms,
+                singleton_atoms,
+                snap,
+                domain_alloc,
+                domain_next,
+            ) {
                 return Ok(a);
             }
             Err(format!(
@@ -2132,6 +2854,7 @@ fn resolve_dml_atom(
 fn find_fk_or_domain(
     val: &DmlVal,
     range_atoms: &[String],
+    singleton_atoms: &std::collections::BTreeSet<String>,
     snap: &DmlSnap,
     domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
     domain_next: &mut std::collections::BTreeMap<String, usize>,
@@ -2144,8 +2867,18 @@ fn find_fk_or_domain(
             }
         }
     }
-    // 2. Otherwise allocate deterministically from the domain's available atoms.
-    let prefix = range_atoms
+    // 2. Otherwise allocate deterministically from the domain's non-singleton atoms
+    //    so arbitrary strings do not accidentally collide with literal singletons.
+    let free_atoms: Vec<&String> = range_atoms
+        .iter()
+        .filter(|a| !singleton_atoms.contains(a.as_str()))
+        .collect();
+    let pool: Vec<&String> = if free_atoms.is_empty() {
+        range_atoms.iter().collect()
+    } else {
+        free_atoms
+    };
+    let prefix = pool
         .first()?
         .trim_end_matches(|c: char| c.is_ascii_digit())
         .to_string();
@@ -2154,7 +2887,7 @@ fn find_fk_or_domain(
         return Some(existing.clone());
     }
     let idx = *domain_next.entry(prefix.clone()).or_insert(0);
-    let chosen = range_atoms.get(idx)?.clone();
+    let chosen = (*pool.get(idx)?).clone();
     domain_next.insert(prefix.clone(), idx + 1);
     domain_alloc.insert((prefix, vkey), chosen.clone());
     Some(chosen)

@@ -621,6 +621,11 @@ pub const ACCEPTS_SCHEMA: &str = r##"{
           }
         },
         "all_checks_hold": { "type": "boolean" },
+        "unread_rules": {
+          "description": "number of SQL schema rules not read by import; a statement they refuse may be allowed here",
+          "type": "integer",
+          "minimum": 1
+        },
         "refused_statements": {
           "type": "array",
           "items": {
