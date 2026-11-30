@@ -154,7 +154,7 @@ fn emit_mermaid_body(out: &mut String, snap: &Snapshot, prefix: &str, indent: &s
 #[must_use]
 pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(instance, &[], &[], None, &BTreeMap::new());
+        return render_sql_states(instance, &[], &[], None, None, &BTreeMap::new());
     }
     let snap = snapshot_of(&[instance]);
     let mut out = String::new();
@@ -193,7 +193,7 @@ fn render_states_with_notes(
     format: DiagramFormat,
 ) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(fixed, states, notes, state, &BTreeMap::new());
+        return render_sql_states(fixed, states, notes, state, None, &BTreeMap::new());
     }
     let mut out = String::new();
     if let Some(k) = state {
@@ -698,11 +698,80 @@ fn where_clause(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_sql_step_diff(
+    out: &mut String,
+    meta: &SqlMeta,
+    prev: &StateRows,
+    next: &StateRows,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let mut emitted = false;
+    // 1. Inserts (parent-first topological order).
+    for t in &meta.tables {
+        let empty = BTreeMap::new();
+        let pmap = prev.get(t).unwrap_or(&empty);
+        let nmap = next.get(t).unwrap_or(&empty);
+        for (row_atom, row_cols) in nmap {
+            if !pmap.contains_key(row_atom) {
+                emit_insert_stmt(out, meta, next, t, row_atom, row_cols, sample_values);
+                emitted = true;
+            }
+        }
+    }
+    // 2. Updates.
+    for t in &meta.tables {
+        let empty = BTreeMap::new();
+        let pmap = prev.get(t).unwrap_or(&empty);
+        let nmap = next.get(t).unwrap_or(&empty);
+        let cols = meta.table_cols.get(t).map(Vec::as_slice).unwrap_or(&[]);
+        for (row_atom, new_cols) in nmap {
+            let Some(old_cols) = pmap.get(row_atom) else {
+                continue;
+            };
+            let mut sets = Vec::new();
+            for (_, c) in cols {
+                let old_v = old_cols
+                    .get(c)
+                    .map(|v| format_sql_val(meta, prev, None, t, c, v, sample_values))
+                    .unwrap_or_else(|| "NULL".to_string());
+                let new_v = new_cols
+                    .get(c)
+                    .map(|v| format_sql_val(meta, next, Some(prev), t, c, v, sample_values))
+                    .unwrap_or_else(|| "NULL".to_string());
+                if old_v != new_v {
+                    sets.push(format!("{c} = {new_v}"));
+                }
+            }
+            if !sets.is_empty() {
+                let wh = where_clause(meta, prev, t, old_cols, sample_values);
+                let _ = writeln!(out, "UPDATE {t} SET {} WHERE {wh};", sets.join(", "));
+                emitted = true;
+            }
+        }
+    }
+    // 3. Deletes (child-first reverse topological order).
+    for t in meta.tables.iter().rev() {
+        let empty = BTreeMap::new();
+        let pmap = prev.get(t).unwrap_or(&empty);
+        let nmap = next.get(t).unwrap_or(&empty);
+        for (row_atom, old_cols) in pmap {
+            if !nmap.contains_key(row_atom) {
+                let wh = where_clause(meta, prev, t, old_cols, sample_values);
+                let _ = writeln!(out, "DELETE FROM {t} WHERE {wh};");
+                emitted = true;
+            }
+        }
+    }
+    emitted
+}
+
 fn render_sql_states(
     fixed: &Instance,
     states: &[Instance],
     notes: &[String],
     state: Option<usize>,
+    loop_to: Option<usize>,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let meta = build_sql_meta(fixed, states);
@@ -747,71 +816,28 @@ fn render_sql_states(
         let next = extract_state_rows(&meta, fixed, states.get(k + 1));
         let note = notes.get(k).map(String::as_str).unwrap_or("");
         let _ = writeln!(out, "-- step {}{note}", k + 1);
-        let mut emitted = false;
-
-        // 1. Inserts (parent-first topological order).
-        for t in &meta.tables {
-            let empty = BTreeMap::new();
-            let pmap = prev.get(t).unwrap_or(&empty);
-            let nmap = next.get(t).unwrap_or(&empty);
-            for (row_atom, row_cols) in nmap {
-                if !pmap.contains_key(row_atom) {
-                    emit_insert_stmt(&mut out, &meta, &next, t, row_atom, row_cols, sample_values);
-                    emitted = true;
-                }
-            }
-        }
-
-        // 2. Updates.
-        for t in &meta.tables {
-            let empty = BTreeMap::new();
-            let pmap = prev.get(t).unwrap_or(&empty);
-            let nmap = next.get(t).unwrap_or(&empty);
-            let cols = meta.table_cols.get(t).map(Vec::as_slice).unwrap_or(&[]);
-            for (row_atom, new_cols) in nmap {
-                let Some(old_cols) = pmap.get(row_atom) else {
-                    continue;
-                };
-                let mut sets = Vec::new();
-                for (_, c) in cols {
-                    let old_v = old_cols
-                        .get(c)
-                        .map(|v| format_sql_val(&meta, &prev, None, t, c, v, sample_values))
-                        .unwrap_or_else(|| "NULL".to_string());
-                    let new_v = new_cols
-                        .get(c)
-                        .map(|v| format_sql_val(&meta, &next, Some(&prev), t, c, v, sample_values))
-                        .unwrap_or_else(|| "NULL".to_string());
-                    if old_v != new_v {
-                        sets.push(format!("{c} = {new_v}"));
-                    }
-                }
-                if !sets.is_empty() {
-                    let wh = where_clause(&meta, &prev, t, old_cols, sample_values);
-                    let _ = writeln!(out, "UPDATE {t} SET {} WHERE {wh};", sets.join(", "));
-                    emitted = true;
-                }
-            }
-        }
-
-        // 3. Deletes (child-first reverse topological order).
-        for t in meta.tables.iter().rev() {
-            let empty = BTreeMap::new();
-            let pmap = prev.get(t).unwrap_or(&empty);
-            let nmap = next.get(t).unwrap_or(&empty);
-            for (row_atom, old_cols) in pmap {
-                if !nmap.contains_key(row_atom) {
-                    let wh = where_clause(&meta, &prev, t, old_cols, sample_values);
-                    let _ = writeln!(out, "DELETE FROM {t} WHERE {wh};");
-                    emitted = true;
-                }
-            }
-        }
-
+        let emitted = emit_sql_step_diff(&mut out, &meta, &prev, &next, sample_values);
         if !emitted {
             out.push_str("-- (no row changes)\n");
         }
         prev = next;
+    }
+    // If the lasso loop-back edge modifies rows (for example `INSERT` in step 1
+    // followed by `DELETE` returning to state 0 in step 2), emit that step too.
+    if let Some(lt) = loop_to
+        && states.len() >= 2
+        && lt + 1 < states.len()
+    {
+        let target = extract_state_rows(&meta, fixed, states.get(lt));
+        let mut loop_buf = String::new();
+        if emit_sql_step_diff(&mut loop_buf, &meta, &prev, &target, sample_values) {
+            let note = notes
+                .get(states.len() - 1)
+                .map(String::as_str)
+                .unwrap_or("");
+            let _ = writeln!(out, "-- step {}{note} (back to state {lt})", states.len());
+            out.push_str(&loop_buf);
+        }
     }
     let _ = &meta.fk_deps;
     out
@@ -827,7 +853,7 @@ pub fn render_states_sql_with_values(
     state: Option<usize>,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(fixed, states, &[], state, sample_values)
+    render_sql_states(fixed, states, &[], state, None, sample_values)
 }
 
 /// Renders a single static [`Instance`] as executable SQL using `sample_values`
@@ -837,7 +863,7 @@ pub fn render_instance_sql_with_values(
     instance: &Instance,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(instance, &[], &[], None, sample_values)
+    render_sql_states(instance, &[], &[], None, None, sample_values)
 }
 
 /// Renders a [`Report`]'s instance or trace as executable SQL using optional
@@ -849,7 +875,7 @@ pub fn render_report_sql_with_values(
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
     if let Some(inst) = &report.instance {
-        return Ok(render_sql_states(inst, &[], &[], None, sample_values));
+        return Ok(render_sql_states(inst, &[], &[], None, None, sample_values));
     }
     if let Some(trace) = &report.trace {
         if let Some(k) = state
@@ -878,6 +904,7 @@ pub fn render_report_sql_with_values(
             &trace.states,
             &notes,
             state,
+            Some(trace.loop_to),
             sample_values,
         ));
     }

@@ -30,6 +30,22 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-29: closed every third-pass item in `ISSUES.md` (`B12`-`B17`, `N17`-`N21`):
+  fixed step naming (unprimed predicates ignored, per-command step labels, no-change
+  steps always `nothing changes`) and per-check warning isolation; made `--explain`
+  globally minimal across trace lengths, cheap-answers-first (0-rule and 1-state static
+  probing before trace unrolling), strictly bounded by `--budget`, and preserving
+  transition-fact init conjuncts during per-guard core refinement; fixed `accepts` for
+  overloaded columns (`table.col`) and added refused SQL statement line/rule/guard
+  pinpointing; added derived `FROM (SELECT ...)` tables and cross-table enum/domain
+  comparisons in SQL triggers, `--from-empty` reachable starts, `--with-referencing`
+  and slice reporting (`outside_referencing_tables`, `dropped_triggers`), string-shape
+  sample synthesis (`GLOB`, `lower`, `upper`, `length`), top-level `OR`-splitting on
+  refusing trigger `WHEN` clauses, complete SQL refusal script emission (including
+  lasso loop-back steps, frozen `UPDATE`, and `RESTRICT` `DELETE`), `--values`,
+  `--allow-dead` / `-- expect-dead:`, `--tables` + streaming output + unfinished
+  summary on `tests`, and real SQL schema diff comparing triggers and listing unchanged
+  unread rules instead of aborting.
 - 2026-11-29: closed every second-pass item in `ISSUES.md` (`B8`-`B11`, `N9`-`N16`,
   `W9`-`W16`): fixed single-state temporal checks (`1 steps`), SQL `enum` aliases,
   and non-rule SQL statements (`ignored` vs `skipped`); added `als.empty_by_type`,

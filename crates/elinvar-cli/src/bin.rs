@@ -424,9 +424,10 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--strict`, `--temporal`, `--from-empty`, and `--only-ruled` are only valid for `import`, not `{verb}`"
         ));
     }
-    if (!a.tables.is_empty() || a.with_referencing) && !matches!(verb, "import" | "tests") {
+    if (!a.tables.is_empty() || a.with_referencing) && !matches!(verb, "import" | "tests" | "diff")
+    {
         return Err(format!(
-            "`--tables` and `--with-referencing` are only valid for `import` and `tests`, not `{verb}`"
+            "`--tables` and `--with-referencing` are only valid for `import`, `tests`, and `diff`, not `{verb}`"
         ));
     }
     if !a.values.is_empty() && !matches!(verb, "tests" | "render") {
@@ -717,13 +718,15 @@ fn main() -> ExitCode {
                     a.over,
                 )
             } else {
-                verbs::diff_with_modules(
+                verbs::diff_with_options(
                     display_path(old_file),
                     &old_text,
                     old_file != "-",
                     display_path(new_file),
                     &new_text,
                     new_file != "-",
+                    &a.tables,
+                    a.with_referencing,
                     a.over,
                 )
             };

@@ -1415,6 +1415,85 @@ END;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn n20_diff_real_sql_schemas_with_unchanged_skipped_and_triggers() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-n20-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Both schemas have identical unread shape CHECKs (`GLOB`, `length`), and
+    // `new.sql` adds a BEFORE DELETE trigger tightening what is allowed.
+    let old_sql = "\
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
+    code TEXT NOT NULL CHECK (length(code) = 32)
+);
+";
+    let new_sql = "\
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
+    code TEXT NOT NULL CHECK (length(code) = 32)
+);
+CREATE TRIGGER items_kept BEFORE DELETE ON items
+BEGIN
+    SELECT RAISE(ABORT, 'kept');
+END;
+";
+    let changed_unread_sql = "\
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
+    code TEXT NOT NULL CHECK (length(code) = 16)
+);
+";
+    let old_p = dir.join("old.sql");
+    let new_p = dir.join("new.sql");
+    let bad_p = dir.join("changed_unread.sql");
+    std::fs::write(&old_p, old_sql).unwrap();
+    std::fs::write(&new_p, new_sql).unwrap();
+    std::fs::write(&bad_p, changed_unread_sql).unwrap();
+
+    // 1. Identical unread rules do not abort; trigger tightening IS detected!
+    let (code, out) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        new_p.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "3",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("diff: tightened"), "{out}");
+    assert!(out.contains("unchanged unread rules"), "{out}");
+    assert!(out.contains("DELETE FROM items"), "{out}");
+
+    // JSON reports `unchanged_skipped`.
+    let (cj, out_j) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        new_p.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(cj, 1, "{out_j}");
+    let vj: Value = serde_json::from_str(&out_j).unwrap();
+    assert_eq!(vj["verdict"], "tightened");
+    assert_eq!(vj["unchanged_skipped"].as_array().unwrap().len(), 2, "{vj}");
+
+    // 2. When an unread rule actually differs (`length(code) = 32` vs `16`), diff stops with exit 3.
+    let (c_bad, out_bad) = elinvar(&["diff", old_p.to_str().unwrap(), bad_p.to_str().unwrap()]);
+    assert_eq!(c_bad, 3, "{out_bad}");
+    assert!(out_bad.contains("sql.skipped"), "{out_bad}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// LOGIC.md section 15.1: `diff` reads each model's own modules from beside
 /// it, wherever it is run from.
 #[test]

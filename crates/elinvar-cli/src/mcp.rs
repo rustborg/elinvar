@@ -98,7 +98,9 @@ fn tools() -> Value {
                     "old_model": { "type": "string", "description": "the old model text (Alloy 6, or SQL DDL when `sql` is true)" },
                     "new_model": { "type": "string", "description": "the new model text (Alloy 6, or SQL DDL when `sql` is true)" },
                     "of": { "type": "string", "description": "optional function, parameterized predicate, or expression to compare between both models" },
-                    "sql": { "type": "boolean", "description": "treat both inputs as SQL DDL schemas (imported strictly)" },
+                    "sql": { "type": "boolean", "description": "treat both inputs as SQL DDL schemas (compares triggers too; unchanged unread rules are listed once)" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "for SQL schemas, compare only these tables and their FK targets" },
+                    "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" }
@@ -332,7 +334,19 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             } else {
                 ("old.als", "new.als")
             };
-            Ok(verbs::diff_inline(old_name, old, new_name, new, over))
+            let tables = opt_str_list(args, "tables")?;
+            let with_referencing = opt_bool(args, "with_referencing")?;
+            Ok(verbs::diff_with_options(
+                old_name,
+                old,
+                false,
+                new_name,
+                new,
+                false,
+                &tables,
+                with_referencing,
+                over,
+            ))
         }
         "import_sql" => {
             let sql = args["sql"].as_str().ok_or("`sql` must be SQL DDL text")?;

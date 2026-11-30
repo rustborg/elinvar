@@ -18,28 +18,36 @@ reading them one at a time does not find.
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
    Or turn a SQL schema into a model with `elinvar import schema.sql` (add `--temporal`
-   for stateful `var` tables, insert/update/delete steps, and triggers; `--strict` to
-   fail on any unread rule; `--tables a,b` and `--only-ruled` to narrow large schemas).
+   for stateful `var` tables, insert/update/delete steps, and triggers; `--from-empty`
+   to require tables to start empty so every state is reached by steps; `--strict` to
+   fail on any unread rule; `--tables a,b` with optional `--with-referencing` and
+   `--only-ruled` to narrow large schemas while reporting any left-out referencing
+   tables or dropped triggers).
 2. `elinvar check model.als --json` (pass `-` as any single file argument to read from
    stdin without writing a temp file). One call per check; nothing is kept between calls.
-   Useful flags: `--explain` (minimal unsat core of facts and step guards, plus rules
-   unused by any check), `--induction [K]` (or `by induction [k] [using Q1, Q2]` in the
-   file, to prove `always P` for any number of steps within scope), `--climb --budget N`
-   (climb scopes automatically until a hole appears or budget runs out), `--summary`
-   (one compact table across all checks), and `--brief`.
+   Useful flags: `--explain` (minimal unsat core of facts and step guards, cheap-first
+   and bounded by `--budget`, plus rules unused by any check), `--induction [K]` (or
+   `by induction [k] [using Q1, Q2]` in the file, to prove `always P` for any number of
+   steps within scope), `--climb --budget N` (climb scopes automatically until a hole
+   appears or budget runs out), `--summary` (one compact table across all checks), and
+   `--brief`.
 3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`,
    `als.empty_by_type`, `model.trivial_holds`, `model.vacuous_premise`). On a
    counterexample, read its `story`: the steps that break the promise and the failing
    quantified witness, already shrunk to the fewest atoms. Render a result with
    `elinvar render result.json --mermaid` or replay it on SQLite with
-   `elinvar render result.json --sql`, or draw a model's signatures and steps with
-   `elinvar render model.als --mermaid`.
+   `elinvar render result.json --sql` (with optional `--values table.col=v1,v2`), or
+   draw a model's signatures and steps with `elinvar render model.als --mermaid`.
 4. Generate step-reachability and per-guard refusal tests with
-   `elinvar tests model.als --sql`, verify real traces or SQL scripts against the model
-   with `elinvar accepts model.als trace.sql`, enumerate all non-isomorphic instances with
-   `elinvar run model.als --all` (or shrink one with `elinvar run model.als --shrink`),
-   and compare revisions with `elinvar diff old.als new.als` (or `--of FUN` to compare
-   one function/query, or `elinvar diff old.sql new.sql`).
+   `elinvar tests model.als --sql` (on `.sql` schemas, starts from empty tables, streams
+   tests as found, supports `--tables`, `--with-referencing`, `--values`, `--allow-dead`,
+   and `-- expect-dead:` comments), verify real traces or SQL scripts against the model
+   with `elinvar accepts model.als trace.sql` (pinpointing the exact refused SQL line
+   and rule), enumerate all non-isomorphic instances with `elinvar run model.als --all`
+   (or shrink one with `elinvar run model.als --shrink`), and compare revisions with
+   `elinvar diff old.als new.als` (or `--of FUN` to compare one function/query, or
+   `elinvar diff old.sql new.sql`, which compares triggers too and lists unchanged
+   unread rules instead of stopping).
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.

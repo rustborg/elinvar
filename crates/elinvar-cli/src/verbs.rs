@@ -7,7 +7,7 @@ use elinvar::sat::Budget;
 use elinvar::{
     DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_functions,
     diff_models_with_bitwidth, render_instance, render_instance_sql_with_values, render_model,
-    render_report, render_states, render_states_sql_with_values, story_brief,
+    render_report_sql_with_values, render_states, render_states_sql_with_values, story_brief,
 };
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
@@ -1787,29 +1787,124 @@ fn is_sql_path(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
 }
 
-fn import_sql_strict_for_diff(file: &str, sql: &str) -> Result<AlsModel, Output> {
-    let imp = elinvar_als::import_sql(file, sql).map_err(|e| error_output("diff", e))?;
-    if !imp.skipped.is_empty() {
-        let errors: Vec<Error> = imp
-            .skipped
-            .iter()
-            .map(|s| {
+fn normalize_sql_rule(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sql_has_triggers(sql: &str) -> bool {
+    sql.lines()
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_uppercase()
+        .contains("TRIGGER")
+}
+
+/// N20: imports two `.sql` schemas for `diff`:
+/// - imports with `--temporal --from-empty` whenever either schema defines triggers,
+/// - compares unread (`skipped`) rules as normalized text: rules identical in both
+///   schemas are returned in `unchanged_skipped` instead of stopping the diff;
+/// - stops with `sql.skipped` only on unread rules that differ between schemas.
+#[allow(clippy::type_complexity)]
+fn import_sql_pair_for_diff(
+    old_file: &str,
+    old_sql: &str,
+    new_file: &str,
+    new_sql: &str,
+    tables: &[String],
+    with_referencing: bool,
+) -> Result<
+    (
+        AlsModel,
+        AlsModel,
+        Vec<String>,
+        std::collections::BTreeMap<String, Vec<String>>,
+    ),
+    Output,
+> {
+    let temporal = sql_has_triggers(old_sql) || sql_has_triggers(new_sql);
+    let imp_opts = elinvar_als::SqlImportOptions::new()
+        .temporal(temporal)
+        .from_empty(temporal)
+        .tables(tables.to_vec())
+        .with_referencing(with_referencing);
+    let old_imp = elinvar_als::import_sql_with(old_file, old_sql, &imp_opts)
+        .map_err(|e| error_output("diff", e))?;
+    let new_imp = elinvar_als::import_sql_with(new_file, new_sql, &imp_opts)
+        .map_err(|e| error_output("diff", e))?;
+
+    // Match skipped rules by normalized text (multiset difference).
+    let mut old_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for s in &old_imp.skipped {
+        *old_counts.entry(normalize_sql_rule(&s.sql)).or_insert(0) += 1;
+    }
+    let mut new_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for s in &new_imp.skipped {
+        *new_counts.entry(normalize_sql_rule(&s.sql)).or_insert(0) += 1;
+    }
+
+    let mut unchanged_skipped = Vec::new();
+    let mut differing_errors = Vec::new();
+    let mut matched_old = new_counts.clone();
+    for s in &old_imp.skipped {
+        let key = normalize_sql_rule(&s.sql);
+        if let Some(rem) = matched_old.get_mut(&key)
+            && *rem > 0
+        {
+            *rem -= 1;
+            if !unchanged_skipped.contains(&key) {
+                unchanged_skipped.push(key);
+            }
+        } else {
+            differing_errors.push(
                 Error::with_fix(
                     "sql.skipped",
-                    format!("not read: {} ({})", s.sql, s.reason),
-                    "rewrite or remove the unsupported SQL rule before diffing schemas so an unread rule is not mistaken for a migration change",
+                    format!("unread rule in old differs from new: {} ({})", s.sql, s.reason),
+                    "rewrite or remove the changed unsupported SQL rule before diffing schemas so an unread change is not missed",
                 )
-                .at(s.place.clone())
-            })
-            .collect();
-        return Err(error_output("diff", errors));
+                .at(s.place.clone()),
+            );
+        }
     }
-    elinvar_als::read(file, &imp.model).map_err(|e| error_output("diff", e))
+    let mut matched_new = old_counts;
+    for s in &new_imp.skipped {
+        let key = normalize_sql_rule(&s.sql);
+        if let Some(rem) = matched_new.get_mut(&key)
+            && *rem > 0
+        {
+            *rem -= 1;
+        } else {
+            differing_errors.push(
+                Error::with_fix(
+                    "sql.skipped",
+                    format!("unread rule in new differs from old: {} ({})", s.sql, s.reason),
+                    "rewrite or remove the changed unsupported SQL rule before diffing schemas so an unread change is not missed",
+                )
+                .at(s.place.clone()),
+            );
+        }
+    }
+    if !differing_errors.is_empty() {
+        return Err(error_output("diff", differing_errors));
+    }
+
+    let old_model =
+        elinvar_als::read(old_file, &old_imp.model).map_err(|e| error_output("diff", e))?;
+    let new_model =
+        elinvar_als::read(new_file, &new_imp.model).map_err(|e| error_output("diff", e))?;
+    let mut sample_values = old_imp.sample_values;
+    for (k, v) in new_imp.sample_values {
+        sample_values.entry(k).or_insert(v);
+    }
+    Ok((old_model, new_model, unchanged_skipped, sample_values))
 }
 
 /// `diff` where either side may come from stdin (`allow_local == false`).
-/// If both file paths end in `.sql`, both schemas are imported strictly
-/// (N1: any skipped rule is an error) and compared as models (W8).
+/// If both file paths end in `.sql`, both schemas are compared (with triggers
+/// when present; unchanged unread rules are listed once instead of aborting,
+/// N20).
 pub fn diff_with_modules(
     old_file: &str,
     old_text: &str,
@@ -1819,33 +1914,74 @@ pub fn diff_with_modules(
     new_local: bool,
     over: Overrides,
 ) -> Output {
+    diff_with_options(
+        old_file,
+        old_text,
+        old_local,
+        new_file,
+        new_text,
+        new_local,
+        &[],
+        false,
+        over,
+    )
+}
+
+/// Like [`diff_with_modules`], supporting `--tables` / `--with-referencing`
+/// when comparing two `.sql` schemas (N20).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_with_options(
+    old_file: &str,
+    old_text: &str,
+    old_local: bool,
+    new_file: &str,
+    new_text: &str,
+    new_local: bool,
+    tables: &[String],
+    with_referencing: bool,
+    over: Overrides,
+) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
-    let old_model = if sql_mode {
-        match import_sql_strict_for_diff(old_file, old_text) {
-            Ok(m) => m,
+    let (old_model, new_model, unchanged_skipped, sample_values) = if sql_mode {
+        match import_sql_pair_for_diff(
+            old_file,
+            old_text,
+            new_file,
+            new_text,
+            tables,
+            with_referencing,
+        ) {
+            Ok(quad) => quad,
             Err(out) => return out,
         }
     } else {
-        match read_model("diff", old_file, old_text, old_local) {
+        let om = match read_model("diff", old_file, old_text, old_local) {
             Ok(m) => m,
             Err(out) => return out,
-        }
-    };
-    let new_model = if sql_mode {
-        match import_sql_strict_for_diff(new_file, new_text) {
+        };
+        let nm = match read_model("diff", new_file, new_text, new_local) {
             Ok(m) => m,
             Err(out) => return out,
-        }
-    } else {
-        match read_model("diff", new_file, new_text, new_local) {
-            Ok(m) => m,
-            Err(out) => return out,
-        }
+        };
+        (om, nm, Vec::new(), std::collections::BTreeMap::new())
     };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
     if let Some(n) = over.steps {
         opts = opts.steps(n);
+    } else if sql_mode
+        && (old_model
+            .model
+            .relations()
+            .iter()
+            .any(Relation::is_changing)
+            || new_model
+                .model
+                .relations()
+                .iter()
+                .any(Relation::is_changing))
+    {
+        opts = opts.steps(4);
     }
     if let Some(b) = over.budget {
         opts = opts.budget(Budget::conflicts(b));
@@ -1875,21 +2011,32 @@ pub fn diff_with_modules(
         }
     };
     let mut text = report.story.clone();
+    if !unchanged_skipped.is_empty() {
+        text.push_str("\nunchanged unread rules (identical in both schemas):\n");
+        for u in &unchanged_skipped {
+            text.push_str(&format!("  {u}\n"));
+        }
+    }
     if sql_mode && report.errors.is_empty() {
         if let Some(r) = &report.only_in_old
-            && let Ok(sql_out) = render_report(r, None, DiagramFormat::Sql)
+            && let Ok(sql_out) = render_report_sql_with_values(r, None, &sample_values)
         {
             text.push_str("\n-- SQL rows allowed by old, refused by new:\n");
             text.push_str(&sql_out);
         }
         if let Some(r) = &report.only_in_new
-            && let Ok(sql_out) = render_report(r, None, DiagramFormat::Sql)
+            && let Ok(sql_out) = render_report_sql_with_values(r, None, &sample_values)
         {
             text.push_str("\n-- SQL rows allowed by new, refused by old:\n");
             text.push_str(&sql_out);
         }
     }
-    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    let mut json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    if !unchanged_skipped.is_empty()
+        && let Some(obj) = json.as_object_mut()
+    {
+        obj.insert("unchanged_skipped".to_string(), json!(unchanged_skipped));
+    }
     Output { json, text, status }
 }
 
