@@ -2378,9 +2378,9 @@ impl<'t> Reader<'t> {
                                     };
                                     let mut vis = BTreeSet::new();
                                     let has_p = node_has_prime(c, &tree.preds, &mut vis);
-                                    // B16: for SQL-generated `insert_T`/`update_T`/`delete_T`,
-                                    // `r in T` and `r not in T` are the verb's structural row
-                                    // selector, not a user refusal guard.
+                                    // B16/N24: for SQL-generated `insert_T`/`update_T`/`delete_T`,
+                                    // `r in T`, `r not in T`, and `r not in T_retired` are the
+                                    // verb's structural row selectors, not user refusal guards.
                                     let is_sql_row_selector = matches!(
                                         arm.pred_name.split_once('_'),
                                         Some(("insert" | "update" | "delete", tbl))
@@ -2388,6 +2388,7 @@ impl<'t> Reader<'t> {
                                                 let txt = render_node_text(c);
                                                 txt == format!("r in {tbl}")
                                                     || txt == format!("r not in {tbl}")
+                                                    || txt == format!("r not in {tbl}_retired")
                                             }
                                     );
                                     if is_trigger_call {

@@ -272,11 +272,12 @@ fn render_states_with_notes(
 fn is_sql_helper_sig(name: &str) -> bool {
     matches!(
         name,
-        "Int" | "seq/Int" | "SqlBool" | "SqlTrue" | "SqlFalse" | "first" | "next"
+        "Int" | "seq/Int" | "SqlBool" | "SqlTrue" | "SqlFalse" | "first" | "next" | "SqlDateFn"
     ) || name.starts_with('$')
         || name.ends_with("/first")
         || name.ends_with("/next")
         || name.ends_with("_row")
+        || name.ends_with("_retired")
         || name.ends_with("_enum")
         || name.ends_with("_val")
         || name.ends_with("_ord")

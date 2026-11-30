@@ -1385,6 +1385,7 @@ pub fn accepts_with_options(
 #[derive(Default)]
 struct SqlAcceptsMeta {
     alloy_to_sql_table: std::collections::BTreeMap<String, String>,
+    alloy_retired_to_sql_table: std::collections::BTreeMap<String, String>,
     alloy_to_sql_col: std::collections::BTreeMap<(String, String), String>,
     after_triggers: Vec<elinvar_als::SqlAfterTrigger>,
     fk_targets: std::collections::BTreeMap<(String, String), elinvar_als::SqlFkTarget>,
@@ -1425,6 +1426,7 @@ pub(crate) fn compile_sql_for_fuzz(
     let model = read_model("fuzz", file, &combined, false)?;
     let meta = SqlAcceptsMeta {
         alloy_to_sql_table: imp.alloy_to_sql_table.clone(),
+        alloy_retired_to_sql_table: imp.alloy_retired_to_sql_table.clone(),
         alloy_to_sql_col: imp.alloy_to_sql_col.clone(),
         after_triggers: imp.after_triggers.clone(),
         fk_targets: imp.fk_targets.clone(),
@@ -1494,6 +1496,7 @@ fn accepts_with_modules(
         };
         let meta = SqlAcceptsMeta {
             alloy_to_sql_table: imp.alloy_to_sql_table,
+            alloy_retired_to_sql_table: imp.alloy_retired_to_sql_table,
             alloy_to_sql_col: imp.alloy_to_sql_col,
             after_triggers: imp.after_triggers,
             fk_targets: imp.fk_targets,
@@ -2437,6 +2440,7 @@ fn fire_after_triggers(
 
 fn propagate_on_delete(
     state: &mut DmlSnap,
+    retired: &mut std::collections::BTreeMap<String, Vec<String>>,
     deleted_table: &str,
     deleted_rows: &[std::collections::BTreeMap<String, DmlVal>],
     fk_targets: &std::collections::BTreeMap<(String, String), elinvar_als::SqlFkTarget>,
@@ -2463,11 +2467,15 @@ fn propagate_on_delete(
                 elinvar_als::SqlOnDelete::Cascade => {
                     let mut cascaded = Vec::new();
                     if let Some(crows) = state.get_mut(child_table) {
-                        crows.retain(|(_, crow)| {
+                        crows.retain(|(catom, crow)| {
                             let hit = crow
                                 .get(child_col)
                                 .is_some_and(|v| deleted_keys.contains(&v));
                             if hit {
+                                retired
+                                    .entry(child_table.clone())
+                                    .or_default()
+                                    .push(catom.clone());
                                 cascaded.push(crow.clone());
                                 false
                             } else {
@@ -2500,6 +2508,7 @@ fn propagate_on_delete(
 #[allow(clippy::type_complexity)]
 fn apply_parsed_dml(
     state: &mut DmlSnap,
+    retired: &mut std::collections::BTreeMap<String, Vec<String>>,
     parsed: &ParsedDml,
     next_row_id: &mut std::collections::BTreeMap<String, usize>,
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
@@ -2590,8 +2599,12 @@ fn apply_parsed_dml(
         ParsedDml::Delete { table, filters } => {
             let mut deleted_rows = Vec::new();
             if let Some(rows) = state.get_mut(table) {
-                rows.retain(|(_, row)| {
+                rows.retain(|(ratom, row)| {
                     if row_matches(row, filters) {
+                        retired
+                            .entry(table.clone())
+                            .or_default()
+                            .push(ratom.clone());
                         deleted_rows.push(row.clone());
                         false
                     } else {
@@ -2599,7 +2612,7 @@ fn apply_parsed_dml(
                     }
                 });
             }
-            propagate_on_delete(state, table, &deleted_rows, &meta.fk_targets);
+            propagate_on_delete(state, retired, table, &deleted_rows, &meta.fk_targets);
             for old_row in &deleted_rows {
                 fire_after_triggers(
                     state,
@@ -2622,6 +2635,7 @@ fn apply_parsed_dml(
 #[allow(clippy::too_many_arguments)]
 fn build_sql_instance(
     snap: &DmlSnap,
+    retired: &std::collections::BTreeMap<String, Vec<String>>,
     u: &elinvar::logic::Universe,
     bounds: &elinvar::logic::Bounds,
     relations: &[elinvar::logic::Relation],
@@ -2646,12 +2660,20 @@ fn build_sql_instance(
         }
         let rname_low = rel.name().to_ascii_lowercase();
         if rel.arity() == 1 {
-            let sql_tname = meta
-                .alloy_to_sql_table
-                .get(&rname_low)
-                .map(String::as_str)
-                .unwrap_or(rname_low.as_str());
-            let atoms = active_by_table.get(sql_tname).cloned().unwrap_or_default();
+            let atoms: Vec<&str> =
+                if let Some(sql_tname) = meta.alloy_retired_to_sql_table.get(&rname_low) {
+                    retired
+                        .get(sql_tname)
+                        .map(|v| v.iter().map(String::as_str).collect())
+                        .unwrap_or_default()
+                } else {
+                    let sql_tname = meta
+                        .alloy_to_sql_table
+                        .get(&rname_low)
+                        .map(String::as_str)
+                        .unwrap_or(rname_low.as_str());
+                    active_by_table.get(sql_tname).cloned().unwrap_or_default()
+                };
             let refs: Vec<&[&str]> = atoms.iter().map(std::slice::from_ref).collect();
             let ts = u
                 .tuple_set(1, &refs)
@@ -3049,9 +3071,11 @@ fn evaluate_sql_script(
     let mut domain_alloc: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut domain_next: BTreeMap<String, usize> = BTreeMap::new();
     let mut accepted_snap: DmlSnap = BTreeMap::new();
+    let mut accepted_retired: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut next_row_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut accepted_inst = match build_sql_instance(
         &accepted_snap,
+        &accepted_retired,
         u,
         &bounds,
         &relations,
@@ -3077,9 +3101,11 @@ fn evaluate_sql_script(
     // roll it back before evaluating later statements, just as a database does.
     for (si, parsed) in parsed_stmts.iter().enumerate() {
         let mut cand_snap = accepted_snap.clone();
+        let mut cand_retired = accepted_retired.clone();
         let mut cand_next_row = next_row_id.clone();
         let updated_rows = apply_parsed_dml(
             &mut cand_snap,
+            &mut cand_retired,
             parsed,
             &mut cand_next_row,
             &sql_to_alloy_table,
@@ -3091,6 +3117,7 @@ fn evaluate_sql_script(
         let mut cand_domain_next = domain_next.clone();
         let cand_inst = match build_sql_instance(
             &cand_snap,
+            &cand_retired,
             u,
             &bounds,
             &relations,
@@ -3189,6 +3216,7 @@ fn evaluate_sql_script(
 
         if stmt_reasons.is_empty() {
             accepted_snap = cand_snap;
+            accepted_retired = cand_retired;
             next_row_id = cand_next_row;
             domain_alloc = cand_domain_alloc;
             domain_next = cand_domain_next;

@@ -321,6 +321,9 @@ pub struct SqlImport {
     pub sql_to_alloy_table: BTreeMap<String, String>,
     /// Partial unique indexes of the form `UNIQUE INDEX ... ON t(cols) WHERE m IS NULL` (B43).
     pub partial_unique_indexes: Vec<SqlPartialUnique>,
+    /// Map from lowercase retired-row Alloy sig name (`t_retired`) to lowercase
+    /// SQL table name in `--temporal` mode (N24).
+    pub alloy_retired_to_sql_table: BTreeMap<String, String>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -3412,6 +3415,9 @@ struct ResolvedTable {
     alloy_name: String,
     /// Pool signature `{tid}_row` used in `--temporal` mode.
     row_sig_name: String,
+    /// Retired-row signature `{tid}_retired` used in `--temporal` mode so a
+    /// deleted row atom is never reused by a later `INSERT` (N24).
+    retired_sig_name: String,
     columns: Vec<ResolvedCol>,
     col_by_lower: BTreeMap<String, usize>,
     #[allow(dead_code)]
@@ -6455,6 +6461,14 @@ pub fn import_sql_with(
     } else {
         table_alloy_names.clone()
     };
+    let table_retired_sig_names: Vec<String> = if opts.temporal {
+        table_alloy_names
+            .iter()
+            .map(|tid| alloc_unique(&format!("{tid}_retired"), &mut used_top))
+            .collect()
+    } else {
+        vec![String::new(); table_alloy_names.len()]
+    };
 
     // Determine ordered groups (N7) and shared domain sig names.
     let mut ordered_groups: Vec<OrderedGroup> = Vec::new();
@@ -6667,6 +6681,7 @@ pub fn import_sql_with(
             sql_name: t.name.clone(),
             alloy_name: tid,
             row_sig_name: table_row_sig_names[ti].clone(),
+            retired_sig_name: table_retired_sig_names[ti].clone(),
             columns: cols,
             col_by_lower: col_maps[ti].clone(),
             pks: table_pks[ti].clone(),
@@ -7127,6 +7142,21 @@ pub fn import_sql_with(
         } else {
             let _ = writeln!(out, " {{\n  {}\n}}", table_checks_alloy[ti].join("\n  "));
         }
+        if opts.temporal {
+            // N24: track deleted row atoms so a deleted atom is never reused
+            // by a later INSERT (matching non-reused rowids).
+            let _ = writeln!(
+                out,
+                "var sig {} in {} {{}}",
+                t.retired_sig_name, t.row_sig_name
+            );
+            let disj_name = alloc_unique(&format!("{}_no_row_reuse", t.alloy_name), &mut used_top);
+            let _ = writeln!(
+                out,
+                "fact {disj_name} {{\n  always (no ({} & {}))\n}}",
+                t.alloy_name, t.retired_sig_name
+            );
+        }
         for sk in &table_skipped[ti] {
             let _ = writeln!(
                 out,
@@ -7143,7 +7173,7 @@ pub fn import_sql_with(
     if opts.temporal && opts.from_empty && !resolved_tables.is_empty() {
         let empties: Vec<String> = resolved_tables
             .iter()
-            .map(|t| format!("no {}", t.alloy_name))
+            .map(|t| format!("no {} and no {}", t.alloy_name, t.retired_sig_name))
             .collect();
         let start_name = alloc_unique("StartEmpty", &mut used_top);
         let _ = writeln!(
@@ -7235,11 +7265,15 @@ pub fn import_sql_with(
     // renamed fields (such as `marks_sql` when a table `marks` exists) back to
     // the SQL columns written in DML scripts.
     let mut alloy_to_sql_table: BTreeMap<String, String> = BTreeMap::new();
+    let mut alloy_retired_to_sql_table: BTreeMap<String, String> = BTreeMap::new();
     let mut alloy_to_sql_col: BTreeMap<(String, String), String> = BTreeMap::new();
     for t in &resolved_tables {
         let t_alloy = t.alloy_name.to_ascii_lowercase();
         let t_sql = t.sql_name.to_ascii_lowercase();
-        alloy_to_sql_table.insert(t_alloy.clone(), t_sql);
+        alloy_to_sql_table.insert(t_alloy.clone(), t_sql.clone());
+        if !t.retired_sig_name.is_empty() {
+            alloy_retired_to_sql_table.insert(t.retired_sig_name.to_ascii_lowercase(), t_sql);
+        }
         for c in &t.columns {
             alloy_to_sql_col.insert(
                 (t_alloy.clone(), c.alloy_name.to_ascii_lowercase()),
@@ -7545,6 +7579,7 @@ pub fn import_sql_with(
         table_columns,
         sql_to_alloy_table,
         partial_unique_indexes,
+        alloy_retired_to_sql_table,
     })
 }
 
@@ -8724,8 +8759,12 @@ fn synthesize_glob_samples(pat: &str, count: usize) -> Vec<String> {
 }
 
 fn frame_table(t: &ResolvedTable) -> String {
+    let base = format!(
+        "{}' = {} and {}' = {}",
+        t.alloy_name, t.alloy_name, t.retired_sig_name, t.retired_sig_name
+    );
     if t.columns.is_empty() {
-        format!("{}' = {}", t.alloy_name, t.alloy_name)
+        base
     } else {
         let eqs: Vec<String> = t
             .columns
@@ -8733,9 +8772,7 @@ fn frame_table(t: &ResolvedTable) -> String {
             .map(|c| format!("(x.{})' = x.{}", c.alloy_name, c.alloy_name))
             .collect();
         format!(
-            "{}' = {} and (all x: {} | {})",
-            t.alloy_name,
-            t.alloy_name,
+            "{base} and (all x: {} | {})",
             t.row_sig_name,
             eqs.join(" and ")
         )
@@ -9038,7 +9075,9 @@ fn emit_temporal_steps(
             match ek {
                 EvKind::Insert => {
                     lines.push(format!("r not in {tid}"));
+                    lines.push(format!("r not in {}", t.retired_sig_name));
                     lines.push(format!("{tid}' = {tid} + r"));
+                    lines.push(format!("{}' = {}", t.retired_sig_name, t.retired_sig_name));
                     if let Some(f) = frame_other_rows(t, "r") {
                         lines.push(f);
                     }
@@ -9046,6 +9085,7 @@ fn emit_temporal_steps(
                 EvKind::Update => {
                     lines.push(format!("r in {tid}"));
                     lines.push(format!("{tid}' = {tid}"));
+                    lines.push(format!("{}' = {}", t.retired_sig_name, t.retired_sig_name));
                     if let Some(f) = frame_other_rows(t, "r") {
                         lines.push(f);
                     }
@@ -9053,6 +9093,10 @@ fn emit_temporal_steps(
                 EvKind::Delete => {
                     lines.push(format!("r in {tid}"));
                     lines.push(format!("{tid}' = {tid} - r"));
+                    lines.push(format!(
+                        "{}' = {} + r",
+                        t.retired_sig_name, t.retired_sig_name
+                    ));
                     if let Some(f) = frame_other_rows(t, "r") {
                         lines.push(f);
                     }
@@ -9139,12 +9183,17 @@ fn emit_temporal_steps(
                                 cascade_preds.join(" or ")
                             );
                             lines.push(format!("{}' = {} - {del_set}", s.alloy_name, s.alloy_name));
+                            lines.push(format!(
+                                "{}' = {} + {del_set}",
+                                s.retired_sig_name, s.retired_sig_name
+                            ));
                             if let Some(f) = frame_other_rows(s, &del_set) {
                                 lines.push(f);
                             }
                         } else if !set_null_cols.is_empty() {
                             modified_tables.insert(si);
                             lines.push(format!("{}' = {}", s.alloy_name, s.alloy_name));
+                            lines.push(format!("{}' = {}", s.retired_sig_name, s.retired_sig_name));
                             for (sci, scol) in s.columns.iter().enumerate() {
                                 let cname = &scol.alloy_name;
                                 if set_null_cols.contains(&sci) {
@@ -9356,18 +9405,22 @@ fn emit_temporal_steps(
                                 }
                             }
                             modified_tables.insert(target_ti);
-                            let mut insert_parts = vec![format!(
-                                "{}' = {} + w",
-                                target.alloy_name, target.alloy_name
-                            )];
+                            let mut insert_parts = vec![
+                                format!("{}' = {} + w", target.alloy_name, target.alloy_name),
+                                format!(
+                                    "{}' = {}",
+                                    target.retired_sig_name, target.retired_sig_name
+                                ),
+                            ];
                             if let Some(f) = frame_other_rows(target, "w") {
                                 insert_parts.push(f);
                             }
                             insert_parts.extend(assigns);
                             let do_insert = format!(
-                                "(some w: {} - {} | {})",
+                                "(some w: {} - {} - {} | {})",
                                 target.row_sig_name,
                                 target.alloy_name,
+                                target.retired_sig_name,
                                 insert_parts.join(" and ")
                             );
                             if fire == AlloyF::True {

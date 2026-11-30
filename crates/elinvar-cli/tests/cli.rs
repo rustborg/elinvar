@@ -3917,3 +3917,79 @@ fn sql_strftime_and_ordered_date_strings_in_guards_n30() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_deleted_row_atom_is_never_reused_n24() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n24_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Schema allows DELETE on jobs, and forbids clearing `closed_at` once set.
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE jobs (\n\
+           id INTEGER PRIMARY KEY,\n\
+           closed_at INTEGER\n\
+         );\n\
+         CREATE TRIGGER no_reopen BEFORE UPDATE OF closed_at ON jobs\n\
+         WHEN OLD.closed_at IS NOT NULL AND NEW.closed_at IS NULL\n\
+         BEGIN\n\
+           SELECT RAISE(ABORT, 'cannot reopen');\n\
+         END;\n",
+    )
+    .unwrap();
+
+    // Promise over row atoms: once a row has `closed_at` set, it can never
+    // appear open again in any later state (even after a DELETE + INSERT).
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert ClosedRowNeverReopens {\n\
+           always (all r: jobs_row | (r in jobs and some r.closed_at) implies after always (r in jobs implies some r.closed_at))\n\
+         }\n\
+         check ClosedRowNeverReopens for 2 but 5 steps\n",
+    )
+    .unwrap();
+
+    let (cc, c_out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "N24 check should hold without atom reuse: {c_out}");
+    let cv: Value = serde_json::from_str(&c_out).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{c_out}");
+
+    // `accepts` with INSERT -> close -> DELETE -> INSERT new row is allowed and
+    // satisfies ClosedRowNeverReopens.
+    let trace = dir.join("trace.sql");
+    std::fs::write(
+        &trace,
+        "INSERT INTO jobs (id, closed_at) VALUES (1, 10);\n\
+         DELETE FROM jobs WHERE id = 1;\n\
+         INSERT INTO jobs (id, closed_at) VALUES (2, NULL);\n",
+    )
+    .unwrap();
+    let (ac, a_out) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        trace.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac, 0, "N24 accepts failed: {a_out}");
+    let av: Value = serde_json::from_str(&a_out).unwrap();
+    assert_eq!(av["allowed"], true, "{a_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

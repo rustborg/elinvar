@@ -55,6 +55,17 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `2` | Verdict is `vacuous` (contradictory rules) or `unknown` (solver budget reached) |
 | `3` | Model error (syntax, unknown name, arity mismatch), bad flag, or unreadable input |
 
+## Row identity in SQL temporal models
+
+When importing a SQL schema with `--temporal`, each table `T` has a pool `T_row`, a
+changing active set `T`, and a retired set `T_retired`. Deleting a row moves its atom
+into `T_retired`, and `insert_T` never reuses a retired atom (just as an autoincrement
+rowid is not given out again). Promises quantified over `T_row` (such as "a closed row
+never reopens") therefore distinguish a deleted row from a later inserted row. If a
+promise is instead about a logical entity identified by a business key column (for
+example, `id` or `email`), quantify over that key column across rows rather than over
+the row atom alone.
+
 ## Self-discovery commands
 
 You never need to look up error codes or JSON formats in the source code:
