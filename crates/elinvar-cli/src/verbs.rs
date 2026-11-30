@@ -772,31 +772,76 @@ fn accepts_with_modules(
     };
     let relations = model.model.relations();
     let trimmed = trace_text.trim();
-    let trace = if trimmed.starts_with('{') {
+    let (trace, dml_stmts) = if trimmed.starts_with('{') {
         let val: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => return eval_error(format!("trace JSON could not be parsed: {e}")),
         };
         match trace_of(&val, &relations) {
-            Ok(t) => t,
+            Ok(t) => (t, Vec::new()),
             Err(m) => return eval_error(m),
         }
     } else {
-        match sql_script_to_trace(&model, trimmed) {
-            Ok(t) => t,
+        match sql_script_to_trace(&model, trace_text) {
+            Ok(pair) => pair,
             Err(m) => return eval_error(m),
         }
     };
 
     let mut failed_rules = Vec::new();
+    let mut failed_rule_formulas = Vec::new();
     for (rname, rformula) in model.model.all_facts_named() {
         match elinvar::logic::evaluate_trace(&trace, &rformula) {
             Ok(true) => {}
-            Ok(false) => failed_rules.push(rname),
+            Ok(false) => {
+                failed_rules.push(rname.clone());
+                failed_rule_formulas.push((rname, rformula));
+            }
             Err(errors) => return error_output("accepts", errors),
         }
     }
     let allowed = failed_rules.is_empty();
+
+    // B15: pinpoint which SQL statement (by line) was refused and by which rule/guard.
+    let mut refused_by_stmt: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
+    if !allowed && !dml_stmts.is_empty() {
+        for (rname, rformula) in &failed_rule_formulas {
+            let (inner, is_always) = match rformula.kind() {
+                elinvar::logic::FormulaKind::Temporal(elinvar::logic::TemporalOp::Always, body) => {
+                    (body, true)
+                }
+                _ => (rformula, false),
+            };
+            let is_transition = rname == "fact trace" || rname.starts_with("fact Steps");
+            if is_always {
+                for k in 0..trace.states().len() {
+                    if elinvar::logic::evaluate_trace_at(&trace, inner, k, &[]) == Ok(false) {
+                        let stmt_idx = if is_transition {
+                            if k < dml_stmts.len() { Some(k) } else { None }
+                        } else if k >= 1 && k - 1 < dml_stmts.len() {
+                            Some(k - 1)
+                        } else {
+                            None
+                        };
+                        if let Some(si) = stmt_idx {
+                            let mut desc = rname.clone();
+                            if is_transition {
+                                let guards = diagnose_refused_guards(&model, &trace, k);
+                                if !guards.is_empty() {
+                                    desc = format!("{rname} ({})", guards.join(", "));
+                                }
+                            }
+                            let entry = refused_by_stmt.entry(si).or_default();
+                            if !entry.contains(&desc) {
+                                entry.push(desc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut checks_json = Vec::new();
     let mut all_checks_hold = true;
@@ -808,10 +853,19 @@ fn accepts_with_modules(
         ));
     } else {
         out_text.push_str(&format!(
-            "accepts: REFUSED ({} state(s))\n  failed rules: {}\n",
-            trace.states().len(),
-            failed_rules.join(", ")
+            "accepts: REFUSED ({} state(s))\n",
+            trace.states().len()
         ));
+        for (si, reasons) in &refused_by_stmt {
+            let st = &dml_stmts[*si];
+            out_text.push_str(&format!(
+                "  line {}: `{}`: refused by {}\n",
+                st.line,
+                st.sql,
+                reasons.join(", ")
+            ));
+        }
+        out_text.push_str(&format!("  failed rules: {}\n", failed_rules.join(", ")));
     }
     for spec in &model.commands {
         if !spec.check {
@@ -830,8 +884,19 @@ fn accepts_with_modules(
             Err(errors) => return error_output("accepts", errors),
         }
     }
+    let refused_json: Vec<Value> = refused_by_stmt
+        .iter()
+        .map(|(&si, reasons)| {
+            let st = &dml_stmts[si];
+            json!({
+                "line": st.line,
+                "statement": st.sql,
+                "rules": reasons,
+            })
+        })
+        .collect();
     let status = if allowed && all_checks_hold { 0 } else { 1 };
-    let json = json!({
+    let mut json = json!({
         "elinvar": 1,
         "command": "accepts",
         "allowed": allowed,
@@ -839,11 +904,80 @@ fn accepts_with_modules(
         "checks": checks_json,
         "all_checks_hold": all_checks_hold,
     });
+    if !refused_json.is_empty() {
+        json["refused_statements"] = json!(refused_json);
+    }
     Output {
         json,
         text: out_text,
         status,
     }
+}
+
+/// Identifies which step guard(s) refused the transition `k -> k+1` in `trace` (B15).
+fn diagnose_refused_guards(model: &AlsModel, trace: &Trace, k: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for spec in model.model.step_specs() {
+        if spec.guards.is_empty() {
+            continue;
+        }
+        let mut domains: Vec<Vec<usize>> = Vec::with_capacity(spec.vars.len());
+        let mut empty = false;
+        for r in &spec.ranges {
+            let atoms: Vec<usize> = match elinvar::logic::evaluate_trace_expr_at(trace, r, k) {
+                Ok(ts) => ts.indices().map(|i| i as usize).collect(),
+                Err(_) => Vec::new(),
+            };
+            if atoms.is_empty() {
+                empty = true;
+                break;
+            }
+            domains.push(atoms);
+        }
+        if empty {
+            continue;
+        }
+        let total: usize = domains
+            .iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(d.len()))
+            .unwrap_or(0);
+        if total == 0 || total > 256 {
+            continue;
+        }
+        for code in 0..total {
+            let mut atoms = vec![0usize; domains.len()];
+            let mut c = code;
+            for (slot, dom) in atoms.iter_mut().zip(&domains).rev() {
+                *slot = dom[c % dom.len()];
+                c /= dom.len();
+            }
+            let bindings: Vec<(elinvar::logic::Variable, usize)> = spec
+                .vars
+                .iter()
+                .cloned()
+                .zip(atoms.iter().copied())
+                .collect();
+            if elinvar::logic::evaluate_trace_at(trace, &spec.effect, k, &bindings) == Ok(true) {
+                for g in &spec.guards {
+                    if elinvar::logic::evaluate_trace_at(trace, &g.formula, k, &bindings)
+                        == Ok(false)
+                    {
+                        let label = format!("{}: `{}`", spec.name, g.label);
+                        if !out.contains(&label) {
+                            out.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct DmlStmt {
+    line: usize,
+    sql: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -903,21 +1037,68 @@ fn split_csv_values(s: &str) -> Vec<String> {
 }
 
 /// Parses a SQL DML script (`INSERT INTO`, `UPDATE ... SET`, `DELETE FROM`)
-/// into a `Trace` over a `--temporal` SQL-imported Alloy model (N12).
-fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> {
+/// into a `Trace` and line-numbered statement list over a `--temporal`
+/// SQL-imported Alloy model (N12, B15).
+fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<(Trace, Vec<DmlStmt>), String> {
     use std::collections::BTreeMap;
 
-    // Strip `-- ...` line comments and split on `;`.
-    let cleaned: String = script
-        .lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stmts: Vec<String> = cleaned
-        .split(';')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    // Split on `;` outside single-quoted strings while preserving exact 1-based line numbers.
+    let mut stmts: Vec<DmlStmt> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_line: Option<usize> = None;
+    let mut in_str = false;
+    for (line_idx, raw_line) in script.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let mut chars = raw_line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_str {
+                cur.push(c);
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        cur.push(chars.next().expect("peeked"));
+                    } else {
+                        in_str = false;
+                    }
+                }
+                continue;
+            }
+            if c == '-' && chars.peek() == Some(&'-') {
+                break;
+            }
+            if c == '\'' {
+                if cur_line.is_none() {
+                    cur_line = Some(line_no);
+                }
+                in_str = true;
+                cur.push(c);
+            } else if c == ';' {
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    stmts.push(DmlStmt {
+                        line: cur_line.unwrap_or(line_no),
+                        sql: s,
+                    });
+                }
+                cur.clear();
+                cur_line = None;
+            } else {
+                if !c.is_whitespace() && cur_line.is_none() {
+                    cur_line = Some(line_no);
+                }
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        stmts.push(DmlStmt {
+            line: cur_line.unwrap_or(1),
+            sql: tail,
+        });
+    }
     if stmts.is_empty() {
         return Err(
             "SQL trace script contains no INSERT, UPDATE, or DELETE statements".to_string(),
@@ -929,19 +1110,32 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
     let mut state: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     let mut next_row_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut snapshots: Vec<BTreeMap<String, Vec<Row>>> = vec![state.clone()];
+    let mut max_int_seen: i64 = 0;
+    let mut min_int_seen: i64 = 0;
+    let mut note_val = |v: &DmlVal| {
+        if let DmlVal::Int(n) = v {
+            max_int_seen = max_int_seen.max(*n);
+            min_int_seen = min_int_seen.min(*n);
+        }
+    };
 
-    for stmt in &stmts {
+    for dstmt in &stmts {
+        let stmt = dstmt.sql.as_str();
         let up = stmt.to_ascii_uppercase();
         if up.starts_with("INSERT") {
             let after_into = stmt
                 .split_once("INTO")
                 .or_else(|| stmt.split_once("into"))
                 .map(|(_, r)| r.trim())
-                .ok_or_else(|| format!("malformed INSERT statement: `{stmt}`"))?;
+                .ok_or_else(|| {
+                    format!("line {}: malformed INSERT statement: `{stmt}`", dstmt.line)
+                })?;
             let (before_vals, vals_part) = after_into
                 .split_once("VALUES")
                 .or_else(|| after_into.split_once("values"))
-                .ok_or_else(|| format!("INSERT is missing VALUES: `{stmt}`"))?;
+                .ok_or_else(|| {
+                    format!("line {}: INSERT is missing VALUES: `{stmt}`", dstmt.line)
+                })?;
             let (tname, cols) = if let Some((tn, rest)) = before_vals.split_once('(') {
                 let clist = rest
                     .trim()
@@ -952,19 +1146,28 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
                     .collect::<Vec<_>>();
                 (tn.trim().trim_matches('"').to_ascii_lowercase(), clist)
             } else {
-                return Err(format!("INSERT must name its column list: `{stmt}`"));
+                return Err(format!(
+                    "line {}: INSERT must name its column list: `{stmt}`",
+                    dstmt.line
+                ));
             };
             let vinner = vals_part
                 .trim()
                 .strip_prefix('(')
                 .and_then(|s| s.strip_suffix(')'))
-                .ok_or_else(|| format!("malformed VALUES(...) in `{stmt}`"))?;
+                .ok_or_else(|| format!("line {}: malformed VALUES(...) in `{stmt}`", dstmt.line))?;
             let vals: Vec<DmlVal> = split_csv_values(vinner)
                 .into_iter()
                 .map(|v| parse_dml_val(&v))
                 .collect();
             if cols.len() != vals.len() {
-                return Err(format!("INSERT column count != VALUES count in `{stmt}`"));
+                return Err(format!(
+                    "line {}: INSERT column count != VALUES count in `{stmt}`",
+                    dstmt.line
+                ));
+            }
+            for v in &vals {
+                note_val(v);
             }
             let idx = *next_row_id.entry(tname.clone()).or_insert(0);
             next_row_id.insert(tname.clone(), idx + 1);
@@ -980,7 +1183,7 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
             let (tname_raw, after_set) = rest
                 .split_once("SET")
                 .or_else(|| rest.split_once("set"))
-                .ok_or_else(|| format!("UPDATE is missing SET: `{stmt}`"))?;
+                .ok_or_else(|| format!("line {}: UPDATE is missing SET: `{stmt}`", dstmt.line))?;
             let tname = tname_raw.trim().trim_matches('"').to_ascii_lowercase();
             let (set_part, where_part) = after_set
                 .split_once("WHERE")
@@ -991,15 +1194,18 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
             let assigns: Vec<(String, DmlVal)> = split_csv_values(set_part)
                 .into_iter()
                 .map(|a| {
-                    let (k, v) = a
-                        .split_once('=')
-                        .ok_or_else(|| format!("malformed SET assignment `{a}`"))?;
+                    let (k, v) = a.split_once('=').ok_or_else(|| {
+                        format!("line {}: malformed SET assignment `{a}`", dstmt.line)
+                    })?;
                     Ok((
                         k.trim().trim_matches('"').to_ascii_lowercase(),
                         parse_dml_val(v),
                     ))
                 })
                 .collect::<Result<_, String>>()?;
+            for (_, v) in &assigns {
+                note_val(v);
+            }
             let filters = parse_simple_where(where_part)?;
             if let Some(rows) = state.get_mut(&tname) {
                 for (_, row) in rows.iter_mut() {
@@ -1016,7 +1222,7 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
                 .split_once("FROM")
                 .or_else(|| stmt.split_once("from"))
                 .map(|(_, r)| r.trim())
-                .ok_or_else(|| format!("DELETE is missing FROM: `{stmt}`"))?;
+                .ok_or_else(|| format!("line {}: DELETE is missing FROM: `{stmt}`", dstmt.line))?;
             let (tname_raw, where_part) = after_from
                 .split_once("WHERE")
                 .or_else(|| after_from.split_once("where"))
@@ -1031,20 +1237,34 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
             snapshots.push(state.clone());
         } else {
             return Err(format!(
-                "unsupported SQL trace statement (expected INSERT, UPDATE, or DELETE): `{stmt}`"
+                "line {}: unsupported SQL trace statement (expected INSERT, UPDATE, or DELETE): `{stmt}`",
+                dstmt.line
             ));
         }
     }
 
-    // Build bounds large enough to cover all rows created by the script.
+    // Build bounds large enough to cover all rows and integer values in the script.
     let max_rows = next_row_id.values().copied().max().unwrap_or(1).max(3);
     let mut base_cmd = model
         .model
         .run(&elinvar::logic::Formula::truth())
         .scope(max_rows);
-    if let Some(bw) = model.commands.iter().filter_map(|c| c.bitwidth()).max() {
-        base_cmd = base_cmd.bitwidth(bw);
+    let model_bw = model
+        .commands
+        .iter()
+        .filter_map(|c| c.bitwidth())
+        .max()
+        .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+    let mut bw = model_bw;
+    while bw < 10 {
+        let lo = -(1i64 << (bw - 1));
+        let hi = (1i64 << (bw - 1)) - 1;
+        if min_int_seen >= lo && max_int_seen <= hi {
+            break;
+        }
+        bw += 1;
     }
+    base_cmd = base_cmd.bitwidth(bw);
     let bounds = base_cmd.bounds().map_err(|es| {
         es.into_iter()
             .map(|e| e.message)
@@ -1109,6 +1329,13 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
                 let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
                 st.set(rel, ts).map_err(|e| e.message)?;
             } else if rel.arity() == 2 {
+                // B15: overloaded fields (such as `id` on two tables) are named
+                // `{table}.{col}` by `elinvar-als`, so strip the table prefix
+                // when looking up the SQL column and verify ownership.
+                let (owner_hint, col_name) = match rname_low.rsplit_once('.') {
+                    Some((owner, col)) => (Some(owner), col),
+                    None => (None, rname_low.as_str()),
+                };
                 // Match this changing field to its owner table by checking which
                 // table's row atoms appear in the field's upper bound domain.
                 let Some(up) = bounds.upper(rel) else {
@@ -1117,8 +1344,13 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
                 let n = u.size() as u64;
                 let mut pairs: Vec<(String, String)> = Vec::new();
                 for (tname, rows) in snap {
+                    if let Some(oh) = owner_hint
+                        && oh != tname.as_str()
+                    {
+                        continue;
+                    }
                     for (row_atom, cols) in rows {
-                        let Some(val) = cols.get(&rname_low) else {
+                        let Some(val) = cols.get(col_name) else {
                             continue;
                         };
                         if matches!(val, DmlVal::Null) {
@@ -1140,7 +1372,7 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
                             .collect();
                         let val_atom = resolve_dml_atom(
                             tname,
-                            &rname_low,
+                            col_name,
                             val,
                             &range_atoms,
                             &enum_by_suffix,
@@ -1163,7 +1395,8 @@ fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> 
         trace_states.push(st);
     }
     let last = trace_states.len().saturating_sub(1);
-    Trace::new(fixed, trace_states, last).map_err(|e| e.message)
+    let trace = Trace::new(fixed, trace_states, last).map_err(|e| e.message)?;
+    Ok((trace, stmts))
 }
 
 fn parse_simple_where(clause: Option<&str>) -> Result<Vec<(String, DmlVal)>, String> {

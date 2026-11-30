@@ -1230,6 +1230,74 @@ fact { always (some a: Account | open_session[a]) }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn b15_accepts_overloaded_columns_and_reports_refused_line() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b15-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = "\
+CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE job (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES owner(id), ended_at INTEGER);
+CREATE TRIGGER job_kept BEFORE DELETE ON job BEGIN SELECT RAISE(ABORT, 'kept'); END;
+";
+    let ok_flow = "\
+-- valid flow
+INSERT INTO owner (id, name) VALUES (1, 'Ann');
+INSERT INTO job (id, owner_id) VALUES (2, 1);
+UPDATE job SET ended_at = 5 WHERE id = 2;
+";
+    let bad_flow = "\
+-- invalid flow: line 5 deletes job
+INSERT INTO owner (id, name) VALUES (1, 'Ann');
+INSERT INTO job (id, owner_id) VALUES (2, 1);
+UPDATE job SET ended_at = 5 WHERE id = 2;
+DELETE FROM job WHERE id = 2;
+";
+    let schema_p = dir.join("t.sql");
+    let ok_p = dir.join("ok.sql");
+    let bad_p = dir.join("bad.sql");
+    std::fs::write(&schema_p, schema).unwrap();
+    std::fs::write(&ok_p, ok_flow).unwrap();
+    std::fs::write(&bad_p, bad_flow).unwrap();
+
+    let (c_ok, out_ok) = elinvar(&[
+        "accepts",
+        schema_p.to_str().unwrap(),
+        ok_p.to_str().unwrap(),
+    ]);
+    assert_eq!(c_ok, 0, "{out_ok}");
+    assert!(out_ok.contains("accepts: ALLOWED"), "{out_ok}");
+
+    let (c_bad, out_bad) = elinvar(&[
+        "accepts",
+        schema_p.to_str().unwrap(),
+        bad_p.to_str().unwrap(),
+    ]);
+    assert_eq!(c_bad, 1, "{out_bad}");
+    assert!(out_bad.contains("accepts: REFUSED"), "{out_bad}");
+    assert!(out_bad.contains("line 5:"), "{out_bad}");
+    assert!(
+        out_bad.contains("DELETE FROM job WHERE id = 2"),
+        "{out_bad}"
+    );
+    assert!(out_bad.contains("job_kept"), "{out_bad}");
+
+    let (c_bad_j, out_bad_j) = elinvar(&[
+        "accepts",
+        schema_p.to_str().unwrap(),
+        bad_p.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_bad_j, 1, "{out_bad_j}");
+    let v: Value = serde_json::from_str(&out_bad_j).unwrap();
+    let rs = v["refused_statements"].as_array().unwrap();
+    assert_eq!(rs.len(), 1, "{v}");
+    assert_eq!(rs[0]["line"], 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// LOGIC.md section 15.1: `diff` reads each model's own modules from beside
 /// it, wherever it is run from.
 #[test]
