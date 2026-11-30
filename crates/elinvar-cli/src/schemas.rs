@@ -805,6 +805,24 @@ pub const DISCOVER_SCHEMA: &str = r##"{
             }
           }
         },
+        "rejected": {
+          "description": "candidates that were not proved by induction, with brief counterexamples or reasons",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["table", "column", "kind", "sentence", "formula", "reason", "counterexample"],
+            "additionalProperties": false,
+            "properties": {
+              "table": { "type": "string" },
+              "column": { "type": ["string", "null"] },
+              "kind": { "type": "string" },
+              "sentence": { "type": "string" },
+              "formula": { "type": "string" },
+              "reason": { "enum": ["counterexample", "not_inductive"] },
+              "counterexample": { "type": ["string", "null"] }
+            }
+          }
+        },
         "story": { "type": "string" }
       }
     },

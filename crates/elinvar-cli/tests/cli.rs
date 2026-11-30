@@ -3520,3 +3520,107 @@ END;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn discover_cores_partial_unique_and_show_rejected_b42_b43_w21() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b42_b43_w21_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (_, schema_out) = elinvar(&["explain", "schema:discover"]);
+    let discover_schema: Value = serde_json::from_str(&schema_out).unwrap();
+
+    // Exact B42 / B43 repro from ISSUES.md.
+    let seat_sql = dir.join("seat.sql");
+    std::fs::write(
+        &seat_sql,
+        "CREATE TABLE seat (\n\
+           room INTEGER NOT NULL, who INTEGER NOT NULL, began INTEGER NOT NULL, ended INTEGER,\n\
+           PRIMARY KEY (room, who, began)\n\
+         );\n\
+         CREATE UNIQUE INDEX seat_open ON seat(room, who) WHERE ended IS NULL;\n\
+         CREATE TRIGGER seat_frozen BEFORE UPDATE ON seat\n\
+         WHEN NEW.room IS NOT OLD.room OR NEW.who IS NOT OLD.who OR NEW.began IS NOT OLD.began\n\
+           OR OLD.ended IS NOT NULL OR NEW.ended IS NULL\n\
+         BEGIN SELECT RAISE(ABORT, 'ended, never edited'); END;\n\
+         CREATE TRIGGER seat_kept BEFORE DELETE ON seat BEGIN SELECT RAISE(ABORT, 'kept'); END;\n",
+    )
+    .unwrap();
+
+    let (c, out) = elinvar(&[
+        "discover",
+        seat_sql.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--show-rejected",
+        "--json",
+    ]);
+    assert_eq!(c, 0, "discover failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    validate_json_schema(&discover_schema, &discover_schema, &v, "$").unwrap();
+
+    let invs = v["invariants"].as_array().unwrap();
+    // B42: NO proved invariant may blame `fact StartEmpty`!
+    for inv in invs {
+        let rules: Vec<&str> = inv["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !rules.iter().any(|r| r.contains("StartEmpty")),
+            "B42: invariant blamed StartEmpty instead of trigger/index: {inv}"
+        );
+        assert!(!rules.is_empty(), "expected non-empty rules on {inv}");
+    }
+    let room_inv = invs
+        .iter()
+        .find(|i| i["column"].as_str() == Some("room") && i["kind"].as_str() == Some("immutable"))
+        .expect("expected seat.room immutable");
+    assert!(
+        room_inv["rules"].as_array().unwrap().iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("seat_frozen")
+            || r.as_str().unwrap_or("").contains("update_seat")),
+        "expected seat.room immutable to name seat_frozen/update_seat: {room_inv}"
+    );
+
+    // B43: composite partial unique index `seat_open ON seat(room, who) WHERE ended IS NULL`
+    //      must be discovered!
+    assert!(
+        invs.iter().any(|i| {
+            i["kind"].as_str() == Some("at_most_one_open")
+                && i["sentence"].as_str().unwrap_or("").contains("(room, who)")
+        }),
+        "B43: expected composite `(room, who)` at_most_one_open invariant: {out}"
+    );
+
+    // W21: rejected candidates present in JSON and in `--show-rejected` story with counterexamples.
+    let rejected = v["rejected"].as_array().unwrap();
+    assert!(
+        !rejected.is_empty(),
+        "W21: expected rejected candidates in JSON: {out}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|r| r["reason"].as_str() == Some("counterexample")
+                && r["counterexample"].as_str().is_some_and(|s| !s.is_empty())),
+        "W21: expected counterexample story on rejected candidate: {out}"
+    );
+    let story = v["story"].as_str().unwrap();
+    assert!(
+        story.contains("not proved:"),
+        "W21: expected `not proved:` section under --show-rejected: {story}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

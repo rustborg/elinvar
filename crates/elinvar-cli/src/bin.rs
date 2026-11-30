@@ -147,7 +147,7 @@ flags:
 exit status: 0 all scripts agreed; 1 shrunk disagreement found; 2 timeout reached; 3 errors.";
 
 const DISCOVER_HELP: &str =
-    "elinvar discover FILE [--with FILE] [--tables A,B [--with-referencing]] [--scope N] [--budget N] [--timeout DUR] [--json]
+    "elinvar discover FILE [--with FILE] [--tables A,B [--with-referencing]] [--show-rejected] [--scope N] [--budget N] [--timeout DUR] [--json]
 
 Tries common database invariants on each table of FILE (a `.sql` schema):
   - rows never deleted (append-only)
@@ -164,6 +164,7 @@ flags:
   --with FILE          append sidecar `.als` rules or `.sql` views/queries (repeatable)
   --tables A,B         discover invariants only on these tables (importing their FK targets)
   --with-referencing   with `--tables`, also include tables pointing into the slice
+  --show-rejected      also print candidates that failed, each with its counterexample
   --scope N            scope per top-level signature (default 3)
   --budget N           at most N solver conflicts per candidate (default 200000)
   --timeout DUR        wall-clock time limit for the discovery run (e.g. `30s`, `2m`)
@@ -296,6 +297,7 @@ struct Args {
     seed: Option<u64>,
     scripts: Option<usize>,
     length: Option<usize>,
+    show_rejected: bool,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -324,6 +326,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         seed: None,
         scripts: None,
         length: None,
+        show_rejected: false,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -360,6 +363,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--seed" => a.seed = Some(number("--seed")? as u64),
             "--scripts" => a.scripts = Some(number("--scripts")?),
             "--length" => a.length = Some(number("--length")?),
+            "--show-rejected" => a.show_rejected = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -507,6 +511,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     {
         return Err(format!(
             "`--against`, `--seed`, `--scripts`, and `--length` are only valid for `fuzz`, not `{verb}`"
+        ));
+    }
+    if a.show_rejected && verb != "discover" {
+        return Err(format!(
+            "`--show-rejected` is only valid for `discover`, not `{verb}`"
         ));
     }
     if (a.all || a.limit.is_some()) && verb != "run" {
@@ -1034,6 +1043,7 @@ fn main() -> ExitCode {
                 scope: a.over.scope.unwrap_or(3),
                 budget: a.over.budget,
                 timeout_ms: a.over.timeout_ms,
+                show_rejected: a.show_rejected,
             };
             let progress = ProgressReporter::start(format!("discover {}", display_path(file)));
             let out = discover::discover(

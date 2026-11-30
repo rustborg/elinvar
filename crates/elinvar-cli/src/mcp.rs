@@ -199,7 +199,8 @@ fn tools() -> Value {
                     "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
                     "scope": { "type": "integer", "minimum": 1, "description": "scope per top-level signature (default 3)" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per candidate" },
-                    "timeout": { "type": "string", "description": "wall-clock time limit for discovery (e.g. `30s`, `2m`)" }
+                    "timeout": { "type": "string", "description": "wall-clock time limit for discovery (e.g. `30s`, `2m`)" },
+                    "show_rejected": { "type": "boolean", "description": "include rejected candidates and counterexamples in the text story" }
                 },
                 "required": ["sql"]
             }
@@ -355,6 +356,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 scope: over.scope.unwrap_or(3),
                 budget: over.budget,
                 timeout_ms: over.timeout_ms,
+                show_rejected: opt_bool(args, "show_rejected")?,
             };
             Ok(crate::discover::discover("schema.sql", sql, &opts, None))
         }

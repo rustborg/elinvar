@@ -254,6 +254,21 @@ pub struct SqlColInfo {
     pub is_alloy_int: bool,
 }
 
+/// Partial `CREATE UNIQUE INDEX ... ON table(cols) WHERE col IS NULL`
+/// metadata exposed for invariant discovery (B43).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlPartialUnique {
+    /// Index name.
+    pub name: String,
+    /// Original SQL table name.
+    pub table: String,
+    /// Key column names (original SQL names).
+    pub cols: Vec<String>,
+    /// Nullable marker column constrained by `WHERE col IS NULL`.
+    pub null_col: String,
+}
+
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -304,6 +319,8 @@ pub struct SqlImport {
     pub table_columns: BTreeMap<String, Vec<SqlColInfo>>,
     /// Map from original SQL table name to the Alloy signature name (N27).
     pub sql_to_alloy_table: BTreeMap<String, String>,
+    /// Partial unique indexes of the form `UNIQUE INDEX ... ON t(cols) WHERE m IS NULL` (B43).
+    pub partial_unique_indexes: Vec<SqlPartialUnique>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -6816,6 +6833,45 @@ pub fn import_sql_with(
         table_columns.insert(t.sql_name.clone(), cols);
     }
 
+    // B43: expose partial unique indexes (`WHERE col IS NULL`) for invariant discovery.
+    let mut partial_unique_indexes: Vec<SqlPartialUnique> = Vec::new();
+    for idx in &raw_indexes {
+        let Some(SqlExpr::IsNull(inner, true)) = &idx.filter else {
+            continue;
+        };
+        let SqlExpr::Col {
+            name: null_col_raw, ..
+        } = inner.as_ref()
+        else {
+            continue;
+        };
+        let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase()) else {
+            continue;
+        };
+        let rt = &resolved_tables[ti];
+        let Some(&null_ci) = rt.col_by_lower.get(&null_col_raw.to_ascii_lowercase()) else {
+            continue;
+        };
+        let mut resolved_cols = Vec::new();
+        let mut all_found = true;
+        for c in &idx.cols {
+            if let Some(&ci) = rt.col_by_lower.get(&c.to_ascii_lowercase()) {
+                resolved_cols.push(rt.columns[ci].sql_name.clone());
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found && !resolved_cols.is_empty() {
+            partial_unique_indexes.push(SqlPartialUnique {
+                name: idx.name.clone(),
+                table: rt.sql_name.clone(),
+                cols: resolved_cols,
+                null_col: rt.columns[null_ci].sql_name.clone(),
+            });
+        }
+    }
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -6835,6 +6891,7 @@ pub fn import_sql_with(
         views: imported_views,
         table_columns,
         sql_to_alloy_table,
+        partial_unique_indexes,
     })
 }
 

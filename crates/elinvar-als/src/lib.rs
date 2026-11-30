@@ -23,6 +23,6 @@ pub use read::{
 };
 pub use sql::{
     SqlAfterTrigger, SqlBeforeUpdateOfTrigger, SqlColInfo, SqlColKind, SqlDefault, SqlFkTarget,
-    SqlImport, SqlImportOptions, SqlOnDelete, SqlSkipped, SqlTriggerEvent, SqlTriggerValue,
-    SqlTriggerWhen, changed_sql_tables, import_sql, import_sql_with,
+    SqlImport, SqlImportOptions, SqlOnDelete, SqlPartialUnique, SqlSkipped, SqlTriggerEvent,
+    SqlTriggerValue, SqlTriggerWhen, changed_sql_tables, import_sql, import_sql_with,
 };

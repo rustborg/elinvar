@@ -1,10 +1,10 @@
 //! `elinvar discover`: discover and prove common schema invariants via
 //! k-induction, reporting each proved invariant in plain English together with
-//! the triggers and rules it rests on (N27).
+//! the triggers and rules it rests on (N27, B42, B43, W21).
 
 use crate::verbs::{Output, error_output};
-use elinvar::Verdict;
 use elinvar::sat::Budget;
+use elinvar::{Verdict, story_brief};
 use elinvar_als::{SqlColInfo, SqlImportOptions};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// Default per-candidate conflict budget so `discover` stays responsive.
 const DEFAULT_DISCOVER_CONFLICTS: u64 = 200_000;
 /// Cap on conflict budget spent extracting the unsat core for one proved invariant.
-const EXPLAIN_CAP_CONFLICTS: u64 = 100_000;
+const EXPLAIN_CAP_CONFLICTS: u64 = 200_000;
 
 /// Options for `elinvar discover` (N27).
 #[derive(Clone, Debug)]
@@ -30,6 +30,8 @@ pub struct DiscoverOptions {
     pub budget: Option<u64>,
     /// Optional wall-clock time limit in milliseconds for the whole run.
     pub timeout_ms: Option<u64>,
+    /// Print rejected candidates and their counterexamples in text output (W21).
+    pub show_rejected: bool,
 }
 
 impl Default for DiscoverOptions {
@@ -41,6 +43,7 @@ impl Default for DiscoverOptions {
             scope: 3,
             budget: None,
             timeout_ms: None,
+            show_rejected: false,
         }
     }
 }
@@ -50,8 +53,8 @@ struct Candidate {
     name: String,
     table: String,
     column: Option<String>,
-    /// Optional secondary key column for `at_most_one_open`.
-    key_column: Option<String>,
+    /// Optional secondary key columns for `at_most_one_open`.
+    key_columns: Vec<String>,
     kind: &'static str,
     sentence: String,
     formula: String,
@@ -82,7 +85,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
     let mut next_id = 0usize;
     let mut push = |table: &str,
                     column: Option<String>,
-                    key_column: Option<String>,
+                    key_columns: Vec<String>,
                     kind: &'static str,
                     sentence: String,
                     formula: String| {
@@ -92,7 +95,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
             name,
             table: table.to_string(),
             column,
-            key_column,
+            key_columns,
             kind,
             sentence,
             formula,
@@ -142,12 +145,13 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let t_low = table.to_ascii_lowercase();
+        let pk_count = cols.iter().filter(|c| c.primary_key).count();
 
         // 1. Dead insert (table is always empty).
         push(
             table,
             None,
-            None,
+            Vec::new(),
             "never_populated",
             format!("Table `{table}` never holds any rows (inserts are always blocked)."),
             format!("always (no {a_sig})"),
@@ -157,7 +161,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
         push(
             table,
             None,
-            None,
+            Vec::new(),
             "never_deleted",
             format!("A row of `{table}` is never deleted."),
             format!("always (all r: {a_sig} | r in {a_sig}')"),
@@ -169,7 +173,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 push(
                     table,
                     None,
-                    None,
+                    Vec::new(),
                     "protected_by_reference",
                     format!(
                         "A row of `{table}` is never deleted while referenced by `{child_sql}.{fk_sql}`."
@@ -192,7 +196,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 push(
                     table,
                     Some(cs.clone()),
-                    None,
+                    Vec::new(),
                     "always_present",
                     format!("`{table}.{cs}` is always present (never NULL)."),
                     format!("always (all r: {a_sig} | some r.{ca})"),
@@ -202,7 +206,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
             push(
                 table,
                 Some(cs.clone()),
-                None,
+                Vec::new(),
                 "immutable",
                 format!("`{table}.{cs}` never changes after insert."),
                 format!("always (all r: {a_sig} | r in {a_sig}' implies (r.{ca})' = r.{ca})"),
@@ -212,7 +216,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 push(
                     table,
                     Some(cs.clone()),
-                    None,
+                    Vec::new(),
                     "immutable_once_set",
                     format!("`{table}.{cs}` never changes once set."),
                     format!(
@@ -222,7 +226,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 push(
                     table,
                     Some(cs.clone()),
-                    None,
+                    Vec::new(),
                     "never_cleared",
                     format!("`{table}.{cs}` is set once and never cleared."),
                     format!(
@@ -235,7 +239,7 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 push(
                     table,
                     Some(cs.clone()),
-                    None,
+                    Vec::new(),
                     "non_decreasing",
                     format!("`{table}.{cs}` never decreases."),
                     format!(
@@ -244,11 +248,11 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
                 );
             }
 
-            if !c.primary_key {
+            if !(pk_count == 1 && c.primary_key) {
                 push(
                     table,
                     Some(cs.clone()),
-                    None,
+                    Vec::new(),
                     "unique",
                     format!("`{table}.{cs}` is unique across live rows."),
                     format!(
@@ -258,31 +262,98 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
             }
         }
 
-        // 5. At most one active/open row per key when a nullable marker column exists.
+        // 5. At most one active/open row per key (B43):
+        //    First emit exact candidates for every partial unique index on this table
+        //    (including composite keys like `(room, who)` with `WHERE ended IS NULL`),
+        //    then add single-column key heuristics for nullable marker columns.
+        let mut seen_open: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+        for pu in &imp.partial_unique_indexes {
+            if !pu.table.eq_ignore_ascii_case(table) {
+                continue;
+            }
+            let Some(m_info) = cols
+                .iter()
+                .find(|c| c.sql_name.eq_ignore_ascii_case(&pu.null_col))
+            else {
+                continue;
+            };
+            let mut k_infos = Vec::new();
+            for kname in &pu.cols {
+                if let Some(ki) = cols.iter().find(|c| c.sql_name.eq_ignore_ascii_case(kname)) {
+                    k_infos.push(ki);
+                }
+            }
+            if k_infos.len() != pu.cols.len() || k_infos.is_empty() {
+                continue;
+            }
+            let key_names: Vec<String> = k_infos.iter().map(|k| k.sql_name.clone()).collect();
+            let dedup_key = (
+                key_names.iter().map(|s| s.to_ascii_lowercase()).collect(),
+                m_info.sql_name.to_ascii_lowercase(),
+            );
+            if !seen_open.insert(dedup_key) {
+                continue;
+            }
+            let mut conds = vec![
+                format!("no r1.{}", m_info.alloy_name),
+                format!("no r2.{}", m_info.alloy_name),
+            ];
+            for k in &k_infos {
+                conds.push(format!("some r1.{}", k.alloy_name));
+                conds.push(format!("r1.{} = r2.{}", k.alloy_name, k.alloy_name));
+            }
+            let key_desc = if key_names.len() == 1 {
+                format!("`{}`", key_names[0])
+            } else {
+                format!("`({})`", key_names.join(", "))
+            };
+            push(
+                table,
+                Some(m_info.sql_name.clone()),
+                key_names,
+                "at_most_one_open",
+                format!(
+                    "At most one row of `{table}` per {key_desc} has `{}` unset.",
+                    m_info.sql_name
+                ),
+                format!(
+                    "always (all disj r1, r2: {a_sig} | not ({}))",
+                    conds.join(" and ")
+                ),
+            );
+        }
+
         let marker_cols: Vec<&SqlColInfo> = cols
             .iter()
             .filter(|c| !c.not_null && (cols.len() <= 6 || looks_like_end_marker(&c.sql_name)))
             .collect();
         let key_cols: Vec<&SqlColInfo> = cols
             .iter()
-            .filter(|c| !c.primary_key && !c.unique)
+            .filter(|c| !(pk_count == 1 && c.primary_key) && !c.unique)
             .collect();
         for m in &marker_cols {
             for k in &key_cols {
                 if m.sql_name == k.sql_name {
                     continue;
                 }
+                let dedup_key = (
+                    vec![k.sql_name.to_ascii_lowercase()],
+                    m.sql_name.to_ascii_lowercase(),
+                );
+                if !seen_open.insert(dedup_key) {
+                    continue;
+                }
                 push(
                     table,
                     Some(m.sql_name.clone()),
-                    Some(k.sql_name.clone()),
+                    vec![k.sql_name.clone()],
                     "at_most_one_open",
                     format!(
                         "At most one row of `{table}` per `{}` has `{}` unset.",
                         k.sql_name, m.sql_name
                     ),
                     format!(
-                        "always (all disj r1, r2: {a_sig} | (no r1.{} and no r2.{} and some r1.{}) implies r1.{} != r2.{})",
+                        "always (all disj r1, r2: {a_sig} | not (no r1.{} and no r2.{} and some r1.{} and r1.{} = r2.{}))",
                         m.alloy_name, m.alloy_name, k.alloy_name, k.alloy_name, k.alloy_name
                     ),
                 );
@@ -293,7 +364,30 @@ fn generate_candidates(imp: &elinvar_als::SqlImport, target_tables: &[String]) -
     out
 }
 
-/// Discovers and proves schema invariants by k-induction (N27).
+fn append_candidates(
+    base_model: &str,
+    extra_als: Option<&str>,
+    candidates: &[Candidate],
+    scope: usize,
+) -> String {
+    let mut combined = base_model.to_string();
+    if let Some(extra) = extra_als
+        && !extra.trim().is_empty()
+    {
+        combined.push('\n');
+        combined.push_str(extra);
+        combined.push('\n');
+    }
+    for c in candidates {
+        combined.push_str(&format!(
+            "\nassert {} {{ {} }}\ncheck {} for {}\n",
+            c.name, c.formula, c.name, scope
+        ));
+    }
+    combined
+}
+
+/// Discovers and proves schema invariants by k-induction (N27, B42, B43, W21).
 pub fn discover(
     file: &str,
     sql_text: &str,
@@ -313,6 +407,22 @@ pub fn discover(
         Err(errors) => return error_output("discover", errors),
     };
 
+    // B42: build a matching model WITHOUT `fact StartEmpty` so unsat-core
+    // explanation of inductively proved invariants attributes them to the
+    // real triggers/constraints rather than the empty initial state.
+    let imp_no_empty = match elinvar_als::import_sql_with(
+        file,
+        sql_text,
+        &SqlImportOptions::new()
+            .temporal(true)
+            .from_empty(false)
+            .tables(opts.tables.clone())
+            .with_referencing(opts.with_referencing),
+    ) {
+        Ok(i) => i,
+        Err(errors) => return error_output("discover", errors),
+    };
+
     let target_tables: Vec<String> = if opts.tables.is_empty() {
         imp.tables.clone()
     } else {
@@ -324,27 +434,35 @@ pub fn discover(
     };
 
     let candidates = generate_candidates(&imp, &target_tables);
-    let mut combined = imp.model.clone();
-    if let Some(extra) = opts.extra_als.as_deref()
-        && !extra.trim().is_empty()
-    {
-        combined.push('\n');
-        combined.push_str(extra);
-        combined.push('\n');
-    }
-    for c in &candidates {
-        combined.push_str(&format!(
-            "\nassert {} {{ {} }}\ncheck {} for {}\n",
-            c.name, c.formula, c.name, opts.scope
-        ));
-    }
+    let combined = append_candidates(
+        &imp.model,
+        opts.extra_als.as_deref(),
+        &candidates,
+        opts.scope,
+    );
+    let combined_no_empty = append_candidates(
+        &imp_no_empty.model,
+        opts.extra_als.as_deref(),
+        &candidates,
+        opts.scope,
+    );
 
     let model = match elinvar_als::read(file, &combined) {
         Ok(m) => m,
         Err(errors) => return error_output("discover", errors),
     };
+    let explain_model = match elinvar_als::read(file, &combined_no_empty) {
+        Ok(m) => m,
+        Err(errors) => return error_output("discover", errors),
+    };
 
     let spec_by_name: BTreeMap<&str, &elinvar_als::CommandSpec> = model
+        .commands
+        .iter()
+        .filter(|c| c.check)
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let explain_spec_by_name: BTreeMap<&str, &elinvar_als::CommandSpec> = explain_model
         .commands
         .iter()
         .filter(|c| c.check)
@@ -363,6 +481,7 @@ pub fn discover(
     let mut unique_cols: BTreeSet<(String, String)> = BTreeSet::new();
 
     let mut proved = Vec::new();
+    let mut rejected = Vec::new();
     let mut candidates_checked = 0usize;
     let mut candidates_unfinished = 0usize;
 
@@ -383,13 +502,15 @@ pub fn discover(
             {
                 continue;
             }
-            if cand.kind == "never_cleared" && immutable_once_cols.contains(&key) {
+            if matches!(cand.kind, "never_cleared" | "non_decreasing")
+                && immutable_once_cols.contains(&key)
+            {
                 continue;
             }
         }
         if cand.kind == "at_most_one_open"
-            && let Some(kcol) = &cand.key_column
-            && unique_cols.contains(&(cand.table.clone(), kcol.clone()))
+            && cand.key_columns.len() == 1
+            && unique_cols.contains(&(cand.table.clone(), cand.key_columns[0].clone()))
         {
             continue;
         }
@@ -418,11 +539,12 @@ pub fn discover(
 
         candidates_checked += 1;
         // `by_induction(1)` proves for any number of steps without depending on `steps`.
-        // Keeping `steps(2)` ensures non-inductive candidates fall back and finish quickly.
+        // Keeping `steps(3)` catches short counterexamples (like insert -> update -> delete)
+        // cleanly for `--show-rejected` (W21) while staying fast.
         let rep = model
             .command(spec)
             .scope(opts.scope)
-            .steps(2)
+            .steps(3)
             .by_induction(1)
             .budget(cand_budget)
             .report();
@@ -454,7 +576,9 @@ pub fn discover(
                     _ => {}
                 }
 
-                // Extract the minimal unsat core (N14) naming the triggers/rules it rests on.
+                // B42: extract the minimal unsat core WITHOUT `fact StartEmpty` first so
+                // transition and constraint invariants name the real triggers/indexes they
+                // rest on rather than the empty initial state.
                 let mut explain_budget =
                     Budget::conflicts(per_cand_conflicts.min(EXPLAIN_CAP_CONFLICTS));
                 if let Some(d) = deadline {
@@ -464,16 +588,28 @@ pub fn discover(
                         explain_budget = explain_budget.with_time(Duration::ZERO);
                     }
                 }
-                let rules = model
-                    .command(spec)
-                    .scope(opts.scope)
-                    .steps(2)
-                    .budget(explain_budget)
-                    .explain_holds()
-                    .ok()
-                    .flatten()
-                    .map(|core| core.used)
-                    .unwrap_or_default();
+                let rules = if cand.kind != "never_populated"
+                    && let Some(&exp_spec) = explain_spec_by_name.get(cand.name.as_str())
+                    && let Ok(Some(core)) = explain_model
+                        .command(exp_spec)
+                        .scope(opts.scope)
+                        .steps(2)
+                        .budget(explain_budget)
+                        .explain_holds()
+                {
+                    core.used
+                } else {
+                    model
+                        .command(spec)
+                        .scope(opts.scope)
+                        .steps(3)
+                        .budget(explain_budget)
+                        .explain_holds()
+                        .ok()
+                        .flatten()
+                        .map(|core| core.used)
+                        .unwrap_or_default()
+                };
 
                 proved.push(json!({
                     "table": cand.table,
@@ -487,7 +623,30 @@ pub fn discover(
             Some(Verdict::Unknown) => {
                 candidates_unfinished += 1;
             }
-            _ => {}
+            Some(Verdict::Counterexample) => {
+                let cx = story_brief(&rep);
+                rejected.push(json!({
+                    "table": cand.table,
+                    "column": cand.column,
+                    "kind": cand.kind,
+                    "sentence": cand.sentence,
+                    "formula": cand.formula,
+                    "reason": "counterexample",
+                    "counterexample": cx,
+                }));
+            }
+            _ => {
+                let note = rep.note.clone();
+                rejected.push(json!({
+                    "table": cand.table,
+                    "column": cand.column,
+                    "kind": cand.kind,
+                    "sentence": cand.sentence,
+                    "formula": cand.formula,
+                    "reason": "not_inductive",
+                    "counterexample": note,
+                }));
+            }
         }
     }
 
@@ -530,6 +689,22 @@ pub fn discover(
         }
     }
 
+    if opts.show_rejected && !rejected.is_empty() {
+        story.push_str("\nnot proved:\n");
+        for item in &rejected {
+            let sent = item["sentence"].as_str().unwrap_or("");
+            let reason = item["reason"].as_str().unwrap_or("");
+            story.push_str(&format!("  - [{reason}] {sent}\n"));
+            if let Some(cx) = item["counterexample"].as_str() {
+                for line in cx.lines().take(12) {
+                    if !line.trim().is_empty() {
+                        story.push_str(&format!("      {line}\n"));
+                    }
+                }
+            }
+        }
+    }
+
     let status = if candidates_unfinished > 0 { 2 } else { 0 };
     Output {
         json: json!({
@@ -541,6 +716,7 @@ pub fn discover(
             "candidates_unfinished": candidates_unfinished,
             "unread_rules": unread_rules,
             "invariants": proved,
+            "rejected": rejected,
             "story": story,
         }),
         text: story,
