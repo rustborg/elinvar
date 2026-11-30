@@ -11,7 +11,7 @@ machine-readable JSON output, or `--help` for full flag details.
 | `elinvar run FILE [NAME]` | Find a valid example instance for a `run` command |
 | `elinvar tests FILE` | Generate step reachability and per-guard refusal tests |
 | `elinvar accepts FILE TRACE` | Check whether a model allows a trace JSON or SQL DML script |
-| `elinvar fuzz FILE --against CMD` | Run seeded random SQL scripts on both a real database and the model |
+| `elinvar fuzz FILE --against CMD` | Run dependency-ordered seeded SQL scripts on both a real database and the model (`--require-coverage`) |
 | `elinvar discover FILE` | Discover and prove common invariants of a SQL schema by induction |
 | `elinvar audit FILE --data DUMP` | Check table rules and single-state promises directly on a SQL dump (no solver) |
 | `elinvar ci [MANIFEST]` | Run a repository manifest under one timeout (Markdown, JUnit, SARIF, JSON) |

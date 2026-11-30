@@ -30,6 +30,34 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every ninth-pass item in `ISSUES.md` (`B52`-`B54`, `W25`, `W26`):
+  - `B53`: propagated the integer bitwidth computed by `import` (`SqlImport::bitwidth`)
+    through `ReadOptions::default_bitwidth` into `check`, `run`, `diff`, `diff --of`,
+    `tests`, `discover`, and `ci` on `.sql` files so literals such as `age BETWEEN 13 AND 18`
+    never silently wrap at 4 bits.
+  - `B54`: kept `SqlDateFn` evaluation millisecond-fast on column date shifts by shifting
+    only real date-string column values and skipping redundant re-evaluation of synthetic
+    `SqlDateFn` monotonicity facts when constructed directly, and enforced `--timeout`
+    between DB/model steps and during shrinking in `fuzz`.
+  - `B52`: built `fuzz` scripts in foreign-key dependency order with CHECK-valid setup
+    rows (integer bounds/lists, same-table column order and distinctness, non-cyclic
+    trigger-read soft prerequisites, `ON DELETE CASCADE`/`SET NULL` tracking), biased
+    post-setup mutations toward trigger columns and unfired rules, normalized check rule
+    names in `rules_never_fired`, and added `fuzz --require-coverage` (exit `2` if any
+    table gets 0 rows or any read rule never fires).
+  - `W25`: sped up schema `diff` and `discover` on large schemas via exact one-step
+    transition reduction and syntactic arm-implication folding in `diff`, iterative scope
+    probing (`1 -> 2 -> scope`), parallel `OnlyInOld`/`OnlyInNew` solving, COI inside
+    `try_inductive`, `explain_holds`, and `holds_warnings`, zero-SAT lower-bound and
+    connected-component dropped-COI witnesses, unused-signature fast-skip in `shrink_with`,
+    linear adjacent-step `SqlDateFn_monotone` over `Int`, and parallel candidate chains
+    in `discover`.
+  - `W26`: read simple text-shape `CHECK` constraints (`GLOB`, `NOT GLOB`, `length`,
+    `length(trim(...))`, `lower`, `upper`, `trim`) as allowed-subset signatures in Alloy
+    (`import`, `check`, `diff`) and evaluated them directly against concrete strings in
+    `accepts`, `audit`, and `fuzz` (`eval_sql_text_check`), while preserving sample-string
+    synthesis for `tests --sql`, `render --sql`, and `fuzz`.
+
 - 2026-11-30: closed every eighth-pass item in `ISSUES.md` (`B47`-`B51`, `N30`,
   `N33`, `W22`-`W24`):
   - `B47`, `B48`: replaced fixed-scope bounds construction in `accepts`, `fuzz`,

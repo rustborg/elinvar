@@ -44,10 +44,12 @@ reading them one at a time does not find.
    `elinvar render result.json --sql` (with optional `--values table.col=v1,v2`), or
    draw a model's signatures and steps with `elinvar render model.als --mermaid`.
 4. Verify and explore SQL schemas end to end:
-   - `elinvar fuzz schema.sql --against sqlite3` runs seeded random SQL scripts on both
-     the real database and Elinvar's model, reporting per-side allowed/refused counts,
-     per-table inserts, rule refusals, and rules that never fired, counting unread-rule
-     refusals separately, and shrinking the first unexplained disagreement.
+   - `elinvar fuzz schema.sql --against sqlite3 [--require-coverage]` runs seeded
+     dependency-ordered SQL scripts on both the real database and Elinvar's model,
+     reporting per-side allowed/refused counts, per-table inserts, rule refusals, and
+     rules that never fired (exiting `2` with `--require-coverage` if any table got 0
+     rows or any read rule never fired), counting unread-rule refusals separately, and
+     shrinking the first unexplained disagreement.
    - `elinvar discover schema.sql [--show-rejected]` discovers and proves common
      invariants by induction (append-only rows, FK delete protection, immutable /
      set-once columns, uniqueness, composite at-most-one-open row) in plain English with

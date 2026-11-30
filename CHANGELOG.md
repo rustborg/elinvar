@@ -17,16 +17,18 @@ All notable changes to Elinvar are documented in this file.
   lasso-trace unrolling for future and past temporal formulas, k-induction
   proofs for both state invariants and 1-step transition invariants
   (`by induction [k] [using Q]`, `Verdict::Proved`, `prove_by_induction`), sound cone-of-influence
-  reduction (including constant-relation isolation and diff-aware frame
-  stripping), `run` and `check` with `holds` vs `vacuous` vs `unknown`,
+  reduction (including constant-relation isolation, diff-aware frame stripping,
+  zero-SAT lower-bound and connected-component dropped witnesses, and COI inside
+  k-induction, `explain_holds`, and `holds_warnings`), `run` and `check` with `holds` vs `vacuous` vs `unknown`,
   globally minimal budgeted unsatisfiable core extraction (`explain_holds`,
   down to individual step guards), deterministic counterexample shrinking with
-  witness reporting (`broken_witness`), plain-text and compact (`--brief`)
+  unused-signature fast-skip and witness reporting (`broken_witness`), plain-text and compact (`--brief`)
   stories, model-based test generation (`generate_tests` /
   `generate_tests_with` / `generate_tests_for_tables` with witness `args`,
   trigger-aware SQL rendering, table filtering, and `not_reached` distinguished
-  from proved `dead_step` / `unreachable_guard`), design and function diff
-  (`diff_models`, `diff_functions`), Graphviz DOT, Mermaid, model-structure,
+  from proved `dead_step` / `unreachable_guard`), parallel design and function diff
+  (`diff_models`, `diff_functions`, with one-step transition reduction, syntactic
+  arm implication, and iterative scope probing), Graphviz DOT, Mermaid, model-structure,
   and executable SQL replay rendering (`render_instance`, `render_trace`,
   `render_states`, `render_report`, `render_model`), structured versioned JSON
   results (`docs/schema/result-v1.json`), scope/step validation
@@ -43,7 +45,9 @@ All notable changes to Elinvar are documented in this file.
   `model.trivial_holds`, `model.vacuous_premise`), and SQL DDL schema import
   (`import_sql`, `import_sql_with`, `import_sql_pair`, `changed_sql_tables`,
   `diff_sql_plan`) supporting 3-valued
-  `CHECK` constraints, column `DEFAULT` literals, composite foreign keys,
+  `CHECK` constraints (including `GLOB`, `length`, `length(trim(...))`, `lower`,
+  `upper`, and `trim` text-shape checks via `eval_sql_text_check`), automatic
+  schema integer bitwidth propagation (`SqlImport::bitwidth`), column `DEFAULT` literals, composite foreign keys,
   partial unique indexes, `CREATE TYPE ... AS ENUM`, `ALTER TABLE` migrations
   (`ADD COLUMN`, `ADD CONSTRAINT`, `RENAME`, `DROP`, `ALTER COLUMN`, `ONLY`),
   `DROP TRIGGER`/`INDEX`/`TABLE`, `pg_dump` DDL dialect (`::type` casts,
@@ -71,11 +75,11 @@ All notable changes to Elinvar are documented in this file.
   `AFTER` triggers, FK validation, `DEFAULT`
   application, closed enum checks, `SET` arithmetic, `BEFORE UPDATE OF` no-op
   triggers, unread-rule warnings, `sql.script` errors, rollback on refusal, and
-  line/guard pinpointing), `fuzz` (seeded differential SQL testing via
+  line/guard pinpointing), `fuzz` (dependency-ordered, CHECK-aware seeded differential SQL testing via
   `--against CMD` against `sqlite3`, `psql`, or custom runners with greedy
-  shrinking, `explained_by_unread` accounting, per-table/per-rule coverage
-  reporting, and `sql.database` errors),
-  `discover` (fast induction-only discovery of proved SQL schema invariants in plain
+  shrinking, `--require-coverage`, `explained_by_unread` accounting, per-table/per-rule coverage
+  reporting, tight `--timeout` enforcement, and `sql.database` errors),
+  `discover` (parallel COI-accelerated induction-only discovery of proved SQL schema invariants in plain
   English with `StartEmpty`-free supporting rules, composite partial-unique
   invariants, and `--show-rejected` counterexamples), `audit` (direct
   single-state SQL dump and promise verification with real calendar dates and
