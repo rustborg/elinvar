@@ -260,6 +260,8 @@ fn mcp_session() {
             "import_sql",
             "render",
             "eval",
+            "tests",
+            "accepts",
             "explain"
         ]
     );
@@ -811,4 +813,150 @@ fn mcp_all_tools_ping_unknown_method_and_replay() {
         elinvar_cli::verbs::replay("m.als", model, "Show", &holds_json),
         Ok(false)
     );
+}
+
+#[test]
+fn n11_tests_n12_accepts_and_n16_run_all() {
+    // N11: `elinvar tests` generates allowed step traces + per-guard refusal tests
+    // and flags dead steps.
+    let model = r#"
+enum Role { School, Family }
+sig Account { role: one Role }
+var sig Released in Account {}
+
+pred release[a: Account] {
+    a.role != School
+    a not in Released
+    Released' = Released + a
+}
+pred dead_step[a: Account] {
+    a in Released
+    a not in Released
+    Released' = Released
+}
+pred noop { Released' = Released }
+
+fact Init { no Released }
+fact Steps { always (noop or (some a: Account | release[a]) or (some a: Account | dead_step[a])) }
+
+assert NoSchoolReleased { always (all a: Released | a.role != School) }
+check NoSchoolReleased for 2 but 3 steps
+"#;
+    let (code, out) = elinvar_stdin(
+        &["tests", "-", "--json", "--scope", "2", "--steps", "3"],
+        model,
+    );
+    // Exit 1 because `dead_step` is a dead step.
+    assert_eq!(code, 1, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(
+        cases
+            .iter()
+            .any(|c| c["kind"] == "allowed" && c["step"] == "release"),
+        "{cases:?}"
+    );
+    assert!(
+        cases
+            .iter()
+            .any(|c| c["kind"] == "refused" && c["step"] == "release"),
+        "{cases:?}"
+    );
+    assert!(
+        v["dead_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "dead_step"),
+        "{v}"
+    );
+
+    // N12 (JSON trace): extract the allowed trace from N11 and verify `accepts` accepts it!
+    let allowed_trace = cases
+        .iter()
+        .find(|c| c["kind"] == "allowed" && c["step"] == "release")
+        .unwrap()["trace"]
+        .clone();
+    let dir = std::env::temp_dir().join(format!("elinvar-n11-n12-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_path = dir.join("access.als");
+    let trace_path = dir.join("trace.json");
+    std::fs::write(&model_path, model).unwrap();
+    std::fs::write(
+        &trace_path,
+        serde_json::to_string_pretty(&allowed_trace).unwrap(),
+    )
+    .unwrap();
+    let (code, acc_out) = elinvar(&[
+        "accepts",
+        model_path.to_str().unwrap(),
+        trace_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{acc_out}");
+    let av: Value = serde_json::from_str(&acc_out).unwrap();
+    assert_eq!(av["allowed"], true);
+    assert_eq!(av["all_checks_hold"], true);
+
+    // N12 (SQL DML script against a SQL schema with a trigger):
+    let schema = r#"
+CREATE TABLE items (
+    id INT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('free', 'paid')),
+    closed INT NOT NULL CHECK (closed IN (0, 1))
+);
+CREATE TRIGGER tr_no_close_paid BEFORE UPDATE OF closed ON items
+WHEN OLD.kind = 'paid' AND NEW.closed = 1
+BEGIN
+    SELECT RAISE(ABORT, 'paid cannot close');
+END;
+"#;
+    let schema_path = dir.join("schema.sql");
+    let ok_sql_path = dir.join("ok.sql");
+    let bad_sql_path = dir.join("bad.sql");
+    std::fs::write(&schema_path, schema).unwrap();
+    std::fs::write(
+        &ok_sql_path,
+        "INSERT INTO items (id, kind, closed) VALUES (1, 'free', 0);\n\
+         UPDATE items SET closed = 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_sql_path,
+        "INSERT INTO items (id, kind, closed) VALUES (1, 'paid', 0);\n\
+         UPDATE items SET closed = 1 WHERE id = 1;\n",
+    )
+    .unwrap();
+
+    let (code_ok, out_ok) = elinvar(&[
+        "accepts",
+        schema_path.to_str().unwrap(),
+        ok_sql_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code_ok, 0, "{out_ok}");
+    let vok: Value = serde_json::from_str(&out_ok).unwrap();
+    assert_eq!(vok["allowed"], true);
+
+    let (code_bad, out_bad) = elinvar(&[
+        "accepts",
+        schema_path.to_str().unwrap(),
+        bad_sql_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code_bad, 1, "{out_bad}");
+    let vbad: Value = serde_json::from_str(&out_bad).unwrap();
+    assert_eq!(vbad["allowed"], false);
+
+    // N16: `elinvar run --all --json --sql` enumerates all instances up to scope.
+    let small = "sig Node {}\nrun All { some Node } for 3\n";
+    let (code, all_out) = elinvar_stdin(&["run", "-", "All", "--all", "--json", "--sql"], small);
+    assert_eq!(code, 0, "{all_out}");
+    let av: Value = serde_json::from_str(&all_out).unwrap();
+    assert_eq!(av["complete"], true);
+    // Up to symmetry breaking, a unary set of 1..=3 atoms has 3 distinct sizes (1, 2, 3).
+    assert_eq!(av["count"], 3, "{av}");
+    assert_eq!(av["sql"].as_array().unwrap().len(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

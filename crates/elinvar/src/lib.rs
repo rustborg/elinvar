@@ -36,18 +36,22 @@ pub mod sat;
 mod skolem;
 mod solve;
 mod symmetry;
+mod tests_gen;
 mod translate;
 
 #[cfg(feature = "bitslice")]
 pub use bitslice::count_bitsliced;
 pub use diff::{DiffReport, DiffVerdict, diff_models, diff_models_with_bitwidth};
 pub use elinvar_logic as logic;
-pub use model::{Action, Command, MODEL_CODES, Model, Ordering, Step, StepGuard, StepSpec};
+pub use model::{
+    Action, Command, InstanceIter, MODEL_CODES, Model, Ordering, Step, StepGuard, StepSpec,
+};
 pub use render::{DiagramFormat, render_instance, render_report, render_states, render_trace};
 pub use report::{
     Change, RESULT_SCHEMA, RESULT_VERSION, Report, SHRINK_CONFLICTS, Sizes, StepReport,
     TraceReport, story, story_brief,
 };
+pub use tests_gen::{TestCase, TestKind};
 
 /// The explanation of an error code, from the logic's codes or the
 /// engine's (AGENTS.md law 21).

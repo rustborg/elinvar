@@ -302,6 +302,15 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
     } else if result["instance"].is_object() {
         let i = &result["instance"];
         (&i["atoms"], i, Vec::new(), 0)
+    } else if result["fixed"].is_object() && result["states"].is_array() {
+        (
+            &result["fixed"]["atoms"],
+            &result["fixed"],
+            result["states"].as_array().cloned().unwrap_or_default(),
+            result["loop_to"].as_u64().unwrap_or(0) as usize,
+        )
+    } else if result["atoms"].is_array() && result["relations"].is_array() {
+        (&result["atoms"], result, Vec::new(), 0)
     } else {
         return Err("the result has no instance and no trace".to_string());
     };
@@ -325,6 +334,825 @@ pub fn trace_of(result: &Value, relations: &[Relation]) -> Result<Trace, String>
         .map(|s| instance(&u, s, relations))
         .collect::<Result<Vec<_>, _>>()?;
     Trace::new(fixed, states, loop_to).map_err(|e| e.message)
+}
+
+/// `run --all`: enumerates every non-isomorphic instance or trace up to scope
+/// (N16, R13). With `as_sql = true`, also renders each instance as SQL inserts.
+pub fn run_all(
+    file: &str,
+    text: &str,
+    name: Option<&str>,
+    over: Overrides,
+    as_sql: bool,
+    limit: usize,
+    allow_local_modules: bool,
+) -> Output {
+    let model = match read_model("run", file, text, allow_local_modules) {
+        Ok(m) => m,
+        Err(out) => return out,
+    };
+    let chosen: Vec<_> = model
+        .commands
+        .iter()
+        .filter(|c| !c.check && name.is_none_or(|n| c.name == n))
+        .collect();
+    if chosen.is_empty() {
+        let what = match name {
+            Some(n) => format!("the file has no run command named `{n}`"),
+            None => "the file has no run command".to_string(),
+        };
+        return error_output("run", vec![coded("als.no_command", what)]);
+    }
+    let spec = chosen[0];
+    let mut cmd = model.command(spec);
+    if let Some(k) = over.scope {
+        cmd = cmd.scope(k);
+    }
+    if let Some(n) = over.steps {
+        cmd = cmd.steps(n);
+    }
+    if let Some(b) = over.budget {
+        cmd = cmd.budget(Budget::conflicts(b));
+    }
+    let mut iter = match cmd.iter_instances() {
+        Ok(it) => it,
+        Err(errors) => return error_output("run", errors),
+    };
+    let mut items_json = Vec::new();
+    let mut sql_scripts = Vec::new();
+    let mut text = String::new();
+    let mut truncated = false;
+    for next in iter.by_ref() {
+        if items_json.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let idx = items_json.len() + 1;
+        match next {
+            elinvar::Next::Instance(inst) => {
+                if as_sql {
+                    let s = render_instance(&inst, DiagramFormat::Sql);
+                    sql_scripts.push(s.clone());
+                    text.push_str(&format!("-- instance {idx}\n{s}\n"));
+                } else {
+                    text.push_str(&format!("instance {idx}:\n"));
+                    for (r, ts) in inst.entries() {
+                        if !ts.is_empty() && !r.name().starts_with('$') {
+                            text.push_str(&format!("  {} = {ts}\n", r.name()));
+                        }
+                    }
+                }
+                items_json.push(serde_json::to_value(&inst).unwrap_or(Value::Null));
+            }
+            elinvar::Next::Trace(tr) => {
+                if as_sql {
+                    let s = render_states(tr.fixed(), tr.states(), None, DiagramFormat::Sql);
+                    sql_scripts.push(s.clone());
+                    text.push_str(&format!("-- trace {idx}\n{s}\n"));
+                } else {
+                    text.push_str(&format!(
+                        "trace {idx}: {} state(s), loop to {}\n",
+                        tr.states().len(),
+                        tr.loop_to()
+                    ));
+                }
+                items_json.push(serde_json::to_value(&tr).unwrap_or(Value::Null));
+            }
+            _ => break,
+        }
+    }
+    let complete = !truncated && !iter.hit_budget();
+    let count = items_json.len();
+    let status = if iter.hit_budget() {
+        2
+    } else if count == 0 {
+        1
+    } else {
+        0
+    };
+    let tail = if complete {
+        format!("enumerated all {count} instance(s) for `{}`.\n", spec.name)
+    } else if truncated {
+        format!(
+            "enumerated {count} instance(s) for `{}` (stopped at --limit {limit}).\n",
+            spec.name
+        )
+    } else {
+        format!(
+            "enumerated {count} instance(s) for `{}` (solver budget ran out before finishing).\n",
+            spec.name
+        )
+    };
+    text.push_str(&tail);
+    let mut obj = json!({
+        "elinvar": 1,
+        "command": "run",
+        "name": spec.name,
+        "count": count,
+        "complete": complete,
+        "instances": items_json,
+    });
+    if as_sql {
+        obj["sql"] = json!(sql_scripts);
+    }
+    Output {
+        json: obj,
+        text,
+        status,
+    }
+}
+
+/// `tests`: generates step reachability and per-guard refusal tests from a
+/// model with steps (N11).
+pub fn tests(file: &str, text: &str, over: Overrides, as_sql: bool) -> Output {
+    tests_with_modules(file, text, over, as_sql, true)
+}
+
+/// `tests` on inline model text (stdin or MCP), without reading local modules.
+pub fn tests_inline(file: &str, text: &str, over: Overrides, as_sql: bool) -> Output {
+    tests_with_modules(file, text, over, as_sql, false)
+}
+
+fn tests_with_modules(
+    file: &str,
+    text: &str,
+    over: Overrides,
+    as_sql: bool,
+    allow_local_modules: bool,
+) -> Output {
+    let model = if file.ends_with(".sql") {
+        let imp = match elinvar_als::import_sql_with(
+            file,
+            text,
+            &elinvar_als::SqlImportOptions::new().temporal(true),
+        ) {
+            Ok(i) => i,
+            Err(errors) => return error_output("tests", errors),
+        };
+        match read_model("tests", file, &imp.model, false) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    } else {
+        match read_model("tests", file, text, allow_local_modules) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    };
+    let scope = over.scope.unwrap_or(3);
+    let steps = over.steps.unwrap_or(4);
+    let budget = over.budget.map(Budget::conflicts).unwrap_or_default();
+    let cases = match model.model.generate_tests(scope, steps, budget, as_sql) {
+        Ok(c) => c,
+        Err(errors) => return error_output("tests", errors),
+    };
+    let mut out_text = String::new();
+    let mut dead_steps = Vec::new();
+    let mut unreachable_guards = Vec::new();
+    let mut any_unknown = false;
+    for (idx, c) in cases.iter().enumerate() {
+        let n = idx + 1;
+        match c.kind {
+            elinvar::TestKind::Allowed => {
+                let len = c.trace.as_ref().map_or(0, |t| t.states.len());
+                out_text.push_str(&format!(
+                    "test {n}: ALLOWED  step `{}` ({len} states)\n",
+                    c.step
+                ));
+                if let Some(s) = &c.sql {
+                    out_text.push_str(s);
+                    out_text.push('\n');
+                }
+            }
+            elinvar::TestKind::Refused => {
+                let rule = c.rule.as_deref().unwrap_or("");
+                let len = c.trace.as_ref().map_or(0, |t| t.states.len());
+                out_text.push_str(&format!(
+                    "test {n}: REFUSED  step `{}` by `{rule}` ({len} states)\n",
+                    c.step
+                ));
+                if let Some(s) = &c.sql {
+                    out_text.push_str(s);
+                    out_text.push('\n');
+                }
+            }
+            elinvar::TestKind::DeadStep => {
+                dead_steps.push(c.step.clone());
+                out_text.push_str(&format!(
+                    "test {n}: DEAD STEP  `{}` ({})\n",
+                    c.step,
+                    c.note.as_deref().unwrap_or("unreachable")
+                ));
+            }
+            elinvar::TestKind::UnreachableGuard => {
+                let rule = c.rule.as_deref().unwrap_or("");
+                unreachable_guards.push(format!("{}: `{rule}`", c.step));
+                out_text.push_str(&format!(
+                    "test {n}: UNREACHABLE GUARD  `{}`: `{rule}` ({})\n",
+                    c.step,
+                    c.note.as_deref().unwrap_or("never decides")
+                ));
+            }
+            elinvar::TestKind::Unknown => {
+                any_unknown = true;
+                out_text.push_str(&format!(
+                    "test {n}: UNKNOWN  step `{}` ({})\n",
+                    c.step,
+                    c.note.as_deref().unwrap_or("budget ran out")
+                ));
+            }
+            _ => {}
+        }
+    }
+    if cases.is_empty() {
+        out_text.push_str("no step predicates found in model.\n");
+    }
+    let status = if any_unknown {
+        2
+    } else if !dead_steps.is_empty() || !unreachable_guards.is_empty() {
+        1
+    } else {
+        0
+    };
+    let json = json!({
+        "elinvar": 1,
+        "command": "tests",
+        "scope": scope,
+        "steps": steps,
+        "cases": cases,
+        "dead_steps": dead_steps,
+        "unreachable_guards": unreachable_guards,
+    });
+    Output {
+        json,
+        text: out_text,
+        status,
+    }
+}
+
+/// `accepts`: checks whether a trace JSON or SQL DML script is allowed by the
+/// model and whether every `check` promise holds along it (N12).
+pub fn accepts(file: &str, text: &str, trace_text: &str) -> Output {
+    accepts_with_modules(file, text, trace_text, true)
+}
+
+/// `accepts` on inline model text (stdin or MCP), without reading local modules.
+pub fn accepts_inline(file: &str, text: &str, trace_text: &str) -> Output {
+    accepts_with_modules(file, text, trace_text, false)
+}
+
+fn accepts_with_modules(
+    file: &str,
+    text: &str,
+    trace_text: &str,
+    allow_local_modules: bool,
+) -> Output {
+    let model = if file.ends_with(".sql") {
+        let imp = match elinvar_als::import_sql_with(
+            file,
+            text,
+            &elinvar_als::SqlImportOptions::new().temporal(true),
+        ) {
+            Ok(i) => i,
+            Err(errors) => return error_output("accepts", errors),
+        };
+        match read_model("accepts", file, &imp.model, false) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    } else {
+        match read_model("accepts", file, text, allow_local_modules) {
+            Ok(m) => m,
+            Err(out) => return out,
+        }
+    };
+    let relations = model.model.relations();
+    let trimmed = trace_text.trim();
+    let trace = if trimmed.starts_with('{') {
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => return eval_error(format!("trace JSON could not be parsed: {e}")),
+        };
+        match trace_of(&val, &relations) {
+            Ok(t) => t,
+            Err(m) => return eval_error(m),
+        }
+    } else {
+        match sql_script_to_trace(&model, trimmed) {
+            Ok(t) => t,
+            Err(m) => return eval_error(m),
+        }
+    };
+
+    let mut failed_rules = Vec::new();
+    for (rname, rformula) in model.model.all_facts_named() {
+        match elinvar::logic::evaluate_trace(&trace, &rformula) {
+            Ok(true) => {}
+            Ok(false) => failed_rules.push(rname),
+            Err(errors) => return error_output("accepts", errors),
+        }
+    }
+    let allowed = failed_rules.is_empty();
+
+    let mut checks_json = Vec::new();
+    let mut all_checks_hold = true;
+    let mut out_text = String::new();
+    if allowed {
+        out_text.push_str(&format!(
+            "accepts: ALLOWED ({} state(s))\n",
+            trace.states().len()
+        ));
+    } else {
+        out_text.push_str(&format!(
+            "accepts: REFUSED ({} state(s))\n  failed rules: {}\n",
+            trace.states().len(),
+            failed_rules.join(", ")
+        ));
+    }
+    for spec in &model.commands {
+        if !spec.check {
+            continue;
+        }
+        let cmd = model.command(spec);
+        match elinvar::logic::evaluate_trace(&trace, cmd.formula()) {
+            Ok(holds) => {
+                if !holds {
+                    all_checks_hold = false;
+                }
+                let word = if holds { "holds" } else { "BROKEN" };
+                out_text.push_str(&format!("  check {}: {word}\n", spec.name));
+                checks_json.push(json!({ "name": spec.name, "holds": holds }));
+            }
+            Err(errors) => return error_output("accepts", errors),
+        }
+    }
+    let status = if allowed && all_checks_hold { 0 } else { 1 };
+    let json = json!({
+        "elinvar": 1,
+        "command": "accepts",
+        "allowed": allowed,
+        "failed_rules": failed_rules,
+        "checks": checks_json,
+        "all_checks_hold": all_checks_hold,
+    });
+    Output {
+        json,
+        text: out_text,
+        status,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DmlVal {
+    Null,
+    Int(i64),
+    Str(String),
+    Bool(bool),
+}
+
+fn parse_dml_val(raw: &str) -> DmlVal {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("null") {
+        DmlVal::Null
+    } else if t.eq_ignore_ascii_case("true") {
+        DmlVal::Bool(true)
+    } else if t.eq_ignore_ascii_case("false") {
+        DmlVal::Bool(false)
+    } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        DmlVal::Str(t[1..t.len() - 1].replace("''", "'"))
+    } else if let Ok(n) = t.parse::<i64>() {
+        DmlVal::Int(n)
+    } else {
+        DmlVal::Str(t.trim_matches('"').to_string())
+    }
+}
+
+fn split_csv_values(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_str {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().expect("peeked"));
+                } else {
+                    in_str = false;
+                }
+            }
+        } else if c == '\'' {
+            in_str = true;
+            cur.push(c);
+        } else if c == ',' {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Parses a SQL DML script (`INSERT INTO`, `UPDATE ... SET`, `DELETE FROM`)
+/// into a `Trace` over a `--temporal` SQL-imported Alloy model (N12).
+fn sql_script_to_trace(model: &AlsModel, script: &str) -> Result<Trace, String> {
+    use std::collections::BTreeMap;
+
+    // Strip `-- ...` line comments and split on `;`.
+    let cleaned: String = script
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stmts: Vec<String> = cleaned
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if stmts.is_empty() {
+        return Err(
+            "SQL trace script contains no INSERT, UPDATE, or DELETE statements".to_string(),
+        );
+    }
+
+    // Track per-table active rows: table_lower -> Vec<(atom_name, BTreeMap<col_lower, DmlVal>)>
+    type Row = (String, BTreeMap<String, DmlVal>);
+    let mut state: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let mut next_row_id: BTreeMap<String, usize> = BTreeMap::new();
+    let mut snapshots: Vec<BTreeMap<String, Vec<Row>>> = vec![state.clone()];
+
+    for stmt in &stmts {
+        let up = stmt.to_ascii_uppercase();
+        if up.starts_with("INSERT") {
+            let after_into = stmt
+                .split_once("INTO")
+                .or_else(|| stmt.split_once("into"))
+                .map(|(_, r)| r.trim())
+                .ok_or_else(|| format!("malformed INSERT statement: `{stmt}`"))?;
+            let (before_vals, vals_part) = after_into
+                .split_once("VALUES")
+                .or_else(|| after_into.split_once("values"))
+                .ok_or_else(|| format!("INSERT is missing VALUES: `{stmt}`"))?;
+            let (tname, cols) = if let Some((tn, rest)) = before_vals.split_once('(') {
+                let clist = rest
+                    .trim()
+                    .trim_end_matches(')')
+                    .split(',')
+                    .map(|c| c.trim().trim_matches('"').to_ascii_lowercase())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>();
+                (tn.trim().trim_matches('"').to_ascii_lowercase(), clist)
+            } else {
+                return Err(format!("INSERT must name its column list: `{stmt}`"));
+            };
+            let vinner = vals_part
+                .trim()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or_else(|| format!("malformed VALUES(...) in `{stmt}`"))?;
+            let vals: Vec<DmlVal> = split_csv_values(vinner)
+                .into_iter()
+                .map(|v| parse_dml_val(&v))
+                .collect();
+            if cols.len() != vals.len() {
+                return Err(format!("INSERT column count != VALUES count in `{stmt}`"));
+            }
+            let idx = *next_row_id.entry(tname.clone()).or_insert(0);
+            next_row_id.insert(tname.clone(), idx + 1);
+            let atom = format!("{tname}_row{idx}");
+            let mut row = BTreeMap::new();
+            for (c, v) in cols.into_iter().zip(vals) {
+                row.insert(c, v);
+            }
+            state.entry(tname).or_default().push((atom, row));
+            snapshots.push(state.clone());
+        } else if up.starts_with("UPDATE") {
+            let rest = stmt[6..].trim();
+            let (tname_raw, after_set) = rest
+                .split_once("SET")
+                .or_else(|| rest.split_once("set"))
+                .ok_or_else(|| format!("UPDATE is missing SET: `{stmt}`"))?;
+            let tname = tname_raw.trim().trim_matches('"').to_ascii_lowercase();
+            let (set_part, where_part) = after_set
+                .split_once("WHERE")
+                .or_else(|| after_set.split_once("where"))
+                .map_or((after_set.trim(), None), |(a, b)| {
+                    (a.trim(), Some(b.trim()))
+                });
+            let assigns: Vec<(String, DmlVal)> = split_csv_values(set_part)
+                .into_iter()
+                .map(|a| {
+                    let (k, v) = a
+                        .split_once('=')
+                        .ok_or_else(|| format!("malformed SET assignment `{a}`"))?;
+                    Ok((
+                        k.trim().trim_matches('"').to_ascii_lowercase(),
+                        parse_dml_val(v),
+                    ))
+                })
+                .collect::<Result<_, String>>()?;
+            let filters = parse_simple_where(where_part)?;
+            if let Some(rows) = state.get_mut(&tname) {
+                for (_, row) in rows.iter_mut() {
+                    if row_matches(row, &filters) {
+                        for (k, v) in &assigns {
+                            row.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            snapshots.push(state.clone());
+        } else if up.starts_with("DELETE") {
+            let after_from = stmt
+                .split_once("FROM")
+                .or_else(|| stmt.split_once("from"))
+                .map(|(_, r)| r.trim())
+                .ok_or_else(|| format!("DELETE is missing FROM: `{stmt}`"))?;
+            let (tname_raw, where_part) = after_from
+                .split_once("WHERE")
+                .or_else(|| after_from.split_once("where"))
+                .map_or((after_from.trim(), None), |(a, b)| {
+                    (a.trim(), Some(b.trim()))
+                });
+            let tname = tname_raw.trim().trim_matches('"').to_ascii_lowercase();
+            let filters = parse_simple_where(where_part)?;
+            if let Some(rows) = state.get_mut(&tname) {
+                rows.retain(|(_, row)| !row_matches(row, &filters));
+            }
+            snapshots.push(state.clone());
+        } else {
+            return Err(format!(
+                "unsupported SQL trace statement (expected INSERT, UPDATE, or DELETE): `{stmt}`"
+            ));
+        }
+    }
+
+    // Build bounds large enough to cover all rows created by the script.
+    let max_rows = next_row_id.values().copied().max().unwrap_or(1).max(3);
+    let mut base_cmd = model
+        .model
+        .run(&elinvar::logic::Formula::truth())
+        .scope(max_rows);
+    if let Some(bw) = model.commands.iter().filter_map(|c| c.bitwidth()).max() {
+        base_cmd = base_cmd.bitwidth(bw);
+    }
+    let bounds = base_cmd.bounds().map_err(|es| {
+        es.into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    let u = bounds.universe();
+    let relations = model.model.relations();
+
+    // Populate fixed relations from bounds (full pool sigs, enum singletons, Int, orderings).
+    let mut fixed = Instance::new(u);
+    let mut enum_by_suffix: BTreeMap<String, String> = BTreeMap::new();
+    for rel in &relations {
+        if rel.is_changing() {
+            continue;
+        }
+        let rname = rel.name();
+        if let Some(lo) = bounds.lower(rel)
+            && !lo.is_empty()
+        {
+            fixed.set(rel, lo.clone()).map_err(|e| e.message)?;
+            if lo.len() == 1
+                && rel.arity() == 1
+                && let Some(idx) = lo.indices().next()
+                && let Some(aname) = u.atom(idx as usize)
+            {
+                enum_by_suffix.insert(rname.to_ascii_lowercase(), aname.to_string());
+            }
+        } else if let Some(up) = bounds.upper(rel) {
+            fixed.set(rel, up.clone()).map_err(|e| e.message)?;
+            if up.len() == 1
+                && rel.arity() == 1
+                && let Some(idx) = up.indices().next()
+                && let Some(aname) = u.atom(idx as usize)
+            {
+                enum_by_suffix.insert(rname.to_ascii_lowercase(), aname.to_string());
+            }
+        }
+    }
+
+    // Map (table_lower, pk_val) -> row atom for resolving FK references.
+    let mut domain_alloc: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut domain_next: BTreeMap<String, usize> = BTreeMap::new();
+
+    let mut trace_states = Vec::with_capacity(snapshots.len());
+    for snap in &snapshots {
+        let mut st = Instance::new(u);
+        // First collect active row atoms per table.
+        let mut active_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for (tname, rows) in snap {
+            let atoms: Vec<&str> = rows.iter().map(|(a, _)| a.as_str()).collect();
+            active_by_table.insert(tname.clone(), atoms);
+        }
+        for rel in &relations {
+            if !rel.is_changing() {
+                continue;
+            }
+            let rname_low = rel.name().to_ascii_lowercase();
+            if rel.arity() == 1 {
+                let atoms = active_by_table.get(&rname_low).cloned().unwrap_or_default();
+                let refs: Vec<&[&str]> = atoms.iter().map(std::slice::from_ref).collect();
+                let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
+                st.set(rel, ts).map_err(|e| e.message)?;
+            } else if rel.arity() == 2 {
+                // Match this changing field to its owner table by checking which
+                // table's row atoms appear in the field's upper bound domain.
+                let Some(up) = bounds.upper(rel) else {
+                    continue;
+                };
+                let n = u.size() as u64;
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for (tname, rows) in snap {
+                    for (row_atom, cols) in rows {
+                        let Some(val) = cols.get(&rname_low) else {
+                            continue;
+                        };
+                        if matches!(val, DmlVal::Null) {
+                            continue;
+                        }
+                        let Some(r_idx) = u.index_of(row_atom) else {
+                            continue;
+                        };
+                        // Verify `row_atom` is in the domain of `rel`.
+                        let dom_ok = up.indices().any(|flat| flat / n == r_idx as u64);
+                        if !dom_ok {
+                            continue;
+                        }
+                        // Collect range atom candidates for this row from `up`.
+                        let range_atoms: Vec<String> = up
+                            .indices()
+                            .filter(|&flat| flat / n == r_idx as u64)
+                            .filter_map(|flat| u.atom((flat % n) as usize).map(str::to_string))
+                            .collect();
+                        let val_atom = resolve_dml_atom(
+                            tname,
+                            &rname_low,
+                            val,
+                            &range_atoms,
+                            &enum_by_suffix,
+                            snap,
+                            &mut domain_alloc,
+                            &mut domain_next,
+                        )?;
+                        pairs.push((row_atom.clone(), val_atom));
+                    }
+                }
+                let slices: Vec<[&str; 2]> = pairs
+                    .iter()
+                    .map(|(a, b)| [a.as_str(), b.as_str()])
+                    .collect();
+                let refs: Vec<&[&str]> = slices.iter().map(|p| p.as_slice()).collect();
+                let ts = u.tuple_set(2, &refs).map_err(|e| e.message)?;
+                st.set(rel, ts).map_err(|e| e.message)?;
+            }
+        }
+        trace_states.push(st);
+    }
+    let last = trace_states.len().saturating_sub(1);
+    Trace::new(fixed, trace_states, last).map_err(|e| e.message)
+}
+
+fn parse_simple_where(clause: Option<&str>) -> Result<Vec<(String, DmlVal)>, String> {
+    let Some(w) = clause else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in w.split("AND").flat_map(|p| p.split("and")) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (k, v) = p
+            .split_once('=')
+            .ok_or_else(|| format!("unsupported WHERE condition `{p}` in SQL trace"))?;
+        out.push((
+            k.trim().trim_matches('"').to_ascii_lowercase(),
+            parse_dml_val(v),
+        ));
+    }
+    Ok(out)
+}
+
+fn row_matches(
+    row: &std::collections::BTreeMap<String, DmlVal>,
+    filters: &[(String, DmlVal)],
+) -> bool {
+    filters
+        .iter()
+        .all(|(k, v)| row.get(k).is_some_and(|rv| rv == v))
+}
+
+type DmlRow = (String, std::collections::BTreeMap<String, DmlVal>);
+type DmlSnap = std::collections::BTreeMap<String, Vec<DmlRow>>;
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_dml_atom(
+    table: &str,
+    col: &str,
+    val: &DmlVal,
+    range_atoms: &[String],
+    enum_by_suffix: &std::collections::BTreeMap<String, String>,
+    snap: &DmlSnap,
+    domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
+    domain_next: &mut std::collections::BTreeMap<String, usize>,
+) -> Result<String, String> {
+    match val {
+        DmlVal::Int(n) => {
+            let s = n.to_string();
+            if range_atoms.contains(&s) {
+                return Ok(s);
+            }
+            if *n == 0
+                && let Some(a) = enum_by_suffix.get("sqlfalse")
+            {
+                return Ok(a.clone());
+            }
+            if *n == 1
+                && let Some(a) = enum_by_suffix.get("sqltrue")
+            {
+                return Ok(a.clone());
+            }
+            // Match FK integer id against target table rows or domain atoms.
+            if let Some(a) = find_fk_or_domain(val, range_atoms, snap, domain_alloc, domain_next) {
+                return Ok(a);
+            }
+            Err(format!(
+                "integer `{n}` for `{table}.{col}` does not fit the model's bounds"
+            ))
+        }
+        DmlVal::Bool(b) => {
+            let key = if *b { "sqltrue" } else { "sqlfalse" };
+            enum_by_suffix
+                .get(key)
+                .cloned()
+                .ok_or_else(|| format!("boolean `{b}` has no atom in `{table}.{col}`"))
+        }
+        DmlVal::Str(s) => {
+            // Check exact enum/literal singleton `{table}_{col}_{s}`.
+            let clean: String = s
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let key = format!("{table}_{col}_{clean}").to_ascii_lowercase();
+            if let Some(a) = enum_by_suffix.get(&key)
+                && range_atoms.contains(a)
+            {
+                return Ok(a.clone());
+            }
+            // Check if string matches an atom name directly (e.g. `users_row0`).
+            if range_atoms.contains(s) {
+                return Ok(s.clone());
+            }
+            if let Some(a) = find_fk_or_domain(val, range_atoms, snap, domain_alloc, domain_next) {
+                return Ok(a);
+            }
+            Err(format!(
+                "value `{s}` for `{table}.{col}` could not be mapped to an atom"
+            ))
+        }
+        DmlVal::Null => Err("unexpected NULL".to_string()),
+    }
+}
+
+fn find_fk_or_domain(
+    val: &DmlVal,
+    range_atoms: &[String],
+    snap: &DmlSnap,
+    domain_alloc: &mut std::collections::BTreeMap<(String, String), String>,
+    domain_next: &mut std::collections::BTreeMap<String, usize>,
+) -> Option<String> {
+    // 1. Check if any target table row in `snap` has a matching `id` column and is in `range_atoms`.
+    for rows in snap.values() {
+        for (ratom, cols) in rows {
+            if range_atoms.contains(ratom) && cols.get("id") == Some(val) {
+                return Some(ratom.clone());
+            }
+        }
+    }
+    // 2. Otherwise allocate deterministically from the domain's available atoms.
+    let prefix = range_atoms
+        .first()?
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .to_string();
+    let vkey = format!("{val:?}");
+    if let Some(existing) = domain_alloc.get(&(prefix.clone(), vkey.clone())) {
+        return Some(existing.clone());
+    }
+    let idx = *domain_next.entry(prefix.clone()).or_insert(0);
+    let chosen = range_atoms.get(idx)?.clone();
+    domain_next.insert(prefix.clone(), idx + 1);
+    domain_alloc.insert((prefix, vkey), chosen.clone());
+    Some(chosen)
 }
 
 /// `eval`: an expression or formula on a result's instance or trace, at a

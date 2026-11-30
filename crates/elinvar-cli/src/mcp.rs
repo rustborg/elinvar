@@ -141,6 +141,33 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "tests",
+            "description": "Generate step reachability tests and per-guard refusal tests from a model with steps (or a SQL schema).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": { "type": "string", "description": "the Alloy model (or SQL DDL if sql=true)" },
+                    "sql": { "type": "boolean", "description": "render SQL replay scripts for each test case" },
+                    "scope": { "type": "integer", "minimum": 1 },
+                    "steps": { "type": "integer", "minimum": 1 },
+                    "budget": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["model"]
+            }
+        },
+        {
+            "name": "accepts",
+            "description": "Check whether a trace JSON or SQL DML script is allowed by a model and whether every check holds along it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": { "type": "string", "description": "the Alloy model text" },
+                    "trace": { "type": "string", "description": "a trace/result JSON string or SQL DML script" }
+                },
+                "required": ["model", "trace"]
+            }
+        },
+        {
             "name": "explain",
             "description": "Explain an error code, give the result's JSON Schema (schema:result), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
@@ -206,13 +233,37 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
     match name {
         "check" | "run" => {
             let verb = if name == "check" { "check" } else { "run" };
-            Ok(verbs::solve_inline(
-                verb,
-                "model.als",
-                model()?,
-                opt_str(args, "command")?,
-                over,
-            ))
+            if verb == "run" && opt_bool(args, "all")? {
+                Ok(verbs::run_all(
+                    "model.als",
+                    model()?,
+                    opt_str(args, "command")?,
+                    over,
+                    opt_bool(args, "sql")?,
+                    opt_usize(args, "limit")?.unwrap_or(1000),
+                    false,
+                ))
+            } else {
+                Ok(verbs::solve_inline(
+                    verb,
+                    "model.als",
+                    model()?,
+                    opt_str(args, "command")?,
+                    over,
+                ))
+            }
+        }
+        "tests" => Ok(verbs::tests_inline(
+            "model.als",
+            model()?,
+            over,
+            opt_bool(args, "sql")?,
+        )),
+        "accepts" => {
+            let trace = args["trace"]
+                .as_str()
+                .ok_or("`trace` must be a JSON string or SQL DML script")?;
+            Ok(verbs::accepts_inline("model.als", model()?, trace))
         }
         "diff" => {
             let old = args["old_model"]

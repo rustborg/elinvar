@@ -314,7 +314,7 @@ fn difference(a: &TupleSet, b: &TupleSet) -> TupleSet {
     out
 }
 
-fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
+pub(crate) fn trace_report(trace: &Trace, labels: &[StepLabel]) -> TraceReport {
     let states = trace.states();
     let steps = (0..states.len())
         .map(|k| {

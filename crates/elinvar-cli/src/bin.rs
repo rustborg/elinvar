@@ -16,7 +16,9 @@ usage: elinvar <verb> [arguments] [flags]
 
 verbs:
   check FILE [NAME]        run every check command of an Alloy file, or the one named
-  run FILE [NAME]          run every run command, or the one named
+  run FILE [NAME]          run every run command, or the one named (`--all` enumerates all)
+  tests FILE               generate step reachability and per-guard refusal tests from a model
+  accepts FILE TRACE       check whether a model allows a trace JSON or SQL DML script
   diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
   import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
   render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
@@ -64,13 +66,37 @@ flags:
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--json] [--brief] [--scope N] [--steps N] [--budget N]
+    "elinvar run FILE [NAME] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N]
 
 Runs every `run` command of FILE, or only the one named NAME (its label, or the
 predicate it runs), and shows an instance of the facts and the predicate, or says
-there is none up to the scope. Flags as for `elinvar check --help`.
+there is none up to the scope.
+
+With `--all`, enumerates every non-isomorphic instance up to the scope (capped at
+`--limit N`, default 1000). With `--sql`, renders each instance as SQL inserts.
 
 exit status: 0 found; 1 none; 2 unknown; 3 errors.";
+
+const TESTS_HELP: &str =
+    "elinvar tests FILE [--json] [--sql] [--scope N] [--steps N] [--budget N]
+
+Generates step reachability and per-guard refusal tests from a model with steps
+(or a `.sql` schema, imported with `--temporal`):
+  - For each step: the shortest trace in which it fires (or flags it as a dead step).
+  - For each guard condition of each step: the shortest trace where that condition
+    alone refuses the step (or flags it as unreachable / redundant).
+
+With `--sql`, renders each test case as an executable SQL replay script.
+
+exit status: 0 all steps reachable and all guards decide; 1 dead step or unreachable guard; 2 unknown; 3 errors.";
+
+const ACCEPTS_HELP: &str = "elinvar accepts FILE TRACE [--json]
+
+Checks whether TRACE (a result/trace JSON file, or a SQL script of INSERT/UPDATE/DELETE
+statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether every
+`check` promise in FILE holds along it.
+
+exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
 const DIFF_HELP: &str = "elinvar diff OLD NEW [--json] [--scope N] [--steps N] [--budget N]
 
@@ -167,6 +193,8 @@ struct Args {
     temporal: bool,
     tables: Vec<String>,
     only_ruled: bool,
+    all: bool,
+    limit: Option<usize>,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -183,6 +211,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         temporal: false,
         tables: Vec::new(),
         only_ruled: false,
+        all: false,
+        limit: None,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -199,6 +229,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--json" => a.json = true,
             "--explain" => a.over.explain = true,
             "--brief" => a.over.brief = true,
+            "--all" => a.all = true,
+            "--limit" => a.limit = Some(number("--limit")?),
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -281,16 +313,25 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
         ));
     }
     if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())
-        && !matches!(verb, "check" | "run" | "diff")
+        && !matches!(verb, "check" | "run" | "diff" | "tests")
     {
         return Err(format!(
             "`--scope`, `--steps`, and `--budget` are not valid for `{verb}`"
         ));
     }
-    if a.format_set && verb != "render" {
+    if (a.all || a.limit.is_some()) && verb != "run" {
         return Err(format!(
-            "`--format`, `--dot`, `--mermaid`, and `--sql` are only valid for `render`, not `{verb}`"
+            "`--all` and `--limit` are only valid for `run`, not `{verb}`"
         ));
+    }
+    if a.format_set {
+        let sql_on_other =
+            a.format == elinvar::DiagramFormat::Sql && matches!(verb, "tests" | "run");
+        if verb != "render" && !sql_on_other {
+            return Err(format!(
+                "`--format`, `--dot`, `--mermaid`, and `--sql` are not valid for `{verb}`"
+            ));
+        }
     }
     if a.state.is_some() && !matches!(verb, "eval" | "render") {
         return Err(format!(
@@ -330,6 +371,8 @@ fn verb_help(verb: &str) -> Option<&'static str> {
     Some(match verb {
         "check" => CHECK_HELP,
         "run" => RUN_HELP,
+        "tests" => TESTS_HELP,
+        "accepts" => ACCEPTS_HELP,
         "diff" => DIFF_HELP,
         "import" => IMPORT_HELP,
         "render" => RENDER_HELP,
@@ -437,10 +480,52 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
-            let out = if file == "-" {
+            let out = if verb == "run" && a.all {
+                let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
+                verbs::run_all(
+                    display_path(file),
+                    &text,
+                    name,
+                    a.over,
+                    as_sql,
+                    a.limit.unwrap_or(1000),
+                    file != "-",
+                )
+            } else if file == "-" {
                 verbs::solve_inline(verb, display_path(file), &text, name, a.over)
             } else {
                 verbs::solve(verb, display_path(file), &text, name, a.over)
+            };
+            print(&out, a.json)
+        }
+        "tests" => {
+            let [file] = p[..] else {
+                return usage("expected FILE", help, a.json);
+            };
+            let text = match read(file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
+            let out = if file == "-" {
+                verbs::tests_inline(display_path(file), &text, a.over, as_sql)
+            } else {
+                verbs::tests(display_path(file), &text, a.over, as_sql)
+            };
+            print(&out, a.json)
+        }
+        "accepts" => {
+            let [file, trace_file] = p[..] else {
+                return usage("expected FILE and TRACE", help, a.json);
+            };
+            let (text, trace_text) = match read_pair(file, trace_file) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let out = if file == "-" {
+                verbs::accepts_inline(display_path(file), &text, &trace_text)
+            } else {
+                verbs::accepts(display_path(file), &text, &trace_text)
             };
             print(&out, a.json)
         }

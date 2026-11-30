@@ -989,6 +989,27 @@ impl Model {
         &self.step_specs
     }
 
+    /// Every fact of the model paired with its rule label (for `accepts` and
+    /// diagnostic reporting, N12).
+    #[must_use]
+    pub fn all_facts_named(&self) -> Vec<(String, Formula)> {
+        self.named_facts()
+    }
+
+    pub(crate) fn transition_extras_for(&self, fact_name: &str) -> &[Formula] {
+        self.transition_extras
+            .get(fact_name)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn replace_fact(&mut self, fact_name: &str, replacement: Formula) {
+        for (name, f) in &mut self.facts {
+            if name == fact_name {
+                *f = replacement.clone();
+            }
+        }
+    }
+
     /// The sets declared on this model (name, parent name if any, changing).
     #[must_use]
     pub fn set_summaries(&self) -> Vec<(String, Option<String>, bool)> {
@@ -1042,6 +1063,47 @@ impl Model {
             i = parent;
         }
         i
+    }
+}
+
+/// An iterator over every instance (or trace) of a [`Command`] up to symmetry
+/// breaking (N16). Call [`InstanceIter::hit_budget`] after iteration to check
+/// whether enumeration finished completely or stopped at the solver budget.
+#[must_use]
+pub struct InstanceIter {
+    finder: crate::solve::Finder,
+    done: bool,
+    hit_budget: bool,
+}
+
+impl InstanceIter {
+    /// Whether enumeration stopped because the solver budget ran out rather
+    /// than exhausting all instances.
+    #[must_use]
+    pub fn hit_budget(&self) -> bool {
+        self.hit_budget
+    }
+}
+
+impl Iterator for InstanceIter {
+    type Item = crate::solve::Next;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.finder.next_instance() {
+            crate::solve::Next::Done => {
+                self.done = true;
+                None
+            }
+            crate::solve::Next::Unknown => {
+                self.done = true;
+                self.hit_budget = true;
+                None
+            }
+            item => Some(item),
+        }
     }
 }
 
@@ -1674,12 +1736,40 @@ impl<'m> Command<'m> {
         Some((lower.into_iter().collect(), upper.into_iter().collect()))
     }
 
+    /// The command's target formula (predicate for `run`, assertion for `check`).
+    #[must_use]
+    pub fn formula(&self) -> &Formula {
+        &self.formula
+    }
+
     /// Runs the command with the default solver.
     ///
     /// Errors: those of [`Command::bounds`], then every error of the
     /// formulas.
     pub fn solve(&self) -> Result<Outcome, Vec<Error>> {
         self.solve_with(crate::sat::Cdcl::new)
+    }
+
+    /// Returns an iterator over every instance (or trace) of this command up to
+    /// symmetry breaking within its scope (N16, R13). Each item is refereed by
+    /// `elinvar-logic` before being yielded.
+    ///
+    /// Errors: those of [`Command::bounds`], then every error of the formulas.
+    pub fn iter_instances(&self) -> Result<InstanceIter, Vec<Error>> {
+        let bounds = self.bounds()?;
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
+        let formula = if self.is_check {
+            facts.and(&self.formula.not())
+        } else {
+            facts.and(&self.formula)
+        };
+        let finder = crate::solve::Finder::new(&bounds, &formula, &opts)?;
+        Ok(InstanceIter {
+            finder,
+            done: false,
+            hit_budget: false,
+        })
     }
 
     /// Runs the command with a solver built by `make_solver` (R9,
