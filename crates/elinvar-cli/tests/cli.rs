@@ -3624,3 +3624,119 @@ fn discover_cores_partial_unique_and_show_rejected_b42_b43_w21() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_query_parameters_and_cross_table_time_comparisons_b44_b45() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b44_b45_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact B44 + B45 patterns from ISSUES.md:
+    // - named `:take`, `:listener` params, `$1` / `?1` positional params, `SELECT 1 ... LIMIT 1`
+    // - cross-table time comparison `f.since <= s.created_at`
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, closed_at INTEGER);\n\
+         CREATE TABLE takes (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE shares (\n\
+           id INTEGER PRIMARY KEY,\n\
+           take_id INTEGER NOT NULL REFERENCES takes(id),\n\
+           account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           to_account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           created_at INTEGER NOT NULL,\n\
+           ended_at INTEGER\n\
+         );\n\
+         CREATE TABLE followers (\n\
+           id INTEGER PRIMARY KEY,\n\
+           account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           follower_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           since INTEGER NOT NULL,\n\
+           ended_at INTEGER\n\
+         );\n",
+    )
+    .unwrap();
+
+    let queries = dir.join("queries.sql");
+    std::fs::write(
+        &queries,
+        "-- name: can_hear_param\n\
+         SELECT 1 FROM shares s\n\
+         JOIN accounts r ON r.id = s.to_account_id\n\
+         JOIN followers f ON f.account_id = s.account_id AND f.follower_id = r.id\n\
+         WHERE s.take_id = :take AND r.id = :listener\n\
+           AND s.ended_at IS NULL AND r.closed_at IS NULL AND f.ended_at IS NULL\n\
+           AND f.since <= s.created_at\n\
+         LIMIT 1;\n\
+         \n\
+         -- name: can_hear_pairs\n\
+         SELECT s.take_id, f.follower_id FROM shares s\n\
+         JOIN followers f ON f.account_id = s.account_id AND f.follower_id = s.to_account_id\n\
+         WHERE s.ended_at IS NULL AND f.ended_at IS NULL AND f.since <= s.created_at;\n\
+         \n\
+         -- name: by_positional\n\
+         SELECT s.id FROM shares s WHERE s.take_id = $1 AND s.to_account_id = ?2;\n",
+    )
+    .unwrap();
+
+    // 1. `import --temporal --strict --with queries.sql` reads ALL 3 queries cleanly!
+    let (ic, i_out) = elinvar(&[
+        "import",
+        schema.to_str().unwrap(),
+        "--temporal",
+        "--strict",
+        "--with",
+        queries.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ic, 0, "B44/B45 strict import failed: {i_out}");
+    let iv: Value = serde_json::from_str(&i_out).unwrap();
+    assert_eq!(iv["skipped"].as_array().unwrap().len(), 0, "{i_out}");
+    assert_eq!(
+        iv["views"],
+        serde_json::json!(["can_hear_param", "can_hear_pairs", "by_positional"])
+    );
+    let model_text = iv["model"].as_str().unwrap();
+    assert!(
+        model_text.contains("fun can_hear_param[take: takes_row, listener: accounts_row]"),
+        "expected typed parameters on can_hear_param:\n{model_text}"
+    );
+    assert!(
+        model_text.contains("fun by_positional[p1: takes_row, p2: accounts_row]"),
+        "expected typed positional params p1, p2:\n{model_text}"
+    );
+
+    // 2. A promise over the parameterized query runs cleanly with `check --with`.
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert ClosedCannotHear {\n\
+           always (all t: takes, a: accounts | some a.closed_at implies no can_hear_param[t, a])\n\
+         }\n\
+         check ClosedCannotHear for 2 but 2 steps\n",
+    )
+    .unwrap();
+    let (cc, c_out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        queries.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        cc, 0,
+        "B44/B45 check on parameterized query failed: {c_out}"
+    );
+    let cv: Value = serde_json::from_str(&c_out).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{c_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

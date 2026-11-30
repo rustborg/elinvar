@@ -504,7 +504,7 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
             continue;
         }
         let two = src.get(i..i + 2);
-        if let Some(op) = two.filter(|s| matches!(*s, "<=" | ">=" | "<>" | "!=" | "||")) {
+        if let Some(op) = two.filter(|s| matches!(*s, "<=" | ">=" | "<>" | "!=" | "||" | "::")) {
             i += 2;
             col += 2;
             out.push(Spanned {
@@ -867,6 +867,8 @@ enum SqlExpr {
         qual: Option<String>,
         name: String,
     },
+    /// Named or positional query parameter (`:name`, `$name`, `$1`, `?1`, `?`, B44).
+    Param(String),
     Lit(SqlLit),
 }
 
@@ -935,7 +937,7 @@ impl SqlExpr {
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_qualified_new_old(out);
             }
-            SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+            SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
     }
 
@@ -1254,6 +1256,7 @@ struct Parser<'a> {
     pos: usize,
     furthest_pos: usize,
     temporal: bool,
+    anon_param_counter: usize,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
 }
@@ -1888,6 +1891,37 @@ impl<'a> Parser<'a> {
         }
         if let Some(lit) = self.parse_lit() {
             return Some(SqlExpr::Lit(lit));
+        }
+        // B44: query parameters (`:name`, `$name`, `$1`, `?1`, `?`).
+        if self.eat_sym(":") {
+            if let Ok(name) = self.word() {
+                return Some(SqlExpr::Param(name));
+            }
+            return None;
+        }
+        if self.eat_sym("$") {
+            if let Ok(name) = self.word() {
+                return Some(SqlExpr::Param(name));
+            }
+            if let Some(Spanned {
+                tok: Tok::Num(n), ..
+            }) = self.peek().cloned()
+            {
+                self.bump();
+                return Some(SqlExpr::Param(format!("p{n}")));
+            }
+            return None;
+        }
+        if self.eat_sym("?") {
+            if let Some(Spanned {
+                tok: Tok::Num(n), ..
+            }) = self.peek().cloned()
+            {
+                self.bump();
+                return Some(SqlExpr::Param(format!("p{n}")));
+            }
+            self.anon_param_counter += 1;
+            return Some(SqlExpr::Param(format!("p{}", self.anon_param_counter)));
         }
         match self.peek().cloned()? {
             Spanned {
@@ -2727,7 +2761,16 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Reject clauses outside set semantics (GROUP BY, HAVING, ORDER BY, LIMIT, LEFT JOIN).
+        // Allow `LIMIT 1` on existence queries (`SELECT 1 ... LIMIT 1`) since set
+        // semantics (`{1}` iff any matching row exists) are identical.
+        if self.eat_kw("LIMIT") {
+            match self.parse_lit() {
+                Some(SqlLit::Num(1)) => {}
+                _ => return None,
+            }
+        }
+
+        // Reject clauses outside set semantics (GROUP BY, HAVING, ORDER BY, LIMIT > 1, LEFT JOIN).
         if self.is_kw("GROUP")
             || self.is_kw("HAVING")
             || self.is_kw("ORDER")
@@ -2743,6 +2786,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_view_query(&mut self) -> Option<SqlViewQuery> {
+        self.anon_param_counter = 0;
         if !self.eat_kw("SELECT") {
             return None;
         }
@@ -3375,6 +3419,29 @@ struct ResolvedColRef {
     col_idx: usize,
 }
 
+/// Resolved Alloy type of a SQL query parameter (`:name`, `$1`, `?1`, B44).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParamKind {
+    /// Row atom of table `ti` (`T_row` in temporal mode, `T` in static mode).
+    Row(usize),
+    Int,
+    Bool,
+    Ordered(usize),
+    Atom(String),
+}
+
+impl ParamKind {
+    fn alloy_type(&self, tables: &[ResolvedTable], ordered: &[OrderedGroup]) -> String {
+        match self {
+            ParamKind::Row(ti) => tables[*ti].row_sig_name.clone(),
+            ParamKind::Int => "Int".to_string(),
+            ParamKind::Bool => "SqlBool".to_string(),
+            ParamKind::Ordered(gid) => ordered[*gid].sig_name.clone(),
+            ParamKind::Atom(sig) => sig.clone(),
+        }
+    }
+}
+
 struct EmitCtx<'a> {
     tables: &'a [ResolvedTable],
     table_by_lower: &'a BTreeMap<String, usize>,
@@ -3385,6 +3452,8 @@ struct EmitCtx<'a> {
     quals: BTreeMap<String, RowBinding>,
     /// Derived-table column definitions `(alias_lower, col_lower) -> rewritten SqlExpr` (N18).
     derived_cols: BTreeMap<(String, String), SqlExpr>,
+    /// Bound query parameters: lowercase SQL param name -> `(alloy_var, ParamKind)` (B44).
+    params: BTreeMap<String, (String, ParamKind)>,
     /// Whether `EXISTS (SELECT ...)` subqueries are allowed (triggers only).
     allow_exists: bool,
     /// Counter for unique subquery variable names `q1`, `q2`, ...
@@ -3418,6 +3487,7 @@ impl<'a> EmitCtx<'a> {
             default: Some(binding),
             quals,
             derived_cols: BTreeMap::new(),
+            params: BTreeMap::new(),
             allow_exists: false,
             sub_counter: 0,
             int_lits: Vec::new(),
@@ -3519,7 +3589,7 @@ impl<'a> EmitCtx<'a> {
                         cr.binding.col_nonnull(self.tables, cr.col_idx).not()
                     }
                     SqlExpr::Lit(SqlLit::Null) => AlloyF::True,
-                    SqlExpr::Lit(_) => AlloyF::False,
+                    SqlExpr::Lit(_) | SqlExpr::Param(_) => AlloyF::False,
                     other if other.is_boolean_expr() => {
                         let tv = self.emit_tv(other)?;
                         tv.t.not().and(tv.f.not())
@@ -3931,6 +4001,21 @@ impl<'a> EmitCtx<'a> {
             SqlExpr::Lit(SqlLit::Str(_)) => {
                 Err("string literal cannot be used directly as a condition".to_string())
             }
+            SqlExpr::Param(pname) => {
+                let Some((pvar, pkind)) = self.params.get(&pname.to_ascii_lowercase()) else {
+                    return Err(format!("untyped query parameter `:{pname}`"));
+                };
+                if *pkind == ParamKind::Bool {
+                    Ok(Tv {
+                        t: AlloyF::atom(format!("{pvar} = SqlTrue"), None),
+                        f: AlloyF::atom(format!("{pvar} = SqlFalse"), None),
+                    })
+                } else {
+                    Err(format!(
+                        "query parameter `:{pname}` cannot be used directly as a condition"
+                    ))
+                }
+            }
         }
     }
 
@@ -4029,6 +4114,7 @@ impl<'a> EmitCtx<'a> {
             default,
             quals: sub_quals,
             derived_cols: sub_derived,
+            params: self.params.clone(),
             allow_exists: true,
             sub_counter: self.sub_counter,
             int_lits: Vec::new(),
@@ -4407,6 +4493,48 @@ impl<'a> EmitCtx<'a> {
             return Ok((nna, nnb, ct, cf));
         }
 
+        // Col vs Param (or Param vs Col) for parameterized named queries (B44).
+        if let (SqlExpr::Col { qual, name }, SqlExpr::Param(pname)) = (a, b) {
+            return self.emit_col_vs_param(qual, name, norm_op, pname, false);
+        }
+        if let (SqlExpr::Param(pname), SqlExpr::Col { qual, name }) = (a, b) {
+            return self.emit_col_vs_param(qual, name, norm_op, pname, true);
+        }
+        if let (SqlExpr::Param(pa), SqlExpr::Param(pb)) = (a, b) {
+            let (va, ka) = self
+                .params
+                .get(&pa.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| format!("untyped query parameter `:{pa}`"))?;
+            let (vb, kb) = self
+                .params
+                .get(&pb.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| format!("untyped query parameter `:{pb}`"))?;
+            if ka != kb {
+                return Err(format!(
+                    "query parameters `:{pa}` and `:{pb}` have incompatible types"
+                ));
+            }
+            let (ct, cf) = match ka {
+                ParamKind::Int => {
+                    int_cmp_atoms(&format!("int[{va}]"), norm_op, &format!("int[{vb}]"))?
+                }
+                ParamKind::Ordered(gid) => {
+                    ordered_cmp_atoms(&self.ordered[gid].alias, &va, norm_op, &vb)?
+                }
+                ParamKind::Row(_) | ParamKind::Bool | ParamKind::Atom(_) => {
+                    if !is_eq_op {
+                        return Err(format!(
+                            "ordering comparison `{norm_op}` is not supported on parameter `:{pa}`"
+                        ));
+                    }
+                    eq_atoms(&va, &vb, norm_op)
+                }
+            };
+            return Ok((AlloyF::True, AlloyF::True, ct, cf));
+        }
+
         // Col vs Literal (or Literal vs Col).
         if let (SqlExpr::Col { qual, name }, SqlExpr::Lit(lit)) = (a, b) {
             return self.emit_col_vs_lit(qual, name, norm_op, lit, false);
@@ -4486,6 +4614,73 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             other => (acc.to_string(), other.clone()),
+        }
+    }
+
+    fn emit_col_vs_param(
+        &mut self,
+        qual: &Option<String>,
+        name: &str,
+        op: &str,
+        pname: &str,
+        flipped: bool,
+    ) -> Result<(AlloyF, AlloyF, AlloyF, AlloyF), String> {
+        let cr = self.resolve_col(qual, name)?;
+        let nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+        let acc = cr.binding.col_access(self.tables, cr.col_idx);
+        let eff_op = if flipped { flip_op(op) } else { op };
+        let is_eq_op = matches!(eff_op, "=" | "!=");
+        let (pvar, pkind) = self
+            .params
+            .get(&pname.to_ascii_lowercase())
+            .cloned()
+            .ok_or_else(|| format!("untyped query parameter `:{pname}`"))?;
+
+        let t = &self.tables[cr.binding.table_idx];
+        let col = &t.columns[cr.col_idx];
+        // Single-column PK compared against a Row parameter of this table (`r.id = :listener`).
+        if let ParamKind::Row(pti) = pkind {
+            if t.pks.len() == 1 && t.pks[0] == cr.col_idx && pti == cr.binding.table_idx && is_eq_op
+            {
+                let (ct, cf) = eq_atoms(&cr.binding.self_expr(), &pvar, eff_op);
+                return Ok((AlloyF::True, AlloyF::True, ct, cf));
+            }
+            if let ResolvedKind::Ref { target_table, .. } = col.kind
+                && target_table == pti
+                && is_eq_op
+            {
+                let (ct, cf) = eq_atoms(&acc, &pvar, eff_op);
+                return Ok((nn, AlloyF::True, ct, cf));
+            }
+        }
+
+        let (eff_expr, eff_kind) = self.effective_col_expr(&cr, &acc);
+        match (&eff_kind, &pkind) {
+            (ResolvedKind::Int, ParamKind::Int) => {
+                let (ct, cf) =
+                    int_cmp_atoms(&format!("int[{eff_expr}]"), eff_op, &format!("int[{pvar}]"))?;
+                Ok((nn, AlloyF::True, ct, cf))
+            }
+            (ResolvedKind::Ordered(gid), ParamKind::Ordered(pgid)) if gid == pgid => {
+                let (ct, cf) =
+                    ordered_cmp_atoms(&self.ordered[*gid].alias, &eff_expr, eff_op, &pvar)?;
+                Ok((nn, AlloyF::True, ct, cf))
+            }
+            (ResolvedKind::Bool, ParamKind::Bool) if is_eq_op => {
+                let (ct, cf) = eq_atoms(&eff_expr, &pvar, eff_op);
+                Ok((nn, AlloyF::True, ct, cf))
+            }
+            (
+                ResolvedKind::Enum { sig_name, .. } | ResolvedKind::Domain { sig_name, .. },
+                ParamKind::Atom(psig),
+            ) if sig_name == psig && is_eq_op => {
+                let (ct, cf) = eq_atoms(&eff_expr, &pvar, eff_op);
+                Ok((nn, AlloyF::True, ct, cf))
+            }
+            _ => Err(format!(
+                "query parameter `:{pname}` has incompatible type for column `{}`",
+                col.sql_name
+            )),
         }
     }
 
@@ -4839,6 +5034,7 @@ fn rewrite_sql_expr_quals(
                 .map(|e| rewrite_sql_expr_quals(e, remap, default_qual))
                 .collect(),
         ),
+        SqlExpr::Param(p) => SqlExpr::Param(p.clone()),
         SqlExpr::Lit(l) => SqlExpr::Lit(l.clone()),
     }
 }
@@ -5143,7 +5339,7 @@ impl ScanCtx<'_> {
                     self.scan_expr(e, default_ti, quals);
                 }
             }
-            SqlExpr::Col { .. } | SqlExpr::Lit(_) => {}
+            SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
     }
 
@@ -5237,6 +5433,68 @@ impl ScanCtx<'_> {
             }
         }
     }
+
+    /// B45: scans `CREATE VIEW` / named `SELECT` queries so columns compared
+    /// across tables (e.g. `f.since <= s.created_at`) share one ordered or
+    /// domain type, and set-op branches unify corresponding columns.
+    fn scan_view_query(&mut self, q: &SqlViewQuery) -> Vec<Option<(usize, usize)>> {
+        match q {
+            SqlViewQuery::Select(vs) => {
+                let mut quals: BTreeMap<String, usize> = BTreeMap::new();
+                let mut first_ti: Option<usize> = None;
+                for item in &vs.from {
+                    match &item.source {
+                        SqlFromSource::Table(tname) => {
+                            let low = tname.to_ascii_lowercase();
+                            if let Some(&ti) = self.table_by_lower.get(&low) {
+                                if first_ti.is_none() {
+                                    first_ti = Some(ti);
+                                }
+                                quals.entry(low).or_insert(ti);
+                                if let Some(a) = &item.alias {
+                                    quals.insert(a.to_ascii_lowercase(), ti);
+                                }
+                            }
+                        }
+                        SqlFromSource::Subquery { select, .. } => {
+                            let _ = self.scan_select(select, &quals);
+                        }
+                    }
+                }
+                let default_ti = if vs.from.len() == 1 { first_ti } else { None };
+                for item in &vs.from {
+                    if let Some(on) = &item.on {
+                        self.scan_expr(on, default_ti, &quals);
+                    }
+                }
+                if let Some(f) = &vs.filter {
+                    self.scan_expr(f, default_ti, &quals);
+                }
+                match &vs.proj {
+                    SqlViewProj::Star(_) => Vec::new(),
+                    SqlViewProj::Exprs(exprs) => exprs
+                        .iter()
+                        .map(|e| {
+                            self.scan_expr(e, default_ti, &quals);
+                            let mut cols = Vec::new();
+                            self.collect_value_cols(e, default_ti, &quals, &mut cols);
+                            if cols.len() == 1 { Some(cols[0]) } else { None }
+                        })
+                        .collect(),
+                }
+            }
+            SqlViewQuery::SetOp { lhs, rhs, .. } => {
+                let lcols = self.scan_view_query(lhs);
+                let rcols = self.scan_view_query(rhs);
+                for (lc, rc) in lcols.iter().zip(rcols.iter()) {
+                    if let (Some(a), Some(b)) = (lc, rc) {
+                        self.uf.union(*a, *b);
+                    }
+                }
+                lcols
+            }
+        }
+    }
 }
 
 fn required_bitwidth(lits: &[i64]) -> u32 {
@@ -5274,6 +5532,7 @@ pub fn import_sql_with(
         pos: 0,
         furthest_pos: 0,
         temporal: opts.temporal,
+        anon_param_counter: 0,
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
     };
@@ -5821,6 +6080,11 @@ pub fn import_sql_with(
                     }
                 }
             }
+        }
+        // B45: scan views and named queries too so cross-table comparisons
+        // (e.g. `f.since <= s.created_at`) unify into one shared ordered type.
+        for v in &raw_views {
+            let _ = scanner.scan_view_query(&v.query);
         }
     }
 
@@ -6471,27 +6735,68 @@ pub fn import_sql_with(
         let _ = writeln!(out, "{p}\n");
     }
 
-    // N22: emit each parsed `CREATE VIEW` or named `SELECT` query as an Alloy `fun`.
+    // N22 / B44: emit each parsed `CREATE VIEW` or named `SELECT` query as an Alloy `fun`
+    // (parameterized when the query uses `:name`, `$1`, or `?1` parameters).
     let mut imported_views: Vec<String> = Vec::new();
     for v in &raw_views {
-        match emit_view_query(
+        let mut param_order: Vec<(String, ParamKind)> = Vec::new();
+        let param_res = infer_view_params(
             &v.query,
             &resolved_tables,
             &table_by_lower,
             &table_pks,
-            &ordered_groups,
-            &mut all_int_lits,
-        ) {
-            Ok((col_types, body)) => {
+            &mut param_order,
+        );
+        let param_map_res = param_res.map(|()| {
+            let mut used_params: BTreeSet<String> =
+                RESERVED.iter().map(|s| (*s).to_string()).collect();
+            for t in &resolved_tables {
+                used_params.insert(t.alloy_name.clone());
+                used_params.insert(t.row_sig_name.clone());
+            }
+            let mut decls = Vec::with_capacity(param_order.len());
+            let mut map = BTreeMap::new();
+            for (raw_name, kind) in param_order {
+                let key = raw_name.to_ascii_lowercase();
+                let pvar = alloc_unique(&raw_name, &mut used_params);
+                let ty = kind.alloy_type(&resolved_tables, &ordered_groups);
+                decls.push((pvar.clone(), ty));
+                map.insert(key, (pvar, kind));
+            }
+            (decls, map)
+        });
+
+        match param_map_res.and_then(|(param_decls, param_map)| {
+            emit_view_query(
+                &v.query,
+                &resolved_tables,
+                &table_by_lower,
+                &table_pks,
+                &ordered_groups,
+                &param_map,
+                &mut all_int_lits,
+            )
+            .map(|(col_types, body)| (param_decls, col_types, body))
+        }) {
+            Ok((param_decls, col_types, body)) => {
                 let fname = alloc_unique(&v.name, &mut used_top);
                 let ret_ty = if col_types.len() == 1 {
                     format!("set {}", col_types[0])
                 } else {
                     format!("set ({})", col_types.join(" -> "))
                 };
+                let params_sig = if param_decls.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = param_decls
+                        .iter()
+                        .map(|(n, ty)| format!("{n}: {ty}"))
+                        .collect();
+                    format!("[{}]", parts.join(", "))
+                };
                 let _ = writeln!(
                     out,
-                    "-- SQL view {} (returns {})\nfun {fname}: {ret_ty} {{\n  {body}\n}}\n",
+                    "-- SQL view {} (returns {})\nfun {fname}{params_sig}: {ret_ty} {{\n  {body}\n}}\n",
                     v.name,
                     col_types.join(" -> ")
                 );
@@ -6911,13 +7216,305 @@ fn alloy_domain_of_col(
     }
 }
 
-/// Translates a `CREATE VIEW` / named `SELECT` query into `(col_types, alloy_expr)` (N22).
+/// Infers each query parameter's Alloy type from comparisons with resolved columns (B44).
+fn infer_view_params(
+    q: &SqlViewQuery,
+    tables: &[ResolvedTable],
+    table_by_lower: &BTreeMap<String, usize>,
+    table_pks: &[Vec<usize>],
+    out: &mut Vec<(String, ParamKind)>,
+) -> Result<(), String> {
+    fn col_param_kind(
+        tables: &[ResolvedTable],
+        table_pks: &[Vec<usize>],
+        ti: usize,
+        ci: usize,
+    ) -> ParamKind {
+        if table_pks[ti].len() == 1 && table_pks[ti][0] == ci {
+            return ParamKind::Row(ti);
+        }
+        match &tables[ti].columns[ci].kind {
+            ResolvedKind::Ref { target_table, .. } => ParamKind::Row(*target_table),
+            ResolvedKind::Int => ParamKind::Int,
+            ResolvedKind::Bool => ParamKind::Bool,
+            ResolvedKind::Ordered(gid) => ParamKind::Ordered(*gid),
+            ResolvedKind::Enum { sig_name, .. } | ResolvedKind::Domain { sig_name, .. } => {
+                ParamKind::Atom(sig_name.clone())
+            }
+        }
+    }
+
+    fn resolve_col_ti_ci(
+        tables: &[ResolvedTable],
+        quals: &BTreeMap<String, usize>,
+        default_ti: Option<usize>,
+        qual: &Option<String>,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        let ti = match qual {
+            Some(q) => *quals.get(&q.to_ascii_lowercase())?,
+            None => default_ti?,
+        };
+        let ci = *tables[ti].col_by_lower.get(&name.to_ascii_lowercase())?;
+        Some((ti, ci))
+    }
+
+    fn record_param(
+        out: &mut Vec<(String, ParamKind)>,
+        pname: &str,
+        kind: ParamKind,
+    ) -> Result<(), String> {
+        let key = pname.to_ascii_lowercase();
+        if let Some((_, existing)) = out.iter().find(|(n, _)| n.eq_ignore_ascii_case(&key)) {
+            if existing != &kind {
+                return Err(format!(
+                    "query parameter `:{pname}` is compared with incompatible column types"
+                ));
+            }
+            return Ok(());
+        }
+        out.push((pname.to_string(), kind));
+        Ok(())
+    }
+
+    fn walk_expr(
+        expr: &SqlExpr,
+        tables: &[ResolvedTable],
+        table_by_lower: &BTreeMap<String, usize>,
+        table_pks: &[Vec<usize>],
+        quals: &BTreeMap<String, usize>,
+        default_ti: Option<usize>,
+        out: &mut Vec<(String, ParamKind)>,
+    ) -> Result<(), String> {
+        match expr {
+            SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                walk_expr(b, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+            }
+            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+            }
+            SqlExpr::Between { expr, lo, hi, .. } => {
+                walk_pair(expr, lo, tables, table_pks, quals, default_ti, out)?;
+                walk_pair(expr, hi, tables, table_pks, quals, default_ti, out)?;
+                walk_expr(
+                    expr,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+                walk_expr(
+                    lo,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+                walk_expr(
+                    hi,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+            }
+            SqlExpr::Cmp(a, _, b) | SqlExpr::Is(a, b, _) => {
+                walk_pair(a, b, tables, table_pks, quals, default_ti, out)?;
+                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                walk_expr(b, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+            }
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                walk_select(sel, tables, table_by_lower, table_pks, quals, out)?;
+            }
+            SqlExpr::InSubquery { expr, select, .. } => {
+                walk_expr(
+                    expr,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+                walk_select(select, tables, table_by_lower, table_pks, quals, out)?;
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    walk_expr(w, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                    walk_expr(t, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                }
+                if let Some(el) = else_expr {
+                    walk_expr(
+                        el,
+                        tables,
+                        table_by_lower,
+                        table_pks,
+                        quals,
+                        default_ti,
+                        out,
+                    )?;
+                }
+            }
+            SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
+        }
+        Ok(())
+    }
+
+    fn walk_pair(
+        a: &SqlExpr,
+        b: &SqlExpr,
+        tables: &[ResolvedTable],
+        table_pks: &[Vec<usize>],
+        quals: &BTreeMap<String, usize>,
+        default_ti: Option<usize>,
+        out: &mut Vec<(String, ParamKind)>,
+    ) -> Result<(), String> {
+        if let (SqlExpr::Col { qual, name }, SqlExpr::Param(pname)) = (a, b)
+            && let Some((ti, ci)) = resolve_col_ti_ci(tables, quals, default_ti, qual, name)
+        {
+            record_param(out, pname, col_param_kind(tables, table_pks, ti, ci))?;
+        } else if let (SqlExpr::Param(pname), SqlExpr::Col { qual, name }) = (a, b)
+            && let Some((ti, ci)) = resolve_col_ti_ci(tables, quals, default_ti, qual, name)
+        {
+            record_param(out, pname, col_param_kind(tables, table_pks, ti, ci))?;
+        }
+        Ok(())
+    }
+
+    fn walk_from(
+        from: &[SqlFromItem],
+        tables: &[ResolvedTable],
+        table_by_lower: &BTreeMap<String, usize>,
+        table_pks: &[Vec<usize>],
+        outer_quals: &BTreeMap<String, usize>,
+        out: &mut Vec<(String, ParamKind)>,
+    ) -> Result<(BTreeMap<String, usize>, Option<usize>), String> {
+        let mut quals = outer_quals.clone();
+        let mut first_ti: Option<usize> = None;
+        for item in from {
+            match &item.source {
+                SqlFromSource::Table(tname) => {
+                    let low = tname.to_ascii_lowercase();
+                    if let Some(&ti) = table_by_lower.get(&low) {
+                        if first_ti.is_none() {
+                            first_ti = Some(ti);
+                        }
+                        quals.insert(low, ti);
+                        if let Some(a) = &item.alias {
+                            quals.insert(a.to_ascii_lowercase(), ti);
+                        }
+                    }
+                }
+                SqlFromSource::Subquery { select, .. } => {
+                    walk_select(select, tables, table_by_lower, table_pks, &quals, out)?;
+                }
+            }
+        }
+        let default_ti = if from.len() == 1 { first_ti } else { None };
+        for item in from {
+            if let Some(on) = &item.on {
+                walk_expr(
+                    on,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    &quals,
+                    default_ti,
+                    out,
+                )?;
+            }
+        }
+        Ok((quals, default_ti))
+    }
+
+    fn walk_select(
+        sel: &SqlSelect,
+        tables: &[ResolvedTable],
+        table_by_lower: &BTreeMap<String, usize>,
+        table_pks: &[Vec<usize>],
+        outer_quals: &BTreeMap<String, usize>,
+        out: &mut Vec<(String, ParamKind)>,
+    ) -> Result<(), String> {
+        let (quals, default_ti) = walk_from(
+            &sel.from,
+            tables,
+            table_by_lower,
+            table_pks,
+            outer_quals,
+            out,
+        )?;
+        if let Some(f) = &sel.filter {
+            walk_expr(
+                f,
+                tables,
+                table_by_lower,
+                table_pks,
+                &quals,
+                default_ti,
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
+    match q {
+        SqlViewQuery::Select(vs) => {
+            let empty = BTreeMap::new();
+            let (quals, default_ti) =
+                walk_from(&vs.from, tables, table_by_lower, table_pks, &empty, out)?;
+            if let Some(f) = &vs.filter {
+                walk_expr(
+                    f,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    &quals,
+                    default_ti,
+                    out,
+                )?;
+            }
+            if let SqlViewProj::Exprs(exprs) = &vs.proj {
+                for e in exprs {
+                    walk_expr(
+                        e,
+                        tables,
+                        table_by_lower,
+                        table_pks,
+                        &quals,
+                        default_ti,
+                        out,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        SqlViewQuery::SetOp { lhs, rhs, .. } => {
+            infer_view_params(lhs, tables, table_by_lower, table_pks, out)?;
+            infer_view_params(rhs, tables, table_by_lower, table_pks, out)
+        }
+    }
+}
+
+/// Translates a `CREATE VIEW` / named `SELECT` query into `(col_types, alloy_expr)` (N22, B44).
 fn emit_view_query(
     q: &SqlViewQuery,
     tables: &[ResolvedTable],
     table_by_lower: &BTreeMap<String, usize>,
     table_pks: &[Vec<usize>],
     ordered: &[OrderedGroup],
+    params: &BTreeMap<String, (String, ParamKind)>,
     all_int_lits: &mut Vec<i64>,
 ) -> Result<(Vec<String>, String), String> {
     match q {
@@ -6936,6 +7533,7 @@ fn emit_view_query(
                 quals: BTreeMap::new(),
                 default: None,
                 derived_cols: BTreeMap::new(),
+                params: params.clone(),
                 allow_exists: true,
                 sub_counter: 0,
                 int_lits: Vec::new(),
@@ -7073,6 +7671,7 @@ fn emit_view_query(
                 table_by_lower,
                 table_pks,
                 ordered,
+                params,
                 all_int_lits,
             )?;
             let (rtys, rbody) = emit_view_query(
@@ -7081,6 +7680,7 @@ fn emit_view_query(
                 table_by_lower,
                 table_pks,
                 ordered,
+                params,
                 all_int_lits,
             )?;
             if ltys != rtys {
@@ -7256,6 +7856,7 @@ pub fn changed_sql_tables(
             pos: 0,
             furthest_pos: 0,
             temporal: true,
+            anon_param_counter: 0,
             top_skipped: Vec::new(),
             top_ignored: Vec::new(),
         };
@@ -7706,6 +8307,7 @@ fn trigger_ctx<'a>(
         default: None,
         quals,
         derived_cols: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_exists: true,
         sub_counter: 0,
         int_lits: Vec::new(),
