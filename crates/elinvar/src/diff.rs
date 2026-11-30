@@ -202,7 +202,7 @@ fn rebind_formula(f: &Formula, target: &BTreeMap<String, Relation>) -> Formula {
     }
 }
 
-fn diff_story(r: &DiffReport) -> String {
+fn diff_story(r: &DiffReport, scope: Option<usize>, steps: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     if !r.errors.is_empty() {
@@ -229,10 +229,23 @@ fn diff_story(r: &DiffReport) -> String {
         out.push_str(&new_rep.story);
     }
     if verdict == DiffVerdict::Equivalent {
-        let _ = writeln!(
-            out,
-            "  both designs allow the same cases up to the searched scope."
-        );
+        match (scope, steps) {
+            (Some(sc), Some(st)) => {
+                let _ = writeln!(
+                    out,
+                    "  both designs allow the same cases up to scope {sc}, {st} steps."
+                );
+            }
+            (Some(sc), None) => {
+                let _ = writeln!(out, "  both designs allow the same cases up to scope {sc}.");
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "  both designs allow the same cases up to the searched scope."
+                );
+            }
+        }
     }
     out
 }
@@ -264,11 +277,14 @@ pub fn diff_models_with_bitwidth(
             errors,
             story: String::new(),
         };
-        r.story = diff_story(&r);
+        r.story = diff_story(&r, None, None);
         return r;
     }
     let old_map = relation_map(old);
     let new_map = relation_map(new);
+    let has_changing = old.relations().iter().any(Relation::is_changing)
+        || new.relations().iter().any(Relation::is_changing);
+    let searched_steps = has_changing.then_some(options.steps);
     let new_in_old = diff_facts_assertion(old, new, &old_map);
     let old_in_new = diff_facts_assertion(new, old, &new_map);
 
@@ -287,7 +303,7 @@ pub fn diff_models_with_bitwidth(
             errors,
             story: String::new(),
         };
-        r.story = diff_story(&r);
+        r.story = diff_story(&r, Some(scope), searched_steps);
         return r;
     }
 
@@ -307,7 +323,7 @@ pub fn diff_models_with_bitwidth(
         errors: Vec::new(),
         story: String::new(),
     };
-    r.story = diff_story(&r);
+    r.story = diff_story(&r, Some(scope), searched_steps);
     r
 }
 
@@ -337,7 +353,7 @@ pub fn diff_functions(
             errors,
             story: String::new(),
         };
-        r.story = diff_story(&r);
+        r.story = diff_story(&r, None, None);
         return r;
     }
     let old_map = relation_map(old);
@@ -386,7 +402,7 @@ pub fn diff_functions(
             errors,
             story: String::new(),
         };
-        r.story = diff_story(&r);
+        r.story = diff_story(&r, Some(scope), has_changing.then_some(options.steps));
         return r;
     }
 
@@ -431,10 +447,18 @@ pub fn diff_functions(
         story.push_str(&rep_new.story);
     }
     if verdict == DiffVerdict::Equivalent {
-        let _ = writeln!(
-            story,
-            "  both functions return the same tuples up to the searched scope."
-        );
+        if has_changing {
+            let _ = writeln!(
+                story,
+                "  both functions return the same tuples up to scope {scope}, {} steps.",
+                options.steps
+            );
+        } else {
+            let _ = writeln!(
+                story,
+                "  both functions return the same tuples up to scope {scope}."
+            );
+        }
     }
 
     DiffReport {

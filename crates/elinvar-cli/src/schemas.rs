@@ -56,6 +56,11 @@ pub const DIFF_SCHEMA: &str = r##"{
           "description": "for SQL schema diff, tables included when auto-sliced to changed tables and their dependencies",
           "type": "array",
           "items": { "type": "string" }
+        },
+        "unreached_rules": {
+          "description": "for SQL schema diff, changed trigger rules whose step was never reached within the searched steps (turns equivalent into unknown)",
+          "type": "array",
+          "items": { "type": "string" }
         }
       }
     },

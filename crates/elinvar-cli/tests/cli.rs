@@ -4989,3 +4989,174 @@ fn import_with_als_and_check_from_any_b51_n33() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_reachability_long_triggers_and_merged_time_cols_b49_b50() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b49_b50_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. B49: 5-table deep schema where `g2.sql` tightens a trigger on `note` (4 inserts deep from empty).
+    let g1_sql = "\
+CREATE TABLE org (id INTEGER PRIMARY KEY);
+CREATE TABLE team (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES org(id));
+CREATE TABLE item (id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES team(id));
+CREATE TABLE follow (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES item(id), open INTEGER NOT NULL CHECK (open IN (0, 1)));
+CREATE TABLE note (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES item(id));
+CREATE TRIGGER note_fit BEFORE INSERT ON note
+WHEN NOT EXISTS (SELECT 1 FROM item i WHERE i.id = NEW.item_id)
+BEGIN SELECT RAISE(ABORT, 'missing item'); END;
+";
+    let g2_sql = "\
+CREATE TABLE org (id INTEGER PRIMARY KEY);
+CREATE TABLE team (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES org(id));
+CREATE TABLE item (id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES team(id));
+CREATE TABLE follow (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES item(id), open INTEGER NOT NULL CHECK (open IN (0, 1)));
+CREATE TABLE note (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES item(id));
+CREATE TRIGGER note_fit BEFORE INSERT ON note
+WHEN NOT EXISTS (SELECT 1 FROM follow f WHERE f.item_id = NEW.item_id AND f.open = 1)
+BEGIN SELECT RAISE(ABORT, 'needs open follow'); END;
+";
+    let g1 = dir.join("g1.sql");
+    let g2 = dir.join("g2.sql");
+    std::fs::write(&g1, g1_sql).unwrap();
+    std::fs::write(&g2, g2_sql).unwrap();
+
+    // Default `elinvar diff g1.sql g2.sql` (starts from any state, 2 steps) MUST catch `tightened`!
+    let (c_def, out_def) = elinvar(&["diff", g1.to_str().unwrap(), g2.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        c_def, 1,
+        "B49 default diff must detect tightened: {out_def}"
+    );
+    let v_def: Value = serde_json::from_str(&out_def).unwrap();
+    assert_eq!(v_def["verdict"], "tightened", "{out_def}");
+
+    // With `--from-empty --steps 2`, `insert_note` cannot be reached from empty in 2 steps:
+    // MUST return `unknown` (exit 2) naming `note_fit`, NEVER `equivalent` (exit 0)!
+    let (c_unr, out_unr) = elinvar(&[
+        "diff",
+        g1.to_str().unwrap(),
+        g2.to_str().unwrap(),
+        "--from-empty",
+        "--steps",
+        "2",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        c_unr, 2,
+        "B49 unreached changed trigger must exit 2 (unknown), never 0: {out_unr}"
+    );
+    let v_unr: Value = serde_json::from_str(&out_unr).unwrap();
+    assert_eq!(v_unr["verdict"], "unknown", "{out_unr}");
+    let unreached = v_unr["unreached_rules"]
+        .as_array()
+        .expect("unreached_rules array");
+    assert!(
+        unreached
+            .iter()
+            .any(|u| u.as_str().unwrap_or("").contains("note_fit")),
+        "expected unreached rule `note_fit`: {out_unr}"
+    );
+
+    // Identical temporal schemas report the searched step count in the verdict text.
+    let (c_eq, out_eq) = elinvar(&["diff", g1.to_str().unwrap(), g1.to_str().unwrap()]);
+    assert_eq!(c_eq, 0, "identical schemas must be equivalent: {out_eq}");
+    assert!(
+        out_eq.contains("2 steps"),
+        "B49 equivalent verdict must report searched step count:\n{out_eq}"
+    );
+
+    // 2. B49 long-trigger auto-slice regression: a trigger longer than 160 chars
+    //    rewritten past byte 180 MUST NOT be dropped from the auto-slice!
+    let long_base = "\
+CREATE TABLE alpha (id INTEGER PRIMARY KEY);
+CREATE TABLE notes (
+  id INTEGER PRIMARY KEY,
+  a_flag INTEGER NOT NULL CHECK (a_flag IN (0, 1)),
+  b_flag INTEGER NOT NULL CHECK (b_flag IN (0, 1)),
+  c_flag INTEGER NOT NULL CHECK (c_flag IN (0, 1)),
+  d_flag INTEGER NOT NULL CHECK (d_flag IN (0, 1)),
+  e_flag INTEGER NOT NULL CHECK (e_flag IN (0, 1)),
+  f_flag INTEGER NOT NULL CHECK (f_flag IN (0, 1))
+);
+";
+    let long_old = format!(
+        "{long_base}\
+         CREATE TRIGGER long_notes_guard_with_a_very_descriptive_name BEFORE INSERT ON notes\n\
+         WHEN NEW.a_flag = 1 AND NEW.b_flag = 1 AND NEW.c_flag = 1 AND NEW.d_flag = 1 AND NEW.e_flag = 1 AND NEW.f_flag = 1\n\
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;\n"
+    );
+    let long_new = format!(
+        "{long_base}\
+         CREATE TRIGGER long_notes_guard_with_a_very_descriptive_name BEFORE INSERT ON notes\n\
+         WHEN NEW.a_flag = 1 AND NEW.b_flag = 1 AND NEW.c_flag = 1 AND NEW.d_flag = 1 AND NEW.e_flag = 1 AND (NEW.f_flag = 1 OR NEW.f_flag = 0)\n\
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;\n"
+    );
+    let lo = dir.join("long_old.sql");
+    let ln = dir.join("long_new.sql");
+    std::fs::write(&lo, &long_old).unwrap();
+    std::fs::write(&ln, &long_new).unwrap();
+    let (c_long, out_long) = elinvar(&[
+        "diff",
+        lo.to_str().unwrap(),
+        ln.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        c_long, 1,
+        "B49 long trigger rewritten past byte 160 must be detected as tightened: {out_long}"
+    );
+    let v_long: Value = serde_json::from_str(&out_long).unwrap();
+    assert_eq!(v_long["verdict"], "tightened", "{out_long}");
+    assert!(
+        v_long["sliced_tables"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| t == "notes")),
+        "auto-slice must include `notes`: {out_long}"
+    );
+
+    // 3. B50: `old.sql` orders `follow.since` and `sent.at` separately; `new.sql`
+    //    adds a trigger comparing `f.since <= s.at` (merging the two ordered sigs).
+    //    Must NOT fail with `model.diff_mismatch`!
+    let b50_old = "\
+CREATE TABLE follow (id INTEGER PRIMARY KEY, since INTEGER NOT NULL, until INTEGER NOT NULL, CHECK (until >= since));
+CREATE TABLE sent (id INTEGER PRIMARY KEY, follow_id INTEGER NOT NULL REFERENCES follow(id), at INTEGER NOT NULL, ack_at INTEGER NOT NULL, CHECK (ack_at >= at));
+";
+    let b50_new = "\
+CREATE TABLE follow (id INTEGER PRIMARY KEY, since INTEGER NOT NULL, until INTEGER NOT NULL, CHECK (until >= since));
+CREATE TABLE sent (id INTEGER PRIMARY KEY, follow_id INTEGER NOT NULL REFERENCES follow(id), at INTEGER NOT NULL, ack_at INTEGER NOT NULL, CHECK (ack_at >= at));
+CREATE TRIGGER sent_after_follow BEFORE INSERT ON sent
+WHEN EXISTS (SELECT 1 FROM follow f WHERE f.id = NEW.follow_id AND NEW.at < f.since)
+BEGIN SELECT RAISE(ABORT, 'sent before follow'); END;
+";
+    let bo = dir.join("b50_old.sql");
+    let bn = dir.join("b50_new.sql");
+    std::fs::write(&bo, b50_old).unwrap();
+    std::fs::write(&bn, b50_new).unwrap();
+    let (c_b50, out_b50) = elinvar(&[
+        "diff",
+        bo.to_str().unwrap(),
+        bn.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        c_b50, 1,
+        "B50 diff merging two ordered time columns must detect tightened without diff_mismatch: {out_b50}"
+    );
+    let v_b50: Value = serde_json::from_str(&out_b50).unwrap();
+    assert_eq!(v_b50["verdict"], "tightened", "{out_b50}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

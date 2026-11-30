@@ -577,14 +577,6 @@ fn compact_sql(raw: &str) -> String {
             prev_ws = false;
         }
     }
-    if out.len() > 160 {
-        let mut end = 157;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-        out.push_str("...");
-    }
     out
 }
 
@@ -7014,6 +7006,115 @@ pub fn import_sql_with(
     sql: &str,
     opts: &SqlImportOptions,
 ) -> Result<SqlImport, Vec<Error>> {
+    import_sql_with_peer(file, sql, opts, None)
+}
+
+/// Imports two SQL DDL schemas for `diff` with aligned ordered/domain/literal
+/// types by scanning the union of comparisons from both sides (B50).
+pub fn import_sql_pair(
+    old_file: &str,
+    old_sql: &str,
+    new_file: &str,
+    new_sql: &str,
+    opts: &SqlImportOptions,
+) -> Result<(SqlImport, SqlImport), Vec<Error>> {
+    let old_imp = import_sql_with_peer(old_file, old_sql, opts, Some((new_file, new_sql)))?;
+    let new_imp = import_sql_with_peer(new_file, new_sql, opts, Some((old_file, old_sql)))?;
+    Ok((old_imp, new_imp))
+}
+
+fn scan_schema_into(
+    scanner: &mut ScanCtx<'_>,
+    tables: &[ParsedTable],
+    indexes: &[ParsedUniqueIndex],
+    triggers: &[ParsedTrigger],
+    views: &[ParsedView],
+) {
+    for t in tables {
+        let tlow = t.name.to_ascii_lowercase();
+        let Some(&ti) = scanner.table_by_lower.get(&tlow) else {
+            continue;
+        };
+        let mut quals = BTreeMap::new();
+        quals.insert(tlow.clone(), ti);
+        for chk in &t.checks {
+            scanner.scan_expr(&chk.expr, Some(ti), &quals);
+        }
+        for fk in &t.fks {
+            if fk.cols.len() > 1
+                && let Some(&target_ti) = scanner
+                    .table_by_lower
+                    .get(&fk.target_table.to_ascii_lowercase())
+            {
+                for (sc_name, tc_name) in fk.cols.iter().zip(&fk.target_cols) {
+                    if let (Some(&sc), Some(&tc)) = (
+                        scanner.col_maps[ti].get(&sc_name.to_ascii_lowercase()),
+                        scanner.col_maps[target_ti].get(&tc_name.to_ascii_lowercase()),
+                    ) {
+                        scanner.uf.union((ti, sc), (target_ti, tc));
+                    }
+                }
+            }
+        }
+    }
+    for idx in indexes {
+        if let Some(&ti) = scanner.table_by_lower.get(&idx.table.to_ascii_lowercase())
+            && let Some(filter) = &idx.filter
+        {
+            let mut quals = BTreeMap::new();
+            quals.insert(idx.table.to_ascii_lowercase(), ti);
+            scanner.scan_expr(filter, Some(ti), &quals);
+        }
+    }
+    for tr in triggers {
+        if let Some(&ti) = scanner.table_by_lower.get(&tr.table.to_ascii_lowercase()) {
+            if let Some(when) = &tr.when {
+                let mut quals = BTreeMap::new();
+                quals.insert("new".to_string(), ti);
+                quals.insert("old".to_string(), ti);
+                scanner.scan_expr(when, None, &quals);
+            }
+            if let TriggerAction::Insert {
+                target_table,
+                cols,
+                values,
+            } = &tr.action
+                && let Some(&target_ti) = scanner
+                    .table_by_lower
+                    .get(&target_table.to_ascii_lowercase())
+            {
+                let target_cis: Vec<usize> = if cols.is_empty() {
+                    (0..scanner.col_maps[target_ti].len()).collect()
+                } else {
+                    cols.iter()
+                        .filter_map(|c| {
+                            scanner.col_maps[target_ti]
+                                .get(&c.to_ascii_lowercase())
+                                .copied()
+                        })
+                        .collect()
+                };
+                for (&tci, v) in target_cis.iter().zip(values) {
+                    if let SqlExpr::Col { name, .. } = v
+                        && let Some(&sci) = scanner.col_maps[ti].get(&name.to_ascii_lowercase())
+                    {
+                        scanner.uf.union((ti, sci), (target_ti, tci));
+                    }
+                }
+            }
+        }
+    }
+    for v in views {
+        let _ = scanner.scan_view_query(&v.query);
+    }
+}
+
+fn import_sql_with_peer(
+    file: &str,
+    sql: &str,
+    opts: &SqlImportOptions,
+    peer: Option<(&str, &str)>,
+) -> Result<SqlImport, Vec<Error>> {
     let toks = lex(file, sql).map_err(|e| vec![e])?;
     let mut parser = Parser {
         file,
@@ -7580,6 +7681,34 @@ pub fn import_sql_with(
         // (e.g. `f.since <= s.created_at`) unify into one shared ordered type.
         for v in &raw_views {
             let _ = scanner.scan_view_query(&v.query);
+        }
+        // B50: when importing one side of a schema `diff`, also scan the peer
+        // schema's checks, indexes, triggers, and views so both sides merge the
+        // exact same ordered/domain/literal types.
+        if let Some((peer_file, peer_sql)) = peer
+            && let Ok(peer_toks) = lex(peer_file, peer_sql)
+        {
+            let mut peer_parser = Parser {
+                file: peer_file,
+                src: peer_sql,
+                toks: peer_toks,
+                pos: 0,
+                furthest_pos: 0,
+                temporal: opts.temporal,
+                anon_param_counter: 0,
+                enum_types: BTreeMap::new(),
+                top_skipped: Vec::new(),
+                top_ignored: Vec::new(),
+            };
+            if let Ok(peer_schema) = peer_parser.parse_all() {
+                scan_schema_into(
+                    &mut scanner,
+                    &peer_schema.tables,
+                    &peer_schema.unique_indexes,
+                    &peer_schema.triggers,
+                    &peer_schema.views,
+                );
+            }
         }
     }
 
@@ -9575,6 +9704,20 @@ fn expr_to_trigger_when(e: &SqlExpr, default_always: bool) -> SqlTriggerWhen {
     }
 }
 
+/// Summary of table and trigger differences between two SQL schemas sharing
+/// the same table set (B25, B49).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlDiffPlan {
+    /// Tables whose DDL, unique indexes, triggers, or referenced views differ.
+    pub changed_tables: Vec<String>,
+    /// True if any changed rule involves `DELETE` triggers or `ON DELETE` FKs.
+    pub needs_referencing: bool,
+    /// `(trigger_name, step_pred_name)` for every trigger that changed, was
+    /// added, or was removed (for example `("note_fit", "insert_note")`).
+    pub changed_trigger_steps: Vec<(String, String)>,
+}
+
 /// Identifies tables whose DDL, unique indexes, or triggers differ between two
 /// SQL schemas sharing the same table set (B25).
 ///
@@ -9589,6 +9732,19 @@ pub fn changed_sql_tables(
     new_file: &str,
     new_sql: &str,
 ) -> Result<Option<(Vec<String>, bool)>, Vec<Error>> {
+    Ok(diff_sql_plan(old_file, old_sql, new_file, new_sql)?
+        .map(|p| (p.changed_tables, p.needs_referencing)))
+}
+
+/// Like [`changed_sql_tables`], also returning the names and step predicates
+/// of every trigger that changed, was added, or was removed so `diff` can
+/// verify reachability instead of claiming `equivalent` on an unreached rule (B49).
+pub fn diff_sql_plan(
+    old_file: &str,
+    old_sql: &str,
+    new_file: &str,
+    new_sql: &str,
+) -> Result<Option<SqlDiffPlan>, Vec<Error>> {
     fn parse_schema(file: &str, sql: &str) -> Result<(ParsedSchema, Vec<SqlSkipped>), Vec<Error>> {
         let toks = lex(file, sql).map_err(|e| vec![e])?;
         let mut parser = Parser {
@@ -9697,7 +9853,7 @@ pub fn changed_sql_tables(
         .iter()
         .map(|t| t.name.to_ascii_lowercase())
         .collect();
-    if old_names != new_names || old_names.len() <= 1 {
+    if old_names != new_names || old_names.is_empty() {
         return Ok(None);
     }
     let mut old_top: Vec<String> = old_top_skipped.iter().map(|x| norm(&x.sql)).collect();
@@ -9764,7 +9920,61 @@ pub fn changed_sql_tables(
             changed.push(t.name.clone());
         }
     }
-    Ok(Some((changed, needs_referencing)))
+    // B49: record every trigger that changed, was added, or was removed along
+    // with the Alloy step predicate name (`insert_T` / `update_T` / `delete_T`)
+    // so `diff` can verify the changed rule was actually reached.
+    let step_for_trigger = |tr: &ParsedTrigger| {
+        let ev = match tr.event {
+            TriggerEvent::Insert => "insert",
+            TriggerEvent::Update { .. } => "update",
+            TriggerEvent::Delete => "delete",
+        };
+        format!("{ev}_{}", sanitize_ident(&tr.table))
+    };
+    let old_tr_map: BTreeMap<(String, String), String> = old_s
+        .triggers
+        .iter()
+        .map(|tr| {
+            (
+                (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase()),
+                norm(&tr.sql),
+            )
+        })
+        .collect();
+    let new_tr_map: BTreeMap<(String, String), String> = new_s
+        .triggers
+        .iter()
+        .map(|tr| {
+            (
+                (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase()),
+                norm(&tr.sql),
+            )
+        })
+        .collect();
+    let mut changed_trigger_steps: Vec<(String, String)> = Vec::new();
+    for tr in &new_s.triggers {
+        let key = (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase());
+        if old_tr_map.get(&key).is_none_or(|os| *os != norm(&tr.sql)) {
+            let entry = (tr.name.clone(), step_for_trigger(tr));
+            if !changed_trigger_steps.contains(&entry) {
+                changed_trigger_steps.push(entry);
+            }
+        }
+    }
+    for tr in &old_s.triggers {
+        let key = (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase());
+        if !new_tr_map.contains_key(&key) {
+            let entry = (tr.name.clone(), step_for_trigger(tr));
+            if !changed_trigger_steps.contains(&entry) {
+                changed_trigger_steps.push(entry);
+            }
+        }
+    }
+    Ok(Some(SqlDiffPlan {
+        changed_tables: changed,
+        needs_referencing,
+        changed_trigger_steps,
+    }))
 }
 
 /// B16: extracts simple string-shape constraints (`GLOB '...'`, `x = lower(x)`,

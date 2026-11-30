@@ -4094,6 +4094,7 @@ fn import_sql_pair_for_diff(
         Vec<String>,
         std::collections::BTreeMap<String, Vec<String>>,
         Vec<String>,
+        Vec<(String, String)>,
     ),
     Output,
 > {
@@ -4106,55 +4107,56 @@ fn import_sql_pair_for_diff(
             .with_referencing(with_ref)
     };
 
-    // B25: when `--tables` is not passed and both schemas share the same table
+    // B25/B49: when `--tables` is not passed and both schemas share the same table
     // set, automatically slice to only the tables whose DDL, indexes, or
-    // triggers changed (plus their FK/trigger dependencies) so large schemas
-    // finish in seconds instead of timing out.
+    // triggers changed (plus their FK/trigger dependencies) and record every
+    // changed trigger's step predicate so `diff` can verify reachability.
     let mut effective_tables = tables.to_vec();
     let mut effective_with_ref = with_referencing;
     let mut auto_sliced = false;
     let mut identical_full_unchanged: Option<Vec<String>> = None;
-    if effective_tables.is_empty()
-        && let Ok(Some((changed, needs_ref))) =
-            elinvar_als::changed_sql_tables(old_file, old_sql, new_file, new_sql)
-    {
-        if !changed.is_empty() {
-            effective_tables = changed;
-            effective_with_ref = with_referencing || needs_ref;
-            auto_sliced = true;
-        } else {
-            // Identical DDL/indexes/triggers/top-level skipped across all tables.
-            // Quickly import full schemas (non-SAT) to gather `unchanged_skipped`
-            // and pick one representative table so the SAT check confirms
-            // equivalence immediately.
-            let full_opts = make_opts(Vec::new(), false);
-            if let (Ok(of), Ok(nf)) = (
-                elinvar_als::import_sql_with(old_file, old_sql, &full_opts),
-                elinvar_als::import_sql_with(new_file, new_sql, &full_opts),
-            ) && of.tables.len() > 1
-            {
-                let mut unch = Vec::new();
-                for s in &of.skipped {
-                    let key = normalize_sql_rule(&s.sql);
-                    if !unch.contains(&key) {
-                        unch.push(key);
+    let mut changed_trigger_steps: Vec<(String, String)> = Vec::new();
+    if let Ok(Some(plan)) = elinvar_als::diff_sql_plan(old_file, old_sql, new_file, new_sql) {
+        changed_trigger_steps = plan.changed_trigger_steps;
+        if effective_tables.is_empty() {
+            if !plan.changed_tables.is_empty() {
+                effective_tables = plan.changed_tables;
+                effective_with_ref = with_referencing || plan.needs_referencing;
+                auto_sliced = true;
+            } else {
+                // Identical DDL/indexes/triggers/top-level skipped across all tables.
+                // Quickly import full schemas (non-SAT) to gather `unchanged_skipped`
+                // and pick one representative table so the SAT check confirms
+                // equivalence immediately.
+                let full_opts = make_opts(Vec::new(), false);
+                if let Ok((of, nf)) =
+                    elinvar_als::import_sql_pair(old_file, old_sql, new_file, new_sql, &full_opts)
+                    && of.tables.len() > 1
+                {
+                    let mut unch = Vec::new();
+                    for s in &of.skipped {
+                        let key = normalize_sql_rule(&s.sql);
+                        if !unch.contains(&key) {
+                            unch.push(key);
+                        }
                     }
-                }
-                if of.skipped.len() == nf.skipped.len() {
-                    identical_full_unchanged = Some(unch);
-                    effective_tables = vec![of.tables[0].clone()];
-                    effective_with_ref = false;
-                    auto_sliced = true;
+                    if of.skipped.len() == nf.skipped.len() {
+                        identical_full_unchanged = Some(unch);
+                        effective_tables = vec![of.tables[0].clone()];
+                        effective_with_ref = false;
+                        auto_sliced = true;
+                    }
                 }
             }
         }
     }
 
+    // B50: import both sides with the union of comparisons so newly merged
+    // ordered time/date columns share identical signatures on both sides.
     let imp_opts = make_opts(effective_tables.clone(), effective_with_ref);
-    let mut old_imp = elinvar_als::import_sql_with(old_file, old_sql, &imp_opts)
-        .map_err(|e| error_output("diff", e))?;
-    let mut new_imp = elinvar_als::import_sql_with(new_file, new_sql, &imp_opts)
-        .map_err(|e| error_output("diff", e))?;
+    let (mut old_imp, mut new_imp) =
+        elinvar_als::import_sql_pair(old_file, old_sql, new_file, new_sql, &imp_opts)
+            .map_err(|e| error_output("diff", e))?;
 
     // B23: when slicing is active and one schema's trigger or FK pulled in
     // extra tables (for example a newly added trigger querying another table),
@@ -4167,10 +4169,9 @@ fn import_sql_pair_for_diff(
             }
         }
         let u_opts = make_opts(union_tables, effective_with_ref);
-        if let (Ok(o2), Ok(n2)) = (
-            elinvar_als::import_sql_with(old_file, old_sql, &u_opts),
-            elinvar_als::import_sql_with(new_file, new_sql, &u_opts),
-        ) {
+        if let Ok((o2, n2)) =
+            elinvar_als::import_sql_pair(old_file, old_sql, new_file, new_sql, &u_opts)
+        {
             old_imp = o2;
             new_imp = n2;
         }
@@ -4264,6 +4265,7 @@ fn import_sql_pair_for_diff(
         not_compared,
         sample_values,
         sliced_tables,
+        changed_trigger_steps,
     ))
 }
 
@@ -4337,65 +4339,76 @@ pub fn diff_with_options_and_extra(
     over: Overrides,
 ) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
-    let (old_model, new_model, unchanged_skipped, not_compared, sample_values, sliced_tables) =
-        if sql_mode {
-            match import_sql_pair_for_diff(
-                old_file,
-                old_text,
-                new_file,
-                new_text,
-                tables,
-                with_referencing,
-                extra_als,
-                over.ignore_unread,
-                !over.from_any,
-            ) {
-                Ok(res) => res,
-                Err(out) => return out,
-            }
-        } else {
-            let o_src = match extra_als {
-                Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
-                _ => old_text.to_string(),
-            };
-            let n_src = match extra_als {
-                Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
-                _ => new_text.to_string(),
-            };
-            let om = match read_model("diff", old_file, &o_src, old_local) {
-                Ok(m) => m,
-                Err(out) => return out,
-            };
-            let nm = match read_model("diff", new_file, &n_src, new_local) {
-                Ok(m) => m,
-                Err(out) => return out,
-            };
-            (
-                om,
-                nm,
-                Vec::new(),
-                Vec::new(),
-                std::collections::BTreeMap::new(),
-                Vec::new(),
-            )
+    // B49: SQL diff starts from any allowed state (`--from-any`) by default so
+    // changed guards on deep tables or DELETE triggers are checked in 2 steps
+    // instead of missing them; `--from-empty` opts back into starting empty.
+    let diff_from_empty = over.from_empty;
+    let (
+        old_model,
+        new_model,
+        unchanged_skipped,
+        not_compared,
+        sample_values,
+        sliced_tables,
+        changed_trigger_steps,
+    ) = if sql_mode {
+        match import_sql_pair_for_diff(
+            old_file,
+            old_text,
+            new_file,
+            new_text,
+            tables,
+            with_referencing,
+            extra_als,
+            over.ignore_unread,
+            diff_from_empty,
+        ) {
+            Ok(res) => res,
+            Err(out) => return out,
+        }
+    } else {
+        let o_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
+            _ => old_text.to_string(),
         };
+        let n_src = match extra_als {
+            Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
+            _ => new_text.to_string(),
+        };
+        let om = match read_model("diff", old_file, &o_src, old_local) {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let nm = match read_model("diff", new_file, &n_src, new_local) {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        (
+            om,
+            nm,
+            Vec::new(),
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
-    if let Some(n) = over.steps {
-        opts = opts.steps(n);
-    } else if sql_mode
-        && (old_model
+    let has_changing = old_model
+        .model
+        .relations()
+        .iter()
+        .any(Relation::is_changing)
+        || new_model
             .model
             .relations()
             .iter()
-            .any(Relation::is_changing)
-            || new_model
-                .model
-                .relations()
-                .iter()
-                .any(Relation::is_changing))
-    {
-        opts = opts.steps(4);
+            .any(Relation::is_changing);
+    if let Some(n) = over.steps {
+        opts = opts.steps(n);
+    } else if sql_mode && has_changing {
+        opts = opts.steps(if diff_from_empty { 4 } else { 2 });
     }
     if let Some(b) = budget_from_overrides(over, 10_000_000) {
         opts = opts.budget(b);
@@ -4414,8 +4427,65 @@ pub fn diff_with_options_and_extra(
         .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
     let bw = old_bw.max(new_bw);
     let report = diff_models_with_bitwidth(&old_model.model, &new_model.model, scope, bw, &opts);
+
+    // B49: never claim `equivalent` (exit 0) if a changed trigger's step was
+    // never reached within the searched `(scope, steps)` on either side.
+    let mut unreached_rules: Vec<String> = Vec::new();
+    if sql_mode
+        && has_changing
+        && report.errors.is_empty()
+        && report.verdict == Some(DiffVerdict::Equivalent)
+        && !changed_trigger_steps.is_empty()
+    {
+        for (rule_name, step_name) in &changed_trigger_steps {
+            let old_spec = old_model
+                .model
+                .step_specs()
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(step_name));
+            let new_spec = new_model
+                .model
+                .step_specs()
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(step_name));
+            let reached_old = old_spec.is_some_and(|spec| {
+                let reach = spec.full_arm().eventually();
+                old_model
+                    .model
+                    .run(&reach)
+                    .scope(scope)
+                    .bitwidth(bw)
+                    .options(opts)
+                    .report()
+                    .verdict
+                    == Some(Verdict::Found)
+            });
+            let reached_new = !reached_old
+                && new_spec.is_some_and(|spec| {
+                    let reach = spec.full_arm().eventually();
+                    new_model
+                        .model
+                        .run(&reach)
+                        .scope(scope)
+                        .bitwidth(bw)
+                        .options(opts)
+                        .report()
+                        .verdict
+                        == Some(Verdict::Found)
+                });
+            if !reached_old && !reached_new {
+                unreached_rules.push(format!(
+                    "`{rule_name}` (step `{step_name}`) was not reached in {} steps",
+                    opts.steps
+                ));
+            }
+        }
+    }
+
     let mut status = if !report.errors.is_empty() {
         3
+    } else if !unreached_rules.is_empty() {
+        2
     } else {
         match report.verdict {
             Some(DiffVerdict::Equivalent) => 0,
@@ -4429,7 +4499,16 @@ pub fn diff_with_options_and_extra(
     if !not_compared.is_empty() && status != 3 {
         status = 2;
     }
-    let mut text = report.story.clone();
+    let mut text = if !unreached_rules.is_empty() {
+        let mut s = String::from("diff: unknown\n");
+        for u in &unreached_rules {
+            s.push_str(&format!("  {u}\n"));
+        }
+        s.push_str("  hint: pass --from-any or raise --steps to reach the changed rule(s)\n");
+        s
+    } else {
+        report.story.clone()
+    };
     if !sliced_tables.is_empty() {
         text.push_str(&format!(
             "\nsliced to changed table(s) and dependencies: {}\n",
@@ -4464,6 +4543,10 @@ pub fn diff_with_options_and_extra(
     }
     let mut json = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(obj) = json.as_object_mut() {
+        if !unreached_rules.is_empty() {
+            obj.insert("verdict".to_string(), json!("unknown"));
+            obj.insert("unreached_rules".to_string(), json!(unreached_rules));
+        }
         if !sliced_tables.is_empty() {
             obj.insert("sliced_tables".to_string(), json!(sliced_tables));
         }
@@ -4519,15 +4602,12 @@ pub fn diff_of_with_extra(
         let temporal = sql_has_triggers(old_text) || sql_has_triggers(new_text);
         let imp_opts = elinvar_als::SqlImportOptions::new()
             .temporal(temporal)
-            .from_empty(temporal && !over.from_any);
-        let old_imp = match elinvar_als::import_sql_with(old_file, old_text, &imp_opts) {
-            Ok(i) => i,
-            Err(e) => return error_output("diff", e),
-        };
-        let new_imp = match elinvar_als::import_sql_with(new_file, new_text, &imp_opts) {
-            Ok(i) => i,
-            Err(e) => return error_output("diff", e),
-        };
+            .from_empty(temporal && over.from_empty);
+        let (old_imp, new_imp) =
+            match elinvar_als::import_sql_pair(old_file, old_text, new_file, new_text, &imp_opts) {
+                Ok(pair) => pair,
+                Err(e) => return error_output("diff", e),
+            };
         sample_values = old_imp.sample_values;
         for (k, v) in new_imp.sample_values {
             sample_values.entry(k).or_insert(v);

@@ -207,8 +207,8 @@ Verdicts:
 flags:
   --migration FILE     apply SQL migration FILE on top of BASE and diff BASE vs BASE+FILE
   --with FILE          append sidecar `.als` or `.sql` views/queries to both sides (repeatable)
-  --from-any           for `.sql` schemas, start from any allowed state
-  --from-empty         for `.sql` schemas, start from empty tables
+  --from-any           for `.sql` schemas, compare transitions from any allowed state (default on `diff`, 2 steps)
+  --from-empty         for `.sql` schemas, start traces from empty tables (4 steps by default)
   --of FUN             compare one function, view, parameterized predicate, or expression
   --tables A,B         for `.sql` schemas, compare only these tables plus their FK
                        and trigger targets
