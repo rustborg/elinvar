@@ -1425,6 +1425,7 @@ struct SqlAcceptsMeta {
     before_update_of_triggers: Vec<elinvar_als::SqlBeforeUpdateOfTrigger>,
     date_format: Option<String>,
     date_shifts: Vec<elinvar_als::SqlDateShift>,
+    text_checks: Vec<elinvar_als::SqlTextCheck>,
     unread_rules: usize,
 }
 
@@ -1468,6 +1469,7 @@ pub(crate) fn compile_sql_for_fuzz(
         before_update_of_triggers: imp.before_update_of_triggers.clone(),
         date_format: imp.date_format.clone(),
         date_shifts: imp.date_shifts.clone(),
+        text_checks: imp.text_checks.clone(),
         unread_rules: imp.skipped.len(),
     };
     Ok(CompiledSqlModel {
@@ -1540,6 +1542,7 @@ fn accepts_with_modules(
             before_update_of_triggers: imp.before_update_of_triggers,
             date_format: imp.date_format,
             date_shifts: imp.date_shifts,
+            text_checks: imp.text_checks,
             unread_rules: imp.skipped.len(),
         };
         (m, meta)
@@ -3521,12 +3524,20 @@ fn evaluate_sql_script(
     };
 
     // Populate fixed relations (`T_row`, singletons, enums, domains, orderings, Int, `SqlDateFn`).
+    let text_check_sig_names: std::collections::BTreeSet<&str> = meta
+        .text_checks
+        .iter()
+        .map(|tc| tc.sig_name.as_str())
+        .collect();
     let mut fixed = Instance::new(&u);
     for rel in &relations {
         if rel.is_changing() {
             continue;
         }
         let rname = rel.name();
+        if rel.arity() == 1 && text_check_sig_names.contains(rname) {
+            continue;
+        }
         if rel.arity() == 1 {
             let atoms: Vec<String> = if rname == "Int" {
                 int_atom_pairs.iter().map(|(s, _)| s.clone()).collect()
@@ -3668,6 +3679,45 @@ fn evaluate_sql_script(
             &int_atom_pairs,
         )
         .map_err(SqlScriptEvalError::Parse)?;
+    }
+
+    // W26: populate text-check subset signatures (`GLOB`, `length`, `lower`,
+    // `upper`, `trim`) with the exact concrete string atoms that satisfy them.
+    for tc in &meta.text_checks {
+        let Some(rel) = relations.iter().find(|r| r.name() == tc.sig_name) else {
+            continue;
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for ((dsig, raw), atom) in &domain_atom_map {
+            if dsig == &tc.domain_sig && elinvar_als::eval_sql_text_check(raw, &tc.kind) {
+                matched.push(atom.clone());
+            }
+        }
+        if let (Some(strs), Some(atoms)) = (
+            ordered_str_values.get(&tc.domain_sig),
+            ordered_chain.get(&tc.domain_sig),
+        ) {
+            for (raw, atom) in strs.iter().zip(atoms.iter()) {
+                if elinvar_als::eval_sql_text_check(raw, &tc.kind) {
+                    matched.push(atom.clone());
+                }
+            }
+        }
+        for lsig in &tc.literal_sigs {
+            if let Some(atom) = singleton_atoms.get(lsig) {
+                matched.push(atom.clone());
+            }
+        }
+        matched.sort();
+        matched.dedup();
+        let slices: Vec<[&str; 1]> = matched.iter().map(|a| [a.as_str()]).collect();
+        let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
+        let ts = u
+            .tuple_set(1, &refs)
+            .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+        fixed
+            .set(rel, ts)
+            .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
     }
 
     let populated_date_fn = date_sig_opt.is_some() && singleton_atoms.contains_key("SqlDateFn");

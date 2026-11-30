@@ -281,6 +281,9 @@ fn is_sql_helper_sig(name: &str) -> bool {
         || name.ends_with("_enum")
         || name.ends_with("_val")
         || name.ends_with("_ord")
+        || name.contains("_val_chk_")
+        || name.contains("_ord_chk_")
+        || (name.contains("_chk_") && (name.contains("_val") || name.contains("_ord")))
 }
 
 fn sql_quote_str(s: &str) -> String {

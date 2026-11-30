@@ -431,7 +431,7 @@ fn import_sql_produces_runnable_alloy_model() {
     let skipped_sql = dir.join("skipped.sql");
     std::fs::write(
         &skipped_sql,
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT CHECK (length(code) = 4), note TEXT);\n",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT CHECK (substr(code, 1, 1) = 'A'), note TEXT);\n",
     )
     .unwrap();
     let (code, json_out) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--json"]);
@@ -1433,20 +1433,20 @@ fn n20_diff_real_sql_schemas_with_unchanged_skipped_and_triggers() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Both schemas have identical unread shape CHECKs (`GLOB`, `length`), and
+    // Both schemas have identical unread CHECKs (`substr`, `instr`), and
     // `new.sql` adds a BEFORE DELETE trigger tightening what is allowed.
     let old_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
-    code TEXT NOT NULL CHECK (length(code) = 32)
+    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    code TEXT NOT NULL CHECK (instr(code, '-') = 0)
 );
 ";
     let new_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
-    code TEXT NOT NULL CHECK (length(code) = 32)
+    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    code TEXT NOT NULL CHECK (instr(code, '-') = 0)
 );
 CREATE TRIGGER items_kept BEFORE DELETE ON items
 BEGIN
@@ -1456,8 +1456,8 @@ END;
     let changed_unread_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),
-    code TEXT NOT NULL CHECK (length(code) = 16)
+    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    code TEXT NOT NULL CHECK (instr(code, '_') = 0)
 );
 ";
     let old_p = dir.join("old.sql");
@@ -2689,10 +2689,10 @@ fn accepts_sql_fidelity_b29_b30_b31_b32_b33() {
     assert_eq!(c, 1, "B33 BEFORE UPDATE OF must fire on no-op SET: {out}");
 
     // B33(c): unread rules in schema emit a warning and `unread_rules` count.
-    let glob_schema = dir.join("glob.sql");
+    let glob_schema = dir.join("unread.sql");
     std::fs::write(
         &glob_schema,
-        "CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (name GLOB '[a-z]*'));\n",
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (substr(name, 1, 1) = 'A'));\n",
     )
     .unwrap();
     let (c, text_out) = elinvar(&[
@@ -3373,7 +3373,8 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     let v2: Value = serde_json::from_str(&out2).unwrap();
     validate_json_schema(&fuzz_schema, &fuzz_schema, &v2, "$").unwrap();
     assert_eq!(v2["verdict"], "agreed");
-    assert_eq!(v2["unread_rules"], 2);
+    // W26 reads `GLOB '[A-Z][A-Z]'`, leaving only `substr(...)` unread.
+    assert_eq!(v2["unread_rules"], 1);
     let explained = v2["explained_by_unread"].as_object().unwrap();
     assert!(
         !explained.is_empty(),
@@ -3811,7 +3812,7 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
         "CREATE TABLE people (\n\
            id INTEGER PRIMARY KEY,\n\
            age INTEGER NOT NULL CHECK (age >= 18),\n\
-           country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]')\n\
+           country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U')\n\
          );\n",
     )
     .unwrap();
@@ -3827,7 +3828,7 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
     assert!(out1.contains("sql.skipped"), "{out1}");
 
     // 2. With `--ignore-unread`: compares the read `age >= 18` tightening, lists the
-    //    unread `GLOB` change under `not_compared`, and exits 2!
+    //    unread `substr` change under `not_compared`, and exits 2!
     let (c2, out2) = elinvar(&[
         "diff",
         old_sql.to_str().unwrap(),
@@ -3841,7 +3842,7 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
     assert_eq!(v2["verdict"], "tightened", "{out2}");
     let nc = v2["not_compared"].as_array().unwrap();
     assert_eq!(nc.len(), 1, "{out2}");
-    assert!(nc[0].as_str().unwrap().contains("GLOB"), "{out2}");
+    assert!(nc[0].as_str().unwrap().contains("substr"), "{out2}");
     assert!(
         v2["story"].as_str().unwrap().contains("not compared"),
         "{out2}"
@@ -5775,6 +5776,188 @@ BEGIN SELECT RAISE(ABORT, 'not following at time'); END;
         d3 < std::time::Duration::from_secs(30),
         "W25 discover on 2 tables took too long ({d3:?}):\n{out3}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_text_checks_glob_length_lower_upper_trim_w26() {
+    // W26: `GLOB`, `length`, `lower`, `upper`, and `trim` CHECK constraints
+    // are read as allowed-subset constraints in `import --strict`, `check`,
+    // and `diff`, and evaluated directly on concrete strings in `accepts`,
+    // `audit`, and `fuzz` (matching SQLite).
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_w26_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = dir.join("users.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE users (\n\
+           id INTEGER PRIMARY KEY,\n\
+           country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),\n\
+           code TEXT NOT NULL CHECK (length(code) = 32 AND code = lower(code)),\n\
+           tag TEXT NOT NULL CHECK (tag = upper(tag)),\n\
+           name TEXT NOT NULL CHECK (name = trim(name) AND length(trim(name)) BETWEEN 1 AND 20)\n\
+         );\n",
+    )
+    .unwrap();
+
+    // 1. `import --strict` reads EVERY rule with 0 skipped!
+    let (c_imp, out_imp) = elinvar(&["import", schema.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(
+        c_imp, 0,
+        "W26 import --strict must succeed with 0 skipped: {out_imp}"
+    );
+    let v_imp: Value = serde_json::from_str(&out_imp).unwrap();
+    assert_eq!(
+        v_imp["skipped"].as_array().map(Vec::len),
+        Some(0),
+        "{out_imp}"
+    );
+
+    // 2. `diff` detects adding a GLOB check as `tightened` and changing length 32 -> 16 as `diverged`.
+    let no_glob = dir.join("no_glob.sql");
+    let len16 = dir.join("len16.sql");
+    std::fs::write(
+        &no_glob,
+        "CREATE TABLE users (\n\
+           id INTEGER PRIMARY KEY,\n\
+           country TEXT NOT NULL,\n\
+           code TEXT NOT NULL CHECK (length(code) = 32 AND code = lower(code)),\n\
+           tag TEXT NOT NULL CHECK (tag = upper(tag)),\n\
+           name TEXT NOT NULL CHECK (name = trim(name) AND length(trim(name)) BETWEEN 1 AND 20)\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &len16,
+        "CREATE TABLE users (\n\
+           id INTEGER PRIMARY KEY,\n\
+           country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),\n\
+           code TEXT NOT NULL CHECK (length(code) = 16 AND code = lower(code)),\n\
+           tag TEXT NOT NULL CHECK (tag = upper(tag)),\n\
+           name TEXT NOT NULL CHECK (name = trim(name) AND length(trim(name)) BETWEEN 1 AND 20)\n\
+         );\n",
+    )
+    .unwrap();
+    let (cd1, od1) = elinvar(&[
+        "diff",
+        no_glob.to_str().unwrap(),
+        schema.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cd1, 1, "W26 adding GLOB should be tightened: {od1}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&od1).unwrap()["verdict"],
+        "tightened"
+    );
+
+    let (cd2, od2) = elinvar(&[
+        "diff",
+        schema.to_str().unwrap(),
+        len16.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        cd2, 1,
+        "W26 changing length 32 -> 16 should be diverged: {od2}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&od2).unwrap()["verdict"],
+        "diverged"
+    );
+
+    // 3. `accepts` evaluates concrete strings accurately (valid allowed, every bad shape refused).
+    let good_code = "a".repeat(32);
+    let upper_code = "A".repeat(32);
+    let ok_script = dir.join("ok.sql");
+    std::fs::write(
+        &ok_script,
+        format!(
+            "INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{good_code}', 'VIP', 'Alice');\n"
+        ),
+    )
+    .unwrap();
+    let (ca_ok, oa_ok) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        ok_script.to_str().unwrap(),
+    ]);
+    assert_eq!(ca_ok, 0, "W26 valid row must be accepted: {oa_ok}");
+
+    let bad_cases = [
+        ("bad_glob", format!("INSERT INTO users (id, country, code, tag, name) VALUES (1, 'us', '{good_code}', 'VIP', 'Alice');\n")),
+        ("bad_len", "INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', 'short', 'VIP', 'Alice');\n".to_string()),
+        ("bad_lower", format!("INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{upper_code}', 'VIP', 'Alice');\n")),
+        ("bad_upper", format!("INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{good_code}', 'vip', 'Alice');\n")),
+        ("bad_trim", format!("INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{good_code}', 'VIP', ' Alice ');\n")),
+        ("bad_empty", format!("INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{good_code}', 'VIP', '');\n")),
+    ];
+    for (label, sql) in bad_cases {
+        let p = dir.join(format!("{label}.sql"));
+        std::fs::write(&p, sql).unwrap();
+        let (c, out) = elinvar(&["accepts", schema.to_str().unwrap(), p.to_str().unwrap()]);
+        assert_eq!(c, 1, "W26 {label} must be refused by accepts: {out}");
+    }
+
+    // 4. `audit` flags violating concrete rows in a dump.
+    let dump = dir.join("dump.sql");
+    std::fs::write(
+        &dump,
+        format!(
+            "INSERT INTO users (id, country, code, tag, name) VALUES (1, 'US', '{good_code}', 'VIP', 'Alice');\n\
+             INSERT INTO users (id, country, code, tag, name) VALUES (2, 'bad', '{good_code}', 'VIP', 'Bob');\n"
+        ),
+    )
+    .unwrap();
+    let (c_aud, o_aud) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        dump.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_aud, 1, "W26 audit must catch bad GLOB row: {o_aud}");
+
+    // 5. `fuzz` against real SQLite agrees 100% and fires `users_checks` with `--require-coverage`.
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let (cf, of) = elinvar(&[
+            "fuzz",
+            schema.to_str().unwrap(),
+            "--against",
+            "sqlite3",
+            "--scripts",
+            "15",
+            "--length",
+            "8",
+            "--seed",
+            "1",
+            "--require-coverage",
+            "--json",
+        ]);
+        assert_eq!(
+            cf, 0,
+            "W26 fuzz against sqlite3 must agree and cover users_checks: {of}"
+        );
+        let vf: Value = serde_json::from_str(&of).unwrap();
+        assert_eq!(vf["verdict"], "agreed", "{of}");
+        assert_eq!(vf["unread_rules"], 0, "{of}");
+        assert!(
+            vf["rows_inserted"]["users"].as_u64().unwrap_or(0) > 0,
+            "{of}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

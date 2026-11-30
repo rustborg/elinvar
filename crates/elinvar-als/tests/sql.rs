@@ -287,7 +287,7 @@ CREATE TABLE jobs (
   flag     INTEGER NOT NULL CHECK (flag IN (0, 1)),
   ended_at INTEGER,
   why      TEXT,
-  code     TEXT CHECK (length(code) = 4),
+  code     TEXT CHECK (substr(code, 1, 1) = 'A'),
   CHECK ((ended_at IS NULL) = (why IS NULL)),
   CHECK ((state = 'done') = (ended_at IS NOT NULL)),
   CHECK (ended_at IS NULL OR ended_at BETWEEN 1 AND 5),
@@ -297,9 +297,9 @@ CREATE UNIQUE INDEX jobs_open ON jobs(owner_id) WHERE ended_at IS NULL;
 CREATE TRIGGER jobs_kept BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT, 'kept'); END;
 "#;
     let imp = elinvar_als::import_sql("jobs.sql", sql).unwrap();
-    // Exactly two items skipped: `CHECK (length(code) = 4)` and `CREATE TRIGGER jobs_kept`.
+    // Exactly two items skipped: `CHECK (substr(code, 1, 1) = 'A')` and `CREATE TRIGGER jobs_kept`.
     assert_eq!(imp.skipped.len(), 2, "{:#?}", imp.skipped);
-    assert!(imp.skipped[0].sql.contains("length(code)"));
+    assert!(imp.skipped[0].sql.contains("substr(code"));
     assert!(imp.skipped[1].sql.contains("CREATE TRIGGER"));
     assert!(imp.model.contains("-- not read (line "));
 

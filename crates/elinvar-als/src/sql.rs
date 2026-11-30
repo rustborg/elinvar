@@ -281,6 +281,209 @@ pub struct SqlDateShift {
     pub unit: String,
 }
 
+/// Simple text-shape predicate read from SQL `CHECK` constraints (W26).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SqlTextCheckKind {
+    /// SQLite `col GLOB 'pattern'`.
+    Glob(String),
+    /// `length(col)` (or `length(trim(col))` when `trimmed` is true) compared
+    /// against an integer literal (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`).
+    LengthCmp {
+        /// True for `length(trim(col))`, false for `length(col)`.
+        trimmed: bool,
+        /// Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`).
+        op: String,
+        /// Integer literal bound.
+        value: i64,
+    },
+    /// `length(col)` (or `length(trim(col))`) `BETWEEN lo AND hi`.
+    LengthBetween {
+        /// True for `length(trim(col))`, false for `length(col)`.
+        trimmed: bool,
+        /// Inclusive lower bound.
+        lo: i64,
+        /// Inclusive upper bound.
+        hi: i64,
+    },
+    /// `col = lower(col)`.
+    Lower,
+    /// `col = upper(col)`.
+    Upper,
+    /// `col = trim(col)`.
+    Trim,
+}
+
+/// One subset signature emitted for a simple SQL text-shape check (W26).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlTextCheck {
+    /// Alloy subset signature name (for example `users_country_val_chk_0`).
+    pub sig_name: String,
+    /// Parent Alloy domain or ordered-string signature name.
+    pub domain_sig: String,
+    /// Predicate evaluated on concrete strings in `accepts`, `fuzz`, and `audit`.
+    pub kind: SqlTextCheckKind,
+    /// Registered `one sig` literal names on `domain_sig` that satisfy `kind`.
+    pub literal_sigs: Vec<String>,
+}
+
+/// Evaluates a [`SqlTextCheckKind`] predicate on a concrete SQL string `s`,
+/// matching SQLite's built-in `GLOB`, `length`, `lower`, `upper`, and `trim`
+/// semantics (W26).
+#[must_use]
+pub fn eval_sql_text_check(s: &str, kind: &SqlTextCheckKind) -> bool {
+    match kind {
+        SqlTextCheckKind::Glob(pat) => sqlite_glob_match(pat, s),
+        SqlTextCheckKind::LengthCmp { trimmed, op, value } => {
+            let target = if *trimmed { s.trim_matches(' ') } else { s };
+            let len = target.chars().count() as i64;
+            match op.as_str() {
+                "=" => len == *value,
+                "!=" | "<>" => len != *value,
+                "<" => len < *value,
+                "<=" => len <= *value,
+                ">" => len > *value,
+                ">=" => len >= *value,
+                _ => false,
+            }
+        }
+        SqlTextCheckKind::LengthBetween { trimmed, lo, hi } => {
+            let target = if *trimmed { s.trim_matches(' ') } else { s };
+            let len = target.chars().count() as i64;
+            len >= *lo && len <= *hi
+        }
+        SqlTextCheckKind::Lower => s == s.to_ascii_lowercase(),
+        SqlTextCheckKind::Upper => s == s.to_ascii_uppercase(),
+        SqlTextCheckKind::Trim => s == s.trim_matches(' '),
+    }
+}
+
+/// Iterative O(|pat| * |s|) SQLite `GLOB` matcher supporting `*`, `?`, and
+/// `[abc]` / `[a-z]` / `[^...]` character classes (W26).
+fn sqlite_glob_match(pat: &str, s: &str) -> bool {
+    #[derive(Clone)]
+    enum GlobTok {
+        Star,
+        Any,
+        Lit(char),
+        Class {
+            negated: bool,
+            chars: Vec<char>,
+            ranges: Vec<(char, char)>,
+        },
+    }
+    let pchars: Vec<char> = pat.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < pchars.len() {
+        match pchars[i] {
+            '*' => {
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = j < pchars.len() && pchars[j] == '^';
+                if negated {
+                    j += 1;
+                }
+                let start = j;
+                while j < pchars.len() && (pchars[j] != ']' || j == start) {
+                    j += 1;
+                }
+                if j >= pchars.len() {
+                    // Unclosed '[' matches literally in SQLite.
+                    toks.push(GlobTok::Lit('['));
+                    i += 1;
+                    continue;
+                }
+                let mut chars = Vec::new();
+                let mut ranges = Vec::new();
+                let mut k = start;
+                while k < j {
+                    if k + 2 < j && pchars[k + 1] == '-' {
+                        ranges.push((pchars[k], pchars[k + 2]));
+                        k += 3;
+                    } else {
+                        chars.push(pchars[k]);
+                        k += 1;
+                    }
+                }
+                toks.push(GlobTok::Class {
+                    negated,
+                    chars,
+                    ranges,
+                });
+                i = j + 1;
+            }
+            ch => {
+                toks.push(GlobTok::Lit(ch));
+                i += 1;
+            }
+        }
+    }
+
+    let schars: Vec<char> = s.chars().collect();
+    let m = toks.len();
+    let n = schars.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for tok in &toks {
+        let mut next = vec![false; n + 1];
+        match tok {
+            GlobTok::Star => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            GlobTok::Any => {
+                for j in 0..n {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::Lit(c) => {
+                for j in 0..n {
+                    if dp[j] && schars[j] == *c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::Class {
+                negated,
+                chars,
+                ranges,
+            } => {
+                for j in 0..n {
+                    if dp[j] {
+                        let ch = schars[j];
+                        let hit = chars.contains(&ch)
+                            || ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        if hit != *negated {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    let _ = m;
+    dp[n]
+}
+
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -363,6 +566,9 @@ pub struct SqlImport {
     /// Other tables (lowercase) read inside `BEFORE INSERT` triggers on each
     /// table, keyed by lowercase SQL table name (B52).
     pub trigger_read_tables: BTreeMap<String, Vec<String>>,
+    /// Subset signatures emitted for simple text-shape CHECK constraints
+    /// (`GLOB`, `length`, `lower`, `upper`, `trim`, W26).
+    pub text_checks: Vec<SqlTextCheck>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -883,6 +1089,15 @@ impl SqlSelect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextFnKind {
+    Lower,
+    Upper,
+    Trim,
+    Length,
+    LengthTrim,
+}
+
 #[derive(Clone, Debug)]
 enum SqlExpr {
     And(Box<SqlExpr>, Box<SqlExpr>),
@@ -905,6 +1120,17 @@ enum SqlExpr {
         lo: Box<SqlExpr>,
         hi: Box<SqlExpr>,
         negated: bool,
+    },
+    /// Simple text-shape predicate (`GLOB`, `length`, `lower`, `upper`, `trim`, W26).
+    TextCheck {
+        col: Box<SqlExpr>,
+        kind: SqlTextCheckKind,
+        negated: bool,
+    },
+    /// Intermediate text function call folded into `TextCheck` inside `parse_cmp` (W26).
+    TextFn {
+        func: TextFnKind,
+        arg: Box<SqlExpr>,
     },
     Cmp(Box<SqlExpr>, String, Box<SqlExpr>),
     Exists(Box<SqlSelect>),
@@ -944,6 +1170,7 @@ impl SqlExpr {
                 | SqlExpr::InList { .. }
                 | SqlExpr::InSubquery { .. }
                 | SqlExpr::Between { .. }
+                | SqlExpr::TextCheck { .. }
                 | SqlExpr::Cmp(_, _, _)
                 | SqlExpr::Exists(_)
                 | SqlExpr::Lit(SqlLit::Bool(_))
@@ -959,7 +1186,11 @@ impl SqlExpr {
                 a.collect_cols(out);
                 b.collect_cols(out);
             }
-            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a, _)
+            | SqlExpr::InList { expr: a, .. }
+            | SqlExpr::TextCheck { col: a, .. }
+            | SqlExpr::TextFn { arg: a, .. } => {
                 a.collect_cols(out);
             }
             SqlExpr::InSubquery { expr, select, .. } => {
@@ -1016,7 +1247,11 @@ impl SqlExpr {
                 a.collect_qualified_new_old(out);
                 b.collect_qualified_new_old(out);
             }
-            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a, _)
+            | SqlExpr::InList { expr: a, .. }
+            | SqlExpr::TextCheck { col: a, .. }
+            | SqlExpr::TextFn { arg: a, .. } => {
                 a.collect_qualified_new_old(out);
             }
             SqlExpr::InSubquery { expr, select, .. } => {
@@ -1070,7 +1305,11 @@ impl SqlExpr {
                 a.collect_exists_table_cols(out);
                 b.collect_exists_table_cols(out);
             }
-            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a, _)
+            | SqlExpr::InList { expr: a, .. }
+            | SqlExpr::TextCheck { col: a, .. }
+            | SqlExpr::TextFn { arg: a, .. } => {
                 a.collect_exists_table_cols(out);
             }
             SqlExpr::InSubquery { expr, select, .. } => {
@@ -1121,7 +1360,11 @@ impl SqlExpr {
                 a.collect_referenced_tables(out);
                 b.collect_referenced_tables(out);
             }
-            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a, _)
+            | SqlExpr::InList { expr: a, .. }
+            | SqlExpr::TextCheck { col: a, .. }
+            | SqlExpr::TextFn { arg: a, .. } => {
                 a.collect_referenced_tables(out);
             }
             SqlExpr::InSubquery { expr, select, .. } => {
@@ -1175,7 +1418,9 @@ fn collect_select_expr_cols(
         SqlExpr::Not(a)
         | SqlExpr::IsNull(a, _)
         | SqlExpr::InList { expr: a, .. }
-        | SqlExpr::InSubquery { expr: a, .. } => {
+        | SqlExpr::InSubquery { expr: a, .. }
+        | SqlExpr::TextCheck { col: a, .. }
+        | SqlExpr::TextFn { arg: a, .. } => {
             collect_select_expr_cols(a, default_table, alias_to_table, out);
         }
         SqlExpr::Between { expr, lo, hi, .. } => {
@@ -1587,13 +1832,25 @@ impl<'a> Parser<'a> {
             && matches!(
                 self.peek_at(1),
                 Some(Spanned { tok: Tok::Word(w), .. })
-                    if w.eq_ignore_ascii_case("IN") || w.eq_ignore_ascii_case("BETWEEN")
+                    if w.eq_ignore_ascii_case("IN")
+                        || w.eq_ignore_ascii_case("BETWEEN")
+                        || w.eq_ignore_ascii_case("GLOB")
             ) {
             self.bump();
             true
         } else {
             false
         };
+        if self.eat_kw("GLOB") {
+            let SqlLit::Str(pat) = self.parse_lit()? else {
+                return None;
+            };
+            return Some(SqlExpr::TextCheck {
+                col: Box::new(lhs),
+                kind: SqlTextCheckKind::Glob(pat),
+                negated: not_prefix,
+            });
+        }
         if self.eat_kw("IN") {
             if !self.eat_sym("(") {
                 return None;
@@ -1631,6 +1888,26 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let hi = self.parse_add()?;
+            // W26: fold `length(col) BETWEEN a AND b` / `length(trim(col)) BETWEEN a AND b`.
+            if let (
+                SqlExpr::TextFn {
+                    func: f @ (TextFnKind::Length | TextFnKind::LengthTrim),
+                    arg,
+                },
+                SqlExpr::Lit(SqlLit::Num(a)),
+                SqlExpr::Lit(SqlLit::Num(b)),
+            ) = (&lhs, &lo, &hi)
+            {
+                return Some(SqlExpr::TextCheck {
+                    col: arg.clone(),
+                    kind: SqlTextCheckKind::LengthBetween {
+                        trimmed: *f == TextFnKind::LengthTrim,
+                        lo: *a,
+                        hi: *b,
+                    },
+                    negated: not_prefix,
+                });
+            }
             return Some(SqlExpr::Between {
                 expr: Box::new(lhs),
                 lo: Box::new(lo),
@@ -1685,6 +1962,11 @@ impl<'a> Parser<'a> {
             });
         }
         let rhs = self.parse_add()?;
+        // W26: fold `length(col) OP N`, `N OP length(col)`, `col = lower(col)`,
+        // `col = upper(col)`, and `col = trim(col)` into `SqlExpr::TextCheck`.
+        if let Some(folded) = fold_text_check_cmp(&lhs, &op, &rhs) {
+            return Some(folded);
+        }
         Some(SqlExpr::Cmp(Box::new(lhs), op, Box::new(rhs)))
     }
 
@@ -2194,7 +2476,37 @@ impl<'a> Parser<'a> {
                     }
                     return Some(SqlExpr::Coalesce(args));
                 }
-                // Reject unsupported function calls like `length(code)` before advancing
+                // W26: simple text-shape functions `lower(col)`, `upper(col)`,
+                // `trim(col)`, `length(col)`, `length(trim(col))`.
+                if matches!(
+                    upper.as_str(),
+                    "LOWER" | "UPPER" | "TRIM" | "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
+                ) && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
+                {
+                    self.bump();
+                    let _ = self.eat_sym("(");
+                    let inner = self.parse_expr()?;
+                    if !self.eat_sym(")") {
+                        return None;
+                    }
+                    let (func, arg) = match upper.as_str() {
+                        "LOWER" => (TextFnKind::Lower, inner),
+                        "UPPER" => (TextFnKind::Upper, inner),
+                        "TRIM" => (TextFnKind::Trim, inner),
+                        _ => match inner {
+                            SqlExpr::TextFn {
+                                func: TextFnKind::Trim,
+                                arg,
+                            } => (TextFnKind::LengthTrim, *arg),
+                            other => (TextFnKind::Length, other),
+                        },
+                    };
+                    return Some(SqlExpr::TextFn {
+                        func,
+                        arg: Box::new(arg),
+                    });
+                }
+                // Reject unsupported function calls like `substr(...)` before advancing
                 // so `furthest_pos` points at the function name.
                 if matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(") {
                     return None;
@@ -4587,6 +4899,8 @@ struct EmitCtx<'a> {
     sub_counter: usize,
     /// Collected integer literals for bitwidth calculation.
     int_lits: Vec<i64>,
+    /// Subset signatures for simple text-shape checks `(domain_sig, kind) -> chk_sig` (W26).
+    text_check_sigs: &'a BTreeMap<(String, SqlTextCheckKind), String>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -4594,6 +4908,7 @@ impl<'a> EmitCtx<'a> {
         tables: &'a [ResolvedTable],
         table_by_lower: &'a BTreeMap<String, usize>,
         ordered: &'a [OrderedGroup],
+        text_check_sigs: &'a BTreeMap<(String, SqlTextCheckKind), String>,
         table_idx: usize,
         row_var: Option<&str>,
     ) -> Self {
@@ -4622,6 +4937,7 @@ impl<'a> EmitCtx<'a> {
             allow_exists: false,
             sub_counter: 0,
             int_lits: Vec::new(),
+            text_check_sigs,
         }
     }
 
@@ -4934,6 +5250,87 @@ impl<'a> EmitCtx<'a> {
                     Ok(Tv { t, f })
                 }
             }
+            SqlExpr::TextCheck { col, kind, negated } => {
+                if self.is_complex_value(col) {
+                    let kind_c = kind.clone();
+                    let neg = *negated;
+                    return self.emit_with_value(col, &mut |ctx, val| {
+                        ctx.emit_tv(&SqlExpr::TextCheck {
+                            col: Box::new(val.clone()),
+                            kind: kind_c.clone(),
+                            negated: neg,
+                        })
+                    });
+                }
+                let SqlExpr::Col { qual, name } = col.as_ref() else {
+                    return Err("text check requires a column operand".to_string());
+                };
+                let r = self.resolve_col(qual, name)?;
+                let col_def = &self.tables[r.binding.table_idx].columns[r.col_idx];
+                let acc = r.binding.col_access(self.tables, r.col_idx);
+                let nonnull = r.binding.col_nonnull(self.tables, r.col_idx);
+                let in_set = match &col_def.kind {
+                    ResolvedKind::Enum { values, .. } => {
+                        let matched: Vec<String> = values
+                            .iter()
+                            .filter(|(raw, _)| eval_sql_text_check(raw, kind))
+                            .map(|(_, sym)| sym.clone())
+                            .collect();
+                        if matched.is_empty() {
+                            AlloyF::False
+                        } else {
+                            let set = matched.join(" + ");
+                            AlloyF::atom(
+                                format!("{acc} in ({set})"),
+                                Some(format!("{acc} not in ({set})")),
+                            )
+                        }
+                    }
+                    ResolvedKind::Domain { sig_name, .. } => {
+                        let Some(chk_sig) =
+                            self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
+                        else {
+                            return Err(format!(
+                                "text check subset signature missing for column `{}`",
+                                col_def.sql_name
+                            ));
+                        };
+                        AlloyF::atom(
+                            format!("{acc} in {chk_sig}"),
+                            Some(format!("{acc} not in {chk_sig}")),
+                        )
+                    }
+                    ResolvedKind::Ordered(gid) => {
+                        let sig_name = &self.ordered[*gid].sig_name;
+                        let Some(chk_sig) =
+                            self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
+                        else {
+                            return Err(format!(
+                                "text check on non-text column `{}` is not supported",
+                                col_def.sql_name
+                            ));
+                        };
+                        AlloyF::atom(
+                            format!("{acc} in {chk_sig}"),
+                            Some(format!("{acc} not in {chk_sig}")),
+                        )
+                    }
+                    _ => {
+                        return Err(format!(
+                            "text check on non-text column `{}` is not supported",
+                            col_def.sql_name
+                        ));
+                    }
+                };
+                let t = nonnull.clone().and(in_set.clone());
+                let f = nonnull.and(in_set.not());
+                if *negated {
+                    Ok(Tv { t: f, f: t })
+                } else {
+                    Ok(Tv { t, f })
+                }
+            }
+            SqlExpr::TextFn { .. } => Err("unsupported text function expression".to_string()),
             SqlExpr::InSubquery {
                 expr,
                 select,
@@ -5397,6 +5794,7 @@ impl<'a> EmitCtx<'a> {
             allow_exists: true,
             sub_counter: self.sub_counter,
             int_lits: Vec::new(),
+            text_check_sigs: self.text_check_sigs,
         };
 
         for item in &sel.from {
@@ -6495,6 +6893,15 @@ fn rewrite_sql_expr_quals(
                 .map(|s| Box::new(rewrite_sql_expr_quals(s, remap, default_qual))),
             shift_unit: shift_unit.clone(),
         },
+        SqlExpr::TextCheck { col, kind, negated } => SqlExpr::TextCheck {
+            col: Box::new(rewrite_sql_expr_quals(col, remap, default_qual)),
+            kind: kind.clone(),
+            negated: *negated,
+        },
+        SqlExpr::TextFn { func, arg } => SqlExpr::TextFn {
+            func: *func,
+            arg: Box::new(rewrite_sql_expr_quals(arg, remap, default_qual)),
+        },
         SqlExpr::Lit(l) => SqlExpr::Lit(l.clone()),
     }
 }
@@ -6591,6 +6998,8 @@ struct ScanCtx<'a> {
     date_cols: &'a mut BTreeSet<(usize, usize)>,
     /// Whether any `strftime(...)` / `date(...)` expression appeared (N30).
     uses_strftime: &'a mut bool,
+    /// Simple text-shape checks `(table_idx, col_idx) -> set of kinds` (W26).
+    text_checks_on_col: &'a mut BTreeMap<(usize, usize), BTreeSet<SqlTextCheckKind>>,
 }
 
 impl ScanCtx<'_> {
@@ -6745,6 +7154,19 @@ impl ScanCtx<'_> {
             }
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) => {
                 self.scan_expr(a, default_ti, quals);
+            }
+            SqlExpr::TextCheck { col, kind, .. } => {
+                let mut cols = Vec::new();
+                self.collect_value_cols(col, default_ti, quals, &mut cols);
+                for tc in cols {
+                    self.text_checks_on_col
+                        .entry(tc)
+                        .or_default()
+                        .insert(kind.clone());
+                }
+            }
+            SqlExpr::TextFn { arg, .. } => {
+                self.scan_expr(arg, default_ti, quals);
             }
             SqlExpr::Between {
                 expr: e, lo, hi, ..
@@ -7632,6 +8054,8 @@ fn import_sql_with_peer(
     let mut str_lits: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
     let mut date_cols: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut uses_strftime = false;
+    let mut text_checks_on_col: BTreeMap<(usize, usize), BTreeSet<SqlTextCheckKind>> =
+        BTreeMap::new();
 
     {
         let mut scanner = ScanCtx {
@@ -7643,6 +8067,7 @@ fn import_sql_with_peer(
             str_lits: &mut str_lits,
             date_cols: &mut date_cols,
             uses_strftime: &mut uses_strftime,
+            text_checks_on_col: &mut text_checks_on_col,
         };
         for (ti, t) in raw_tables.iter().enumerate() {
             let mut quals = BTreeMap::new();
@@ -8039,6 +8464,54 @@ fn import_sql_with_peer(
         });
     }
 
+    // W26: allocate deterministic subset signatures for simple text-shape checks
+    // (`GLOB`, `length`, `lower`, `upper`, `trim`) on text domain/ordered columns.
+    let mut text_check_sigs: BTreeMap<(String, SqlTextCheckKind), String> = BTreeMap::new();
+    let mut text_checks: Vec<SqlTextCheck> = Vec::new();
+    let mut text_check_lit_facts: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+    let mut per_parent_chk_count: BTreeMap<String, usize> = BTreeMap::new();
+    for (&(ti, ci), kinds) in &text_checks_on_col {
+        if !matches!(raw_tables[ti].columns[ci].base, BaseColKind::Domain) {
+            continue;
+        }
+        let col = &resolved_tables[ti].columns[ci];
+        let (parent_sig, lits_opt): (String, Option<&BTreeMap<String, String>>) = match &col.kind {
+            ResolvedKind::Domain { sig_name, literals } => (sig_name.clone(), Some(literals)),
+            ResolvedKind::Ordered(gid) => (ordered_groups[*gid].sig_name.clone(), None),
+            _ => continue,
+        };
+        for kind in kinds {
+            let key = (parent_sig.clone(), kind.clone());
+            if text_check_sigs.contains_key(&key) {
+                continue;
+            }
+            let idx = per_parent_chk_count.entry(parent_sig.clone()).or_insert(0);
+            let chk_sig = alloc_unique(&format!("{parent_sig}_chk_{idx}"), &mut used_top);
+            *idx += 1;
+            text_check_sigs.insert(key, chk_sig.clone());
+            let mut lit_matches = Vec::new();
+            let mut lit_checks = Vec::new();
+            if let Some(lits) = lits_opt {
+                for (raw, lsig) in lits {
+                    let ok = eval_sql_text_check(raw, kind);
+                    if ok {
+                        lit_matches.push(lsig.clone());
+                    }
+                    lit_checks.push((lsig.clone(), ok));
+                }
+            }
+            if !lit_checks.is_empty() {
+                text_check_lit_facts.push((chk_sig.clone(), lit_checks));
+            }
+            text_checks.push(SqlTextCheck {
+                sig_name: chk_sig,
+                domain_sig: parent_sig.clone(),
+                kind: kind.clone(),
+                literal_sigs: lit_matches,
+            });
+        }
+    }
+
     // Emit CHECK constraints (3-valued SQL logic: fact is `not F(expr)`),
     // unique indexes, and collect integer literals for N7 bitwidth.
     let mut table_checks_alloy: Vec<Vec<String>> = vec![Vec::new(); resolved_tables.len()];
@@ -8051,6 +8524,7 @@ fn import_sql_with_peer(
                 &resolved_tables,
                 &table_by_lower,
                 &ordered_groups,
+                &text_check_sigs,
                 ti,
                 check_row_var,
             );
@@ -8251,6 +8725,7 @@ fn import_sql_with_peer(
                 &resolved_tables,
                 &table_by_lower,
                 &ordered_groups,
+                &text_check_sigs,
                 ti,
                 Some("a"),
             );
@@ -8258,6 +8733,7 @@ fn import_sql_with_peer(
                 &resolved_tables,
                 &table_by_lower,
                 &ordered_groups,
+                &text_check_sigs,
                 ti,
                 Some("b"),
             );
@@ -8310,6 +8786,7 @@ fn import_sql_with_peer(
             &resolved_tables,
             &table_by_lower,
             &ordered_groups,
+            &text_check_sigs,
             &raw_triggers,
             &mut used_facts,
             &mut all_int_lits,
@@ -8360,6 +8837,7 @@ fn import_sql_with_peer(
                 &table_by_lower,
                 &table_pks,
                 &ordered_groups,
+                &text_check_sigs,
                 &param_map,
                 &mut date_fn,
                 &mut all_int_lits,
@@ -8449,6 +8927,28 @@ fn import_sql_with_peer(
     }
     if !domains_to_emit.is_empty() {
         out.push('\n');
+    }
+    // W26: subset signatures for simple text-shape checks (`GLOB`, `length`,
+    // `lower`, `upper`, `trim`), plus membership facts for any string literals.
+    for tc in &text_checks {
+        let _ = writeln!(out, "sig {} in {} {{}}", tc.sig_name, tc.domain_sig);
+    }
+    if !text_checks.is_empty() {
+        out.push('\n');
+    }
+    for (chk_sig, lit_checks) in &text_check_lit_facts {
+        let fname = alloc_unique(&format!("{chk_sig}_lits"), &mut used_facts);
+        let lines: Vec<String> = lit_checks
+            .iter()
+            .map(|(lsig, ok)| {
+                if *ok {
+                    format!("  {lsig} in {chk_sig}")
+                } else {
+                    format!("  {lsig} not in {chk_sig}")
+                }
+            })
+            .collect();
+        facts.push(format!("fact {fname} {{\n{}\n}}", lines.join("\n")));
     }
 
     for (ti, t) in resolved_tables.iter().enumerate() {
@@ -8581,18 +9081,19 @@ fn import_sql_with_peer(
         let _ = writeln!(out, "run Show {{}} for 3 but {}", buts.join(", "));
     }
 
-    // B16: infer database-valid sample strings from simple string-shape CHECK
-    // constraints (`GLOB`, `lower`, `upper`, `length`, `trim`) so SQL replay
-    // scripts satisfy them on real databases.
+    // B16/W26: infer database-valid sample strings from simple string-shape CHECK
+    // constraints (`GLOB`, `lower`, `upper`, `length`, `trim`) in both parsed
+    // checks and any skipped rules so SQL replay and fuzz scripts satisfy them.
     let mut sample_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (ti, t) in resolved_tables.iter().enumerate() {
         let col_names: Vec<&str> = t.columns.iter().map(|c| c.sql_name.as_str()).collect();
-        extract_table_shape_samples(
-            &t.sql_name,
-            &col_names,
-            &table_skipped[ti],
-            &mut sample_values,
-        );
+        let mut snippets: Vec<&str> = raw_tables[ti]
+            .checks
+            .iter()
+            .map(|c| c.sql.as_str())
+            .collect();
+        snippets.extend(table_skipped[ti].iter().map(|s| s.sql.as_str()));
+        extract_table_shape_samples(&t.sql_name, &col_names, &snippets, &mut sample_values);
     }
 
     // Collect every skipped entry in source line order.
@@ -9019,6 +9520,7 @@ fn import_sql_with_peer(
         col_neq_checks,
         trigger_cols,
         trigger_read_tables,
+        text_checks,
     })
 }
 
@@ -9392,6 +9894,17 @@ fn infer_view_params(
                     )?;
                 }
             }
+            SqlExpr::TextCheck { col, .. } | SqlExpr::TextFn { arg: col, .. } => {
+                walk_expr(
+                    col,
+                    tables,
+                    table_by_lower,
+                    table_pks,
+                    quals,
+                    default_ti,
+                    out,
+                )?;
+            }
             SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
         Ok(())
@@ -9664,6 +10177,7 @@ fn emit_view_query(
     table_by_lower: &BTreeMap<String, usize>,
     table_pks: &[Vec<usize>],
     ordered: &[OrderedGroup],
+    text_check_sigs: &BTreeMap<(String, SqlTextCheckKind), String>,
     params: &BTreeMap<String, (String, ParamKind)>,
     date_fn: &mut DateFnSpec,
     all_int_lits: &mut Vec<i64>,
@@ -9692,6 +10206,7 @@ fn emit_view_query(
                 allow_exists: true,
                 sub_counter: 0,
                 int_lits: Vec::new(),
+                text_check_sigs,
             };
             let (decls, mut cond, mut sub_ctx) = root_ctx.build_select_scope(&dummy)?;
             all_int_lits.extend(root_ctx.int_lits.iter().copied());
@@ -9828,6 +10343,7 @@ fn emit_view_query(
                 table_by_lower,
                 table_pks,
                 ordered,
+                text_check_sigs,
                 params,
                 date_fn,
                 all_int_lits,
@@ -9838,6 +10354,7 @@ fn emit_view_query(
                 table_by_lower,
                 table_pks,
                 ordered,
+                text_check_sigs,
                 params,
                 date_fn,
                 all_int_lits,
@@ -10271,7 +10788,7 @@ pub fn diff_sql_plan(
 fn extract_table_shape_samples(
     table_name: &str,
     col_names: &[&str],
-    skipped: &[SqlSkipped],
+    snippets: &[&str],
     out: &mut BTreeMap<String, Vec<String>>,
 ) {
     #[derive(Default)]
@@ -10283,8 +10800,7 @@ fn extract_table_shape_samples(
         max_len: Option<usize>,
     }
     let mut shapes: BTreeMap<String, ColShape> = BTreeMap::new();
-    for sk in skipped {
-        let s = sk.sql.as_str();
+    for &s in snippets {
         let s_low = s.to_ascii_lowercase();
         for &col in col_names {
             let clow = col.to_ascii_lowercase();
@@ -10518,6 +11034,7 @@ fn trigger_ctx<'a>(
     tables: &'a [ResolvedTable],
     table_by_lower: &'a BTreeMap<String, usize>,
     ordered: &'a [OrderedGroup],
+    text_check_sigs: &'a BTreeMap<(String, SqlTextCheckKind), String>,
     ti: usize,
     has_old: bool,
     has_new: bool,
@@ -10558,6 +11075,7 @@ fn trigger_ctx<'a>(
         allow_exists: true,
         sub_counter: 0,
         int_lits: Vec::new(),
+        text_check_sigs,
     }
 }
 
@@ -10568,6 +11086,7 @@ fn emit_trigger_fire_cond(
     tables: &[ResolvedTable],
     table_by_lower: &BTreeMap<String, usize>,
     ordered: &[OrderedGroup],
+    text_check_sigs: &BTreeMap<(String, SqlTextCheckKind), String>,
     has_old: bool,
     has_new: bool,
     int_lits: &mut Vec<i64>,
@@ -10592,7 +11111,15 @@ fn emit_trigger_fire_cond(
         cond = cond.and(changed);
     }
     if let Some(when) = &tr.when {
-        let mut ctx = trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
+        let mut ctx = trigger_ctx(
+            tables,
+            table_by_lower,
+            ordered,
+            text_check_sigs,
+            ti,
+            has_old,
+            has_new,
+        );
         ctx.date_ord_gid = date_fn.date_ord_gid;
         let tv = ctx.emit_tv(when)?;
         int_lits.extend(ctx.int_lits.iter().copied());
@@ -10726,6 +11253,7 @@ fn emit_temporal_steps(
     tables: &[ResolvedTable],
     table_by_lower: &BTreeMap<String, usize>,
     ordered: &[OrderedGroup],
+    text_check_sigs: &BTreeMap<(String, SqlTextCheckKind), String>,
     triggers: &[ParsedTrigger],
     used_names: &mut BTreeSet<String>,
     all_int_lits: &mut Vec<i64>,
@@ -10956,6 +11484,7 @@ fn emit_temporal_steps(
                                     tables,
                                     table_by_lower,
                                     ordered,
+                                    text_check_sigs,
                                     has_old,
                                     has_new,
                                     all_int_lits,
@@ -10996,6 +11525,7 @@ fn emit_temporal_steps(
                         tables,
                         table_by_lower,
                         ordered,
+                        text_check_sigs,
                         has_old,
                         has_new,
                         all_int_lits,
@@ -11090,8 +11620,15 @@ fn emit_temporal_steps(
                                     continue;
                                 }
                             };
-                            let mut ctx =
-                                trigger_ctx(tables, table_by_lower, ordered, ti, has_old, has_new);
+                            let mut ctx = trigger_ctx(
+                                tables,
+                                table_by_lower,
+                                ordered,
+                                text_check_sigs,
+                                ti,
+                                has_old,
+                                has_new,
+                            );
                             let mut assigns = Vec::new();
                             let mut assigned_set = BTreeSet::new();
                             let mut fail: Option<String> = None;
@@ -11213,5 +11750,100 @@ fn same_alloy_domain(a: &ResolvedKind, b: &ResolvedKind) -> bool {
             },
         ) => ta == tb && ca == cb,
         _ => false,
+    }
+}
+
+/// Folds `length(col) OP N`, `N OP length(col)`, `col = lower(col)`,
+/// `col = upper(col)`, and `col = trim(col)` into `SqlExpr::TextCheck` (W26).
+fn fold_text_check_cmp(lhs: &SqlExpr, op: &str, rhs: &SqlExpr) -> Option<SqlExpr> {
+    let flip = |op: &str| -> &'static str {
+        match op {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            "=" => "=",
+            "!=" | "<>" => "!=",
+            _ => "=",
+        }
+    };
+    let same_col = |a: &SqlExpr, b: &SqlExpr| -> bool {
+        match (a, b) {
+            (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) => {
+                na.eq_ignore_ascii_case(nb)
+                    && match (qa, qb) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    };
+    let norm_op = |op: &str| -> String {
+        if op == "<>" {
+            "!=".to_string()
+        } else {
+            op.to_string()
+        }
+    };
+    match (lhs, rhs) {
+        (
+            SqlExpr::TextFn {
+                func: f @ (TextFnKind::Length | TextFnKind::LengthTrim),
+                arg,
+            },
+            SqlExpr::Lit(SqlLit::Num(n)),
+        ) => Some(SqlExpr::TextCheck {
+            col: arg.clone(),
+            kind: SqlTextCheckKind::LengthCmp {
+                trimmed: *f == TextFnKind::LengthTrim,
+                op: norm_op(op),
+                value: *n,
+            },
+            negated: false,
+        }),
+        (
+            SqlExpr::Lit(SqlLit::Num(n)),
+            SqlExpr::TextFn {
+                func: f @ (TextFnKind::Length | TextFnKind::LengthTrim),
+                arg,
+            },
+        ) => Some(SqlExpr::TextCheck {
+            col: arg.clone(),
+            kind: SqlTextCheckKind::LengthCmp {
+                trimmed: *f == TextFnKind::LengthTrim,
+                op: flip(op).to_string(),
+                value: *n,
+            },
+            negated: false,
+        }),
+        (
+            col,
+            SqlExpr::TextFn {
+                func: f @ (TextFnKind::Lower | TextFnKind::Upper | TextFnKind::Trim),
+                arg,
+            },
+        )
+        | (
+            SqlExpr::TextFn {
+                func: f @ (TextFnKind::Lower | TextFnKind::Upper | TextFnKind::Trim),
+                arg,
+            },
+            col,
+        ) if matches!(op, "=" | "!=" | "<>") && same_col(col, arg) => {
+            let kind = match f {
+                TextFnKind::Lower => SqlTextCheckKind::Lower,
+                TextFnKind::Upper => SqlTextCheckKind::Upper,
+                TextFnKind::Trim => SqlTextCheckKind::Trim,
+                _ => unreachable!(),
+            };
+            Some(SqlExpr::TextCheck {
+                col: arg.clone(),
+                kind,
+                negated: op != "=",
+            })
+        }
+        _ => None,
     }
 }

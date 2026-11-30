@@ -746,7 +746,12 @@ impl Command<'_> {
 fn singleton_aliases(instance: &Instance) -> BTreeMap<String, String> {
     let mut counts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (r, t) in instance.entries() {
-        if r.arity() != 1 || r.name().starts_with('$') || is_ordering_relation(r.name()) {
+        if r.arity() != 1
+            || r.name().starts_with('$')
+            || is_ordering_relation(r.name())
+            || (r.name().contains("_chk_")
+                && (r.name().contains("_val") || r.name().contains("_ord")))
+        {
             continue;
         }
         if t.len() != 1 {

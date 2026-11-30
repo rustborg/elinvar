@@ -1086,11 +1086,19 @@ fn evaluate_dump_on_model(
         table_row_sig_to_sql.insert(format!("{t_alloy}_row"), t_sql.clone());
     }
 
+    let text_check_sig_names: BTreeSet<&str> = imp
+        .text_checks
+        .iter()
+        .map(|tc| tc.sig_name.as_str())
+        .collect();
     for rel in &relations {
         if rel.is_changing() {
             continue;
         }
         let rname = rel.name();
+        if rel.arity() == 1 && text_check_sig_names.contains(rname) {
+            continue;
+        }
         if rel.arity() == 1 {
             let atoms: Vec<String> = if rname == "Int" {
                 int_atom_pairs.iter().map(|(s, _)| s.clone()).collect()
@@ -1218,6 +1226,41 @@ fn evaluate_dump_on_model(
             &ordered_int_pairs,
             &int_atom_pairs,
         )?;
+    }
+
+    // W26: populate text-check subset signatures (`GLOB`, `length`, `lower`,
+    // `upper`, `trim`) with the exact concrete string atoms that satisfy them.
+    for tc in &imp.text_checks {
+        let Some(rel) = relations.iter().find(|r| r.name() == tc.sig_name) else {
+            continue;
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for ((dsig, raw), atom) in &domain_atom_map {
+            if dsig == &tc.domain_sig && elinvar_als::eval_sql_text_check(raw, &tc.kind) {
+                matched.push(atom.clone());
+            }
+        }
+        if let (Some(strs), Some(atoms)) = (
+            ordered_str_values.get(&tc.domain_sig),
+            ordered_chain.get(&tc.domain_sig),
+        ) {
+            for (raw, atom) in strs.iter().zip(atoms.iter()) {
+                if elinvar_als::eval_sql_text_check(raw, &tc.kind) {
+                    matched.push(atom.clone());
+                }
+            }
+        }
+        for lsig in &tc.literal_sigs {
+            if let Some(atom) = singleton_atoms.get(lsig) {
+                matched.push(atom.clone());
+            }
+        }
+        matched.sort();
+        matched.dedup();
+        let slices: Vec<[&str; 1]> = matched.iter().map(|a| [a.as_str()]).collect();
+        let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
+        let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
+        fixed.set(rel, ts).map_err(|e| e.message)?;
     }
 
     // Populate state 0 (changing table sets `T`, empty `T_retired`, and all 2-ary fields).

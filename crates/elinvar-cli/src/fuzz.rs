@@ -1153,6 +1153,30 @@ fn apply_single_insert_mutation(
                     .contains_key(&(t_low.clone(), c.sql_name.to_ascii_lowercase()))
             })
             .collect();
+        if !enums.is_empty() && rng.percent(65) {
+            let c = enums[rng.range(enums.len())];
+            row_map.insert(c.sql_name.clone(), "'__invalid_enum__'".to_string());
+            return;
+        }
+        // 1e. Violate a simple text-shape check (`GLOB`, `length`, `lower`, `upper`, `trim`, W26).
+        if !imp.text_checks.is_empty() {
+            let text_shaped: Vec<&SqlColInfo> = cols
+                .iter()
+                .filter(|c| {
+                    let k = format!("{t_low}.{}", c.sql_name.to_ascii_lowercase());
+                    imp.sample_values.contains_key(&k)
+                })
+                .collect();
+            if !text_shaped.is_empty() {
+                let c = text_shaped[rng.range(text_shaped.len())];
+                let bad_choices = ["'__Bad_Text__ '", "' '", "'x'"];
+                row_map.insert(
+                    c.sql_name.clone(),
+                    bad_choices[rng.range(bad_choices.len())].to_string(),
+                );
+                return;
+            }
+        }
         if !enums.is_empty() {
             let c = enums[rng.range(enums.len())];
             row_map.insert(c.sql_name.clone(), "'__invalid_enum__'".to_string());
