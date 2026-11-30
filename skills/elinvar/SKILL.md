@@ -17,20 +17,22 @@ reading them one at a time does not find.
 ## The loop
 
 1. Write the design as an Alloy 6 model (`.als`), in the subset Elinvar reads (below).
-   Or turn a SQL schema into a model with `elinvar import schema.sql` (add `--temporal`
-   for stateful `var` tables, insert/update/delete steps, and triggers; `--from-empty`
-   to require tables to start empty so every state is reached by steps; `--strict` to
-   fail on any unread rule; `--tables a,b` with optional `--with-referencing` and
-   `--only-ruled` to narrow large schemas while reporting any left-out referencing
-   tables or dropped triggers).
-2. `elinvar check model.als --json` (pass `-` as any single file argument to read from
-   stdin without writing a temp file). One call per check; nothing is kept between calls.
+   Or work directly on a SQL schema: `elinvar import schema.sql` turns tables, keys,
+   `CHECK` constraints, `CREATE VIEW` / `-- name:` `SELECT` queries (as Alloy `fun`s),
+   and triggers (`--temporal`, `--from-empty`) into an Alloy 6 model; add `--strict` to
+   fail on any unread rule, or `--tables a,b` with optional `--with-referencing` and
+   `--only-ruled` to narrow large schemas. Keep promises and queries in sidecar files
+   and pass them with `--with promises.als --with queries.sql` on `check`, `run`,
+   `tests`, `accepts`, `diff`, `fuzz`, and `discover` without editing generated models.
+2. `elinvar check model.als --json` (or `elinvar check schema.sql --with promises.als`,
+   or `-` to read from stdin). One call per check; nothing is kept between calls.
    Useful flags: `--explain` (minimal unsat core of facts and step guards, cheap-first
    and bounded by `--budget`, plus rules unused by any check), `--induction [K]` (or
-   `by induction [k] [using Q1, Q2]` in the file, to prove `always P` for any number of
-   steps within scope), `--climb --budget N` (climb scopes automatically until a hole
-   appears or budget runs out), `--summary` (one compact table across all checks), and
-   `--brief`.
+   `by induction [k] [using Q1, Q2]` in the file, to prove `always P` state or 1-step
+   transition invariants for any number of steps within scope), `--climb --budget N`
+   (climb scopes automatically until a hole appears or budget runs out), `--timeout DUR`
+   (wall-clock time limit alongside `--budget`, distinguishing which limit ended an
+   `unknown` search), `--summary` (one compact table across all checks), and `--brief`.
 3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`,
    `als.empty_by_type`, `model.trivial_holds`, `model.vacuous_premise`). On a
    counterexample, read its `story`: the steps that break the promise and the failing
@@ -38,20 +40,21 @@ reading them one at a time does not find.
    `elinvar render result.json --mermaid` or replay it on SQLite with
    `elinvar render result.json --sql` (with optional `--values table.col=v1,v2`), or
    draw a model's signatures and steps with `elinvar render model.als --mermaid`.
-4. Generate step-reachability and per-guard refusal tests with
-   `elinvar tests model.als --sql` (on `.sql` schemas, starts from empty tables, scales
-   default `--steps` with foreign-key depth, stops each SQL script at the statement
-   under test, distinguishes proved `dead_step` / `unreachable_guard` from bounded
-   `not_reached`, streams tests as found, and supports `--tables`, `--with-referencing`,
-   `--values`, `--allow-dead`, and `-- expect-dead:` comments), verify real traces or
-   SQL scripts against the model with `elinvar accepts model.als trace.sql` (handling
-   renamed SQL columns, rolling back refused statements like a database, and pinpointing
-   the exact refused SQL line and rule), enumerate all non-isomorphic instances with
-   `elinvar run model.als --all` (or shrink one with `elinvar run model.als --shrink`),
-   and compare revisions with `elinvar diff old.als new.als` (or `--of FUN` to compare
-   one function/query, or `elinvar diff old.sql new.sql [--tables A,B]`, which compares
-   triggers, slices untouched tables via cone of influence, and lists unchanged unread
-   rules instead of stopping).
+4. Verify and explore SQL schemas end to end:
+   - `elinvar fuzz schema.sql --against sqlite3` runs seeded random SQL scripts on both
+     the real database and Elinvar's model, shrinking the first disagreement.
+   - `elinvar discover schema.sql` discovers and proves common invariants by induction
+     (append-only rows, FK delete protection, immutable / set-once columns, uniqueness,
+     at-most-one-open row) in plain English with the triggers and rules each rests on.
+   - `elinvar tests model.als --sql` generates step-reachability and per-guard refusal
+     tests (with `--tables`, `--with-referencing`, `--values`, `--allow-dead`, and
+     `-- expect-dead:` comments).
+   - `elinvar accepts model.als trace.sql` checks real traces or SQL DML scripts against
+     the model (with rollback on refusal, `AFTER` triggers, FKs, defaults, and exact
+     refused line/rule reporting).
+   - `elinvar run model.als --all [--sql]` enumerates all non-isomorphic small instances
+     (or `--shrink` for one minimal instance), and `elinvar diff old.sql new.sql`
+     (with optional `--of FUN` for a view/query) compares two revisions.
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.
@@ -71,8 +74,8 @@ Ask questions about a counterexample without solving again:
 
 `elinvar explain CODE` explains any error code; `elinvar explain schema` lists the
 versioned JSON Schemas for every verb (`schema:result`, `schema:diff`, `schema:import`,
-`schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`); `elinvar explain skill`
-prints this guide directly from the binary.
+`schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`,
+`schema:discover`); `elinvar explain skill` prints this guide directly from the binary.
 
 ## Writing a model
 

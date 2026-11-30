@@ -5,7 +5,7 @@ the same commit as any change of focus. The reasons and the full record are in
 [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); the plan by phase is in
 [section 11](docs/DESIGN.md#11-roadmap).
 
-Updated 2026-11-29.
+Updated 2026-11-30.
 
 ## Now
 
@@ -29,6 +29,22 @@ MSRV 1.94 (AGENTS.md law 9).
   check-as-you-type incremental IDE support (REQUIREMENTS.md section 8).
 
 ## Done lately
+
+- 2026-11-30: delivered the top five sixth-pass requirements in `ISSUES.md` (`N22`,
+  `N23`, `N25`, `N26`, `N27`): imported SQL `CREATE VIEW` and named `-- name:` /
+  `-- query:` `SELECT` queries as Alloy `fun`s (including `JOIN`, `WHERE`, derived
+  subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `views` in `import-v1.json`, and
+  `diff --of FUN old.sql new.sql`); added repeatable `--with FILE` sidecars (`.als`
+  promises and `.sql` queries) across `check`, `run`, `tests`, `accepts`, `diff`,
+  `import`, `fuzz`, and `discover` (plus `--tables` / `--with-referencing` on `check`,
+  `run`, and `accepts`); added `--timeout DUR` wall-clock limits alongside `--budget`
+  with explicit conflict-vs-time exhaustion reporting (`BudgetExhausted`) and a CLI
+  stderr progress heartbeat for long runs; added `elinvar fuzz schema.sql --against CMD`
+  (seeded differential SQL testing against `sqlite3`, `psql`, or custom runners with
+  greedy disagreement shrinking, `sql.database` error code, and `fuzz-v1.json`); and
+  added `elinvar discover schema.sql` (plus MCP `discover`, `discover-v1.json`, and
+  1-step transition k-induction in `Command::by_induction`) to discover and prove
+  schema invariants in plain English with their minimal supporting rules.
 
 - 2026-11-29: closed every fifth- and sixth-pass bug in `ISSUES.md` (`B24`-`B40`):
   fixed Alloy soundness on reflexive transitive closure `*r` (intersected with `univ`,
