@@ -141,13 +141,14 @@ pub(crate) fn partition_coi(
     // Exact static relations (`lower == upper`, such as `Int`, `SqlTrue`,
     // `SqlFalse`, `SqlBool`, `time_ord`) have zero solver variables and can
     // never couple otherwise independent tables (B23).
+    // Exact relations (`lower == upper`) have zero solver variables. A changing
+    // relation whose lower and upper bounds are identical (e.g. empty because
+    // a target sig was shrunk to scope 0) is also fixed across every state (W27).
     let fixed_const_rels: BTreeSet<usize> = all_rels
         .iter()
         .enumerate()
         .filter(|(_, r)| {
-            !r.is_changing()
-                && full_bounds.lower(r).is_some()
-                && full_bounds.lower(r) == full_bounds.upper(r)
+            full_bounds.lower(r).is_some() && full_bounds.lower(r) == full_bounds.upper(r)
         })
         .map(|(i, _)| i)
         .collect();
@@ -585,6 +586,110 @@ impl CoiPartition {
     }
 }
 
+/// W27: Prepares tighter `(bounds, formula)` for `shrink_tuples` when shrinking
+/// a 1-state stuttering trace or a model containing fixed-cardinality static
+/// `SqlDateFn` helper fields:
+/// - On a 1-state stuttering trace (`states == 1 && loop_to == 0`), strips
+///   stutter-admitting transition disjunctions (which hold automatically on any
+///   1-state loop) and unwraps `always inner` invariants.
+/// - Locks any static `SqlDateFn` helper field (arity 3 or 4 with first atom
+///   `SqlDateFn0`) to its exact tuples from `best`, and drops facts that only
+///   mention locked/constant relations (such as `SqlDateFn_monotone`).
+///
+/// The caller always referees the shrunk result against the FULL unmodified
+/// `full_formula` via `elinvar-logic` (AGENTS.md law 13).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_tuple_shrink(
+    bounds: &Bounds,
+    full_facts: &Formula,
+    assertion: &Formula,
+    is_check: bool,
+    states: usize,
+    loop_to: usize,
+    best_inst: Option<&Instance>,
+    best_trace: Option<&Trace>,
+) -> Option<(Bounds, Formula)> {
+    let all_rels: Vec<Relation> = bounds.relations().cloned().collect();
+    let best_fixed = best_trace.map(Trace::fixed).or(best_inst)?;
+    let u = bounds.universe();
+    let n = u.size() as u64;
+    let best_u = best_fixed.universe();
+    let best_n = best_u.size() as u64;
+    let best_to_cur = atom_name_map(best_u, u);
+
+    let mut locked_date_rels: BTreeSet<usize> = BTreeSet::new();
+    let mut new_bounds = bounds.clone();
+    for (ri, rel) in all_rels.iter().enumerate() {
+        if !rel.is_changing() && (rel.arity() == 3 || rel.arity() == 4) {
+            let first_atoms = first_col_atoms(bounds, rel);
+            if first_atoms.len() == 1
+                && let Some(&f0) = first_atoms.iter().next()
+                && u.atom(f0 as usize) == Some("SqlDateFn0")
+                && let Some(src) = best_fixed.get(rel)
+                && let Some(ts) = map_tupleset(src, best_n, u, n, &best_to_cur)
+                && new_bounds.bound(rel, ts.clone(), ts).is_ok()
+            {
+                locked_date_rels.insert(ri);
+            }
+        }
+    }
+
+    let can_strip_transitions = states == 1 && loop_to == 0;
+    if locked_date_rels.is_empty() && !can_strip_transitions {
+        return None;
+    }
+
+    let fixed_or_locked: BTreeSet<usize> = all_rels
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| {
+            locked_date_rels.contains(i)
+                || (!r.is_changing()
+                    && new_bounds.lower(r).is_some()
+                    && new_bounds.lower(r) == new_bounds.upper(r))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut raw_conjuncts = Vec::new();
+    split_and(full_facts, &mut raw_conjuncts);
+    let mut kept = Vec::new();
+    let mut changed = !locked_date_rels.is_empty();
+    for c in raw_conjuncts {
+        if can_strip_transitions && extract_stutter_transition(&c, &all_rels).is_some() {
+            changed = true;
+            continue;
+        }
+        let mut c_rels = BTreeSet::new();
+        let mut dummy_u = false;
+        let mut dummy_i = false;
+        collect_formula_rels(&c, &all_rels, &mut c_rels, &mut dummy_u, &mut dummy_i);
+        // Drop pure `SqlDateFn` facts once `SqlDateFn` is locked to its valid
+        // tuples from `best` (saving 64-Int monotone clauses during shrinking).
+        if !locked_date_rels.is_empty()
+            && !dummy_u
+            && c_rels.iter().any(|r| locked_date_rels.contains(r))
+            && c_rels.iter().all(|r| fixed_or_locked.contains(r))
+        {
+            changed = true;
+            continue;
+        }
+        kept.push(c);
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let tail = if is_check {
+        assertion.not()
+    } else {
+        assertion.clone()
+    };
+    kept.push(tail);
+    Some((new_bounds, Formula::and_all(kept)))
+}
+
 /// Attempts to solve a `check` command using cone-of-influence reduction.
 /// Returns `Ok(Some(outcome))` when COI reduced the problem and produced a
 /// verified answer, or `Ok(None)` when no reduction applied or fallback to
@@ -600,6 +705,16 @@ where
     S: crate::sat::Solver + 'static,
     F: FnMut() -> S,
 {
+    // W27: for single-state or `always P` (non-temporal P) checks, drop unread
+    // tables, unread columns of kept tables, and stutter-admitting transition
+    // arms first, verifying non-vacuity for `Holds` and full extension + Law 13
+    // refereeing for `Counterexample`.
+    if let Some(relaxed_out) =
+        try_check_single_state_relaxed(full_bounds, full_facts, assertion, opts, &mut make_solver)?
+    {
+        return Ok(Some(relaxed_out));
+    }
+
     let Some(part) = partition_coi(full_bounds, full_facts, assertion) else {
         return Ok(None);
     };
@@ -695,6 +810,1274 @@ fn split_and(f: &Formula, out: &mut Vec<Formula>) {
             }
         }
         _ => out.push(f.clone()),
+    }
+}
+
+/// Splits conjunctions, distributing through `always (...)` and universal
+/// quantifiers (`all x: D | A and B` <=> `(all x: D | A) and (all x: D | B)`),
+/// so bundled per-table column constraints (`*_domain`, `*_checks`) separate
+/// into per-column conjuncts (W27).
+fn split_and_forall(f: &Formula, out: &mut Vec<Formula>) {
+    match f.kind() {
+        FormulaKind::And(fs) => {
+            for sub in fs {
+                split_and_forall(sub, out);
+            }
+        }
+        FormulaKind::Temporal(TemporalOp::Always, inner) => {
+            let mut parts = Vec::new();
+            split_and_forall(inner, &mut parts);
+            for p in parts {
+                out.push(p.always());
+            }
+        }
+        FormulaKind::Quantified(Quantifier::All, decls, body) => {
+            let mut body_parts = Vec::new();
+            split_and(body, &mut body_parts);
+            if body_parts.len() > 1 {
+                for p in body_parts {
+                    split_and_forall(&Formula::all(decls.clone(), &p), out);
+                }
+            } else {
+                out.push(f.clone());
+            }
+        }
+        _ => out.push(f.clone()),
+    }
+}
+
+fn extract_first_state_instance(out: &Outcome, bounds: &Bounds) -> Option<Instance> {
+    if let Some(inst) = &out.instance {
+        return Some(inst.clone());
+    }
+    let tr = out.trace.as_ref()?;
+    let mut inst = tr.fixed().clone();
+    if let Some(st) = tr.states().first() {
+        for r in bounds.relations() {
+            if r.is_changing()
+                && let Some(ts) = st.get(r)
+            {
+                let _ = inst.set(r, ts.clone());
+            }
+        }
+    }
+    Some(inst)
+}
+
+/// Builds a tightened copy of `ext_bounds` where every free arity-1 relation
+/// in `comp_free` whose lower bound is empty has its upper bound capped to its
+/// first atom, and every free arity >= 2 relation is restricted accordingly
+/// (W27). Returns `None` if no relation can be capped.
+fn cap_dropped_tables_to_one(
+    ext_bounds: &Bounds,
+    all_rels: &[Relation],
+    comp_free: &BTreeSet<usize>,
+    locked_kept: &BTreeSet<usize>,
+) -> Option<Bounds> {
+    let u = ext_bounds.universe();
+    let n = u.size() as u64;
+    if n == 0 {
+        return None;
+    }
+    // Collect atoms dropped from free arity-1 sets (never dropping atoms used
+    // by any locked kept relation or any non-empty lower bound).
+    let mut protected: BTreeSet<u64> = BTreeSet::new();
+    for (idx, _) in u.int_atoms() {
+        protected.insert(idx as u64);
+    }
+    for rel in ext_bounds.relations() {
+        if let Some(lo) = ext_bounds.lower(rel) {
+            let arity = rel.arity();
+            for mut flat in lo.indices() {
+                for _ in 0..arity {
+                    protected.insert(flat % n);
+                    flat /= n;
+                }
+            }
+        }
+    }
+    for &ri in locked_kept {
+        let rel = &all_rels[ri];
+        if let Some(up) = ext_bounds.upper(rel) {
+            let arity = rel.arity();
+            for mut flat in up.indices() {
+                for _ in 0..arity {
+                    protected.insert(flat % n);
+                    flat /= n;
+                }
+            }
+        }
+    }
+    let mut drop_atoms: BTreeSet<u64> = BTreeSet::new();
+    for &ri in comp_free {
+        let rel = &all_rels[ri];
+        if rel.arity() != 1 {
+            continue;
+        }
+        let (Some(lo), Some(up)) = (ext_bounds.lower(rel), ext_bounds.upper(rel)) else {
+            continue;
+        };
+        if !lo.is_empty() || up.len() <= 1 {
+            continue;
+        }
+        let mut iter = up.indices();
+        let _keep_first = iter.next();
+        for a in iter {
+            if !protected.contains(&a) {
+                drop_atoms.insert(a);
+            }
+        }
+    }
+    if drop_atoms.is_empty() {
+        return None;
+    }
+    let mut capped = Bounds::new(u);
+    for rel in ext_bounds.relations() {
+        let lo = ext_bounds.lower(rel)?.clone();
+        let up = ext_bounds.upper(rel)?;
+        let arity = rel.arity();
+        let mut new_up = TupleSet::empty(u, arity).ok()?;
+        for flat in up.indices() {
+            let mut tmp = flat;
+            let mut ok = true;
+            for _ in 0..arity {
+                if drop_atoms.contains(&(tmp % n)) {
+                    ok = false;
+                    break;
+                }
+                tmp /= n;
+            }
+            if ok {
+                new_up.insert_index(flat).ok()?;
+            }
+        }
+        if !lo.is_subset(&new_up) {
+            return None;
+        }
+        capped.bound(rel, lo, new_up).ok()?;
+    }
+    Some(capped)
+}
+
+fn first_col_atoms(bounds: &Bounds, rel: &Relation) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    let Some(up) = bounds.upper(rel) else {
+        return out;
+    };
+    let n = bounds.universe().size() as u64;
+    let arity = rel.arity();
+    if arity == 0 || n == 0 {
+        return out;
+    }
+    let div = n.saturating_pow((arity - 1) as u32);
+    if div == 0 {
+        return out;
+    }
+    for idx in up.indices() {
+        out.insert(idx / div);
+    }
+    out
+}
+
+/// Constructs a trivial monotone witness tuple set for a `SqlDateFn` helper
+/// field (`to_date_*`, `add_*`) without invoking SAT. Callers always referee
+/// the complete instance through `elinvar-logic` (AGENTS.md law 13).
+fn fill_sql_date_fn_rel(
+    bounds: &Bounds,
+    rel: &Relation,
+    n: u64,
+    int_vals: &BTreeMap<u64, i64>,
+) -> Option<TupleSet> {
+    let u = bounds.universe();
+    let up = bounds.upper(rel)?;
+    let arity = rel.arity();
+    if (arity != 3 && arity != 4) || n == 0 {
+        return None;
+    }
+    let first_atoms = first_col_atoms(bounds, rel);
+    if first_atoms.len() != 1 {
+        return None;
+    }
+    let f0 = *first_atoms.iter().next()?;
+    if u.atom(f0 as usize) != Some("SqlDateFn0") {
+        return None;
+    }
+    let fname = rel.name().rsplit('.').next().unwrap_or(rel.name());
+    let mut out = TupleSet::empty(u, arity).ok()?;
+    if arity == 3 {
+        let pick_min = fname == "add_neg" || fname.starts_with("add_neg_");
+        let mut by_in: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        for mut idx in up.indices() {
+            let a2 = idx % n;
+            idx /= n;
+            let a1 = idx % n;
+            idx /= n;
+            let a0 = idx % n;
+            if a0 != f0 {
+                continue;
+            }
+            by_in
+                .entry(a1)
+                .and_modify(|(lo, hi)| {
+                    if a2 < *lo {
+                        *lo = a2;
+                    }
+                    if a2 > *hi {
+                        *hi = a2;
+                    }
+                })
+                .or_insert((a2, a2));
+        }
+        for (a1, (lo, hi)) in by_in {
+            let chosen = if pick_min { lo } else { hi };
+            let flat = (f0 * n + a1) * n + chosen;
+            out.insert_index(flat).ok()?;
+        }
+        Some(out)
+    } else {
+        // arity == 4: `(SqlDateFn0, d, k, out_d)`
+        let is_add_int = fname == "add_Int";
+        let mut by_in: BTreeMap<(u64, u64), (bool, u64)> = BTreeMap::new();
+        for mut idx in up.indices() {
+            let a3 = idx % n;
+            idx /= n;
+            let a2 = idx % n;
+            idx /= n;
+            let a1 = idx % n;
+            idx /= n;
+            let a0 = idx % n;
+            if a0 != f0 {
+                continue;
+            }
+            let entry = by_in.entry((a1, a2)).or_insert((false, a3));
+            if a3 == a1 {
+                entry.0 = true;
+            }
+            if a3 > entry.1 {
+                entry.1 = a3;
+            }
+        }
+        for ((d, k), (has_self, hi)) in by_in {
+            let chosen = if is_add_int && has_self && int_vals.get(&k).is_some_and(|&v| v <= 0) {
+                d
+            } else {
+                hi
+            };
+            let flat = ((f0 * n + d) * n + k) * n + chosen;
+            out.insert_index(flat).ok()?;
+        }
+        Some(out)
+    }
+}
+
+/// W27: Single-state unread-table and unread-column relaxation for `check`.
+///
+/// When `assertion` is non-temporal `P` or `always P` (with `P` non-temporal)
+/// and `full_facts` consists of static facts, `always` state invariants,
+/// optional initial-state facts, and stutter-admitting transition disjunctions:
+/// - Drops all transition arms and solves in 1 state (`steps = 1`).
+/// - Drops unread columns (arity >= 2 relations not read by `P` or coupled via
+///   shared constraints to a read column) and unread tables reachable only
+///   through those unread columns (plus `Int` and `SqlDateFn` when unused).
+/// - On `Holds`: proves `full_facts` is non-vacuous via a refereed full witness
+///   before returning `Holds` (mathematically sound because `full_facts`
+///   implies `relaxed_facts`).
+/// - On `Vacuous`: returns `Vacuous` directly (`relaxed_facts` UNSAT implies
+///   `full_facts` UNSAT).
+/// - On `Counterexample`: when no initial-state constraint blocks stuttering
+///   from an arbitrary state, extends the shrunk counterexample to `full_bounds`
+///   with kept relations locked and referees the full model against
+///   `full_facts and not assertion` (AGENTS.md law 13). Falls back cleanly to
+///   `Ok(None)` if extension fails or if `StartEmpty` requires reachability.
+fn try_check_single_state_relaxed<S, F>(
+    full_bounds: &Bounds,
+    full_facts: &Formula,
+    assertion: &Formula,
+    opts: &Options,
+    make_solver: &mut F,
+) -> Result<Option<Outcome>, Vec<elinvar_logic::Error>>
+where
+    S: crate::sat::Solver + 'static,
+    F: FnMut() -> S,
+{
+    let all_rels: Vec<Relation> = full_bounds.relations().cloned().collect();
+    if all_rels.len() < 4 {
+        return Ok(None);
+    }
+
+    let (assert_body, is_always_assert) = match assertion.kind() {
+        FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
+            (inner.clone(), true)
+        }
+        _ if !assertion.is_temporal() => (assertion.clone(), false),
+        _ => return Ok(None),
+    };
+
+    let mut has_univ_or_iden = false;
+    let mut seed_rels = BTreeSet::new();
+    let mut seed_uses_int = false;
+    collect_formula_rels(
+        &assert_body,
+        &all_rels,
+        &mut seed_rels,
+        &mut has_univ_or_iden,
+        &mut seed_uses_int,
+    );
+    if has_univ_or_iden || seed_rels.is_empty() {
+        return Ok(None);
+    }
+
+    struct StateItem {
+        formula: Formula,
+        rels: BTreeSet<usize>,
+        uses_int: bool,
+    }
+
+    let mut raw_conjuncts = Vec::new();
+    split_and_forall(full_facts, &mut raw_conjuncts);
+
+    let mut state_items: Vec<StateItem> = Vec::new();
+    let mut init_items: Vec<StateItem> = Vec::new();
+    let mut has_stutter_transition = false;
+    let mut has_init_on_changing = false;
+
+    for c in raw_conjuncts {
+        let mut c_rels = BTreeSet::new();
+        let mut c_int = false;
+        collect_formula_rels(
+            &c,
+            &all_rels,
+            &mut c_rels,
+            &mut has_univ_or_iden,
+            &mut c_int,
+        );
+        if has_univ_or_iden {
+            return Ok(None);
+        }
+        if extract_stutter_transition(&c, &all_rels).is_some() {
+            has_stutter_transition = true;
+            continue;
+        }
+        match c.kind() {
+            FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
+                state_items.push(StateItem {
+                    formula: inner.clone(),
+                    rels: c_rels,
+                    uses_int: c_int,
+                });
+            }
+            _ if !c.is_temporal() => {
+                let touches_changing = c_rels.iter().any(|&r| all_rels[r].is_changing());
+                if touches_changing {
+                    has_init_on_changing = true;
+                    if !is_always_assert {
+                        state_items.push(StateItem {
+                            formula: c,
+                            rels: c_rels,
+                            uses_int: c_int,
+                        });
+                    } else {
+                        init_items.push(StateItem {
+                            formula: c,
+                            rels: c_rels,
+                            uses_int: c_int,
+                        });
+                    }
+                } else {
+                    state_items.push(StateItem {
+                        formula: c,
+                        rels: c_rels,
+                        uses_int: c_int,
+                    });
+                }
+            }
+            _ => {
+                // Non-stutter temporal fact (`eventually`, `after`, etc.): skip fast path.
+                return Ok(None);
+            }
+        }
+    }
+
+    // Exact relations (`lower == upper`) have zero solver variables. A changing
+    // relation whose lower and upper bounds are identical (e.g. empty because
+    // a target sig was shrunk to scope 0) is also fixed across every state (W27).
+    let fixed_const_rels: BTreeSet<usize> = all_rels
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            full_bounds.lower(r).is_some() && full_bounds.lower(r) == full_bounds.upper(r)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let int_rel_idx = all_rels.iter().position(|r| r.name() == "Int");
+
+    // W27: propagate forced-empty relations (`upper == empty`, e.g. when
+    // shrinking sets a parent/domain sig to scope 0) forward through
+    // `f in T -> D` and `all x: T | one/some x.f` so multi-hop empty-scope
+    // chains collapse in `relaxed_facts` with 0 Int and 0 SAT conflicts.
+    let mut forced_empty: BTreeSet<usize> = all_rels
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| full_bounds.upper(r).is_some_and(TupleSet::is_empty))
+        .map(|(i, _)| i)
+        .collect();
+    let mut empty_chain_items: BTreeSet<usize> = BTreeSet::new();
+    if !forced_empty.is_empty() {
+        let mut range_in_empty: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        loop {
+            let before = forced_empty.len();
+            let before_rng = range_in_empty.len();
+            for (idx, item) in state_items.iter().enumerate() {
+                // `f in A -> B` (or `f in A -> B -> ...`): if any column set is
+                // forced empty, `f` is forced empty.
+                if let FormulaKind::Subset(lhs, rhs) = item.formula.kind()
+                    && let ExprKind::Relation(f_rel) = lhs.kind()
+                    && let Some(fi) = rel_idx(&all_rels, f_rel)
+                    && !forced_empty.contains(&fi)
+                {
+                    let mut rhs_empty = false;
+                    let mut stack = vec![rhs];
+                    while let Some(e) = stack.pop() {
+                        match e.kind() {
+                            ExprKind::Relation(r) => {
+                                if let Some(ri) = rel_idx(&all_rels, r)
+                                    && forced_empty.contains(&ri)
+                                {
+                                    rhs_empty = true;
+                                    break;
+                                }
+                            }
+                            ExprKind::Binary(BinaryOp::Product, a, b) => {
+                                stack.push(a);
+                                stack.push(b);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if rhs_empty {
+                        forced_empty.insert(fi);
+                        empty_chain_items.insert(idx);
+                    }
+                }
+                if let FormulaKind::Quantified(Quantifier::All, decls, body) = item.formula.kind()
+                    && decls.len() == 1
+                    && let ExprKind::Relation(t_rel) = decls[0].expr.kind()
+                    && let Some(ti) = rel_idx(&all_rels, t_rel)
+                {
+                    // `all this: T | this.f in D`: if `D` is forced empty, record
+                    // `(T, f)` so any `one/some this.f` forces `T` empty.
+                    if let FormulaKind::Subset(lhs, rhs) = body.kind()
+                        && let ExprKind::Binary(BinaryOp::Join, l, r) = lhs.kind()
+                        && matches!(l.kind(), ExprKind::Variable(v) if *v == decls[0].var)
+                        && let ExprKind::Relation(f_rel) = r.kind()
+                        && let Some(fi) = rel_idx(&all_rels, f_rel)
+                        && let ExprKind::Relation(d_rel) = rhs.kind()
+                        && let Some(di) = rel_idx(&all_rels, d_rel)
+                        && forced_empty.contains(&di)
+                    {
+                        range_in_empty.entry((ti, fi)).or_insert(idx);
+                    }
+                    // `all x: T | one (x.f)` or `all x: T | some (x.f)`: if `f`
+                    // is forced empty OR `x.f in D` with `D` forced empty, then
+                    // `T` is forced empty.
+                    if !forced_empty.contains(&ti)
+                        && let FormulaKind::Multiplicity(
+                            elinvar_logic::Multiplicity::One | elinvar_logic::Multiplicity::Some,
+                            me,
+                        ) = body.kind()
+                        && let ExprKind::Binary(BinaryOp::Join, l, r) = me.kind()
+                        && matches!(l.kind(), ExprKind::Variable(v) if *v == decls[0].var)
+                        && let ExprKind::Relation(f_rel) = r.kind()
+                        && let Some(fi) = rel_idx(&all_rels, f_rel)
+                    {
+                        if forced_empty.contains(&fi) {
+                            forced_empty.insert(ti);
+                            empty_chain_items.insert(idx);
+                        } else if let Some(&r_idx) = range_in_empty.get(&(ti, fi)) {
+                            forced_empty.insert(ti);
+                            empty_chain_items.insert(idx);
+                            empty_chain_items.insert(r_idx);
+                        }
+                    }
+                }
+            }
+            if forced_empty.len() == before && range_in_empty.len() == before_rng {
+                break;
+            }
+        }
+    }
+
+    let mut kept_var_rels: BTreeSet<usize> = seed_rels
+        .iter()
+        .copied()
+        .filter(|r| !fixed_const_rels.contains(r))
+        .collect();
+    let mut kept_all_rels: BTreeSet<usize> = seed_rels;
+    let mut kept_uses_int = seed_uses_int;
+
+    // Strict read-column closure: propagate through a constraint with fields
+    // (arity >= 2) only when at least one of those fields is already kept, and
+    // through a subset constraint `A in B` only when `A` is kept.
+    loop {
+        let prev_v = kept_var_rels.len();
+        let prev_a = kept_all_rels.len();
+        let prev_i = kept_uses_int;
+        for item in &state_items {
+            let mut has_field = false;
+            let mut any_kept_field = false;
+            for &r in &item.rels {
+                if fixed_const_rels.contains(&r) {
+                    continue;
+                }
+                if all_rels[r].arity() >= 2 {
+                    has_field = true;
+                    if kept_var_rels.contains(&r) {
+                        any_kept_field = true;
+                    }
+                }
+            }
+            let relevant = if has_field {
+                any_kept_field
+            } else if let FormulaKind::Subset(lhs, _) = item.formula.kind()
+                && let ExprKind::Relation(a) = lhs.kind()
+                && let Some(ai) = rel_idx(&all_rels, a)
+            {
+                kept_var_rels.contains(&ai)
+            } else {
+                false
+            };
+            if relevant {
+                for &r in &item.rels {
+                    kept_all_rels.insert(r);
+                    if !fixed_const_rels.contains(&r) {
+                        kept_var_rels.insert(r);
+                    }
+                }
+                kept_uses_int |= item.uses_int;
+            }
+        }
+        if kept_var_rels.len() == prev_v && kept_all_rels.len() == prev_a && kept_uses_int == prev_i
+        {
+            break;
+        }
+    }
+
+    // W27: if any kept relation is forced empty by an empty-scope FK/domain
+    // chain, include only the tiny empty-chain items (zero Int, zero sibling
+    // columns) so `relaxed_facts` proves `Holds` immediately.
+    if kept_all_rels.iter().any(|r| forced_empty.contains(r)) {
+        for &idx in &empty_chain_items {
+            let item = &state_items[idx];
+            for &r in &item.rels {
+                kept_all_rels.insert(r);
+                if !fixed_const_rels.contains(&r) {
+                    kept_var_rels.insert(r);
+                }
+            }
+            kept_uses_int |= item.uses_int;
+        }
+    }
+
+    let dropped_var_rels: BTreeSet<usize> = (0..all_rels.len())
+        .filter(|i| !kept_var_rels.contains(i) && !fixed_const_rels.contains(i))
+        .collect();
+
+    // Only engage when we actually drop unread relations or collapse a temporal
+    // check to 1 state.
+    if dropped_var_rels.is_empty() && !has_stutter_transition {
+        return Ok(None);
+    }
+
+    // Collect relaxed conjuncts: every state item whose variable relations are
+    // a subset of `kept_var_rels` (and for constant-only items, whose relations
+    // are already in `kept_all_rels` so unused ordered domains stay out).
+    let mut relaxed_conjuncts = Vec::new();
+    for item in &state_items {
+        let var_count = item
+            .rels
+            .iter()
+            .filter(|r| !fixed_const_rels.contains(r))
+            .count();
+        let include = if var_count == 0 {
+            item.rels.iter().all(|r| kept_all_rels.contains(r))
+        } else {
+            item.rels
+                .iter()
+                .all(|r| fixed_const_rels.contains(r) || kept_var_rels.contains(r))
+        };
+        if include {
+            relaxed_conjuncts.push(item.formula.clone());
+            kept_all_rels.extend(item.rels.iter().copied());
+            kept_uses_int |= item.uses_int;
+        }
+    }
+    if kept_uses_int && let Some(ir) = int_rel_idx {
+        kept_all_rels.insert(ir);
+    }
+
+    let Some(relaxed_bounds) =
+        project_bounds(full_bounds, &all_rels, &kept_all_rels, kept_uses_int)
+    else {
+        return Ok(None);
+    };
+    let relaxed_facts = Formula::and_all(relaxed_conjuncts);
+    let mut single_opts = *opts;
+    single_opts.steps = 1;
+
+    let mut reduced = check_with_solver(
+        &relaxed_bounds,
+        &relaxed_facts,
+        &assert_body,
+        &single_opts,
+        &mut *make_solver,
+    )?;
+
+    let full_is_temporal = all_rels.iter().any(Relation::is_changing)
+        || full_facts.is_temporal()
+        || assertion.is_temporal();
+
+    // Helper: checks whether a 1-state instance `inst` satisfies `formula`
+    // (using `evaluate_trace` on the 1-state stuttering trace when temporal).
+    let check_full_inst = |inst: &Instance, formula: &Formula| -> bool {
+        if full_is_temporal {
+            evaluate_trace(&Trace::of_instance(inst), formula) == Ok(true)
+        } else {
+            evaluate(inst, formula) == Ok(true)
+        }
+    };
+
+    // Builds an instance with static arity-1 sets at their upper bound (so
+    // abstract enums `E = E1 + E2` and `*_row` sigs are populated), default
+    // monotone functions for `SqlDateFn` (refereed before use), and all
+    // changing relations and other arity >= 2 relations at their lower bound.
+    let static_upper_instance = |bounds: &Bounds| -> Option<Instance> {
+        let u = bounds.universe();
+        let n = u.size() as u64;
+        let int_vals: BTreeMap<u64, i64> =
+            u.int_atoms().map(|(idx, val)| (idx as u64, val)).collect();
+        let mut inst = Instance::new(u);
+        for rel in bounds.relations() {
+            let ts = if !rel.is_changing() && rel.arity() == 1 {
+                bounds.upper(rel)?.clone()
+            } else if !rel.is_changing()
+                && (rel.arity() == 3 || rel.arity() == 4)
+                && let Some(filled) = fill_sql_date_fn_rel(bounds, rel, n, &int_vals)
+            {
+                filled
+            } else {
+                bounds.lower(rel)?.clone()
+            };
+            inst.set(rel, ts).ok()?;
+        }
+        Some(inst)
+    };
+
+    fn uf_find(p: &mut BTreeMap<usize, usize>, mut x: usize) -> usize {
+        while let Some(&px) = p.get(&x) {
+            if px == x {
+                break;
+            }
+            x = px;
+        }
+        x
+    }
+
+    match reduced.verdict {
+        Verdict::Unknown | Verdict::Vacuous => Ok(Some(reduced)),
+        Verdict::Holds => {
+            // Confirm `full_facts` is non-vacuous so we never hide `Vacuous`.
+            // Fast path 1: trivial lower-bound or static-upper instance (0.01 ms, zero SAT).
+            if let Some(lo) = lower_bound_instance(full_bounds)
+                && check_full_inst(&lo, full_facts)
+            {
+                return Ok(Some(reduced));
+            }
+            if let Some(su) = static_upper_instance(full_bounds)
+                && check_full_inst(&su, full_facts)
+            {
+                return Ok(Some(reduced));
+            }
+
+            // Fast path 2: when the model has changing relations, hold all
+            // changing relations at their lower bound (empty tables) and solve
+            // only the static variable relations per connected component.
+            let full_u = full_bounds.universe();
+            let full_n = full_u.size() as u64;
+            let has_changing = all_rels.iter().any(Relation::is_changing);
+            if has_changing && let Some(mut merged) = static_upper_instance(full_bounds) {
+                let static_var_rels: BTreeSet<usize> = (0..all_rels.len())
+                    .filter(|&i| !all_rels[i].is_changing() && !fixed_const_rels.contains(&i))
+                    .collect();
+                let static_items: Vec<&StateItem> = state_items
+                    .iter()
+                    .chain(init_items.iter())
+                    .filter(|it| it.rels.iter().all(|&r| !all_rels[r].is_changing()))
+                    .collect();
+                let mut parent: BTreeMap<usize, usize> =
+                    static_var_rels.iter().map(|&r| (r, r)).collect();
+                for item in &static_items {
+                    let mut first: Option<usize> = None;
+                    for &r in &item.rels {
+                        if !static_var_rels.contains(&r) {
+                            continue;
+                        }
+                        if let Some(f) = first {
+                            let rf = uf_find(&mut parent, f);
+                            let rr = uf_find(&mut parent, r);
+                            if rf != rr {
+                                let (lo, hi) = if rf < rr { (rf, rr) } else { (rr, rf) };
+                                parent.insert(hi, lo);
+                            }
+                        } else {
+                            first = Some(r);
+                        }
+                    }
+                }
+                let mut comps: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+                for &r in &static_var_rels {
+                    let root = uf_find(&mut parent, r);
+                    comps.entry(root).or_default().insert(r);
+                }
+                let mut all_ok = true;
+                for comp_vars in comps.values() {
+                    let mut comp_all_rels: BTreeSet<usize> = comp_vars.clone();
+                    let mut comp_conjuncts = Vec::new();
+                    let mut comp_uses_int = false;
+                    for item in &static_items {
+                        if item.rels.iter().any(|r| comp_vars.contains(r)) {
+                            comp_conjuncts.push(item.formula.clone());
+                            comp_all_rels.extend(item.rels.iter().copied());
+                            comp_uses_int |= item.uses_int;
+                        }
+                    }
+                    if comp_conjuncts.is_empty() {
+                        continue;
+                    }
+                    if comp_uses_int && let Some(ir) = int_rel_idx {
+                        comp_all_rels.insert(ir);
+                    }
+                    let Some(mut comp_bounds) =
+                        project_bounds(full_bounds, &all_rels, &comp_all_rels, comp_uses_int)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    // Lock every relation outside `comp_vars` to its exact value
+                    // in `merged` so the component witness agrees with `merged`.
+                    let comp_u_b = comp_bounds.universe().clone();
+                    let comp_n_b = comp_u_b.size() as u64;
+                    let full_to_comp = atom_name_map(full_u, &comp_u_b);
+                    let mut lock_ok = true;
+                    for &ri in &comp_all_rels {
+                        if comp_vars.contains(&ri) {
+                            continue;
+                        }
+                        let rel = &all_rels[ri];
+                        if let Some(src) = merged.get(rel)
+                            && let Some(ts) =
+                                map_tupleset(src, full_n, &comp_u_b, comp_n_b, &full_to_comp)
+                        {
+                            if comp_bounds.bound(rel, ts.clone(), ts).is_err() {
+                                lock_ok = false;
+                                break;
+                            }
+                        } else {
+                            lock_ok = false;
+                            break;
+                        }
+                    }
+                    if !lock_ok {
+                        all_ok = false;
+                        break;
+                    }
+                    let comp_facts = Formula::and_all(comp_conjuncts);
+                    let comp_inst = if let Some(su_i) = static_upper_instance(&comp_bounds)
+                        && evaluate(&su_i, &comp_facts) == Ok(true)
+                    {
+                        Some(su_i)
+                    } else {
+                        let out = run_with_solver(
+                            &comp_bounds,
+                            &comp_facts,
+                            &single_opts,
+                            &mut *make_solver,
+                        )?;
+                        if out.verdict == Verdict::Found {
+                            extract_first_state_instance(&out, &comp_bounds)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(ci) = comp_inst else {
+                        all_ok = false;
+                        break;
+                    };
+                    let comp_u = ci.universe();
+                    let comp_n = comp_u.size() as u64;
+                    let amap = atom_name_map(comp_u, full_u);
+                    for &ri in comp_vars {
+                        let rel = &all_rels[ri];
+                        if let Some(src) = ci.get(rel)
+                            && let Some(ts) = map_tupleset(src, comp_n, full_u, full_n, &amap)
+                        {
+                            let _ = merged.set(rel, ts);
+                        }
+                    }
+                }
+                if all_ok && check_full_inst(&merged, full_facts) {
+                    return Ok(Some(reduced));
+                }
+            }
+
+            // Fast path 3: solve connected components of all variable relations
+            // independently in 1 state and referee the merged instance.
+            let all_var_rels: BTreeSet<usize> = (0..all_rels.len())
+                .filter(|i| !fixed_const_rels.contains(i))
+                .collect();
+            let mut parent: BTreeMap<usize, usize> = all_var_rels.iter().map(|&r| (r, r)).collect();
+            for item in state_items.iter().chain(init_items.iter()) {
+                let mut first: Option<usize> = None;
+                for &r in &item.rels {
+                    if !all_var_rels.contains(&r) {
+                        continue;
+                    }
+                    if let Some(f) = first {
+                        let rf = uf_find(&mut parent, f);
+                        let rr = uf_find(&mut parent, r);
+                        if rf != rr {
+                            let (lo, hi) = if rf < rr { (rf, rr) } else { (rr, rf) };
+                            parent.insert(hi, lo);
+                        }
+                    } else {
+                        first = Some(r);
+                    }
+                }
+            }
+            let mut comps: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for &r in &all_var_rels {
+                let root = uf_find(&mut parent, r);
+                comps.entry(root).or_default().insert(r);
+            }
+
+            if let Some(mut merged) = static_upper_instance(full_bounds) {
+                let mut all_ok = true;
+                for comp_vars in comps.values() {
+                    let mut comp_all_rels: BTreeSet<usize> = comp_vars.clone();
+                    let mut comp_conjuncts = Vec::new();
+                    let mut comp_uses_int = false;
+                    for item in state_items.iter().chain(init_items.iter()) {
+                        if item.rels.iter().any(|r| comp_vars.contains(r)) {
+                            comp_conjuncts.push(item.formula.clone());
+                            comp_all_rels.extend(item.rels.iter().copied());
+                            comp_uses_int |= item.uses_int;
+                        }
+                    }
+                    if comp_uses_int && let Some(ir) = int_rel_idx {
+                        comp_all_rels.insert(ir);
+                    }
+                    let Some(comp_bounds) =
+                        project_bounds(full_bounds, &all_rels, &comp_all_rels, comp_uses_int)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    let comp_facts = Formula::and_all(comp_conjuncts);
+                    let comp_inst = if let Some(su_i) = static_upper_instance(&comp_bounds)
+                        && evaluate(&su_i, &comp_facts) == Ok(true)
+                    {
+                        Some(su_i)
+                    } else if let Some(lo_i) = lower_bound_instance(&comp_bounds)
+                        && evaluate(&lo_i, &comp_facts) == Ok(true)
+                    {
+                        Some(lo_i)
+                    } else {
+                        let out = run_with_solver(
+                            &comp_bounds,
+                            &comp_facts,
+                            &single_opts,
+                            &mut *make_solver,
+                        )?;
+                        if out.verdict == Verdict::Found {
+                            extract_first_state_instance(&out, &comp_bounds)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(ci) = comp_inst else {
+                        all_ok = false;
+                        break;
+                    };
+                    let comp_u = ci.universe();
+                    let comp_n = comp_u.size() as u64;
+                    let amap = atom_name_map(comp_u, full_u);
+                    for &ri in comp_vars {
+                        let rel = &all_rels[ri];
+                        if let Some(src) = ci.get(rel)
+                            && let Some(ts) = map_tupleset(src, comp_n, full_u, full_n, &amap)
+                        {
+                            let _ = merged.set(rel, ts);
+                        }
+                    }
+                }
+                if all_ok && check_full_inst(&merged, full_facts) {
+                    return Ok(Some(reduced));
+                }
+            }
+            Ok(None)
+        }
+        Verdict::Counterexample => {
+            // If `always P` has an initial-state constraint on changing
+            // relations (e.g. `StartEmpty`), a single-state counterexample may
+            // not be reachable from the initial state; fall back to full check.
+            if is_always_assert && has_init_on_changing {
+                return Ok(None);
+            }
+            let Some(coi_inst) = extract_first_state_instance(&reduced, &relaxed_bounds) else {
+                return Ok(None);
+            };
+            let ref_formula = full_facts.and(&assertion.not());
+            let full_u = full_bounds.universe();
+            let full_n = full_u.size() as u64;
+            let coi_u = coi_inst.universe();
+            let coi_n = coi_u.size() as u64;
+            let coi_map = atom_name_map(coi_u, full_u);
+
+            // Start with `base_inst`: kept relations from `coi_inst`, static
+            // arity-1 sets at upper bound (so enums and `*_row` sigs stay
+            // populated), and dropped changing/field relations empty.
+            let Some(mut base_inst) = static_upper_instance(full_bounds) else {
+                return Ok(None);
+            };
+            for &ri in &kept_all_rels {
+                let rel = &all_rels[ri];
+                if let Some(src) = coi_inst.get(rel)
+                    && let Some(ts) = map_tupleset(src, coi_n, full_u, full_n, &coi_map)
+                {
+                    let _ = base_inst.set(rel, ts);
+                }
+            }
+
+            // Fast path 1: empty dropped relations already satisfy full model!
+            if check_full_inst(&base_inst, &ref_formula) {
+                if full_is_temporal {
+                    reduced.instance = None;
+                    reduced.trace = Some(Trace::of_instance(&base_inst));
+                } else {
+                    reduced.instance = Some(base_inst);
+                    reduced.trace = None;
+                }
+                return Ok(Some(reduced));
+            }
+
+            // Fast path 2: find which dropped variable relations are needed to
+            // satisfy the conjuncts that currently fail on `base_inst`, then
+            // solve each connected component of `free_set` separately with
+            // `kept_all_rels` locked to `coi_inst`.
+            let mut need_free: BTreeSet<usize> = BTreeSet::new();
+            for item in &state_items {
+                if evaluate(&base_inst, &item.formula) != Ok(true) {
+                    for &r in &item.rels {
+                        if dropped_var_rels.contains(&r) {
+                            need_free.insert(r);
+                        }
+                    }
+                }
+            }
+            let mut table_upper_atoms: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+            let mut field_dom_atoms: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+            for &r in &dropped_var_rels {
+                if all_rels[r].arity() == 1 {
+                    table_upper_atoms.insert(r, first_col_atoms(full_bounds, &all_rels[r]));
+                } else if all_rels[r].arity() >= 2 {
+                    field_dom_atoms.insert(r, first_col_atoms(full_bounds, &all_rels[r]));
+                }
+            }
+            loop {
+                let before = need_free.len();
+                for item in &state_items {
+                    let touches_active_field = item
+                        .rels
+                        .iter()
+                        .any(|r| all_rels[*r].arity() >= 2 && need_free.contains(r));
+                    if touches_active_field {
+                        for &r in &item.rels {
+                            if dropped_var_rels.contains(&r) {
+                                need_free.insert(r);
+                            }
+                        }
+                    }
+                }
+                let active_tables: Vec<usize> = need_free
+                    .iter()
+                    .copied()
+                    .filter(|r| all_rels[*r].arity() == 1)
+                    .collect();
+                for t in active_tables {
+                    if let Some(tatoms) = table_upper_atoms.get(&t) {
+                        for (&f, fatoms) in &field_dom_atoms {
+                            if !tatoms.is_disjoint(fatoms) {
+                                need_free.insert(f);
+                            }
+                        }
+                    }
+                }
+                if need_free.len() == before {
+                    break;
+                }
+            }
+
+            let attempts: Vec<BTreeSet<usize>> = if need_free.is_empty() {
+                vec![dropped_var_rels.clone()]
+            } else {
+                vec![need_free.clone()]
+            };
+
+            for free_set in attempts {
+                // Split `free_set` into connected components over `state_items`
+                // so e.g. `SqlDateFn` solves independently of unread table FKs.
+                let mut parent: BTreeMap<usize, usize> = free_set.iter().map(|&r| (r, r)).collect();
+                for item in &state_items {
+                    if !item.rels.iter().all(|r| {
+                        fixed_const_rels.contains(r)
+                            || kept_var_rels.contains(r)
+                            || free_set.contains(r)
+                    }) {
+                        continue;
+                    }
+                    let mut first: Option<usize> = None;
+                    for &r in &item.rels {
+                        if !free_set.contains(&r) {
+                            continue;
+                        }
+                        if let Some(f) = first {
+                            let rf = uf_find(&mut parent, f);
+                            let rr = uf_find(&mut parent, r);
+                            if rf != rr {
+                                let (lo, hi) = if rf < rr { (rf, rr) } else { (rr, rf) };
+                                parent.insert(hi, lo);
+                            }
+                        } else {
+                            first = Some(r);
+                        }
+                    }
+                }
+                let mut free_comps: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+                for &r in &free_set {
+                    let root = uf_find(&mut parent, r);
+                    free_comps.entry(root).or_default().insert(r);
+                }
+
+                let mut full_inst = base_inst.clone();
+                let mut all_comp_ok = true;
+                for comp_free in free_comps.values() {
+                    let mut ext_rels: BTreeSet<usize> = comp_free.clone();
+                    let mut locked_kept: BTreeSet<usize> = BTreeSet::new();
+                    let mut ext_conjuncts = Vec::new();
+                    let mut ext_uses_int = false;
+                    for item in &state_items {
+                        if item.rels.iter().any(|r| comp_free.contains(r))
+                            && item.rels.iter().all(|r| {
+                                fixed_const_rels.contains(r)
+                                    || kept_var_rels.contains(r)
+                                    || comp_free.contains(r)
+                            })
+                        {
+                            ext_conjuncts.push(item.formula.clone());
+                            for &r in &item.rels {
+                                ext_rels.insert(r);
+                                if kept_all_rels.contains(&r) && !fixed_const_rels.contains(&r) {
+                                    locked_kept.insert(r);
+                                }
+                            }
+                            ext_uses_int |= item.uses_int;
+                        }
+                    }
+                    if ext_conjuncts.is_empty() {
+                        continue;
+                    }
+                    if ext_uses_int && let Some(ir) = int_rel_idx {
+                        ext_rels.insert(ir);
+                    }
+                    let Some(mut ext_bounds) =
+                        project_bounds(full_bounds, &all_rels, &ext_rels, ext_uses_int)
+                    else {
+                        all_comp_ok = false;
+                        break;
+                    };
+                    let ext_u = ext_bounds.universe().clone();
+                    let ext_n = ext_u.size() as u64;
+                    let full_to_ext = atom_name_map(full_u, &ext_u);
+                    let mut lock_ok = true;
+                    for &ri in &locked_kept {
+                        let rel = &all_rels[ri];
+                        if let Some(src) = base_inst.get(rel)
+                            && let Some(ts) = map_tupleset(src, full_n, &ext_u, ext_n, &full_to_ext)
+                        {
+                            if ext_bounds.bound(rel, ts.clone(), ts).is_err() {
+                                lock_ok = false;
+                                break;
+                            }
+                        } else {
+                            lock_ok = false;
+                            break;
+                        }
+                    }
+                    if !lock_ok {
+                        all_comp_ok = false;
+                        break;
+                    }
+                    let ext_facts = Formula::and_all(ext_conjuncts);
+
+                    // W27: try capping each dropped table in `comp_free` to at
+                    // most 1 row first (eliminating pairwise uniqueness clauses
+                    // and keeping extended counterexamples naturally small),
+                    // falling back to uncapped `ext_bounds` if 1 row is unsat.
+                    let capped_bounds =
+                        cap_dropped_tables_to_one(&ext_bounds, &all_rels, comp_free, &locked_kept);
+                    let mut solved_inst = None;
+                    if let Some(cb) = &capped_bounds {
+                        let out = run_with_solver(cb, &ext_facts, &single_opts, &mut *make_solver)?;
+                        if out.verdict == Verdict::Found {
+                            solved_inst = extract_first_state_instance(&out, cb);
+                        }
+                    }
+                    if solved_inst.is_none() {
+                        let ext_out = run_with_solver(
+                            &ext_bounds,
+                            &ext_facts,
+                            &single_opts,
+                            &mut *make_solver,
+                        )?;
+                        if ext_out.verdict == Verdict::Found {
+                            solved_inst = extract_first_state_instance(&ext_out, &ext_bounds);
+                        }
+                    }
+                    if let Some(ext_inst) = solved_inst {
+                        let ext_to_full = atom_name_map(ext_inst.universe(), full_u);
+                        let ext_in = ext_inst.universe().size() as u64;
+                        for &ri in comp_free {
+                            let rel = &all_rels[ri];
+                            if let Some(src) = ext_inst.get(rel)
+                                && let Some(ts) =
+                                    map_tupleset(src, ext_in, full_u, full_n, &ext_to_full)
+                            {
+                                let _ = full_inst.set(rel, ts);
+                            }
+                        }
+                    } else {
+                        all_comp_ok = false;
+                        break;
+                    }
+                }
+                // Law 13: referee the extended counterexample against the FULL model.
+                if all_comp_ok && check_full_inst(&full_inst, &ref_formula) {
+                    if full_is_temporal {
+                        reduced.instance = None;
+                        reduced.trace = Some(Trace::of_instance(&full_inst));
+                    } else {
+                        reduced.instance = Some(full_inst);
+                        reduced.trace = None;
+                    }
+                    return Ok(Some(reduced));
+                }
+            }
+
+            // W27 CEGAR refinement: `coi_inst` could not be extended because an
+            // unread column or FK parent table in `need_free` ruled it out (for
+            // example during shrinking when a required parent sig scope is 0).
+            // Re-solve in 1 state with `kept_var_rels U need_free` (still
+            // dropping transition arms, `SqlDateFn`, and unrelated child/sibling
+            // tables) before ever falling back to the full multi-step model.
+            if !need_free.is_empty() {
+                let mut ref_var_rels: BTreeSet<usize> = kept_var_rels.clone();
+                ref_var_rels.extend(need_free.iter().copied());
+                let mut ref_all_rels: BTreeSet<usize> = kept_all_rels.clone();
+                ref_all_rels.extend(need_free.iter().copied());
+                let mut ref_conjuncts = Vec::new();
+                let mut ref_uses_int = kept_uses_int;
+                for item in &state_items {
+                    let var_count = item
+                        .rels
+                        .iter()
+                        .filter(|r| !fixed_const_rels.contains(r))
+                        .count();
+                    let include = if var_count == 0 {
+                        item.rels.iter().all(|r| ref_all_rels.contains(r))
+                    } else {
+                        item.rels
+                            .iter()
+                            .all(|r| fixed_const_rels.contains(r) || ref_var_rels.contains(r))
+                    };
+                    if include {
+                        ref_conjuncts.push(item.formula.clone());
+                        ref_all_rels.extend(item.rels.iter().copied());
+                        ref_uses_int |= item.uses_int;
+                    }
+                }
+                if ref_uses_int && let Some(ir) = int_rel_idx {
+                    ref_all_rels.insert(ir);
+                }
+                if let Some(ref_bounds) =
+                    project_bounds(full_bounds, &all_rels, &ref_all_rels, ref_uses_int)
+                {
+                    let ref_facts = Formula::and_all(ref_conjuncts);
+                    let mut ref_out = check_with_solver(
+                        &ref_bounds,
+                        &ref_facts,
+                        &assert_body,
+                        &single_opts,
+                        &mut *make_solver,
+                    )?;
+                    match ref_out.verdict {
+                        Verdict::Unknown | Verdict::Vacuous => return Ok(Some(ref_out)),
+                        Verdict::Holds => {
+                            if let Some(su) = static_upper_instance(full_bounds)
+                                && check_full_inst(&su, full_facts)
+                            {
+                                return Ok(Some(ref_out));
+                            }
+                            if let Some(lo) = lower_bound_instance(full_bounds)
+                                && check_full_inst(&lo, full_facts)
+                            {
+                                return Ok(Some(ref_out));
+                            }
+                        }
+                        Verdict::Counterexample => {
+                            if let Some(ri_inst) =
+                                extract_first_state_instance(&ref_out, &ref_bounds)
+                                && let Some(mut merged) = static_upper_instance(full_bounds)
+                            {
+                                let ru = ri_inst.universe();
+                                let rn = ru.size() as u64;
+                                let rmap = atom_name_map(ru, full_u);
+                                for &ri in &ref_all_rels {
+                                    let rel = &all_rels[ri];
+                                    if let Some(src) = ri_inst.get(rel)
+                                        && let Some(ts) =
+                                            map_tupleset(src, rn, full_u, full_n, &rmap)
+                                    {
+                                        let _ = merged.set(rel, ts);
+                                    }
+                                }
+                                if check_full_inst(&merged, &ref_formula) {
+                                    if full_is_temporal {
+                                        ref_out.instance = None;
+                                        ref_out.trace = Some(Trace::of_instance(&merged));
+                                    } else {
+                                        ref_out.instance = Some(merged);
+                                        ref_out.trace = None;
+                                    }
+                                    return Ok(Some(ref_out));
+                                }
+                            }
+                        }
+                        Verdict::Found | Verdict::None | Verdict::Proved => {}
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Verdict::Found | Verdict::None | Verdict::Proved => Ok(None),
     }
 }
 

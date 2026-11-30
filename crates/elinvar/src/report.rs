@@ -683,22 +683,43 @@ impl Command<'_> {
             }
         }
         if fully && let Ok(bounds) = cmd.bounds() {
+            let full_facts = cmd.facts_for(Some(&bounds));
             let tuple_formula = if self.is_check {
-                cmd.facts_for(Some(&bounds)).and(&self.formula.not())
+                full_facts.and(&self.formula.not())
             } else {
-                cmd.facts_for(Some(&bounds)).and(&self.formula)
+                full_facts.and(&self.formula)
             };
             let (states, loop_to) = best
                 .trace
                 .as_ref()
                 .map_or((1, 0), |t| (t.states().len(), t.loop_to()));
+            // W27: on a 1-state stuttering trace, transition arms with a pure
+            // stutter step hold automatically, and static `SqlDateFn` total
+            // functions have fixed cardinality that cannot be shrunk. Drop the
+            // transition disjunction and lock `SqlDateFn` to `best`'s values
+            // during tuple shrinking, while still refereeing against the FULL
+            // `tuple_formula` (AGENTS.md law 13).
+            let (shrink_bounds, shrink_formula) = crate::coi::prepare_tuple_shrink(
+                &bounds,
+                &full_facts,
+                &self.formula,
+                self.is_check,
+                states,
+                loop_to,
+                best.instance.as_ref(),
+                best.trace.as_ref(),
+            )
+            .unwrap_or_else(|| (bounds.clone(), tuple_formula.clone()));
             let budget = SHRINK_CONFLICTS.saturating_sub(spent);
             match shrink_tuples(
                 &bounds,
                 &tuple_formula,
+                &shrink_bounds,
+                &shrink_formula,
                 states,
                 loop_to,
                 budget,
+                deadline,
                 Box::new(make_solver()),
             ) {
                 Some((next, used, finished)) => {

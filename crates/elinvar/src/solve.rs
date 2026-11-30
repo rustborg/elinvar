@@ -771,17 +771,21 @@ fn referee_trace(bounds: &Bounds, formula: &Formula, skolemized: &Formula, trace
 /// trace found, the conflicts spent, and whether shrinking finished within
 /// `budget`. `None` if there is no instance of that shape, or the first
 /// solve runs out of budget.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shrink_tuples(
-    bounds: &Bounds,
-    formula: &Formula,
+    full_bounds: &Bounds,
+    full_formula: &Formula,
+    shrink_bounds: &Bounds,
+    shrink_formula: &Formula,
     states: usize,
     loop_to: usize,
     budget: u64,
+    deadline: Option<std::time::Instant>,
     solver: Box<dyn Solver>,
 ) -> Option<(Next, u64, bool)> {
-    let sk = skolemize(formula, bounds);
-    let temporal = bounds.relations().any(Relation::is_changing);
-    let depth = formula.past_depth();
+    let sk = skolemize(shrink_formula, shrink_bounds);
+    let temporal = full_bounds.relations().any(Relation::is_changing);
+    let depth = shrink_formula.past_depth();
     let shape = if temporal {
         Shape::new(states, loop_to, depth)
     } else {
@@ -793,16 +797,24 @@ pub(crate) fn shrink_tuples(
         if temporal {
             let trace = Trace::new(fixed, states, loop_to)
                 .expect("a shape has states and a loop target among them");
-            referee_trace(bounds, formula, &sk.formula, &trace);
+            referee_trace(full_bounds, full_formula, &sk.formula, &trace);
             Next::Trace(trace)
         } else {
-            referee_instance(bounds, formula, &sk.formula, &fixed);
+            referee_instance(full_bounds, full_formula, &sk.formula, &fixed);
             Next::Instance(fixed)
         }
     };
     let spent = |s: &Search| s.solver.conflicts();
-    let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
-    let Ok(Some(mut current)) = search.solve_assuming(&[], &left(&search)) else {
+    let left = |s: &Search| -> Option<Budget> {
+        let mut b = Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
+        if let Some(d) = deadline {
+            let rem = d.checked_duration_since(std::time::Instant::now())?;
+            b = b.with_time(rem);
+        }
+        Some(b)
+    };
+    let first_budget = left(&search)?;
+    let Ok(Some(mut current)) = search.solve_assuming(&[], &first_budget) else {
         return None;
     };
     let mut forced: Vec<Lit> = Vec::new();
@@ -826,9 +838,13 @@ pub(crate) fn shrink_tuples(
             finished = false;
             break;
         }
+        let Some(step_budget) = left(&search) else {
+            finished = false;
+            break;
+        };
         // Try without this tuple, keeping it out if a model remains.
         forced.push(!search.circuit.lit(p.value));
-        match search.solve_assuming(&forced, &left(&search)) {
+        match search.solve_assuming(&forced, &step_budget) {
             Ok(Some(found)) => current = found,
             Ok(None) => {
                 forced.pop();
@@ -1706,12 +1722,16 @@ mod tests {
         ];
         for (f, want) in cases {
             for (g, holds) in [(f.clone(), want), (f.not(), !want)] {
+                let full = pinned.and(&g);
                 let found = shrink_tuples(
                     &bounds,
-                    &pinned.and(&g),
+                    &full,
+                    &bounds,
+                    &full,
                     3,
                     1,
                     1_000_000,
+                    None,
                     Box::new(Cdcl::new()),
                 );
                 assert_eq!(found.is_some(), holds, "{g}");

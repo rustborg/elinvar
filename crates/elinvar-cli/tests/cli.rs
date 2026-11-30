@@ -6195,3 +6195,252 @@ fn sql_views_in_triggers_queries_and_views_b55() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn query_equivalence_drops_unread_tables_and_columns_w27() {
+    let dir = std::env::temp_dir().join(format!("elinvar_w27_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 15-table schema with FK chains, `6 Int` (ages 13..18), `strftime`
+    // (`SqlDateFn`), and triggers; two queries read only 4 tables (`account`,
+    // `follow`, `sent`, `block`) while the other 11 tables are reachable only
+    // via unread foreign keys or child references.
+    let schema_sql = "\
+        CREATE TABLE country (\n\
+          id INTEGER PRIMARY KEY,\n\
+          code TEXT NOT NULL CHECK (code GLOB '[A-Z][A-Z]'),\n\
+          min_age INTEGER NOT NULL CHECK (min_age BETWEEN 13 AND 18)\n\
+        );\n\
+        CREATE TABLE org (\n\
+          id INTEGER PRIMARY KEY,\n\
+          country_id INTEGER NOT NULL REFERENCES country(id),\n\
+          label TEXT NOT NULL\n\
+        );\n\
+        CREATE TABLE team (\n\
+          id INTEGER PRIMARY KEY,\n\
+          org_id INTEGER NOT NULL REFERENCES org(id),\n\
+          kind TEXT NOT NULL CHECK (kind IN ('core', 'guest'))\n\
+        );\n\
+        CREATE TABLE person (\n\
+          id INTEGER PRIMARY KEY,\n\
+          country_id INTEGER NOT NULL REFERENCES country(id),\n\
+          team_id INTEGER NOT NULL REFERENCES team(id),\n\
+          age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18),\n\
+          born TEXT NOT NULL\n\
+        );\n\
+        CREATE TABLE profile (\n\
+          id INTEGER PRIMARY KEY,\n\
+          person_id INTEGER NOT NULL REFERENCES person(id),\n\
+          bio TEXT\n\
+        );\n\
+        CREATE TABLE account (\n\
+          id INTEGER PRIMARY KEY,\n\
+          person_id INTEGER NOT NULL REFERENCES person(id),\n\
+          profile_id INTEGER NOT NULL REFERENCES profile(id),\n\
+          handle TEXT NOT NULL,\n\
+          created_at INTEGER NOT NULL,\n\
+          status TEXT NOT NULL CHECK (status IN ('open', 'closed'))\n\
+        );\n\
+        CREATE TABLE device (\n\
+          id INTEGER PRIMARY KEY,\n\
+          account_id INTEGER NOT NULL REFERENCES account(id),\n\
+          name TEXT NOT NULL\n\
+        );\n\
+        CREATE TABLE session (\n\
+          id INTEGER PRIMARY KEY,\n\
+          device_id INTEGER NOT NULL REFERENCES device(id),\n\
+          started_at INTEGER NOT NULL\n\
+        );\n\
+        CREATE TABLE consent (\n\
+          id INTEGER PRIMARY KEY,\n\
+          person_id INTEGER NOT NULL REFERENCES person(id),\n\
+          signed_at INTEGER NOT NULL\n\
+        );\n\
+        CREATE TABLE audit_log (\n\
+          id INTEGER PRIMARY KEY,\n\
+          account_id INTEGER NOT NULL REFERENCES account(id),\n\
+          detail TEXT NOT NULL\n\
+        );\n\
+        CREATE TABLE badge (\n\
+          id INTEGER PRIMARY KEY,\n\
+          account_id INTEGER NOT NULL REFERENCES account(id),\n\
+          title TEXT NOT NULL\n\
+        );\n\
+        CREATE TABLE follow (\n\
+          id INTEGER PRIMARY KEY,\n\
+          follower_id INTEGER NOT NULL REFERENCES account(id),\n\
+          followed_id INTEGER NOT NULL REFERENCES account(id),\n\
+          since TEXT NOT NULL,\n\
+          memo TEXT\n\
+        );\n\
+        CREATE TABLE sent (\n\
+          id INTEGER PRIMARY KEY,\n\
+          sender_id INTEGER NOT NULL REFERENCES account(id),\n\
+          target_id INTEGER NOT NULL REFERENCES account(id),\n\
+          sent_at TEXT NOT NULL,\n\
+          ended TEXT,\n\
+          body TEXT\n\
+        );\n\
+        CREATE TABLE block (\n\
+          id INTEGER PRIMARY KEY,\n\
+          blocker_id INTEGER NOT NULL REFERENCES account(id),\n\
+          blocked_id INTEGER NOT NULL REFERENCES account(id),\n\
+          reason TEXT\n\
+        );\n\
+        CREATE TABLE note (\n\
+          id INTEGER PRIMARY KEY,\n\
+          author_id INTEGER NOT NULL REFERENCES account(id),\n\
+          at INTEGER NOT NULL\n\
+        );\n\
+        CREATE TRIGGER consent_age BEFORE INSERT ON consent\n\
+        WHEN EXISTS (\n\
+          SELECT 1 FROM person p JOIN country c ON c.id = p.country_id\n\
+          WHERE p.id = NEW.person_id\n\
+            AND strftime('%Y-%m', NEW.signed_at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+' || c.min_age || ' years')\n\
+        )\n\
+        BEGIN SELECT RAISE(ABORT, 'too young'); END;\n\
+        CREATE VIEW can_hear AS\n\
+          SELECT s.sender_id AS sender_id, s.target_id AS listener_id\n\
+          FROM sent s\n\
+          WHERE s.ended IS NULL\n\
+            AND NOT EXISTS (SELECT 1 FROM block b WHERE b.blocker_id = s.target_id AND b.blocked_id = s.sender_id)\n\
+          UNION\n\
+          SELECT s.sender_id AS sender_id, f.follower_id AS listener_id\n\
+          FROM sent s JOIN follow f ON f.followed_id = s.sender_id\n\
+          WHERE s.ended IS NULL\n\
+            AND f.since <= s.sent_at\n\
+            AND NOT EXISTS (SELECT 1 FROM block b WHERE b.blocker_id = f.follower_id AND b.blocked_id = s.sender_id);\n\
+        -- name: old_can_hear\n\
+        SELECT s.sender_id, s.target_id\n\
+        FROM sent s\n\
+        WHERE NOT EXISTS (SELECT 1 FROM block b WHERE b.blocked_id = s.sender_id AND b.blocker_id = s.target_id)\n\
+          AND s.ended IS NULL\n\
+        UNION\n\
+        SELECT f.followed_id, f.follower_id\n\
+        FROM follow f JOIN sent s ON s.sender_id = f.followed_id\n\
+        WHERE s.ended IS NULL\n\
+          AND s.sent_at >= f.since\n\
+          AND NOT EXISTS (SELECT 1 FROM block b WHERE b.blocked_id = s.sender_id AND b.blocker_id = f.follower_id);\n\
+        -- name: buggy_can_hear\n\
+        SELECT s.sender_id, s.target_id\n\
+        FROM sent s\n\
+        WHERE s.ended IS NULL\n\
+          AND NOT EXISTS (SELECT 1 FROM block b WHERE b.blocker_id = s.target_id AND b.blocked_id = s.sender_id)\n\
+        UNION\n\
+        SELECT s.sender_id, f.follower_id\n\
+        FROM sent s JOIN follow f ON f.followed_id = s.sender_id\n\
+        WHERE s.ended IS NULL\n\
+          AND f.since < s.sent_at\n\
+          AND NOT EXISTS (SELECT 1 FROM block b WHERE b.blocker_id = f.follower_id AND b.blocked_id = s.sender_id);\n";
+
+    let schema = dir.join("schema.sql");
+    std::fs::write(&schema, schema_sql).unwrap();
+
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert ViewMatchesOld { always (can_hear = old_can_hear) }\n\
+         check ViewMatchesOld for 3\n\
+         assert ViewMatchesBuggy { always (can_hear = buggy_can_hear) }\n\
+         check ViewMatchesBuggy for 3\n",
+    )
+    .unwrap();
+
+    // 1. Equivalence at scope 3 with `--from-any`: must hold fast despite 11 unread tables + 6 Int + SqlDateFn.
+    let t0 = std::time::Instant::now();
+    let (c1, o1) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "ViewMatchesOld",
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--scope",
+        "3",
+        "--json",
+    ]);
+    let elapsed1 = t0.elapsed();
+    assert_eq!(
+        c1, 0,
+        "W27 ViewMatchesOld (--from-any, scope 3) must hold: {o1}"
+    );
+    let v1: Value = serde_json::from_str(&o1).unwrap();
+    assert_eq!(v1["verdict"], "holds", "{o1}");
+    assert!(
+        elapsed1.as_secs() < 15,
+        "W27 scope 3 equivalence (--from-any) took {elapsed1:?}, expected < 15s"
+    );
+
+    // 2. Equivalence at scope 3 WITHOUT `--from-any` (default from-empty): also holds fast!
+    let t1 = std::time::Instant::now();
+    let (c2, o2) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "ViewMatchesOld",
+        "--with",
+        promises.to_str().unwrap(),
+        "--scope",
+        "3",
+        "--json",
+    ]);
+    let elapsed2 = t1.elapsed();
+    assert_eq!(
+        c2, 0,
+        "W27 ViewMatchesOld (from-empty, scope 3) must hold: {o2}"
+    );
+    let v2: Value = serde_json::from_str(&o2).unwrap();
+    assert_eq!(v2["verdict"], "holds", "{o2}");
+    assert!(
+        elapsed2.as_secs() < 15,
+        "W27 scope 3 equivalence (from-empty) took {elapsed2:?}, expected < 15s"
+    );
+
+    // 3. Buggy query (`<` instead of `<=`) with `--from-any`: finds a real
+    // fully-shrunk refereed counterexample across the 15-table schema.
+    let t2 = std::time::Instant::now();
+    let (c3, o3) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "ViewMatchesBuggy",
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    let elapsed3 = t2.elapsed();
+    assert_eq!(
+        c3, 1,
+        "W27 ViewMatchesBuggy (--from-any) must find counterexample: {o3}"
+    );
+    let v3: Value = serde_json::from_str(&o3).unwrap();
+    assert_eq!(v3["verdict"], "counterexample", "{o3}");
+    assert_eq!(v3["fully_shrunk"], true, "{o3}");
+    assert!(
+        elapsed3.as_secs() < 60,
+        "W27 counterexample took {elapsed3:?}, expected < 60s"
+    );
+
+    // 4. Soundness: a contradictory constraint on an unread table must still
+    // report `vacuous` rather than false `holds` when the full schema is unsat.
+    let vacuous_als = dir.join("vacuous.als");
+    std::fs::write(
+        &vacuous_als,
+        "sig A { x: one B }\n\
+         sig B {}\n\
+         sig Unread { y: one UnreadVal }\n\
+         sig UnreadVal {}\n\
+         fact BadUnread { some Unread and no Unread }\n\
+         assert Triv { A.x in B }\n\
+         check Triv for 2\n",
+    )
+    .unwrap();
+    let (cv, ov) = elinvar(&["check", vacuous_als.to_str().unwrap(), "--json"]);
+    assert_eq!(cv, 2, "W27 contradictory unread fact must be vacuous: {ov}");
+    let vv: Value = serde_json::from_str(&ov).unwrap();
+    assert_eq!(vv["verdict"], "vacuous", "{ov}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
