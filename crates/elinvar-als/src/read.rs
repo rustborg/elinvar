@@ -1,6 +1,6 @@
 //! From the syntax tree to a model of the builder (LOGIC.md section 15).
 
-use crate::parse::{CommandT, DeclT, FileT, Node, ParamsT, Pos, SigT, Term};
+use crate::parse::{DeclT, FileT, Node, ParamsT, Pos, SigT, Term};
 use elinvar::logic::{
     BinaryOp, Decl, DeclMult, Error, Expr, Formula, IntComparison, IntExpr, IntOp, Multiplicity,
     Place, Quantifier, TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
@@ -102,6 +102,12 @@ pub struct CommandSpec {
     inductive: Option<usize>,
     /// Helper invariants from `using Q1, Q2` (N9).
     using_invariants: Vec<Formula>,
+    /// Warnings raised specifically while reading this command (B17).
+    warnings: Vec<Error>,
+    /// Integer literals written specifically inside this command (B17).
+    int_literals: Vec<(i64, Place)>,
+    /// Step labels extracted from this command's own trace formula (B12).
+    step_labels: Vec<(String, Vec<Variable>, Vec<Expr>, Formula)>,
     /// Why the command cannot run, when the file asks for what Elinvar
     /// does not do (LOGIC.md 15.2).
     error: Option<Error>,
@@ -174,6 +180,9 @@ impl AlsModel {
         for inv in &spec.using_invariants {
             cmd = cmd.using_invariant(inv.clone());
         }
+        for (sname, vars, ranges, formula) in &spec.step_labels {
+            cmd = cmd.with_step_label(sname, vars.clone(), ranges.clone(), formula.clone());
+        }
         let bw = spec.bitwidth.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
         if let Some((ints, seq_int)) = &self.seq_int {
             let max_pos = (1i64 << (bw.max(1) - 1)) as usize;
@@ -187,12 +196,13 @@ impl AlsModel {
             let def = Formula::all(vec![Decl::new(&i, ints)], &ie.is_in(seq_int).iff(&in_range));
             cmd = cmd.with_fact("seq/Int", def);
         }
-        // B4: warn if any integer literal written in the model wraps at this command's bitwidth.
+        // B4 & B17: warn if any integer literal in the model or this command
+        // wraps at this command's bitwidth.
         if (1..=32).contains(&bw) {
             let min = -(1i64 << (bw - 1));
             let max = (1i64 << (bw - 1)) - 1;
             let mut seen = Vec::new();
-            for (k, place) in &self.int_literals {
+            for (k, place) in self.int_literals.iter().chain(&spec.int_literals) {
                 if (*k < min || *k > max) && !seen.contains(&(*k, place.line, place.column)) {
                     seen.push((*k, place.line, place.column));
                     let wrapped = wrap_signed(*k, bw);
@@ -206,7 +216,7 @@ impl AlsModel {
                 }
             }
         }
-        for w in &self.warnings {
+        for w in self.warnings.iter().chain(&spec.warnings) {
             cmd = cmd.with_warning(w.clone());
         }
         if let Some(e) = &spec.error {
@@ -474,7 +484,7 @@ pub fn read_with_function_loader(
     }
     r.sig_facts(&tree.sigs);
     r.analyze_steps(&tree);
-    let mut commands = r.commands(&tree.commands);
+    let mut commands = r.commands(&tree);
     if tree.commands.is_empty() {
         commands.push(CommandSpec {
             name: "Default".to_string(),
@@ -488,6 +498,9 @@ pub fn read_with_function_loader(
             expect: None,
             inductive: None,
             using_invariants: Vec::new(),
+            warnings: Vec::new(),
+            int_literals: Vec::new(),
+            step_labels: Vec::new(),
             error: None,
         });
     }
@@ -1004,7 +1017,7 @@ fn read_inner(
     }
     r.sig_facts(&tree.sigs);
     r.analyze_steps(&tree);
-    let mut commands = r.commands(&tree.commands);
+    let mut commands = r.commands(&tree);
     // A file without commands has Alloy's default, `run {}`, named Default.
     if tree.commands.is_empty() {
         commands.push(CommandSpec {
@@ -1019,6 +1032,9 @@ fn read_inner(
             expect: None,
             inductive: None,
             using_invariants: Vec::new(),
+            warnings: Vec::new(),
+            int_literals: Vec::new(),
+            step_labels: Vec::new(),
             error: None,
         });
     }
@@ -2027,14 +2043,6 @@ impl<'t> Reader<'t> {
                 arms.push((Some(label.clone()), a));
             }
         }
-        for (_, _, a) in &tree.asserts {
-            let mut visited = BTreeSet::new();
-            let mut assert_arms = Vec::new();
-            collect_always_steps(a, &tree.preds, &mut visited, &mut assert_arms);
-            for arm in assert_arms {
-                arms.push((None, arm));
-            }
-        }
 
         fn flatten_term_conjuncts<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
             match &node.term {
@@ -2185,7 +2193,13 @@ impl<'t> Reader<'t> {
         let mut registered: BTreeSet<String> = BTreeSet::new();
         let mut registered_specs: BTreeSet<(String, String)> = BTreeSet::new();
         for (fact_name, arm) in &arms {
-            if !self.preds.iter().any(|p| p.name == arm.pred_name) {
+            let Some(pred_def) = tree.preds.iter().find(|p| p.name == arm.pred_name) else {
+                continue;
+            };
+            // B12: a predicate with no prime (e.g. a one-state invariant like
+            // `pred shaped`) is not a step transition and must never name a step.
+            let mut prime_vis = BTreeSet::new();
+            if !node_has_prime(&pred_def.body, &tree.preds, &mut prime_vis) {
                 continue;
             }
             step_pred_names.insert(arm.pred_name);
@@ -2391,9 +2405,29 @@ impl<'t> Reader<'t> {
         }
     }
 
-    fn commands(&mut self, cmds: &'t [CommandT]) -> Vec<CommandSpec> {
+    fn commands(&mut self, tree: &'t FileT) -> Vec<CommandSpec> {
         let mut out = Vec::new();
-        for (k, c) in cmds.iter().enumerate() {
+        for (k, c) in tree.commands.iter().enumerate() {
+            // B17: isolate warnings and integer literals raised inside this
+            // command's own assertion/predicate so they do not bleed into other commands.
+            let warn_before = self.warnings.len();
+            let lit_before = self.int_literals.len();
+            let target_node: Option<&'t Node> = match &c.target {
+                Err(block) => Some(block),
+                Ok((target, _)) => {
+                    if c.check {
+                        self.asserts
+                            .iter()
+                            .find(|(n, _)| n == target)
+                            .map(|(_, body)| *body)
+                    } else {
+                        self.preds
+                            .iter()
+                            .find(|p| p.name == *target)
+                            .map(|p| &p.body)
+                    }
+                }
+            };
             let (name, formula) = match &c.target {
                 Err(block) => (
                     c.label.clone().unwrap_or_else(|| {
@@ -2484,6 +2518,12 @@ impl<'t> Reader<'t> {
                     );
                 }
             }
+            let cmd_warnings: Vec<Error> = self.warnings.drain(warn_before..).collect();
+            let cmd_int_literals: Vec<(i64, Place)> =
+                self.int_literals.drain(lit_before..).collect();
+            let cmd_step_labels = target_node
+                .map(|node| self.extract_command_step_labels(node, &tree.preds))
+                .unwrap_or_default();
             if let Some(f) = formula {
                 out.push(CommandSpec {
                     name,
@@ -2497,6 +2537,9 @@ impl<'t> Reader<'t> {
                     expect: c.expect,
                     inductive: c.inductive,
                     using_invariants,
+                    warnings: cmd_warnings,
+                    int_literals: cmd_int_literals,
+                    step_labels: cmd_step_labels,
                     error: c
                         .scope
                         .unbounded
@@ -2510,6 +2553,210 @@ impl<'t> Reader<'t> {
                         .or(unsupported),
                 });
             }
+        }
+        out
+    }
+
+    /// B12: extracts primed step predicate labels from a single command's own
+    /// trace formula so two designs in one file never steal each other's step names.
+    fn extract_command_step_labels(
+        &mut self,
+        node: &'t Node,
+        preds: &'t [ParamsT],
+    ) -> Vec<(String, Vec<Variable>, Vec<Expr>, Formula)> {
+        use std::collections::BTreeSet;
+        struct Arm<'a> {
+            pred_name: &'a str,
+            decls: Vec<&'a DeclT>,
+            args: Vec<&'a Node>,
+            pos: Pos,
+        }
+        fn unwrap_single(mut n: &Node) -> &Node {
+            while let Term::Block(items) = &n.term {
+                if items.len() == 1 {
+                    n = &items[0];
+                } else {
+                    break;
+                }
+            }
+            n
+        }
+        fn collect_or<'a>(node: &'a Node, outer: &[&'a DeclT], out: &mut Vec<Arm<'a>>) {
+            let n = unwrap_single(node);
+            match &n.term {
+                Term::Infix("||", a, b) => {
+                    collect_or(a, outer, out);
+                    collect_or(b, outer, out);
+                }
+                Term::Quant("some", decls, body) => {
+                    let mut combined = outer.to_vec();
+                    combined.extend(decls.iter());
+                    collect_or(body, &combined, out);
+                }
+                Term::Name(pname) => out.push(Arm {
+                    pred_name: pname.as_str(),
+                    decls: outer.to_vec(),
+                    args: Vec::new(),
+                    pos: n.pos,
+                }),
+                Term::Box(callee, args) => {
+                    if let Term::Name(pname) = &callee.term {
+                        out.push(Arm {
+                            pred_name: pname.as_str(),
+                            decls: outer.to_vec(),
+                            args: args.iter().collect(),
+                            pos: n.pos,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_always<'a>(
+            node: &'a Node,
+            preds: &'a [ParamsT],
+            visited: &mut BTreeSet<&'a str>,
+            out: &mut Vec<Arm<'a>>,
+        ) {
+            match &node.term {
+                Term::Block(items) => {
+                    for it in items {
+                        collect_always(it, preds, visited, out);
+                    }
+                }
+                Term::Infix("&&" | "=>", a, b) => {
+                    collect_always(a, preds, visited, out);
+                    collect_always(b, preds, visited, out);
+                }
+                Term::Prefix("always", body) => collect_or(body, &[], out),
+                Term::Name(pname) if visited.insert(pname.as_str()) => {
+                    if let Some(p) = preds
+                        .iter()
+                        .find(|p| p.name == *pname && p.params.is_empty())
+                    {
+                        collect_always(&p.body, preds, visited, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn has_prime<'a>(
+            node: &'a Node,
+            preds: &'a [ParamsT],
+            visited: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            match &node.term {
+                Term::Prime(_) => true,
+                Term::Name(n) => {
+                    if visited.insert(n.as_str())
+                        && let Some(p) = preds.iter().find(|p| p.name == *n && p.params.is_empty())
+                    {
+                        return has_prime(&p.body, preds, visited);
+                    }
+                    false
+                }
+                Term::Prefix(_, a) => has_prime(a, preds, visited),
+                Term::Infix(_, a, b) => {
+                    has_prime(a, preds, visited) || has_prime(b, preds, visited)
+                }
+                Term::IfElse(c, t, e) => {
+                    has_prime(c, preds, visited)
+                        || has_prime(t, preds, visited)
+                        || has_prime(e, preds, visited)
+                }
+                Term::Box(f, args) => {
+                    let callee = if let Term::Name(n) = &f.term
+                        && visited.insert(n.as_str())
+                        && let Some(p) = preds.iter().find(|p| p.name == *n)
+                    {
+                        has_prime(&p.body, preds, visited)
+                    } else {
+                        has_prime(f, preds, visited)
+                    };
+                    callee || args.iter().any(|a| has_prime(a, preds, visited))
+                }
+                Term::Block(items) => items.iter().any(|i| has_prime(i, preds, visited)),
+                Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+                    decls.iter().any(|d| has_prime(&d.expr, preds, visited))
+                        || has_prime(body, preds, visited)
+                }
+                Term::Let(binds, body) => {
+                    binds.iter().any(|(_, e)| has_prime(e, preds, visited))
+                        || has_prime(body, preds, visited)
+                }
+                Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+            }
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut arms = Vec::new();
+        collect_always(node, preds, &mut visited, &mut arms);
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for arm in arms {
+            let is_stutter = arm.pred_name.eq_ignore_ascii_case("nothing")
+                || arm.pred_name.eq_ignore_ascii_case("stutter");
+            if is_stutter || !seen.insert(arm.pred_name) {
+                continue;
+            }
+            let Some(pred_def) = preds.iter().find(|p| p.name == arm.pred_name) else {
+                continue;
+            };
+            let mut pvis = BTreeSet::new();
+            if !has_prime(&pred_def.body, preds, &mut pvis) {
+                continue;
+            }
+            let saved_err = self.errors.len();
+            let saved_lits = self.int_literals.len();
+            let saved_vt = self.var_types.len();
+            let saved_warn = self.warnings.len();
+            let mut env = Env::default();
+            let mut vars = Vec::new();
+            let mut ranges = Vec::new();
+            let mut ok = true;
+            for d in &arm.decls {
+                if d.disj {
+                    ok = false;
+                    break;
+                }
+                let Some(range) = self.expr(&d.expr, &env) else {
+                    ok = false;
+                    break;
+                };
+                if range.arity() != Some(1) {
+                    ok = false;
+                    break;
+                }
+                for (vname, _) in &d.names {
+                    let v = Variable::new(vname);
+                    self.note_type(&v, &range);
+                    let ve = Expr::variable(&v);
+                    vars.push(v);
+                    ranges.push(range.clone());
+                    env.vars.push((vname.clone(), Val::E(ve)));
+                }
+            }
+            if ok {
+                let mut arg_vals = Vec::with_capacity(arm.args.len());
+                for a in &arm.args {
+                    if let Some(v) = self.val(a, &env) {
+                        arg_vals.push(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok
+                    && let Some(Val::F(formula)) = self.call(arm.pred_name, arg_vals, arm.pos)
+                    && self.errors.len() == saved_err
+                {
+                    out.push((arm.pred_name.to_string(), vars, ranges, formula));
+                }
+            }
+            self.errors.truncate(saved_err);
+            self.int_literals.truncate(saved_lits);
+            self.var_types.truncate(saved_vt);
+            self.warnings.truncate(saved_warn);
         }
         out
     }

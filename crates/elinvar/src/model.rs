@@ -1137,6 +1137,10 @@ pub struct Command<'m> {
     pub(crate) shrink: bool,
     /// Facts specific to this command (such as `seq/Int` bounds).
     extra_facts: Vec<(String, Formula)>,
+    /// Step labels specific to this command's own trace formula (B12), tried
+    /// before model-wide `step_labels` so two designs in one file never steal
+    /// each other's step names.
+    pub(crate) extra_step_labels: Vec<Action>,
 }
 
 impl<'m> Command<'m> {
@@ -1157,7 +1161,25 @@ impl<'m> Command<'m> {
             using_invariants: Vec::new(),
             shrink: is_check,
             extra_facts: Vec::new(),
+            extra_step_labels: Vec::new(),
         }
+    }
+
+    /// Registers a named step predicate scoped to this command alone (B12).
+    pub fn with_step_label(
+        mut self,
+        name: impl Into<String>,
+        vars: Vec<Variable>,
+        ranges: Vec<Expr>,
+        formula: Formula,
+    ) -> Command<'m> {
+        self.extra_step_labels.push(Action {
+            name: name.into(),
+            vars,
+            ranges,
+            formula,
+        });
+        self
     }
 
     /// Enables or disables shrinking of found instances or counterexamples
@@ -1842,7 +1864,7 @@ impl<'m> Command<'m> {
             run_with_solver(&bounds, &facts.and(&self.formula), &opts, make_solver)?
         };
         if let Some(trace) = &out.trace {
-            out.labels = self.model.labels(trace);
+            out.labels = self.model.labels_with(trace, &self.extra_step_labels);
         }
         if out.note.is_none() {
             out.note = fallback_note;
@@ -2043,7 +2065,7 @@ impl<'m> Command<'m> {
                 }))
             }
             Next::Trace(t) => {
-                let labels = self.model.labels(&t);
+                let labels = self.model.labels_with(&t, &self.extra_step_labels);
                 let step_desc = labels
                     .get(k - 1)
                     .and_then(|l| l.action.as_ref())
@@ -2313,9 +2335,17 @@ fn premise_witness(f: &Formula) -> Option<Formula> {
 
 impl Model {
     /// LOGIC.md 13.5: each step of the trace, labelled with the first
-    /// action or registered step predicate and arguments that happen at it.
-    pub(crate) fn labels(&self, trace: &Trace) -> Vec<StepLabel> {
-        let candidates: Vec<&Action> = self.actions.iter().chain(&self.step_labels).collect();
+    /// action or registered step predicate and arguments that happen at it,
+    /// trying command-scoped `extra` step predicates before model-wide
+    /// `step_labels`, and leaving no-change steps unlabelled (`nothing changes`)
+    /// for Alloy-text models (B12).
+    pub(crate) fn labels_with(&self, trace: &Trace, extra: &[Action]) -> Vec<StepLabel> {
+        let candidates: Vec<&Action> = self
+            .actions
+            .iter()
+            .chain(extra)
+            .chain(&self.step_labels)
+            .collect();
         if candidates.is_empty() {
             return (0..trace.states().len())
                 .map(|_| StepLabel {
@@ -2324,8 +2354,28 @@ impl Model {
                 })
                 .collect();
         }
-        (0..trace.states().len())
+        let states = trace.states();
+        (0..states.len())
             .map(|k| {
+                // B12: when using Alloy-text step labels (`self.actions.is_empty()`),
+                // a step where no changing relation actually changes is always
+                // `nothing changes`, never an idempotent write predicate.
+                if self.actions.is_empty() {
+                    let to = if k + 1 < states.len() {
+                        k + 1
+                    } else {
+                        trace.loop_to()
+                    };
+                    let any_changed = states[k]
+                        .entries()
+                        .any(|(r, now)| states[to].get(r).is_some_and(|next| next != now));
+                    if !any_changed {
+                        return StepLabel {
+                            action: None,
+                            args: Vec::new(),
+                        };
+                    }
+                }
                 for a in &candidates {
                     let mut domains: Vec<Vec<usize>> = Vec::with_capacity(a.vars.len());
                     let mut empty = false;

@@ -657,7 +657,7 @@ impl Command<'_> {
                     match next {
                         Next::Instance(i) => best.instance = Some(i),
                         Next::Trace(t) => {
-                            best.labels = self.model.labels(&t);
+                            best.labels = self.model.labels_with(&t, &self.extra_step_labels);
                             best.trace = Some(t);
                         }
                         Next::Done | Next::Unknown => {}

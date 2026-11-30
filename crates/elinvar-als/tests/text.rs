@@ -1130,6 +1130,115 @@ fun by_tag[t: Tag]: set Item { { x: Item | x.tag = t } }
     assert_eq!(e1.arity(), Some(2));
 }
 
+#[test]
+fn b12_step_naming_and_b17_per_check_warnings() {
+    // B12 case 1 & 3: a non-step predicate (`shaped`, no prime) never names a step,
+    // and an idempotent write (`add_item` adding an already-present item) is labeled
+    // `nothing changes` when no changing relation actually changed.
+    let m1 = "
+sig Item {}
+var sig Active in Item {}
+
+pred shaped { Active in Item }
+pred add_item[i: Item] { Active' = Active + i }
+pred nothing { Active' = Active }
+
+fact {
+    no Active
+    always shaped
+    always (nothing or (some i: Item | add_item[i]))
+}
+
+assert NeverActive { always no Active }
+check NeverActive for 2 but 3 steps
+";
+    let parsed1 = elinvar_als::read("b12_a.als", m1).unwrap();
+    let rep1 = parsed1
+        .command(parsed1.find("NeverActive").unwrap())
+        .report();
+    assert_eq!(
+        rep1.verdict,
+        Some(Verdict::Counterexample),
+        "{}",
+        rep1.story
+    );
+    assert!(
+        !rep1.story.contains("shaped"),
+        "prime-less predicate `shaped` must not name a step:\n{}",
+        rep1.story
+    );
+    // On the self-loop where Active does not change, the step must say `nothing changes`
+    // rather than `add_item(Item0)` (even though `add_item` is idempotent there).
+    assert!(
+        rep1.story.contains("nothing changes"),
+        "expected `nothing changes` on no-change loop step:\n{}",
+        rep1.story
+    );
+
+    // B12 case 2: two designs (`uploadOld` and `uploadNew`) in one file, one check
+    // for each: the check using `uploadNew` must name its step `uploadNew`, never `uploadOld`.
+    let m2 = "
+sig Read {}
+var sig Uploaded in Read {}
+
+pred uploadOld[r: Read] { Uploaded' = Uploaded + r }
+pred uploadNew[r: Read] { Uploaded' = Uploaded + r }
+pred nothing { Uploaded' = Uploaded }
+
+pred traceOld { no Uploaded and always (nothing or (some r: Read | uploadOld[r])) }
+pred traceNew { no Uploaded and always (nothing or (some r: Read | uploadNew[r])) }
+
+assert CheckOld { traceOld implies always no Uploaded }
+assert CheckNew { traceNew implies always no Uploaded }
+
+check CheckOld for 2 but 3 steps
+check CheckNew for 2 but 3 steps
+";
+    let parsed2 = elinvar_als::read("b12_b.als", m2).unwrap();
+    let r_old = parsed2.command(parsed2.find("CheckOld").unwrap()).report();
+    let r_new = parsed2.command(parsed2.find("CheckNew").unwrap()).report();
+    assert!(r_old.story.contains("uploadOld("), "{}", r_old.story);
+    assert!(!r_old.story.contains("uploadNew("), "{}", r_old.story);
+    assert!(r_new.story.contains("uploadNew("), "{}", r_new.story);
+    assert!(
+        !r_new.story.contains("uploadOld("),
+        "CheckNew must not steal step name from CheckOld:\n{}",
+        r_new.story
+    );
+
+    // B17: per-check warnings stay attached only to the check that owns them.
+    let m3 = "
+sig A {}
+sig B {}
+sig C {}
+
+assert X { no (A & B) }
+assert Y { no (B & C) }
+
+check X for 2
+check Y for 2
+";
+    let parsed3 = elinvar_als::read("b17.als", m3).unwrap();
+    let rx = parsed3.command(parsed3.find("X").unwrap()).report();
+    let ry = parsed3.command(parsed3.find("Y").unwrap()).report();
+    let wx: Vec<_> = rx
+        .warnings
+        .iter()
+        .filter(|w| w.code == "als.empty_by_type")
+        .collect();
+    let wy: Vec<_> = ry
+        .warnings
+        .iter()
+        .filter(|w| w.code == "als.empty_by_type")
+        .collect();
+    assert_eq!(wx.len(), 1, "X type warnings: {wx:?}");
+    assert_eq!(wy.len(), 1, "Y type warnings: {wy:?}");
+    assert_ne!(
+        wx[0].place, wy[0].place,
+        "X and Y must each carry only their own warning"
+    );
+}
+
 /// LOGIC.md 14.1: the rules of an explained core carry the names the model
 /// text gives them. Each check below follows from one rule alone: a field's
 /// multiplicity, a scope's count, and an abstract signature's children.
