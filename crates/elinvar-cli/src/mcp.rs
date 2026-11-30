@@ -105,6 +105,8 @@ fn tools() -> Value {
                     "tables": { "type": "array", "items": { "type": "string" }, "description": "for SQL schemas, compare only these tables and their FK targets" },
                     "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
                     "ignore_unread": { "type": "boolean", "description": "for SQL schemas, compare read rules and list differing unread rules under not_compared instead of aborting" },
+                    "from_any": { "type": "boolean", "description": "for SQL schemas, start traces from any allowed state" },
+                    "from_empty": { "type": "boolean", "description": "for SQL schemas, start traces from empty tables" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
@@ -307,6 +309,8 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         summary: opt_bool(args, "summary")?,
         shrink: opt_bool(args, "shrink")?,
         ignore_unread: opt_bool(args, "ignore_unread")?,
+        from_any: opt_bool(args, "from_any")?,
+        from_empty: opt_bool(args, "from_empty")?,
     };
     match name {
         "check" | "run" => {

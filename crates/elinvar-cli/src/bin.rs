@@ -41,11 +41,14 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar check FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `check` command of FILE (an Alloy 6 model, or a `.sql` schema paired
 with `--with promises.als`), or only the one named NAME (its label, or the
 assertion it checks).
+
+For a `.sql` schema, traces start from empty tables by default (`--from-empty`);
+pass `--from-any` to start from any state the schema's rules allow.
 
 Each result says one of:
   holds           no counterexample up to the scope searched; a larger case might
@@ -58,6 +61,8 @@ Each result says one of:
 
 flags:
   --with FILE          append sidecar `.als` promises or `.sql` views/queries (repeatable)
+  --from-any           for a `.sql` schema, start from any allowed state (default: empty tables)
+  --from-empty         for a `.sql` schema, start from empty tables (default on `check`)
   --tables A,B         for a `.sql` schema, import only these tables and their FK targets
   --with-referencing   with `--tables`, also include tables pointing into the slice
   --json               print the result as JSON (schema: `elinvar explain schema:result`);
@@ -78,11 +83,14 @@ flags:
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--with FILE] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar run FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `run` command of FILE (an Alloy 6 model or `.sql` schema), or only
 the one named NAME (its label, or the predicate it runs), and shows an instance
 of the facts and the predicate, or says there is none up to the scope.
+
+For a `.sql` schema, traces start from empty tables by default (`--from-empty`);
+pass `--from-any` to start from any state the schema's rules allow.
 
 With `--with FILE`, appends sidecar `.als` predicates/commands or `.sql` views.
 With `--shrink`, shrinks the found instance to the fewest atoms and tuples.
@@ -175,7 +183,7 @@ flags:
 exit status: 0 all candidates finished; 2 some candidates did not finish within budget/timeout; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar diff OLD NEW [--with FILE] [--from-any | --from-empty] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 elinvar diff BASE --migration MIG.sql [...]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
@@ -199,6 +207,8 @@ Verdicts:
 flags:
   --migration FILE     apply SQL migration FILE on top of BASE and diff BASE vs BASE+FILE
   --with FILE          append sidecar `.als` or `.sql` views/queries to both sides (repeatable)
+  --from-any           for `.sql` schemas, start from any allowed state
+  --from-empty         for `.sql` schemas, start from empty tables
   --of FUN             compare one function, view, parameterized predicate, or expression
   --tables A,B         for `.sql` schemas, compare only these tables plus their FK
                        and trigger targets
@@ -214,12 +224,15 @@ flags:
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown or not_compared; 3 errors.";
 
 const IMPORT_HELP: &str =
-    "elinvar import FILE|DIR [--with FILE] [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
+    "elinvar import FILE|DIR [--with FILE] [--json] [--strict] [--temporal [--from-empty | --from-any]] [--tables A,B [--with-referencing]] [--only-ruled]
 
 Reads SQL DDL (CREATE TABLE, CREATE TYPE ... AS ENUM, ALTER TABLE, DROP TABLE/INDEX/TRIGGER,
 CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY / REFERENCES, CHECK
 constraints, and with `--temporal`, CREATE TRIGGER statements) from FILE (or a directory
 of ordered `*.sql` migration files) and emits an Alloy 6 model in Elinvar's subset.
+With `--with FILE`, appends sidecar `.sql` views/queries and `.als` promises/predicates.
+With `--temporal`, traces start from any allowed state by default (`--from-any`); pass
+`--from-empty` to require all tables to start empty.
 
 Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
@@ -330,6 +343,7 @@ struct Args {
     strict: bool,
     temporal: bool,
     from_empty: bool,
+    from_any: bool,
     tables: Vec<String>,
     with_files: Vec<String>,
     with_referencing: bool,
@@ -363,6 +377,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         strict: false,
         temporal: false,
         from_empty: false,
+        from_any: false,
         tables: Vec::new(),
         with_files: Vec::new(),
         with_referencing: false,
@@ -433,7 +448,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
             "--temporal" => a.temporal = true,
-            "--from-empty" => a.from_empty = true,
+            "--from-empty" => {
+                a.from_empty = true;
+                a.over.from_empty = true;
+            }
+            "--from-any" => {
+                a.from_any = true;
+                a.over.from_any = true;
+            }
             "--with" => {
                 let path = it.next().ok_or("--with needs a file path")?;
                 a.with_files.push(path.clone());
@@ -626,9 +648,22 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.mcp && verb != "serve" {
         return Err(format!("`--mcp` is only valid for `serve`, not `{verb}`"));
     }
-    if (a.strict || a.temporal || a.from_empty || a.only_ruled) && verb != "import" {
+    if (a.strict || a.temporal || a.only_ruled) && verb != "import" {
         return Err(format!(
-            "`--strict`, `--temporal`, `--from-empty`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+            "`--strict`, `--temporal`, and `--only-ruled` are only valid for `import`, not `{verb}`"
+        ));
+    }
+    if a.from_empty && a.from_any {
+        return Err("`--from-empty` and `--from-any` cannot both be set".to_string());
+    }
+    if a.from_empty && !matches!(verb, "import" | "check" | "run" | "diff") {
+        return Err(format!(
+            "`--from-empty` is only valid for `import`, `check`, `run`, and `diff`, not `{verb}`"
+        ));
+    }
+    if a.from_any && !matches!(verb, "import" | "check" | "run" | "diff") {
+        return Err(format!(
+            "`--from-any` is only valid for `import`, `check`, `run`, and `diff`, not `{verb}`"
         ));
     }
     if (!a.tables.is_empty() || a.with_referencing)
@@ -1002,13 +1037,14 @@ fn main() -> ExitCode {
                 } else {
                     format!("{raw_text}\n{extra_sql}")
                 };
-                match verbs::compose_sql_model_text(
+                match verbs::compose_sql_model_text_with_start(
                     verb,
                     &file_disp,
                     &full_sql,
                     extra_als.as_deref(),
                     &a.tables,
                     a.with_referencing,
+                    !a.from_any,
                 ) {
                     Ok(m) => m,
                     Err(out) => return print(&out, a.json),
@@ -1373,7 +1409,7 @@ fn main() -> ExitCode {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let (extra_sql, _) = match load_sidecars(&a.with_files) {
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
@@ -1388,7 +1424,13 @@ fn main() -> ExitCode {
                 .tables(a.tables)
                 .with_referencing(a.with_referencing)
                 .only_ruled(a.only_ruled);
-            let (out, note) = verbs::import_sql_with(display_path(file), &sql, &opts, a.strict);
+            let (out, note) = verbs::import_sql_with_extra(
+                display_path(file),
+                &sql,
+                &opts,
+                a.strict,
+                extra_als.as_deref(),
+            );
             if let Some(msg) = note {
                 eprintln!("{msg}");
             }

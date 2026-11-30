@@ -42,6 +42,12 @@ pub struct Overrides {
     /// On SQL `diff`, compare read rules and list differing unread rules under
     /// `not_compared` with exit 2 instead of failing with `sql.skipped` (B46).
     pub ignore_unread: bool,
+    /// On SQL `check`, `run`, or `diff`, start from any state allowed by the
+    /// schema instead of starting from empty tables (N33, B49).
+    pub from_any: bool,
+    /// On SQL `check`, `run`, or `diff`, explicitly require tables to start
+    /// empty (N33, B49).
+    pub from_empty: bool,
 }
 
 /// Parses a human-friendly duration string (`500ms`, `30s`, `2m`, `1h`, or
@@ -3979,6 +3985,8 @@ pub fn diff_inline(
 /// slicing) and appends sidecar Alloy text (`--with promises.als`), stripping
 /// the auto-generated `run Show {}` line when the sidecar provides its own
 /// commands (N23).
+/// Imports a `.sql` schema (plus optional `.als` sidecar) into a single Alloy
+/// model text for `check` and `run` starting from empty tables (N23).
 pub fn compose_sql_model_text(
     verb: &'static str,
     file: &str,
@@ -3986,6 +3994,21 @@ pub fn compose_sql_model_text(
     extra_als: Option<&str>,
     tables: &[String],
     with_referencing: bool,
+) -> Result<String, Output> {
+    compose_sql_model_text_with_start(verb, file, sql, extra_als, tables, with_referencing, true)
+}
+
+/// Imports a `.sql` schema (plus optional `.als` sidecar) into a single Alloy
+/// model text for `check` and `run`, controlling whether temporal traces start
+/// from empty tables (`from_empty = true`) or any allowed state (`false`, N33).
+pub fn compose_sql_model_text_with_start(
+    verb: &'static str,
+    file: &str,
+    sql: &str,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
+    from_empty: bool,
 ) -> Result<String, Output> {
     let als_uses_time = extra_als.is_some_and(|s| {
         s.contains("always")
@@ -4004,7 +4027,7 @@ pub fn compose_sql_model_text(
         sql,
         &elinvar_als::SqlImportOptions::new()
             .temporal(temporal)
-            .from_empty(temporal)
+            .from_empty(temporal && from_empty)
             .tables(tables.to_vec())
             .with_referencing(with_referencing),
     )
@@ -4062,6 +4085,7 @@ fn import_sql_pair_for_diff(
     with_referencing: bool,
     extra_als: Option<&str>,
     ignore_unread: bool,
+    from_empty: bool,
 ) -> Result<
     (
         AlsModel,
@@ -4077,7 +4101,7 @@ fn import_sql_pair_for_diff(
     let make_opts = |tlist: Vec<String>, with_ref: bool| {
         elinvar_als::SqlImportOptions::new()
             .temporal(temporal)
-            .from_empty(temporal)
+            .from_empty(temporal && from_empty)
             .tables(tlist)
             .with_referencing(with_ref)
     };
@@ -4324,6 +4348,7 @@ pub fn diff_with_options_and_extra(
                 with_referencing,
                 extra_als,
                 over.ignore_unread,
+                !over.from_any,
             ) {
                 Ok(res) => res,
                 Err(out) => return out,
@@ -4494,7 +4519,7 @@ pub fn diff_of_with_extra(
         let temporal = sql_has_triggers(old_text) || sql_has_triggers(new_text);
         let imp_opts = elinvar_als::SqlImportOptions::new()
             .temporal(temporal)
-            .from_empty(temporal);
+            .from_empty(temporal && !over.from_any);
         let old_imp = match elinvar_als::import_sql_with(old_file, old_text, &imp_opts) {
             Ok(i) => i,
             Err(e) => return error_output("diff", e),
@@ -4656,8 +4681,38 @@ pub fn import_sql_with(
     opts: &elinvar_als::SqlImportOptions,
     strict: bool,
 ) -> (Output, Option<String>) {
+    import_sql_with_extra(file, sql, opts, strict, None)
+}
+
+/// `import` with options, `--strict` handling, and optional `--with FILE.als`
+/// sidecar appended to the emitted model (B51).
+pub fn import_sql_with_extra(
+    file: &str,
+    sql: &str,
+    opts: &elinvar_als::SqlImportOptions,
+    strict: bool,
+    extra_als: Option<&str>,
+) -> (Output, Option<String>) {
     match elinvar_als::import_sql_with(file, sql, opts) {
-        Ok(imp) => {
+        Ok(mut imp) => {
+            if let Some(extra) = extra_als
+                && !extra.trim().is_empty()
+            {
+                if extra.contains("run ") || extra.contains("check ") {
+                    let trimmed: Vec<&str> = imp
+                        .model
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("run Show {"))
+                        .collect();
+                    imp.model = trimmed.join("\n");
+                    imp.model.push('\n');
+                }
+                imp.model.push('\n');
+                imp.model.push_str(extra);
+                if !imp.model.ends_with('\n') {
+                    imp.model.push('\n');
+                }
+            }
             if strict && !imp.skipped.is_empty() {
                 let errors: Vec<Error> = imp
                     .skipped

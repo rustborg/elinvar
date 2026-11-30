@@ -4863,3 +4863,129 @@ fn sql_strftime_looked_up_shift_and_time_ord_n30_w24() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn import_with_als_and_check_from_any_b51_n33() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b51_n33_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 4-table chain: org -> team -> item -> note (from empty needs 4 inserts -> 5 states!).
+    let schema = dir.join("deep.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE org (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE team (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES org(id));\n\
+         CREATE TABLE item (id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES team(id), open INTEGER NOT NULL CHECK (open IN (0, 1)));\n\
+         CREATE TABLE note (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES item(id));\n\
+         CREATE TRIGGER note_needs_open BEFORE INSERT ON note\n\
+         WHEN EXISTS (SELECT 1 FROM item i WHERE i.id = NEW.item_id AND i.open = 0)\n\
+         BEGIN SELECT RAISE(ABORT, 'closed'); END;\n",
+    )
+    .unwrap();
+
+    let query = dir.join("query.sql");
+    std::fs::write(
+        &query,
+        "-- name: open_items\nSELECT id FROM item WHERE open = 1;\n",
+    )
+    .unwrap();
+
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert NoteOnlyOnOpenItem {\n\
+           always (all n: note_row | insert_note[n] implies n.item_id' in open_items)\n\
+         }\n\
+         check NoteOnlyOnOpenItem for 2 but 2 steps\n",
+    )
+    .unwrap();
+
+    // 1. B51: `import --temporal schema.sql --with query.sql --with promises.als`
+    //    must keep BOTH `query.sql` (`fun open_items`) AND `promises.als` (`assert NoteOnlyOnOpenItem`).
+    let (ic, i_out) = elinvar(&[
+        "import",
+        "--temporal",
+        schema.to_str().unwrap(),
+        "--with",
+        query.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+    ]);
+    assert_eq!(ic, 0, "B51 import --with failed: {i_out}");
+    assert!(
+        i_out.contains("fun open_items"),
+        "B51 missing query.sql fun:\n{i_out}"
+    );
+    assert!(
+        i_out.contains("assert NoteOnlyOnOpenItem"),
+        "B51 dropped promises.als:\n{i_out}"
+    );
+    assert!(
+        !i_out.contains("run Show {"),
+        "B51 should drop default run Show when promises.als provides commands:\n{i_out}"
+    );
+
+    // 2. N33: `check schema.sql --with query.sql --with promises.als` starts from empty
+    //    by default, so in 2 steps `insert_note` cannot fire -> vacuous premise warning.
+    //    With `--from-any`, `insert_note` CAN fire on step 1 -> holds with NO vacuous premise!
+    let (c_empty, out_empty) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        query.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_empty, 0, "check from empty failed: {out_empty}");
+    let v_empty: Value = serde_json::from_str(&out_empty).unwrap();
+    assert!(
+        v_empty["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|x| x["code"] == "model.vacuous_premise")),
+        "expected vacuous_premise warning when starting from empty in 2 steps: {out_empty}"
+    );
+
+    let (c_any, out_any) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        query.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--json",
+    ]);
+    assert_eq!(c_any, 0, "N33 check --from-any failed: {out_any}");
+    let v_any: Value = serde_json::from_str(&out_any).unwrap();
+    assert_eq!(v_any["verdict"], "holds", "{out_any}");
+    assert!(
+        v_any["warnings"]
+            .as_array()
+            .is_none_or(|w| w.iter().all(|x| x["code"] != "model.vacuous_premise")),
+        "N33 --from-any should reach insert_note on step 1 without vacuous_premise: {out_any}"
+    );
+
+    // 3. Conflicting `--from-any` and `--from-empty` exits 3 cleanly.
+    let (c_bad, _) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--from-any",
+        "--from-empty",
+    ]);
+    assert_eq!(c_bad, 3);
+
+    // 4. Help output mentions `--from-any` and documents the default.
+    let (hc, h_out) = elinvar(&["check", "--help"]);
+    assert_eq!(hc, 0);
+    assert!(h_out.contains("--from-any") && h_out.contains("empty tables"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
