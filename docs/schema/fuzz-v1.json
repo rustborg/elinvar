@@ -17,6 +17,11 @@
         "scripts_run": { "type": "integer", "minimum": 0 },
         "statements_run": { "type": "integer", "minimum": 0 },
         "unread_rules": { "type": "integer", "minimum": 0 },
+        "explained_by_unread": {
+          "description": "database refusals matched to unread SQL rules, counted per rule",
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
         "disagreement": {
           "oneOf": [
             { "type": "null" },

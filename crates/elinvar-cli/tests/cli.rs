@@ -3303,14 +3303,16 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     assert_eq!(c1b, 0);
     assert_eq!(out1, out1b);
 
-    // 2. Schema with an unread GLOB rule: SQLite refuses non-matching text while the model
-    //    allows it -> fuzz catches the disagreement and shrinks it to a 1-statement script!
+    // 2. B41: schema with unread rules (`GLOB` satisfied by synthesized samples, plus an
+    //    unread `substr` CHECK that SQLite refuses) -> fuzz counts explained refusals and
+    //    finishes with exit 0 instead of stopping on the unread rule!
     let unread_schema = dir.join("unread.sql");
     std::fs::write(
         &unread_schema,
         "CREATE TABLE tags (\n\
            id INTEGER PRIMARY KEY,\n\
-           code TEXT NOT NULL CHECK (code GLOB '[a-z][a-z][a-z][a-z]')\n\
+           code TEXT NOT NULL CHECK (code GLOB '[A-Z][A-Z]'),\n\
+           label TEXT NOT NULL CHECK (substr(label, 1, 1) = 'z')\n\
          );\n",
     )
     .unwrap();
@@ -3321,24 +3323,64 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
         "--against",
         "sqlite3",
         "--scripts",
-        "30",
+        "10",
         "--length",
-        "6",
+        "4",
         "--seed",
         "1",
         "--json",
     ]);
-    assert_eq!(c2, 1, "expected shrunk disagreement (exit 1): {out2}");
+    assert_eq!(c2, 0, "B41: unread-rule refusals should not exit 1: {out2}");
     let v2: Value = serde_json::from_str(&out2).unwrap();
     validate_json_schema(&fuzz_schema, &fuzz_schema, &v2, "$").unwrap();
-    assert_eq!(v2["verdict"], "disagreed");
-    assert_eq!(v2["unread_rules"], 1);
-    assert_eq!(
-        v2["disagreement"]["line"], 1,
-        "expected 1-statement shrunk script: {out2}"
+    assert_eq!(v2["verdict"], "agreed");
+    assert_eq!(v2["unread_rules"], 2);
+    let explained = v2["explained_by_unread"].as_object().unwrap();
+    assert!(
+        !explained.is_empty(),
+        "expected unread substr refusal to be counted under explained_by_unread: {out2}"
     );
-    assert_eq!(v2["disagreement"]["database_allowed"], false);
-    assert_eq!(v2["disagreement"]["model_allowed"], true);
+    assert!(
+        !explained.keys().any(|k| k.contains("GLOB")),
+        "expected GLOB sample synthesis to satisfy country-style GLOB check: {out2}"
+    );
+
+    // 2b. Unexplained disagreement (a sidecar Alloy fact forbids qty = 5 while SQLite allows it)
+    //     -> fuzz catches it, shrinks to a minimal script, and exits 1!
+    let extra_fact = dir.join("forbid_five.als");
+    std::fs::write(
+        &extra_fact,
+        "fact { always (all i: items | int[i.qty] != 5) }\n",
+    )
+    .unwrap();
+    let (c2b, out2b) = elinvar(&[
+        "fuzz",
+        good_schema.to_str().unwrap(),
+        "--with",
+        extra_fact.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "30",
+        "--length",
+        "8",
+        "--seed",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        c2b, 1,
+        "expected unexplained shrunk disagreement (exit 1): {out2b}"
+    );
+    let v2b: Value = serde_json::from_str(&out2b).unwrap();
+    validate_json_schema(&fuzz_schema, &fuzz_schema, &v2b, "$").unwrap();
+    assert_eq!(v2b["verdict"], "disagreed");
+    assert_eq!(v2b["disagreement"]["database_allowed"], true);
+    assert_eq!(v2b["disagreement"]["model_allowed"], false);
+    assert!(
+        v2b["disagreement"]["line"].as_u64().unwrap() <= 2,
+        "expected shrunk <= 2 statement script (owner insert + item insert): {out2b}"
+    );
 
     // 3. `--timeout 0ms` returns unknown (exit 2) cleanly.
     let (c3, out3) = elinvar(&[

@@ -435,7 +435,8 @@ fn pick_value(
         return "'__invalid_enum__'".to_string();
     }
 
-    // 3. Inferred sample strings (e.g. from GLOB/lower/length CHECKs).
+    // 3. Inferred sample strings (e.g. from GLOB/lower/length CHECKs): always
+    //    pick a shape-valid sample so inserts get past unread formatting checks (B41).
     let key = format!("{t_low}.{c_low}");
     if let Some(samples) = imp.sample_values.get(&key)
         && !samples.is_empty()
@@ -443,14 +444,7 @@ fn pick_value(
         if !col.not_null && rng.percent(10) {
             return "NULL".to_string();
         }
-        if rng.percent(82) {
-            return sql_quote(&samples[rng.range(samples.len())]);
-        }
-        return if rng.percent(50) {
-            "'BAD_CASE'".to_string()
-        } else {
-            "''".to_string()
-        };
+        return sql_quote(&samples[rng.range(samples.len())]);
     }
 
     // 4. General column value by kind.
@@ -482,7 +476,7 @@ fn pick_value(
                     choices[rng.range(choices.len())].to_string()
                 }
             } else {
-                let choices = ["'a'", "'b'", "'c'", "''"];
+                let choices = ["'a'", "'b'", "'c'"];
                 choices[rng.range(choices.len())].to_string()
             }
         }
@@ -767,6 +761,109 @@ fn shrink_disagreement(
     Ok(dis)
 }
 
+fn normalize_sql(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps = true;
+            for (i, ch) in t.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < t.len() {
+                            wraps = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+/// B41: checks whether a database refusal (`db_err`) is explained by one of
+/// Elinvar's unread SQL rules (`skipped`), returning the matched rule snippet.
+fn match_unread_rule(db_err: &str, skipped: &[elinvar_als::SqlSkipped]) -> Option<String> {
+    let err_norm = normalize_sql(db_err);
+    if err_norm.is_empty() {
+        return None;
+    }
+    let check_detail = err_norm
+        .split("check constraint failed:")
+        .nth(1)
+        .map(str::trim)
+        .map(strip_outer_parens);
+
+    for sk in skipped {
+        let sk_norm = normalize_sql(&sk.sql);
+        // 1. CHECK constraint: compare the inner expression against SQLite's error detail.
+        if let Some(rest) = sk_norm.strip_prefix("check") {
+            let inner = strip_outer_parens(rest);
+            if !inner.is_empty() {
+                if err_norm.contains(inner) {
+                    return Some(sk.sql.clone());
+                }
+                if let Some(detail) = check_detail
+                    && !detail.is_empty()
+                    && (inner.contains(detail) || detail.contains(inner))
+                {
+                    return Some(sk.sql.clone());
+                }
+            }
+        }
+        // 2. Named constraint (`CONSTRAINT name ...`).
+        if let Some(pos) = sk_norm.find("constraint ") {
+            let after = &sk_norm[pos + "constraint ".len()..];
+            if let Some(cname) = after.split_whitespace().next()
+                && cname.len() >= 2
+                && err_norm.contains(cname)
+            {
+                return Some(sk.sql.clone());
+            }
+        }
+        // 3. Unread trigger: match `RAISE(ABORT|FAIL|ROLLBACK, 'message')` literal.
+        if let Some(rpos) = sk_norm.find("raise(") {
+            let after = &sk_norm[rpos..];
+            if let Some(q1) = after.find('\'')
+                && let Some(q2) = after[q1 + 1..].find('\'')
+            {
+                let msg = &after[q1 + 1..q1 + 1 + q2];
+                if !msg.is_empty() && err_norm.contains(msg) {
+                    return Some(sk.sql.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_explained(explained: &BTreeMap<String, usize>) -> String {
+    if explained.is_empty() {
+        return String::new();
+    }
+    let total: usize = explained.values().sum();
+    let mut out = format!("  explained by unread rules ({total} skipped):\n");
+    for (rule, count) in explained {
+        out.push_str(&format!("    {count}x {rule}\n"));
+    }
+    out
+}
+
 /// Runs `elinvar fuzz` on a SQL schema against an external database (N25).
 pub fn fuzz(
     file: &str,
@@ -815,6 +912,7 @@ pub fn fuzz(
     let mut scripts_run = 0usize;
     let mut statements_run = 0usize;
     let unread_rules = compiled.import.skipped.len();
+    let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
 
     for script_idx in 0..opts.scripts {
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -822,7 +920,8 @@ pub fn fuzz(
                 "time limit ran out after {scripts_run} of {} script(s) ({statements_run} statement(s)); no disagreement seen so far",
                 opts.scripts
             );
-            let story = format!("fuzz: UNKNOWN ({note})\n");
+            let mut story = format!("fuzz: UNKNOWN ({note})\n");
+            story.push_str(&format_explained(&explained_by_unread));
             return Output {
                 json: json!({
                     "elinvar": 1,
@@ -833,6 +932,7 @@ pub fn fuzz(
                     "scripts_run": scripts_run,
                     "statements_run": statements_run,
                     "unread_rules": unread_rules,
+                    "explained_by_unread": explained_by_unread,
                     "disagreement": null,
                     "note": note,
                     "story": story,
@@ -904,6 +1004,16 @@ pub fn fuzz(
             statements_run += 1;
 
             if db_ok != model_ok {
+                // B41: if the database refused because of an unread rule that
+                // Elinvar explicitly skipped, count it and keep fuzzing instead
+                // of masking real disagreements.
+                if !db_ok
+                    && model_ok
+                    && let Some(rule) = match_unread_rule(&db_err, &compiled.import.skipped)
+                {
+                    *explained_by_unread.entry(rule).or_insert(0) += 1;
+                    continue;
+                }
                 scripts_run = script_idx + 1;
                 let initial = Disagreement {
                     prefix: accepted_prefix,
@@ -936,6 +1046,7 @@ pub fn fuzz(
                         "  note: {unread_rules} rule(s) of the schema were not read by Elinvar\n"
                     ));
                 }
+                story.push_str(&format_explained(&explained_by_unread));
                 story.push_str(&format!("  minimal script ({line} statement(s)):\n"));
                 for (idx, s) in script.iter().enumerate() {
                     let marker = if idx + 1 == line {
@@ -982,6 +1093,7 @@ pub fn fuzz(
                         "scripts_run": scripts_run,
                         "statements_run": statements_run,
                         "unread_rules": unread_rules,
+                        "explained_by_unread": explained_by_unread,
                         "disagreement": {
                             "script": script,
                             "line": line,
@@ -1016,6 +1128,7 @@ pub fn fuzz(
             "  warning: {unread_rules} rule(s) of the schema were not read by Elinvar\n"
         ));
     }
+    story.push_str(&format_explained(&explained_by_unread));
     Output {
         json: json!({
             "elinvar": 1,
@@ -1026,6 +1139,7 @@ pub fn fuzz(
             "scripts_run": scripts_run,
             "statements_run": statements_run,
             "unread_rules": unread_rules,
+            "explained_by_unread": explained_by_unread,
             "disagreement": null,
             "note": null,
             "story": story,
