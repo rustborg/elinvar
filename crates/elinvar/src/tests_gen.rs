@@ -1,14 +1,16 @@
 //! Model-based test generation (N11): step reachability and per-guard refusal
 //! tests derived from a model's [`StepSpec`]s.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::model::{Model, StepSpec};
-use crate::render::{DiagramFormat, render_report};
+use crate::render::{render_refused_sql_with_values, render_report_sql_with_values};
 use crate::report::TraceReport;
 use crate::sat::Budget;
 use crate::solve::Verdict;
-use elinvar_logic::{Error, Formula};
+use elinvar_logic::{Error, Formula, FormulaKind, TemporalOp};
 
 /// Outcome kind of one generated test case (N11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -65,8 +67,29 @@ impl Model {
         budget: Budget,
         with_sql: bool,
     ) -> Result<Vec<TestCase>, Vec<Error>> {
+        self.generate_tests_with(scope, steps, budget, with_sql, &BTreeMap::new(), |_| {})
+    }
+
+    /// Streaming, sample-aware variant of [`Self::generate_tests`] (B16, N21):
+    /// invokes `on_case` immediately as each test finishes, uses `sample_values`
+    /// (`"table.col"` -> valid sample strings) when rendering SQL, and executes
+    /// the refused step in a relaxed-guard trace so every SQL refusal script
+    /// includes the concrete statement under test.
+    pub fn generate_tests_with(
+        &self,
+        scope: usize,
+        steps: usize,
+        budget: Budget,
+        with_sql: bool,
+        sample_values: &BTreeMap<String, Vec<String>>,
+        mut on_case: impl FnMut(&TestCase),
+    ) -> Result<Vec<TestCase>, Vec<Error>> {
         let specs = self.step_specs();
         let mut cases = Vec::new();
+        let mut emit = |case: TestCase| {
+            on_case(&case);
+            cases.push(case);
+        };
 
         for (si, spec) in specs.iter().enumerate() {
             // 1. Shortest trace where this step happens.
@@ -84,13 +107,13 @@ impl Model {
             match rep.verdict {
                 Some(Verdict::Found) => {
                     let sql = if with_sql {
-                        render_report(&rep, None, DiagramFormat::Sql)
+                        render_report_sql_with_values(&rep, None, sample_values)
                             .ok()
                             .map(|s| format!("{s}\n-- expect: ALLOWED ({})\n", spec.name))
                     } else {
                         None
                     };
-                    cases.push(TestCase {
+                    emit(TestCase {
                         kind: TestKind::Allowed,
                         step: spec.name.clone(),
                         rule: None,
@@ -100,7 +123,7 @@ impl Model {
                     });
                 }
                 Some(Verdict::None) => {
-                    cases.push(TestCase {
+                    emit(TestCase {
                         kind: TestKind::DeadStep,
                         step: spec.name.clone(),
                         rule: None,
@@ -113,7 +136,7 @@ impl Model {
                     });
                 }
                 _ => {
-                    cases.push(TestCase {
+                    emit(TestCase {
                         kind: TestKind::Unknown,
                         step: spec.name.clone(),
                         rule: None,
@@ -126,7 +149,12 @@ impl Model {
 
             // 2. For each guard condition: shortest trace where that guard alone refuses the step.
             for (gi, guard) in spec.guards.iter().enumerate() {
-                let rep = if !guard.formula.is_temporal() {
+                // B16: when rendering SQL (or when the guard is temporal),
+                // relax ONLY this guard in the transition fact and run the
+                // step's effect so the witness trace actually executes the
+                // refused INSERT/UPDATE/DELETE statement!
+                let use_relaxed = with_sql || guard.formula.is_temporal();
+                let mut rep = if !use_relaxed {
                     let mut parts: Vec<Formula> = spec
                         .guards
                         .iter()
@@ -143,10 +171,6 @@ impl Model {
                         .budget(budget)
                         .report()
                 } else {
-                    // Primed/transition guard (such as a SQL trigger referencing NEW.):
-                    // relax ONLY this guard in the transition fact and find the shortest
-                    // trace whose step satisfies all sibling guards + effect while
-                    // violating this guard.
                     let relaxed = self.with_relaxed_guard(si, gi, specs);
                     let mut parts: Vec<Formula> = spec
                         .guards
@@ -166,22 +190,47 @@ impl Model {
                         .budget(budget)
                         .report()
                 };
+                // B16: if a non-temporal guard (such as a RESTRICT foreign-key
+                // check on `delete_T`) could not execute `spec.effect` because
+                // doing so would violate a table invariant in the next state,
+                // fall back to reaching the pre-state where the guard refuses
+                // and synthesize the refused SQL statement from that state.
+                if use_relaxed && !guard.formula.is_temporal() && rep.verdict == Some(Verdict::None)
+                {
+                    let mut parts: Vec<Formula> = spec
+                        .guards
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, g)| j != gi && !g.formula.is_temporal())
+                        .map(|(_, g)| g.formula.clone())
+                        .collect();
+                    parts.push(guard.formula.not());
+                    let goal = spec.quantify(Formula::and_all(parts)).eventually();
+                    rep = self
+                        .run(&goal)
+                        .named(&format!("refuse_{}_{gi}", spec.name))
+                        .scope(scope)
+                        .steps(steps)
+                        .budget(budget)
+                        .report();
+                }
                 if !rep.errors.is_empty() {
                     return Err(rep.errors);
                 }
                 match rep.verdict {
                     Some(Verdict::Found) => {
                         let sql = if with_sql {
-                            render_report(&rep, None, DiagramFormat::Sql).ok().map(|s| {
-                                format!(
-                                    "{s}\n-- expect: REFUSED by {}: `{}`\n",
-                                    spec.name, guard.label
-                                )
-                            })
+                            render_refused_sql_with_values(
+                                &rep,
+                                &spec.name,
+                                &guard.label,
+                                sample_values,
+                            )
+                            .ok()
                         } else {
                             None
                         };
-                        cases.push(TestCase {
+                        emit(TestCase {
                             kind: TestKind::Refused,
                             step: spec.name.clone(),
                             rule: Some(guard.label.clone()),
@@ -191,7 +240,7 @@ impl Model {
                         });
                     }
                     Some(Verdict::None) => {
-                        cases.push(TestCase {
+                        emit(TestCase {
                             kind: TestKind::UnreachableGuard,
                             step: spec.name.clone(),
                             rule: Some(guard.label.clone()),
@@ -204,7 +253,7 @@ impl Model {
                         });
                     }
                     _ => {
-                        cases.push(TestCase {
+                        emit(TestCase {
                             kind: TestKind::Unknown,
                             step: spec.name.clone(),
                             rule: Some(guard.label.clone()),
@@ -220,10 +269,28 @@ impl Model {
     }
 
     /// Clones this model with guard `(step_idx, guard_idx)` relaxed in its
-    /// transition fact so a primed guard violation can be witnessed as a step.
+    /// transition fact so a guard violation can be witnessed as a step,
+    /// preserving any initial-state conjuncts in the same fact.
     fn with_relaxed_guard(&self, step_idx: usize, guard_idx: usize, specs: &[StepSpec]) -> Model {
+        fn extract_init(f: &Formula, out: &mut Vec<Formula>) {
+            match f.kind() {
+                FormulaKind::And(fs) => {
+                    for g in fs {
+                        extract_init(g, out);
+                    }
+                }
+                FormulaKind::Temporal(TemporalOp::Always, _) => {}
+                _ => out.push(f.clone()),
+            }
+        }
         let mut cloned = self.clone();
         let target_fact = &specs[step_idx].fact_name;
+        let mut init_parts = Vec::new();
+        for (name, f) in self.all_facts_named() {
+            if name == *target_fact {
+                extract_init(&f, &mut init_parts);
+            }
+        }
         let mut arms = cloned.transition_extras_for(target_fact).to_vec();
         for (i, sp) in specs.iter().enumerate() {
             if &sp.fact_name != target_fact {
@@ -236,7 +303,14 @@ impl Model {
             arms.push(sp.with_active_guards(&active));
         }
         if !arms.is_empty() {
-            cloned.replace_fact(target_fact, Formula::or_all(arms).always());
+            let trans = Formula::or_all(arms).always();
+            let replacement = if init_parts.is_empty() {
+                trans
+            } else {
+                init_parts.push(trans);
+                Formula::and_all(init_parts)
+            };
+            cloned.replace_fact(target_fact, replacement);
         }
         cloned
     }

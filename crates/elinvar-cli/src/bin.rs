@@ -82,17 +82,29 @@ With `--all`, enumerates every non-isomorphic instance up to the scope (capped a
 exit status: 0 found; 1 none; 2 unknown; 3 errors.";
 
 const TESTS_HELP: &str =
-    "elinvar tests FILE [--json] [--sql] [--scope N] [--steps N] [--budget N]
+    "elinvar tests FILE [--json] [--sql] [--tables A,B [--with-referencing]] [--values SPEC] [--allow-dead S1,S2] [--scope N] [--steps N] [--budget N]
 
 Generates step reachability and per-guard refusal tests from a model with steps
-(or a `.sql` schema, imported with `--temporal`):
+(or a `.sql` schema, imported with `--temporal --from-empty`):
   - For each step: the shortest trace in which it fires (or flags it as a dead step).
   - For each guard condition of each step: the shortest trace where that condition
     alone refuses the step (or flags it as unreachable / redundant).
 
-With `--sql`, renders each test case as an executable SQL replay script.
+In text mode, each test is printed as soon as it finishes; `--budget N` bounds
+each test individually and names any unfinished tests at the end.
 
-exit status: 0 all steps reachable and all guards decide; 1 dead step or unreachable guard; 2 unknown; 3 errors.";
+flags:
+  --sql                render each test case as an executable SQL replay script
+  --tables A,B         for a `.sql` schema, test only these tables and their FK targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --values SPEC        sample values for SQL columns (`table.col=v1,v2` or `@file`, repeatable)
+  --allow-dead S1,S2   steps expected to be dead (exit 0); also read from `-- expect-dead:` comments
+  --scope N            scope per top-level signature (default 3)
+  --steps N            at most N states per trace (default 5 for `.sql`, 4 for `.als`)
+  --budget N           at most N solver conflicts per test
+  --json               print all results as one JSON document
+
+exit status: 0 all steps reachable (or expected dead) and all guards decide; 1 unexpected dead step or unreachable guard; 2 unknown; 3 errors.";
 
 const ACCEPTS_HELP: &str = "elinvar accepts FILE TRACE [--json]
 
@@ -209,6 +221,8 @@ struct Args {
     tables: Vec<String>,
     with_referencing: bool,
     only_ruled: bool,
+    values: Vec<String>,
+    allow_dead: Vec<String>,
     all: bool,
     limit: Option<usize>,
     diff_of: Option<String>,
@@ -230,6 +244,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         tables: Vec::new(),
         with_referencing: false,
         only_ruled: false,
+        values: Vec::new(),
+        allow_dead: Vec::new(),
         all: false,
         limit: None,
         diff_of: None,
@@ -267,6 +283,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--from-empty" => a.from_empty = true,
             "--with-referencing" => a.with_referencing = true,
             "--only-ruled" => a.only_ruled = true,
+            "--values" => {
+                let raw = it
+                    .next()
+                    .ok_or("--values needs `table.col=val1,val2` or `@file`")?;
+                a.values.push(raw.clone());
+            }
+            "--allow-dead" => {
+                let raw = it
+                    .next()
+                    .ok_or("--allow-dead needs a comma-separated list of step names")?;
+                for part in raw.split(',') {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        a.allow_dead.push(s.to_string());
+                    }
+                }
+            }
             "--tables" => {
                 let raw = it
                     .next()
@@ -396,7 +429,57 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--tables` and `--with-referencing` are only valid for `import` and `tests`, not `{verb}`"
         ));
     }
+    if !a.values.is_empty() && !matches!(verb, "tests" | "render") {
+        return Err(format!(
+            "`--values` is only valid for `tests` and `render`, not `{verb}`"
+        ));
+    }
+    if !a.allow_dead.is_empty() && verb != "tests" {
+        return Err(format!(
+            "`--allow-dead` is only valid for `tests`, not `{verb}`"
+        ));
+    }
     Ok(())
+}
+
+fn parse_sample_values(
+    specs: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut parse_line = |raw: &str| -> Result<(), String> {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("--") {
+            return Ok(());
+        }
+        let (key, vals_raw) = t.split_once('=').ok_or_else(|| {
+            format!("malformed `--values` entry `{t}` (expected `table.col=v1,v2`)")
+        })?;
+        let k = key.trim().to_ascii_lowercase();
+        let vals: Vec<String> = vals_raw
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if k.is_empty() || vals.is_empty() {
+            return Err(format!(
+                "malformed `--values` entry `{t}` (expected `table.col=v1,v2`)"
+            ));
+        }
+        out.entry(k).or_default().extend(vals);
+        Ok(())
+    };
+    for spec in specs {
+        if let Some(path) = spec.strip_prefix('@') {
+            let body = read(path)?;
+            for line in body.lines() {
+                parse_line(line)?;
+            }
+        } else {
+            parse_line(spec)?;
+        }
+    }
+    Ok(out)
 }
 
 fn read(path: &str) -> Result<String, String> {
@@ -556,13 +639,48 @@ fn main() -> ExitCode {
                 Ok(t) => t,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
-            let out = if file == "-" {
-                verbs::tests_inline(display_path(file), &text, a.over, as_sql)
-            } else {
-                verbs::tests(display_path(file), &text, a.over, as_sql)
+            let sample_values = match parse_sample_values(&a.values) {
+                Ok(v) => v,
+                Err(m) => return usage(&m, help, a.json),
             };
-            print(&out, a.json)
+            let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
+            let opts = verbs::TestsOptions {
+                as_sql,
+                tables: a.tables,
+                with_referencing: a.with_referencing,
+                sample_values,
+                allow_dead: a.allow_dead,
+            };
+            if a.json {
+                let out = verbs::tests_with_options(
+                    display_path(file),
+                    &text,
+                    a.over,
+                    &opts,
+                    file != "-",
+                    None,
+                );
+                print(&out, true)
+            } else {
+                let mut stream_cb = |chunk: &str| {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = write!(stdout, "{chunk}");
+                    let _ = stdout.flush();
+                };
+                let out = verbs::tests_with_options(
+                    display_path(file),
+                    &text,
+                    a.over,
+                    &opts,
+                    file != "-",
+                    Some(&mut stream_cb),
+                );
+                // If parsing/import failed before streaming any case, print errors now.
+                if out.status == 3 {
+                    return print(&out, false);
+                }
+                ExitCode::from(out.status)
+            }
         }
         "accepts" => {
             let [file, trace_file] = p[..] else {
@@ -657,11 +775,18 @@ fn main() -> ExitCode {
                     a.json,
                 )
             } else {
+                let sample_values = match parse_sample_values(&a.values) {
+                    Ok(v) => v,
+                    Err(m) => return usage(&m, help, a.json),
+                };
                 let value = match parse_json(&input_text, input) {
                     Ok(v) => v,
                     Err(m) => return usage(&m, help, a.json),
                 };
-                print(&verbs::render(&value, a.format, a.state), a.json)
+                print(
+                    &verbs::render_with_values(&value, a.format, a.state, &sample_values),
+                    a.json,
+                )
             }
         }
         "eval" => {

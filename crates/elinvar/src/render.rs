@@ -154,7 +154,7 @@ fn emit_mermaid_body(out: &mut String, snap: &Snapshot, prefix: &str, indent: &s
 #[must_use]
 pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(instance, &[], &[], None);
+        return render_sql_states(instance, &[], &[], None, &BTreeMap::new());
     }
     let snap = snapshot_of(&[instance]);
     let mut out = String::new();
@@ -193,7 +193,7 @@ fn render_states_with_notes(
     format: DiagramFormat,
 ) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(fixed, states, notes, state);
+        return render_sql_states(fixed, states, notes, state, &BTreeMap::new());
     }
     let mut out = String::new();
     if let Some(k) = state {
@@ -575,11 +575,15 @@ fn extract_state_rows(meta: &SqlMeta, fixed: &Instance, state: Option<&Instance>
     rows
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_sql_val(
     meta: &SqlMeta,
     rows: &StateRows,
     prev_rows: Option<&StateRows>,
+    table: &str,
+    col: &str,
     raw: &str,
+    sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
     if let Some(lit) = meta.special_lits.get(raw) {
         return lit.clone();
@@ -601,16 +605,38 @@ fn format_sql_val(
                 if let Some(lit) = meta.special_lits.get(id_raw) {
                     return lit.clone();
                 }
-                return sql_quote_str(id_raw);
+                return format_sql_val(
+                    meta,
+                    rows,
+                    prev_rows,
+                    target_table,
+                    "id",
+                    id_raw,
+                    sample_values,
+                );
             }
         }
         if let Some(&fid) = meta.fallback_ids.get(raw) {
             return fid.to_string();
         }
     }
+    // B16: use inferred shape samples or user-supplied `--values table.col=V`
+    // for uninterpreted domain atoms (`people_country_val2` -> `'US'`).
+    let key = format!("{table}.{col}").to_ascii_lowercase();
+    if let Some(samples) = sample_values.get(&key)
+        && !samples.is_empty()
+    {
+        let idx: usize = raw
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(0);
+        return sql_quote_str(&samples[idx % samples.len()]);
+    }
     sql_quote_str(raw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_insert_stmt(
     out: &mut String,
     meta: &SqlMeta,
@@ -618,6 +644,7 @@ fn emit_insert_stmt(
     table: &str,
     row_atom: &str,
     row_cols: &BTreeMap<String, String>,
+    sample_values: &BTreeMap<String, Vec<String>>,
 ) {
     let cols = meta.table_cols.get(table).map(Vec::as_slice).unwrap_or(&[]);
     if cols.is_empty() {
@@ -628,7 +655,7 @@ fn emit_insert_stmt(
     let vals: Vec<String> = cols
         .iter()
         .map(|(_, c)| match row_cols.get(c) {
-            Some(v) => format_sql_val(meta, rows, None, v),
+            Some(v) => format_sql_val(meta, rows, None, table, c, v, sample_values),
             None => "NULL".to_string(),
         })
         .collect();
@@ -645,15 +672,22 @@ fn where_clause(
     rows: &StateRows,
     table: &str,
     row_cols: &BTreeMap<String, String>,
+    sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
     if let Some(id_val) = row_cols.get("id") {
-        return format!("id = {}", format_sql_val(meta, rows, None, id_val));
+        return format!(
+            "id = {}",
+            format_sql_val(meta, rows, None, table, "id", id_val, sample_values)
+        );
     }
     let cols = meta.table_cols.get(table).map(Vec::as_slice).unwrap_or(&[]);
     let parts: Vec<String> = cols
         .iter()
         .map(|(_, c)| match row_cols.get(c) {
-            Some(v) => format!("{c} = {}", format_sql_val(meta, rows, None, v)),
+            Some(v) => format!(
+                "{c} = {}",
+                format_sql_val(meta, rows, None, table, c, v, sample_values)
+            ),
             None => format!("{c} IS NULL"),
         })
         .collect();
@@ -669,6 +703,7 @@ fn render_sql_states(
     states: &[Instance],
     notes: &[String],
     state: Option<usize>,
+    sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let meta = build_sql_meta(fixed, states);
     let mut out = String::from("PRAGMA foreign_keys = ON;\n");
@@ -677,7 +712,7 @@ fn render_sql_states(
         for t in &meta.tables {
             if let Some(trows) = rows.get(t) {
                 for (row_atom, row_cols) in trows {
-                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols);
+                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols, sample_values);
                 }
             }
         }
@@ -690,7 +725,7 @@ fn render_sql_states(
         for t in &meta.tables {
             if let Some(trows) = rows.get(t) {
                 for (row_atom, row_cols) in trows {
-                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols);
+                    emit_insert_stmt(&mut out, &meta, &rows, t, row_atom, row_cols, sample_values);
                 }
             }
         }
@@ -703,7 +738,7 @@ fn render_sql_states(
     for t in &meta.tables {
         if let Some(trows) = prev.get(t) {
             for (row_atom, row_cols) in trows {
-                emit_insert_stmt(&mut out, &meta, &prev, t, row_atom, row_cols);
+                emit_insert_stmt(&mut out, &meta, &prev, t, row_atom, row_cols, sample_values);
             }
         }
     }
@@ -721,7 +756,7 @@ fn render_sql_states(
             let nmap = next.get(t).unwrap_or(&empty);
             for (row_atom, row_cols) in nmap {
                 if !pmap.contains_key(row_atom) {
-                    emit_insert_stmt(&mut out, &meta, &next, t, row_atom, row_cols);
+                    emit_insert_stmt(&mut out, &meta, &next, t, row_atom, row_cols, sample_values);
                     emitted = true;
                 }
             }
@@ -741,18 +776,18 @@ fn render_sql_states(
                 for (_, c) in cols {
                     let old_v = old_cols
                         .get(c)
-                        .map(|v| format_sql_val(&meta, &prev, None, v))
+                        .map(|v| format_sql_val(&meta, &prev, None, t, c, v, sample_values))
                         .unwrap_or_else(|| "NULL".to_string());
                     let new_v = new_cols
                         .get(c)
-                        .map(|v| format_sql_val(&meta, &next, Some(&prev), v))
+                        .map(|v| format_sql_val(&meta, &next, Some(&prev), t, c, v, sample_values))
                         .unwrap_or_else(|| "NULL".to_string());
                     if old_v != new_v {
                         sets.push(format!("{c} = {new_v}"));
                     }
                 }
                 if !sets.is_empty() {
-                    let wh = where_clause(&meta, &prev, t, old_cols);
+                    let wh = where_clause(&meta, &prev, t, old_cols, sample_values);
                     let _ = writeln!(out, "UPDATE {t} SET {} WHERE {wh};", sets.join(", "));
                     emitted = true;
                 }
@@ -766,7 +801,7 @@ fn render_sql_states(
             let nmap = next.get(t).unwrap_or(&empty);
             for (row_atom, old_cols) in pmap {
                 if !nmap.contains_key(row_atom) {
-                    let wh = where_clause(&meta, &prev, t, old_cols);
+                    let wh = where_clause(&meta, &prev, t, old_cols, sample_values);
                     let _ = writeln!(out, "DELETE FROM {t} WHERE {wh};");
                     emitted = true;
                 }
@@ -780,6 +815,130 @@ fn render_sql_states(
     }
     let _ = &meta.fk_deps;
     out
+}
+
+/// Renders a sequence of trace `states` sharing `fixed` relations as executable
+/// SQL using `sample_values` (`"table.col"` -> sample strings) for uninterpreted
+/// text columns (B16).
+#[must_use]
+pub fn render_states_sql_with_values(
+    fixed: &Instance,
+    states: &[Instance],
+    state: Option<usize>,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> String {
+    render_sql_states(fixed, states, &[], state, sample_values)
+}
+
+/// Renders a single static [`Instance`] as executable SQL using `sample_values`
+/// (`"table.col"` -> sample strings) for uninterpreted text columns (B16).
+#[must_use]
+pub fn render_instance_sql_with_values(
+    instance: &Instance,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> String {
+    render_sql_states(instance, &[], &[], None, sample_values)
+}
+
+/// Renders a [`Report`]'s instance or trace as executable SQL using optional
+/// `sample_values` (`"table.col"` -> sample strings) for uninterpreted text
+/// columns (B16).
+pub fn render_report_sql_with_values(
+    report: &Report,
+    state: Option<usize>,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> Result<String, String> {
+    if let Some(inst) = &report.instance {
+        return Ok(render_sql_states(inst, &[], &[], None, sample_values));
+    }
+    if let Some(trace) = &report.trace {
+        if let Some(k) = state
+            && k >= trace.states.len()
+        {
+            return Err(format!(
+                "state {k} is out of range (trace has {} states)",
+                trace.states.len()
+            ));
+        }
+        let notes: Vec<String> = (0..trace.states.len())
+            .map(|k| {
+                trace
+                    .steps
+                    .get(k)
+                    .and_then(|st| {
+                        st.action
+                            .as_ref()
+                            .map(|a| format!(" - next: {a}({})", st.args.join(", ")))
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        return Ok(render_sql_states(
+            &trace.fixed,
+            &trace.states,
+            &notes,
+            state,
+            sample_values,
+        ));
+    }
+    Err("the report has no instance and no trace to render".to_string())
+}
+
+/// Renders a `tests --sql` refusal script, ensuring that even a no-op `update_T`
+/// step (such as a `BEFORE UPDATE` frozen-table trigger) or a pre-state
+/// `delete_T` fallback (such as a `RESTRICT` foreign-key check) emits an
+/// executable statement under test (B16).
+pub(crate) fn render_refused_sql_with_values(
+    report: &Report,
+    step_name: &str,
+    guard_label: &str,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> Result<String, String> {
+    let mut sql = render_report_sql_with_values(report, None, sample_values)?;
+    if let Some(trace) = &report.trace
+        && let Some(last_state) = trace.states.last()
+    {
+        if let Some(table) = step_name.strip_prefix("update_") {
+            let has_update_stmt = sql
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("UPDATE {table} ")));
+            if !has_update_stmt {
+                let meta = build_sql_meta(&trace.fixed, &trace.states);
+                let rows = extract_state_rows(&meta, &trace.fixed, Some(last_state));
+                if let Some(trows) = rows.get(table)
+                    && let Some((_, row_cols)) = trows.iter().next()
+                    && let Some(cols) = meta.table_cols.get(table)
+                    && let Some((_, first_col)) =
+                        cols.iter().find(|(_, c)| c != "id").or(cols.first())
+                {
+                    let val = row_cols
+                        .get(first_col)
+                        .map(|v| {
+                            format_sql_val(&meta, &rows, None, table, first_col, v, sample_values)
+                        })
+                        .unwrap_or_else(|| "NULL".to_string());
+                    let wh = where_clause(&meta, &rows, table, row_cols, sample_values);
+                    let _ = writeln!(sql, "UPDATE {table} SET {first_col} = {val} WHERE {wh};");
+                }
+            }
+        } else if let Some(table) = step_name.strip_prefix("delete_") {
+            let has_delete_stmt = sql
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("DELETE FROM {table} ")));
+            if !has_delete_stmt {
+                let meta = build_sql_meta(&trace.fixed, &trace.states);
+                let rows = extract_state_rows(&meta, &trace.fixed, Some(last_state));
+                if let Some(trows) = rows.get(table)
+                    && let Some((_, row_cols)) = trows.iter().next()
+                {
+                    let wh = where_clause(&meta, &rows, table, row_cols, sample_values);
+                    let _ = writeln!(sql, "DELETE FROM {table} WHERE {wh};");
+                }
+            }
+        }
+    }
+    let _ = writeln!(sql, "-- expect: REFUSED by {step_name}: `{guard_label}`");
+    Ok(sql)
 }
 
 /// Renders a [`TraceReport`] (one state if `state` is `Some`, or every state

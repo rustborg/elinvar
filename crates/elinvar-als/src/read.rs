@@ -2305,13 +2305,25 @@ impl<'t> Reader<'t> {
                                     };
                                     let mut vis = BTreeSet::new();
                                     let has_p = node_has_prime(c, &tree.preds, &mut vis);
+                                    // B16: for SQL-generated `insert_T`/`update_T`/`delete_T`,
+                                    // `r in T` and `r not in T` are the verb's structural row
+                                    // selector, not a user refusal guard.
+                                    let is_sql_row_selector = matches!(
+                                        arm.pred_name.split_once('_'),
+                                        Some(("insert" | "update" | "delete", tbl))
+                                            if {
+                                                let txt = render_node_text(c);
+                                                txt == format!("r in {tbl}")
+                                                    || txt == format!("r not in {tbl}")
+                                            }
+                                    );
                                     if is_trigger_call {
                                         let label = match &c.term {
                                             Term::Box(f, _) => render_node_text(f),
                                             _ => render_node_text(c),
                                         };
                                         guards.push(elinvar::StepGuard::new(label, cf));
-                                    } else if !has_p {
+                                    } else if !has_p && !is_sql_row_selector {
                                         guards
                                             .push(elinvar::StepGuard::new(render_node_text(c), cf));
                                     } else {

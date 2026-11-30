@@ -47,7 +47,8 @@ pub use model::{
     Action, Command, InstanceIter, MODEL_CODES, Model, Ordering, Step, StepGuard, StepSpec,
 };
 pub use render::{
-    DiagramFormat, render_instance, render_model, render_report, render_states, render_trace,
+    DiagramFormat, render_instance, render_instance_sql_with_values, render_model, render_report,
+    render_report_sql_with_values, render_states, render_states_sql_with_values, render_trace,
 };
 pub use report::{
     Change, RESULT_SCHEMA, RESULT_VERSION, Report, SHRINK_CONFLICTS, Sizes, StepReport,

@@ -1298,6 +1298,123 @@ DELETE FROM job WHERE id = 2;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn b16_and_n21_tests_sql_values_frozen_update_or_split_allow_dead_and_tables() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b16-n21-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Schema with:
+    // - GLOB shape on `country` (auto-inferred `'AA'`, `'AB'`, ...) + `--values` override
+    // - frozen `BEFORE UPDATE` trigger (`policies_frozen`) -> dead step `update_policies`
+    //   marked via `-- expect-dead: update_policies`, AND its refusal test MUST emit an `UPDATE`!
+    // - top-level `OR` trigger (`tr_policy_or`) -> split into 2 refusal tests!
+    // - extra unrelated table `logs` excluded by `--tables policies`.
+    let schema = "\
+-- expect-dead: update_policies
+CREATE TABLE people (
+    id INTEGER PRIMARY KEY,
+    country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]')
+);
+CREATE TABLE policies (
+    id INTEGER PRIMARY KEY,
+    person_id INTEGER NOT NULL REFERENCES people(id),
+    kind TEXT NOT NULL CHECK (kind IN ('free', 'paid', 'banned')),
+    blocked INTEGER NOT NULL CHECK (blocked IN (0, 1))
+);
+CREATE TABLE logs (
+    id INTEGER PRIMARY KEY,
+    msg TEXT NOT NULL
+);
+CREATE TRIGGER policies_frozen BEFORE UPDATE ON policies
+BEGIN
+    SELECT RAISE(ABORT, 'frozen');
+END;
+CREATE TRIGGER tr_policy_or BEFORE INSERT ON policies
+WHEN NEW.kind = 'banned' OR NEW.blocked = 1
+BEGIN
+    SELECT RAISE(ABORT, 'disallowed policy');
+END;
+";
+    let schema_p = dir.join("s.sql");
+    std::fs::write(&schema_p, schema).unwrap();
+
+    let (code, out_json) = elinvar(&[
+        "tests",
+        schema_p.to_str().unwrap(),
+        "--sql",
+        "--tables",
+        "policies",
+        "--values",
+        "people.country=US,CA",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    // `update_policies` is marked `-- expect-dead: update_policies`, so exit status is 0!
+    assert_eq!(code, 0, "{out_json}");
+    let v: Value = serde_json::from_str(&out_json).unwrap();
+    assert_eq!(v["dead_steps"].as_array().unwrap().len(), 0, "{v}");
+    assert!(
+        v["expected_dead_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "update_policies"),
+        "{v}"
+    );
+    let cases = v["cases"].as_array().unwrap();
+    // `logs` was sliced out by `--tables policies`.
+    assert!(
+        !cases
+            .iter()
+            .any(|c| c["step"].as_str().unwrap_or("").contains("logs")),
+        "logs should be excluded by --tables policies: {v}"
+    );
+    // `tr_policy_or` was split into two separate REFUSED tests (`_branch_1` and `_branch_2`).
+    let refused_or: Vec<_> = cases
+        .iter()
+        .filter(|c| {
+            c["kind"] == "refused"
+                && c["rule"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("tr_policy_or_branch_"))
+        })
+        .collect();
+    assert_eq!(refused_or.len(), 2, "expected 2 OR-branch tests: {v}");
+    // B16.1: `policies_frozen` refusal test MUST include an actual `UPDATE policies` statement!
+    let frozen_refused = cases
+        .iter()
+        .find(|c| c["kind"] == "refused" && c["rule"] == "policies_frozen")
+        .expect("expected policies_frozen refusal test");
+    let frozen_sql = frozen_refused["sql"].as_str().unwrap();
+    assert!(
+        frozen_sql.contains("INSERT INTO policies"),
+        "expected setup INSERT from empty DB:\n{frozen_sql}"
+    );
+    assert!(
+        frozen_sql.contains("UPDATE policies "),
+        "B16.1: refused UPDATE statement must be present:\n{frozen_sql}"
+    );
+    // B16.3: `--values people.country=US,CA` replaces made-up atom names with `'US'`/`'CA'`.
+    assert!(
+        frozen_sql.contains("'US'") || frozen_sql.contains("'CA'"),
+        "B16.3: expected sample value US/CA:\n{frozen_sql}"
+    );
+    assert!(
+        !frozen_sql.contains("people_country_val"),
+        "B16.3: raw domain atom name should be replaced:\n{frozen_sql}"
+    );
+    // Start state is empty (`--from-empty`), so state 0 has no INSERTs before `-- step 1`.
+    let before_step1 = frozen_sql.split("-- step 1").next().unwrap();
+    assert!(
+        !before_step1.contains("INSERT INTO"),
+        "N17/B16.2: start state must be empty:\n{frozen_sql}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// LOGIC.md section 15.1: `diff` reads each model's own modules from beside
 /// it, wherever it is run from.
 #[test]

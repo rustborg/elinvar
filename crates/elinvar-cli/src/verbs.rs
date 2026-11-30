@@ -6,8 +6,8 @@ use elinvar::logic::{Error, Instance, Relation, Trace, Universe};
 use elinvar::sat::Budget;
 use elinvar::{
     DiagramFormat, DiffVerdict, Options, Report, Verdict, diff_functions,
-    diff_models_with_bitwidth, render_instance, render_model, render_report, render_states,
-    story_brief,
+    diff_models_with_bitwidth, render_instance, render_instance_sql_with_values, render_model,
+    render_report, render_states, render_states_sql_with_values, story_brief,
 };
 use elinvar_als::{AlsModel, Evaluable};
 use serde_json::{Value, json};
@@ -606,33 +606,160 @@ pub fn run_all(
     }
 }
 
+/// Options for `elinvar tests` (N11, B16, N21).
+#[derive(Clone, Debug, Default)]
+pub struct TestsOptions {
+    pub as_sql: bool,
+    pub tables: Vec<String>,
+    pub with_referencing: bool,
+    pub sample_values: std::collections::BTreeMap<String, Vec<String>>,
+    pub allow_dead: Vec<String>,
+}
+
+/// Extracts `-- expect-dead: step1, step2` pragmas from Alloy or SQL comments (B16).
+fn parse_expect_dead_pragmas(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let rest = t
+            .strip_prefix("--")
+            .or_else(|| t.strip_prefix("//"))
+            .map(str::trim);
+        if let Some(r) = rest
+            && let Some(after) = r
+                .strip_prefix("expect-dead:")
+                .or_else(|| r.strip_prefix("expect_dead:"))
+        {
+            for item in after.split(',') {
+                let s = item.trim();
+                if !s.is_empty() && !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_test_case(n: usize, c: &elinvar::TestCase, expected_dead: bool) -> String {
+    let mut s = String::new();
+    match c.kind {
+        elinvar::TestKind::Allowed => {
+            let len = c.trace.as_ref().map_or(0, |t| t.states.len());
+            s.push_str(&format!(
+                "test {n}: ALLOWED  step `{}` ({len} states)\n",
+                c.step
+            ));
+            if let Some(sql) = &c.sql {
+                s.push_str(sql);
+                s.push('\n');
+            }
+        }
+        elinvar::TestKind::Refused => {
+            let rule = c.rule.as_deref().unwrap_or("");
+            let len = c.trace.as_ref().map_or(0, |t| t.states.len());
+            s.push_str(&format!(
+                "test {n}: REFUSED  step `{}` by `{rule}` ({len} states)\n",
+                c.step
+            ));
+            if let Some(sql) = &c.sql {
+                s.push_str(sql);
+                s.push('\n');
+            }
+        }
+        elinvar::TestKind::DeadStep => {
+            let tag = if expected_dead {
+                "DEAD STEP (expected)"
+            } else {
+                "DEAD STEP"
+            };
+            s.push_str(&format!(
+                "test {n}: {tag}  `{}` ({})\n",
+                c.step,
+                c.note.as_deref().unwrap_or("unreachable")
+            ));
+        }
+        elinvar::TestKind::UnreachableGuard => {
+            let rule = c.rule.as_deref().unwrap_or("");
+            s.push_str(&format!(
+                "test {n}: UNREACHABLE GUARD  `{}`: `{rule}` ({})\n",
+                c.step,
+                c.note.as_deref().unwrap_or("never decides")
+            ));
+        }
+        elinvar::TestKind::Unknown => {
+            let what = match &c.rule {
+                Some(r) => format!("`{}`: `{r}`", c.step),
+                None => format!("`{}`", c.step),
+            };
+            s.push_str(&format!(
+                "test {n}: UNKNOWN  {what} ({})\n",
+                c.note.as_deref().unwrap_or("budget ran out")
+            ));
+        }
+        _ => {}
+    }
+    s
+}
+
 /// `tests`: generates step reachability and per-guard refusal tests from a
 /// model with steps (N11).
 pub fn tests(file: &str, text: &str, over: Overrides, as_sql: bool) -> Output {
-    tests_with_modules(file, text, over, as_sql, true)
+    tests_with_options(
+        file,
+        text,
+        over,
+        &TestsOptions {
+            as_sql,
+            ..Default::default()
+        },
+        true,
+        None,
+    )
 }
 
 /// `tests` on inline model text (stdin or MCP), without reading local modules.
 pub fn tests_inline(file: &str, text: &str, over: Overrides, as_sql: bool) -> Output {
-    tests_with_modules(file, text, over, as_sql, false)
+    tests_with_options(
+        file,
+        text,
+        over,
+        &TestsOptions {
+            as_sql,
+            ..Default::default()
+        },
+        false,
+        None,
+    )
 }
 
-fn tests_with_modules(
+/// `tests` with full options (`--tables`, `--with-referencing`, `--values`,
+/// `--allow-dead`) and an optional streaming callback invoked as each test
+/// finishes (B16, N21).
+pub fn tests_with_options(
     file: &str,
     text: &str,
     over: Overrides,
-    as_sql: bool,
+    opts: &TestsOptions,
     allow_local_modules: bool,
+    mut stream: Option<&mut dyn FnMut(&str)>,
 ) -> Output {
-    let model = if file.ends_with(".sql") {
+    let mut sample_values = std::collections::BTreeMap::new();
+    let is_sql = file.ends_with(".sql");
+    let model = if is_sql {
         let imp = match elinvar_als::import_sql_with(
             file,
             text,
-            &elinvar_als::SqlImportOptions::new().temporal(true),
+            &elinvar_als::SqlImportOptions::new()
+                .temporal(true)
+                .from_empty(true)
+                .tables(opts.tables.clone())
+                .with_referencing(opts.with_referencing),
         ) {
             Ok(i) => i,
             Err(errors) => return error_output("tests", errors),
         };
+        sample_values = imp.sample_values;
         match read_model("tests", file, &imp.model, false) {
             Ok(m) => m,
             Err(out) => return out,
@@ -643,75 +770,83 @@ fn tests_with_modules(
             Err(out) => return out,
         }
     };
+    // User `--values` overrides inferred shapes.
+    for (k, v) in &opts.sample_values {
+        sample_values.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    let mut allow_dead = parse_expect_dead_pragmas(text);
+    for d in &opts.allow_dead {
+        if !allow_dead.iter().any(|x| x == d) {
+            allow_dead.push(d.clone());
+        }
+    }
     let scope = over.scope.unwrap_or(3);
-    let steps = over.steps.unwrap_or(4);
+    let steps = over.steps.unwrap_or(if is_sql { 5 } else { 4 });
     let budget = over.budget.map(Budget::conflicts).unwrap_or_default();
-    let cases = match model.model.generate_tests(scope, steps, budget, as_sql) {
+    let mut out_text = String::new();
+    let mut idx = 0usize;
+    let cases = match model.model.generate_tests_with(
+        scope,
+        steps,
+        budget,
+        opts.as_sql,
+        &sample_values,
+        |c| {
+            idx += 1;
+            let expected_dead =
+                c.kind == elinvar::TestKind::DeadStep && allow_dead.iter().any(|d| d == &c.step);
+            let chunk = format_test_case(idx, c, expected_dead);
+            out_text.push_str(&chunk);
+            if let Some(cb) = stream.as_deref_mut() {
+                cb(&chunk);
+            }
+        },
+    ) {
         Ok(c) => c,
         Err(errors) => return error_output("tests", errors),
     };
-    let mut out_text = String::new();
     let mut dead_steps = Vec::new();
+    let mut expected_dead_steps = Vec::new();
     let mut unreachable_guards = Vec::new();
-    let mut any_unknown = false;
-    for (idx, c) in cases.iter().enumerate() {
-        let n = idx + 1;
+    let mut unfinished = Vec::new();
+    for c in &cases {
         match c.kind {
-            elinvar::TestKind::Allowed => {
-                let len = c.trace.as_ref().map_or(0, |t| t.states.len());
-                out_text.push_str(&format!(
-                    "test {n}: ALLOWED  step `{}` ({len} states)\n",
-                    c.step
-                ));
-                if let Some(s) = &c.sql {
-                    out_text.push_str(s);
-                    out_text.push('\n');
-                }
-            }
-            elinvar::TestKind::Refused => {
-                let rule = c.rule.as_deref().unwrap_or("");
-                let len = c.trace.as_ref().map_or(0, |t| t.states.len());
-                out_text.push_str(&format!(
-                    "test {n}: REFUSED  step `{}` by `{rule}` ({len} states)\n",
-                    c.step
-                ));
-                if let Some(s) = &c.sql {
-                    out_text.push_str(s);
-                    out_text.push('\n');
-                }
-            }
             elinvar::TestKind::DeadStep => {
-                dead_steps.push(c.step.clone());
-                out_text.push_str(&format!(
-                    "test {n}: DEAD STEP  `{}` ({})\n",
-                    c.step,
-                    c.note.as_deref().unwrap_or("unreachable")
-                ));
+                if allow_dead.iter().any(|d| d == &c.step) {
+                    expected_dead_steps.push(c.step.clone());
+                } else {
+                    dead_steps.push(c.step.clone());
+                }
             }
             elinvar::TestKind::UnreachableGuard => {
                 let rule = c.rule.as_deref().unwrap_or("");
                 unreachable_guards.push(format!("{}: `{rule}`", c.step));
-                out_text.push_str(&format!(
-                    "test {n}: UNREACHABLE GUARD  `{}`: `{rule}` ({})\n",
-                    c.step,
-                    c.note.as_deref().unwrap_or("never decides")
-                ));
             }
             elinvar::TestKind::Unknown => {
-                any_unknown = true;
-                out_text.push_str(&format!(
-                    "test {n}: UNKNOWN  step `{}` ({})\n",
-                    c.step,
-                    c.note.as_deref().unwrap_or("budget ran out")
-                ));
+                let label = match &c.rule {
+                    Some(r) => format!("{}: `{r}`", c.step),
+                    None => c.step.clone(),
+                };
+                unfinished.push(label);
             }
             _ => {}
         }
     }
     if cases.is_empty() {
-        out_text.push_str("no step predicates found in model.\n");
+        let msg = "no step predicates found in model.\n";
+        out_text.push_str(msg);
+        if let Some(cb) = stream.as_deref_mut() {
+            cb(msg);
+        }
     }
-    let status = if any_unknown {
+    if !unfinished.is_empty() {
+        let tail = format!("unfinished (budget ran out): {}\n", unfinished.join(", "));
+        out_text.push_str(&tail);
+        if let Some(cb) = stream {
+            cb(&tail);
+        }
+    }
+    let status = if !unfinished.is_empty() {
         2
     } else if !dead_steps.is_empty() || !unreachable_guards.is_empty() {
         1
@@ -725,7 +860,9 @@ fn tests_with_modules(
         "steps": steps,
         "cases": cases,
         "dead_steps": dead_steps,
+        "expected_dead_steps": expected_dead_steps,
         "unreachable_guards": unreachable_guards,
+        "unfinished": unfinished,
     });
     Output {
         json,
@@ -1998,11 +2135,28 @@ fn format_name(format: DiagramFormat) -> &'static str {
     }
 }
 
-/// `render`: turns a result JSON's instance or trace into Graphviz DOT or
-/// Mermaid (REQUIREMENTS.md section 3).
+/// `render`: turns a result JSON's instance or trace into Graphviz DOT,
+/// Mermaid, or SQL (REQUIREMENTS.md section 3).
 pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Output {
+    render_with_values(result, format, state, &std::collections::BTreeMap::new())
+}
+
+/// Like [`render`], applying optional `sample_values` (`"table.col"` -> sample
+/// strings) when `format == DiagramFormat::Sql` (B16).
+pub fn render_with_values(
+    result: &Value,
+    format: DiagramFormat,
+    state: Option<usize>,
+    sample_values: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Output {
     let rendered = if result["instance"].is_object() {
-        instance_from_json(&result["instance"]).map(|i| render_instance(&i, format))
+        instance_from_json(&result["instance"]).map(|i| {
+            if format == DiagramFormat::Sql && !sample_values.is_empty() {
+                render_instance_sql_with_values(&i, sample_values)
+            } else {
+                render_instance(&i, format)
+            }
+        })
     } else if result["trace"].is_object() {
         let t = &result["trace"];
         let states_v = t["states"].as_array().cloned().unwrap_or_default();
@@ -2020,7 +2174,16 @@ pub fn render(result: &Value, format: DiagramFormat, state: Option<usize>) -> Ou
                 for s in &states_v {
                     states.push(instance_from_json(s)?);
                 }
-                Ok(render_states(&fixed, &states, state, format))
+                if format == DiagramFormat::Sql && !sample_values.is_empty() {
+                    Ok(render_states_sql_with_values(
+                        &fixed,
+                        &states,
+                        state,
+                        sample_values,
+                    ))
+                } else {
+                    Ok(render_states(&fixed, &states, state, format))
+                }
             })()
         }
     } else {

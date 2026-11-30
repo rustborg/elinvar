@@ -156,8 +156,12 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "model": { "type": "string", "description": "the Alloy model (or SQL DDL if sql=true)" },
+                    "model": { "type": "string", "description": "the Alloy model (or SQL DDL when `is_sql` is true)" },
+                    "is_sql": { "type": "boolean", "description": "treat `model` as SQL DDL (imported with --temporal --from-empty)" },
                     "sql": { "type": "boolean", "description": "render SQL replay scripts for each test case" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "for SQL schemas, test only these tables and their FK targets" },
+                    "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
+                    "allow_dead": { "type": "array", "items": { "type": "string" }, "description": "step names expected to be dead" },
                     "scope": { "type": "integer", "minimum": 1 },
                     "steps": { "type": "integer", "minimum": 1 },
                     "budget": { "type": "integer", "minimum": 1 }
@@ -226,6 +230,21 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
+fn opt_str_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("`{key}` must be an array of strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("`{key}` must be an array of strings")),
+    }
+}
+
 fn call(name: &str, args: &Value) -> Result<Output, String> {
     let model = || {
         args["model"]
@@ -266,12 +285,30 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 ))
             }
         }
-        "tests" => Ok(verbs::tests_inline(
-            "model.als",
-            model()?,
-            over,
-            opt_bool(args, "sql")?,
-        )),
+        "tests" => {
+            let fname = if opt_bool(args, "is_sql")? {
+                "schema.sql"
+            } else {
+                "model.als"
+            };
+            let tables = opt_str_list(args, "tables")?;
+            let allow_dead = opt_str_list(args, "allow_dead")?;
+            let opts = verbs::TestsOptions {
+                as_sql: opt_bool(args, "sql")?,
+                tables,
+                with_referencing: opt_bool(args, "with_referencing")?,
+                sample_values: std::collections::BTreeMap::new(),
+                allow_dead,
+            };
+            Ok(verbs::tests_with_options(
+                fname,
+                model()?,
+                over,
+                &opts,
+                false,
+                None,
+            ))
+        }
         "accepts" => {
             let trace = args["trace"]
                 .as_str()
