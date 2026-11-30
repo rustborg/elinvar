@@ -726,6 +726,15 @@ fn evaluate_dump_on_model(
         }
     }
 
+    // B60: W26 text-check subset signatures (`sig foo_chk_0 in foo_ord`) are
+    // populated explicitly below from concrete string predicates; never treat
+    // them as `one sig` children of their parent domain or ordered signature.
+    let text_check_sig_names: BTreeSet<&str> = imp
+        .text_checks
+        .iter()
+        .map(|tc| tc.sig_name.as_str())
+        .collect();
+
     // Pass 2: every non-container fixed 1-ary relation whose upper bound is a
     // single atom OR sits inside a parent container (enum members & `one sig extends`)
     // is a singleton atom; record its parent container in `sig_children`.
@@ -738,6 +747,7 @@ fn evaluate_dump_on_model(
             || rname == "first"
             || rname.ends_with("/first")
             || is_parent_container(rname)
+            || text_check_sig_names.contains(rname)
         {
             continue;
         }

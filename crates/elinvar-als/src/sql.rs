@@ -4858,7 +4858,10 @@ impl AlloyF {
 
     fn render(&self) -> String {
         match self {
-            AlloyF::True => "univ = univ".to_string(),
+            // W27: use `no none` (0 relations, 0 clauses) instead of `univ = univ`,
+            // which expands to the union of every top-level signature in the model
+            // and defeats cone-of-influence slicing.
+            AlloyF::True => "no none".to_string(),
             AlloyF::False => "some none".to_string(),
             AlloyF::Atom { text, .. } => text.clone(),
             AlloyF::Not(inner) => format!("not ({})", inner.render()),

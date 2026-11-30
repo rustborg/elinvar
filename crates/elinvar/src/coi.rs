@@ -1113,6 +1113,25 @@ where
         FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
             (inner.clone(), true)
         }
+        FormulaKind::Quantified(Quantifier::All, decls, body)
+            if matches!(
+                body.kind(),
+                FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal()
+            ) && decls.iter().all(|d| {
+                let mut d_rels = BTreeSet::new();
+                let mut d_u = false;
+                let mut d_i = false;
+                collect_expr_rels(&d.expr, &all_rels, &mut d_rels, &mut d_u, &mut d_i);
+                !d.expr.some().is_temporal()
+                    && !d_u
+                    && d_rels.iter().all(|&r| !all_rels[r].is_changing())
+            }) =>
+        {
+            let FormulaKind::Temporal(TemporalOp::Always, inner) = body.kind() else {
+                unreachable!();
+            };
+            (Formula::all(decls.clone(), inner), true)
+        }
         FormulaKind::And(parts)
             if !parts.is_empty()
                 && parts.iter().all(|p| {
@@ -1161,6 +1180,12 @@ where
     let mut has_init_on_changing = false;
 
     for c in raw_conjuncts {
+        // W27: check stutter-admitting transition disjunctions before scanning
+        // `has_univ_or_iden` so a dropped `fact trace` never blocks single-state COI.
+        if extract_stutter_transition(&c, &all_rels).is_some() {
+            has_stutter_transition = true;
+            continue;
+        }
         let mut c_rels = BTreeSet::new();
         let mut c_int = false;
         collect_formula_rels(
@@ -1172,10 +1197,6 @@ where
         );
         if has_univ_or_iden {
             return Ok(None);
-        }
-        if extract_stutter_transition(&c, &all_rels).is_some() {
-            has_stutter_transition = true;
-            continue;
         }
         match c.kind() {
             FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {

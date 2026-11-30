@@ -3114,6 +3114,15 @@ fn evaluate_sql_script(
         }
     }
 
+    // B60: W26 text-check subset signatures (`sig foo_chk_0 in foo_ord`) are
+    // populated explicitly below from concrete string predicates; never treat
+    // them as `one sig` children of their parent domain or ordered signature.
+    let text_check_sig_names: BTreeSet<&str> = meta
+        .text_checks
+        .iter()
+        .map(|tc| tc.sig_name.as_str())
+        .collect();
+
     let mut singleton_rel_names: BTreeSet<String> = BTreeSet::new();
     let mut sig_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for rel in &relations {
@@ -3125,6 +3134,7 @@ fn evaluate_sql_script(
             || rname == "first"
             || rname.ends_with("/first")
             || is_parent_container(rname)
+            || text_check_sig_names.contains(rname)
         {
             continue;
         }

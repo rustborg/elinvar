@@ -30,6 +30,17 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every eleventh-pass item in `ISSUES.md` (`B60`, `W27`):
+  - `B60`: excluded W26 text-check subset signatures (`meta.text_checks` /
+    `imp.text_checks`) from `singleton_rel_names` and `sig_children` in `accepts`,
+    `fuzz`, and `audit` so ordered date columns with `GLOB`/`LIKE`/`substr` checks
+    stay classified as ordered signatures instead of empty enum signatures.
+  - `W27`: rendered `AlloyF::True` in SQL import as `no none` instead of `univ = univ`
+    (which expanded to the union of every top-level signature in the schema and
+    defeated cone-of-influence slicing), checked stutter-admitting transition
+    disjunctions before `has_univ_or_iden` in `try_check_single_state_relaxed`, and
+    unwrapped static-domain `all x: S | always P` assertions into `always (all x: S | P)`.
+
 - 2026-11-30: closed every tenth-pass item in `ISSUES.md` (`B56`-`B59`, `W27`, `W28`):
   - `B56`: propagated the first arm's resolved column names (or explicit view column
     list) positionally to later `UNION` / `UNION ALL` arms in `view_branches` so bare

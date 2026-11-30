@@ -6803,5 +6803,100 @@ fn w27_holds_warnings_fast_on_large_temporal_schema_at_scope_3() {
         );
     }
 
+    // W27: ensure `import_sql` never emits `univ = univ` (which defeats COI by
+    // pulling every top-level signature into `seed_rels`), even with `IN (SELECT ...)`.
+    let (ic, iout) = elinvar(&["import", schema.to_str().unwrap(), "--temporal"]);
+    assert_eq!(ic, 0, "{iout}");
+    assert!(
+        !iout.contains("univ = univ"),
+        "W27 imported SQL must use `no none`, never `univ = univ`"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b60_ordered_date_column_with_glob_check_in_accepts_and_audit() {
+    let dir = temp_dir("b60_date_glob");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE person (\n\
+           id INTEGER PRIMARY KEY,\n\
+           born TEXT CHECK (born GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]')\n\
+         );\n\
+         CREATE TABLE visit (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES person(id),\n\
+           at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER visit_age BEFORE INSERT ON visit\n\
+         WHEN EXISTS (SELECT 1 FROM person p WHERE p.id = NEW.person_id\n\
+           AND strftime('%Y-%m', NEW.at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+16 years'))\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n",
+    )
+    .unwrap();
+
+    // Valid birth month -> accepted.
+    let ok = dir.join("ok.sql");
+    std::fs::write(
+        &ok,
+        "INSERT INTO person (id, born) VALUES (1, '2010-02');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1800000000);\n",
+    )
+    .unwrap();
+    let (c_ok, o_ok) = elinvar(&["accepts", schema.to_str().unwrap(), ok.to_str().unwrap()]);
+    assert_eq!(
+        c_ok, 0,
+        "B60 valid birth month + adult visit must be accepted: {o_ok}"
+    );
+
+    // Invalid birth month -> refused by GLOB check.
+    let bad_glob = dir.join("bad_glob.sql");
+    std::fs::write(
+        &bad_glob,
+        "INSERT INTO person (id, born) VALUES (1, '2010-22');\n",
+    )
+    .unwrap();
+    let (c_bg, o_bg) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_glob.to_str().unwrap(),
+    ]);
+    assert_eq!(c_bg, 1, "B60 invalid birth month must be refused: {o_bg}");
+
+    // Too-young visit -> refused by date guard trigger.
+    let bad_age = dir.join("bad_age.sql");
+    std::fs::write(
+        &bad_age,
+        "INSERT INTO person (id, born) VALUES (1, '2010-02');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1680000000);\n",
+    )
+    .unwrap();
+    let (c_ba, o_ba) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_age.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c_ba, 1,
+        "B60 under-16 visit must be refused by visit_age trigger: {o_ba}"
+    );
+
+    // Audit on valid dump also passes.
+    let dump_ok = dir.join("dump_ok.sql");
+    std::fs::write(
+        &dump_ok,
+        "INSERT INTO person (id, born) VALUES (1, '2010-02');\n",
+    )
+    .unwrap();
+    let (c_au, o_au) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        dump_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(c_au, 0, "B60 audit on valid birth month must pass: {o_au}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
