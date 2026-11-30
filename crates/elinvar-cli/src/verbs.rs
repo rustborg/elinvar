@@ -121,7 +121,7 @@ fn from_reports(reports: Vec<Report>, brief: bool) -> Output {
     Output { json, text, status }
 }
 
-fn error_output(verb: &'static str, mut errors: Vec<Error>) -> Output {
+pub(crate) fn error_output(verb: &'static str, mut errors: Vec<Error>) -> Output {
     // B6/B38: never leak internal Rust source paths (`Place::caller()`) to CLI users.
     for e in &mut errors {
         if e.place.as_ref().is_some_and(|p| p.file.ends_with(".rs")) {
@@ -1389,6 +1389,75 @@ struct SqlAcceptsMeta {
     enum_values: std::collections::BTreeMap<(String, String), Vec<String>>,
     before_update_of_triggers: Vec<elinvar_als::SqlBeforeUpdateOfTrigger>,
     unread_rules: usize,
+}
+
+/// Pre-compiled SQL schema + metadata for fast repeated script evaluation in
+/// `elinvar fuzz` (N25).
+pub(crate) struct CompiledSqlModel {
+    pub import: elinvar_als::SqlImport,
+    pub model: AlsModel,
+    meta: SqlAcceptsMeta,
+}
+
+pub(crate) fn compile_sql_for_fuzz(
+    file: &str,
+    sql_text: &str,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
+) -> Result<CompiledSqlModel, Output> {
+    let imp = elinvar_als::import_sql_with(
+        file,
+        sql_text,
+        &elinvar_als::SqlImportOptions::new()
+            .temporal(true)
+            .tables(tables.to_vec())
+            .with_referencing(with_referencing),
+    )
+    .map_err(|errors| error_output("fuzz", errors))?;
+    let combined = match extra_als {
+        Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
+        _ => imp.model.clone(),
+    };
+    let model = read_model("fuzz", file, &combined, false)?;
+    let meta = SqlAcceptsMeta {
+        alloy_to_sql_table: imp.alloy_to_sql_table.clone(),
+        alloy_to_sql_col: imp.alloy_to_sql_col.clone(),
+        after_triggers: imp.after_triggers.clone(),
+        fk_targets: imp.fk_targets.clone(),
+        col_defaults: imp.col_defaults.clone(),
+        enum_values: imp.enum_values.clone(),
+        before_update_of_triggers: imp.before_update_of_triggers.clone(),
+        unread_rules: imp.skipped.len(),
+    };
+    Ok(CompiledSqlModel {
+        import: imp,
+        model,
+        meta,
+    })
+}
+
+pub(crate) fn eval_sql_script_on_compiled(
+    compiled: &CompiledSqlModel,
+    script: &str,
+) -> Result<(bool, Vec<String>), String> {
+    match evaluate_sql_script(&compiled.model, script, &compiled.meta) {
+        Ok((_, _, failed_rules, refused_by_stmt)) => {
+            let allowed = failed_rules.is_empty();
+            let reasons = refused_by_stmt
+                .values()
+                .next_back()
+                .cloned()
+                .unwrap_or(failed_rules);
+            Ok((allowed, reasons))
+        }
+        Err(SqlScriptEvalError::Parse(m)) => Err(m),
+        Err(SqlScriptEvalError::Logic(errs)) => Err(errs
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ")),
+    }
 }
 
 fn accepts_with_modules(

@@ -976,6 +976,7 @@ that call themselves. Each is
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | what is missing |
 | `sql.skipped` | `elinvar import --strict` found a SQL statement or constraint the importer does not read | the skipped SQL and reason |
 | `sql.script` | `elinvar accepts` is given a SQL DML script containing a statement or expression it cannot read | the line number and unsupported form |
+| `sql.database` | `elinvar fuzz` could not run the external database command given to `--against` or the database rejected the schema | the command and database error |
 | `als.int_wrap` | warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps | the literal, bitwidth, range, and wrapped value |
 | `als.unframed_var` | warning: a step predicate primes some `var` relation(s) while leaving another `var` relation unconstrained | the predicate and unconstrained relation names |
 | `als.empty_by_type` | warning: a join or comparison combines expressions whose column types never overlap | the operator and the disjoint types |

@@ -684,6 +684,87 @@ pub const ACCEPTS_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for `elinvar fuzz --json` (version 1).
+pub const FUZZ_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/fuzz-v1.json",
+  "title": "Elinvar fuzz response, version 1",
+  "description": "The JSON output of `elinvar fuzz` (random SQL differential testing against a real database).",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "verdict", "against", "seed", "scripts_run", "statements_run", "unread_rules", "disagreement", "note", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "fuzz" },
+        "verdict": { "enum": ["agreed", "disagreed", "unknown"] },
+        "against": { "type": "string" },
+        "seed": { "type": "integer", "minimum": 0 },
+        "scripts_run": { "type": "integer", "minimum": 0 },
+        "statements_run": { "type": "integer", "minimum": 0 },
+        "unread_rules": { "type": "integer", "minimum": 0 },
+        "disagreement": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["script", "line", "statement", "database_allowed", "database_error", "model_allowed", "model_rules"],
+              "additionalProperties": false,
+              "properties": {
+                "script": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "line": { "type": "integer", "minimum": 1 },
+                "statement": { "type": "string" },
+                "database_allowed": { "type": "boolean" },
+                "database_error": { "type": ["string", "null"] },
+                "model_allowed": { "type": "boolean" },
+                "model_rules": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          ]
+        },
+        "note": { "type": ["string", "null"] },
+        "story": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "errors", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "fuzz" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/error" }, "minItems": 1 },
+        "story": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "place": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": { "oneOf": [{ "$ref": "#/$defs/place" }, { "type": "null" }] }
+      }
+    }
+  }
+}
+"##;
+
 /// All versioned JSON Schemas exposed by `elinvar explain schema:<name>`,
 /// MCP `resources/list`, and `cargo x generate`.
 pub const SCHEMAS: &[SchemaSpec] = &[
@@ -749,6 +830,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar Accepts JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for trace and SQL script accepts responses.",
         text: ACCEPTS_SCHEMA,
+    },
+    SchemaSpec {
+        name: "fuzz",
+        subject: "schema:fuzz",
+        file: "docs/schema/fuzz-v1.json",
+        uri: "elinvar://schema/fuzz-v1.json",
+        title: "Elinvar Fuzz JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for random SQL differential fuzzing responses.",
+        text: FUZZ_SCHEMA,
     },
 ];
 

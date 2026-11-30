@@ -60,6 +60,11 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
         "use single-row `INSERT INTO t (cols) VALUES (...)`, `UPDATE t SET ... WHERE ...`, and `DELETE FROM t WHERE ...` statements with literal or simple arithmetic values",
     ),
     elinvar::logic::Code::new(
+        "sql.database",
+        "`elinvar fuzz` could not run the external database command given to `--against` or the database rejected the schema",
+        "check that `--against` names an installed database CLI (for example `--against sqlite3`) and that the schema loads without error",
+    ),
+    elinvar::logic::Code::new(
         "als.int_wrap",
         "warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps",
         "increase the command's `Int` bitwidth (for example `but 6 Int`), or use a smaller literal",

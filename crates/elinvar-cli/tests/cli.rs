@@ -326,7 +326,8 @@ fn mcp_session() {
             "elinvar://schema/render-v1.json",
             "elinvar://schema/eval-v1.json",
             "elinvar://schema/tests-v1.json",
-            "elinvar://schema/accepts-v1.json"
+            "elinvar://schema/accepts-v1.json",
+            "elinvar://schema/fuzz-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2062,12 +2063,12 @@ fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> 
 /// responses (success and error) validate against their schemas.
 #[test]
 fn all_verb_schemas_validate_real_outputs() {
-    // 1. `explain schema` lists all 7 schemas, each `schema:<name>` is valid JSON,
+    // 1. `explain schema` lists all 8 schemas, each `schema:<name>` is valid JSON,
     //    and unknown `schema:nope` returns exit 3.
     let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
     assert_eq!(c_list, 0, "{out_list}");
     let v_list: Value = serde_json::from_str(&out_list).unwrap();
-    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 7);
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 8);
 
     let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
     assert_eq!(c_bad, 3);
@@ -2083,6 +2084,7 @@ fn all_verb_schemas_validate_real_outputs() {
     let s_eval = load_schema("schema:eval");
     let s_tests = load_schema("schema:tests");
     let s_accepts = load_schema("schema:accepts");
+    let s_fuzz = load_schema("schema:fuzz");
     let _ = load_schema("schema:result");
 
     let check = |name: &str, schema: &Value, raw: &str| {
@@ -2250,7 +2252,17 @@ fn all_verb_schemas_validate_real_outputs() {
     ]);
     check("accepts err", &s_accepts, &a_err);
 
-    // 8. MCP `resources/list` exposes skill + all 7 schemas, and `resources/read` serves them.
+    // 7b. `fuzz` (error variant validates against `fuzz-v1.json`).
+    let (_, f_err) = elinvar(&[
+        "fuzz",
+        empty_sql.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--json",
+    ]);
+    check("fuzz err", &s_fuzz, &f_err);
+
+    // 8. MCP `resources/list` exposes skill + all 8 schemas, and `resources/read` serves them.
     let mcp_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
@@ -2262,7 +2274,7 @@ fn all_verb_schemas_validate_real_outputs() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(res_arr.len(), 8, "expected skill + 7 schemas: {res_arr:?}");
+    assert_eq!(res_arr.len(), 9, "expected skill + 8 schemas: {res_arr:?}");
     let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
@@ -3199,6 +3211,144 @@ fn timeout_and_budget_distinction_n26() {
     // 3. Invalid duration is rejected cleanly with exit 3.
     let (c_bad, _) = elinvar(&["check", model.to_str().unwrap(), "--timeout", "soon"]);
     assert_eq!(c_bad, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
+    // Skip only if sqlite3 is not installed in the test environment.
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n25_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Load schema:fuzz to validate real fuzz outputs.
+    let (_, schema_out) = elinvar(&["explain", "schema:fuzz"]);
+    let fuzz_schema: Value = serde_json::from_str(&schema_out).unwrap();
+
+    // 1. Rich schema with FK, DEFAULT, CHECK IN enum, CHECK arithmetic, BEFORE DELETE trigger.
+    let good_schema = dir.join("good.sql");
+    std::fs::write(
+        &good_schema,
+        "CREATE TABLE owners (\n\
+           id INTEGER PRIMARY KEY,\n\
+           role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin'))\n\
+         );\n\
+         CREATE TABLE items (\n\
+           id INTEGER PRIMARY KEY,\n\
+           owner_id INTEGER NOT NULL REFERENCES owners(id),\n\
+           qty INTEGER NOT NULL DEFAULT 1 CHECK (qty >= 0)\n\
+         );\n\
+         CREATE TRIGGER no_delete_items BEFORE DELETE ON items BEGIN\n\
+           SELECT RAISE(ABORT, 'items cannot be deleted');\n\
+         END;\n",
+    )
+    .unwrap();
+
+    let (c1, out1) = elinvar(&[
+        "fuzz",
+        good_schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "12",
+        "--length",
+        "6",
+        "--seed",
+        "7",
+        "--json",
+    ]);
+    assert_eq!(c1, 0, "expected sqlite3 and model to agree: {out1}");
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    validate_json_schema(&fuzz_schema, &fuzz_schema, &v1, "$").unwrap();
+    assert_eq!(v1["verdict"], "agreed");
+    assert_eq!(v1["scripts_run"], 12);
+    assert!(v1["statements_run"].as_u64().unwrap() >= 12);
+
+    // Determinism: same seed gives identical JSON output.
+    let (c1b, out1b) = elinvar(&[
+        "fuzz",
+        good_schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "12",
+        "--length",
+        "6",
+        "--seed",
+        "7",
+        "--json",
+    ]);
+    assert_eq!(c1b, 0);
+    assert_eq!(out1, out1b);
+
+    // 2. Schema with an unread GLOB rule: SQLite refuses non-matching text while the model
+    //    allows it -> fuzz catches the disagreement and shrinks it to a 1-statement script!
+    let unread_schema = dir.join("unread.sql");
+    std::fs::write(
+        &unread_schema,
+        "CREATE TABLE tags (\n\
+           id INTEGER PRIMARY KEY,\n\
+           code TEXT NOT NULL CHECK (code GLOB '[a-z][a-z][a-z][a-z]')\n\
+         );\n",
+    )
+    .unwrap();
+
+    let (c2, out2) = elinvar(&[
+        "fuzz",
+        unread_schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "30",
+        "--length",
+        "6",
+        "--seed",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(c2, 1, "expected shrunk disagreement (exit 1): {out2}");
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    validate_json_schema(&fuzz_schema, &fuzz_schema, &v2, "$").unwrap();
+    assert_eq!(v2["verdict"], "disagreed");
+    assert_eq!(v2["unread_rules"], 1);
+    assert_eq!(
+        v2["disagreement"]["line"], 1,
+        "expected 1-statement shrunk script: {out2}"
+    );
+    assert_eq!(v2["disagreement"]["database_allowed"], false);
+    assert_eq!(v2["disagreement"]["model_allowed"], true);
+
+    // 3. `--timeout 0ms` returns unknown (exit 2) cleanly.
+    let (c3, out3) = elinvar(&[
+        "fuzz",
+        good_schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--timeout",
+        "0ms",
+        "--json",
+    ]);
+    assert_eq!(c3, 2, "expected unknown (exit 2): {out3}");
+    let v3: Value = serde_json::from_str(&out3).unwrap();
+    validate_json_schema(&fuzz_schema, &fuzz_schema, &v3, "$").unwrap();
+    assert_eq!(v3["verdict"], "unknown");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -222,6 +222,38 @@ pub struct SqlAfterTrigger {
     pub when: SqlTriggerWhen,
 }
 
+/// Column value kind exposed for SQL fuzzing and invariant discovery (N25, N27).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlColKind {
+    /// Integer or numeric/timestamp column.
+    Int,
+    /// Boolean column.
+    Bool,
+    /// Text or domain/enum column.
+    Text,
+}
+
+/// Column metadata exposed for SQL fuzzing and invariant discovery (N25, N27).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlColInfo {
+    /// Original SQL column name.
+    pub sql_name: String,
+    /// Alloy field name emitted by the importer.
+    pub alloy_name: String,
+    /// Value kind for generating SQL literals.
+    pub kind: SqlColKind,
+    /// Whether the column is `NOT NULL` (or part of a primary key).
+    pub not_null: bool,
+    /// Whether the column is part of the table's primary key.
+    pub primary_key: bool,
+    /// Whether the column has a single-column `UNIQUE` constraint.
+    pub unique: bool,
+    /// Whether the column is modeled as an Alloy `Int` (requiring `int[r.col]`).
+    pub is_alloy_int: bool,
+}
+
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -268,6 +300,10 @@ pub struct SqlImport {
     pub before_update_of_triggers: Vec<SqlBeforeUpdateOfTrigger>,
     /// View or named `SELECT` query names imported as Alloy `fun`s (N22).
     pub views: Vec<String>,
+    /// Per-table column metadata keyed by original SQL table name (N25, N27).
+    pub table_columns: BTreeMap<String, Vec<SqlColInfo>>,
+    /// Map from original SQL table name to the Alloy signature name (N27).
+    pub sql_to_alloy_table: BTreeMap<String, String>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -6734,6 +6770,52 @@ pub fn import_sql_with(
         }
     }
 
+    // N25/N27: expose per-table column metadata and SQL->Alloy table names.
+    let mut raw_base_kind: BTreeMap<(String, String), SqlColKind> = BTreeMap::new();
+    for t in &raw_tables {
+        let t_low = t.name.to_ascii_lowercase();
+        for c in &t.columns {
+            let k = match c.base {
+                BaseColKind::Int | BaseColKind::Timestamp => SqlColKind::Int,
+                BaseColKind::Bool => SqlColKind::Bool,
+                BaseColKind::Domain => SqlColKind::Text,
+            };
+            raw_base_kind.insert((t_low.clone(), c.name.to_ascii_lowercase()), k);
+        }
+    }
+    let mut table_columns: BTreeMap<String, Vec<SqlColInfo>> = BTreeMap::new();
+    let mut sql_to_alloy_table: BTreeMap<String, String> = BTreeMap::new();
+    for t in &resolved_tables {
+        let t_low = t.sql_name.to_ascii_lowercase();
+        sql_to_alloy_table.insert(t.sql_name.clone(), t.alloy_name.clone());
+        let cols: Vec<SqlColInfo> = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| {
+                let c_low = c.sql_name.to_ascii_lowercase();
+                let kind = raw_base_kind
+                    .get(&(t_low.clone(), c_low))
+                    .copied()
+                    .unwrap_or(match &c.kind {
+                        ResolvedKind::Int => SqlColKind::Int,
+                        ResolvedKind::Bool => SqlColKind::Bool,
+                        _ => SqlColKind::Text,
+                    });
+                SqlColInfo {
+                    sql_name: c.sql_name.clone(),
+                    alloy_name: c.alloy_name.clone(),
+                    kind,
+                    not_null: c.not_null,
+                    primary_key: t.pks.contains(&ci),
+                    unique: c.unique || t.uniques.iter().any(|u| u.len() == 1 && u[0] == ci),
+                    is_alloy_int: matches!(c.kind, ResolvedKind::Int),
+                }
+            })
+            .collect();
+        table_columns.insert(t.sql_name.clone(), cols);
+    }
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -6751,6 +6833,8 @@ pub fn import_sql_with(
         enum_values,
         before_update_of_triggers,
         views: imported_views,
+        table_columns,
+        sql_to_alloy_table,
     })
 }
 

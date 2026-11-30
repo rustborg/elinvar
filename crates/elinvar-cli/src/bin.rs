@@ -2,7 +2,7 @@
 //! is a verb, modes are flags, subjects are arguments (AGENTS.md law 32).
 //! This is the one crate that reads files and stdin (AGENTS.md law 8).
 
-use elinvar_cli::{mcp, verbs};
+use elinvar_cli::{fuzz, mcp, verbs};
 
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
@@ -19,6 +19,7 @@ verbs:
   run FILE [NAME]          run every run command, or the one named (`--all` enumerates all)
   tests FILE               generate step reachability and per-guard refusal tests from a model
   accepts FILE TRACE       check whether a model allows a trace JSON or SQL DML script
+  fuzz FILE --against CMD  run seeded random SQL scripts on both a real database and the model
   diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
   import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
   render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
@@ -123,6 +124,27 @@ statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether
 
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
+const FUZZ_HELP: &str =
+    "elinvar fuzz FILE [--against CMD] [--seed N] [--scripts N] [--length N] [--with FILE] [--tables A,B [--with-referencing]] [--timeout DUR] [--json]
+
+Generates seeded random SQL DML scripts (`INSERT`, `UPDATE`, `DELETE`) from a
+`.sql` schema, runs every statement against both the real database (`--against`,
+default `sqlite3`) and Elinvar's imported model, and shrinks the first statement
+they judge differently.
+
+flags:
+  --against CMD        external database CLI (default `sqlite3`; e.g. `sqlite3` or `psql mydb`)
+  --seed N             deterministic random seed (default 1)
+  --scripts N          number of random scripts to test (default 100)
+  --length N           statements per script (default 8)
+  --with FILE          append sidecar `.als` or `.sql` views/queries (repeatable)
+  --tables A,B         import only these tables and their FK targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --timeout DUR        wall-clock time limit for the fuzz run (e.g. `30s`, `2m`)
+  --json               print the result as JSON (schema: `elinvar explain schema:fuzz`)
+
+exit status: 0 all scripts agreed; 1 shrunk disagreement found; 2 timeout reached; 3 errors.";
+
 const DIFF_HELP: &str =
     "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
@@ -216,7 +238,7 @@ const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema[:NAME] | skill] [--js
 
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
 With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:render`,
-`schema:eval`, `schema:tests`, `schema:accepts`), prints that verb's JSON Schema;
+`schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`), prints that verb's JSON Schema;
 with `schema`, lists all schemas. With `skill`, prints the embedded agent guide
 (SKILL.md). With nothing, lists every code.";
 
@@ -244,6 +266,10 @@ struct Args {
     all: bool,
     limit: Option<usize>,
     diff_of: Option<String>,
+    against: Option<String>,
+    seed: Option<u64>,
+    scripts: Option<usize>,
+    length: Option<usize>,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -268,6 +294,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         all: false,
         limit: None,
         diff_of: None,
+        against: None,
+        seed: None,
+        scripts: None,
+        length: None,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -295,6 +325,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .ok_or("--of needs a function name or expression")?;
                 a.diff_of = Some(name.clone());
             }
+            "--against" => {
+                let cmd = it
+                    .next()
+                    .ok_or("--against needs a database command (for example `sqlite3`)")?;
+                a.against = Some(cmd.clone());
+            }
+            "--seed" => a.seed = Some(number("--seed")? as u64),
+            "--scripts" => a.scripts = Some(number("--scripts")?),
+            "--length" => a.length = Some(number("--length")?),
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -419,14 +458,21 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--brief` is only valid for `check` and `run`, not `{verb}`"
         ));
     }
-    if (a.over.scope.is_some()
-        || a.over.steps.is_some()
-        || a.over.budget.is_some()
-        || a.over.timeout_ms.is_some())
+    if (a.over.scope.is_some() || a.over.steps.is_some() || a.over.budget.is_some())
         && !matches!(verb, "check" | "run" | "diff" | "tests")
     {
         return Err(format!(
-            "`--scope`, `--steps`, `--budget`, and `--timeout` are not valid for `{verb}`"
+            "`--scope`, `--steps`, and `--budget` are not valid for `{verb}`"
+        ));
+    }
+    if a.over.timeout_ms.is_some() && !matches!(verb, "check" | "run" | "diff" | "tests" | "fuzz") {
+        return Err(format!("`--timeout` is not valid for `{verb}`"));
+    }
+    if (a.against.is_some() || a.seed.is_some() || a.scripts.is_some() || a.length.is_some())
+        && verb != "fuzz"
+    {
+        return Err(format!(
+            "`--against`, `--seed`, `--scripts`, and `--length` are only valid for `fuzz`, not `{verb}`"
         ));
     }
     if (a.all || a.limit.is_some()) && verb != "run" {
@@ -459,7 +505,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if (!a.tables.is_empty() || a.with_referencing)
         && !matches!(
             verb,
-            "import" | "tests" | "diff" | "check" | "run" | "accepts"
+            "import" | "tests" | "diff" | "check" | "run" | "accepts" | "fuzz"
         )
     {
         return Err(format!(
@@ -469,7 +515,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if !a.with_files.is_empty()
         && !matches!(
             verb,
-            "check" | "run" | "tests" | "diff" | "accepts" | "import"
+            "check" | "run" | "tests" | "diff" | "accepts" | "import" | "fuzz"
         )
     {
         return Err(format!("`--with` is not valid for `{verb}`"));
@@ -551,6 +597,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
         "run" => RUN_HELP,
         "tests" => TESTS_HELP,
         "accepts" => ACCEPTS_HELP,
+        "fuzz" => FUZZ_HELP,
         "diff" => DIFF_HELP,
         "import" => IMPORT_HELP,
         "render" => RENDER_HELP,
@@ -889,6 +936,43 @@ fn main() -> ExitCode {
                 &a.tables,
                 a.with_referencing,
             );
+            print(&out, a.json)
+        }
+        "fuzz" => {
+            let [file] = p[..] else {
+                return usage("expected FILE (a `.sql` schema)", help, a.json);
+            };
+            let raw_sql = match read(file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let full_sql = if extra_sql.is_empty() {
+                raw_sql
+            } else {
+                format!("{raw_sql}\n{extra_sql}")
+            };
+            let opts = fuzz::FuzzOptions {
+                against: a.against.unwrap_or_else(|| "sqlite3".to_string()),
+                seed: a.seed.unwrap_or(1),
+                scripts: a.scripts.unwrap_or(100),
+                length: a.length.unwrap_or(8),
+                tables: a.tables,
+                with_referencing: a.with_referencing,
+                extra_als,
+                timeout_ms: a.over.timeout_ms,
+            };
+            let progress = ProgressReporter::start(format!("fuzz {}", display_path(file)));
+            let out = fuzz::fuzz(
+                display_path(file),
+                &full_sql,
+                &opts,
+                Some(&|m| progress.set(m)),
+            );
+            drop(progress);
             print(&out, a.json)
         }
         "diff" => {
