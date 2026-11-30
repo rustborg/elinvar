@@ -828,7 +828,11 @@ fn split_and_forall(f: &Formula, out: &mut Vec<Formula>) {
             let mut parts = Vec::new();
             split_and_forall(inner, &mut parts);
             for p in parts {
-                out.push(p.always());
+                if matches!(p.kind(), FormulaKind::Temporal(TemporalOp::Always, _)) {
+                    out.push(p);
+                } else {
+                    out.push(p.always());
+                }
             }
         }
         FormulaKind::Quantified(Quantifier::All, decls, body) => {
@@ -1108,6 +1112,21 @@ where
     let (assert_body, is_always_assert) = match assertion.kind() {
         FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal() => {
             (inner.clone(), true)
+        }
+        FormulaKind::And(parts)
+            if !parts.is_empty()
+                && parts.iter().all(|p| {
+                    matches!(p.kind(), FormulaKind::Temporal(TemporalOp::Always, inner) if !inner.is_temporal())
+                }) =>
+        {
+            let inners: Vec<Formula> = parts
+                .iter()
+                .filter_map(|p| match p.kind() {
+                    FormulaKind::Temporal(TemporalOp::Always, inner) => Some(inner.clone()),
+                    _ => None,
+                })
+                .collect();
+            (Formula::and_all(inners), true)
         }
         _ if !assertion.is_temporal() => (assertion.clone(), false),
         _ => return Ok(None),
@@ -1472,6 +1491,52 @@ where
         Some(inst)
     };
 
+    // Builds an instance like `static_upper_instance`, except arity-1 static sigs
+    // with `lower == empty` that have outgoing arity-2 fields (e.g. static SQL
+    // tables) are kept at their empty lower bound so `all this: T | one this.f`
+    // holds vacuously on empty tables without SAT (W27).
+    let static_table_rels: BTreeSet<usize> = {
+        let mut s = BTreeSet::new();
+        for item in &state_items {
+            if let FormulaKind::Quantified(Quantifier::All, decls, _) = item.formula.kind()
+                && decls.len() == 1
+                && let ExprKind::Relation(t_rel) = decls[0].expr.kind()
+                && let Some(ti) = rel_idx(&all_rels, t_rel)
+                && !all_rels[ti].is_changing()
+                && all_rels[ti].arity() == 1
+                && full_bounds
+                    .lower(&all_rels[ti])
+                    .is_some_and(TupleSet::is_empty)
+            {
+                s.insert(ti);
+            }
+        }
+        s
+    };
+    let empty_tables_instance = |bounds: &Bounds| -> Option<Instance> {
+        let u = bounds.universe();
+        let n = u.size() as u64;
+        let int_vals: BTreeMap<u64, i64> =
+            u.int_atoms().map(|(idx, val)| (idx as u64, val)).collect();
+        let mut inst = Instance::new(u);
+        for rel in bounds.relations() {
+            let is_static_table =
+                rel_idx(&all_rels, rel).is_some_and(|i| static_table_rels.contains(&i));
+            let ts = if !rel.is_changing() && rel.arity() == 1 && !is_static_table {
+                bounds.upper(rel)?.clone()
+            } else if !rel.is_changing()
+                && (rel.arity() == 3 || rel.arity() == 4)
+                && let Some(filled) = fill_sql_date_fn_rel(bounds, rel, n, &int_vals)
+            {
+                filled
+            } else {
+                bounds.lower(rel)?.clone()
+            };
+            inst.set(rel, ts).ok()?;
+        }
+        Some(inst)
+    };
+
     fn uf_find(p: &mut BTreeMap<usize, usize>, mut x: usize) -> usize {
         while let Some(&px) = p.get(&x) {
             if px == x {
@@ -1494,6 +1559,12 @@ where
             }
             if let Some(su) = static_upper_instance(full_bounds)
                 && check_full_inst(&su, full_facts)
+            {
+                return Ok(Some(reduced));
+            }
+            if !static_table_rels.is_empty()
+                && let Some(et) = empty_tables_instance(full_bounds)
+                && check_full_inst(&et, full_facts)
             {
                 return Ok(Some(reduced));
             }
@@ -2550,6 +2621,37 @@ fn upper_atoms_for(
         }
     }
     atoms
+}
+
+/// Projects `full_bounds` to only the relations referenced by `formula` (plus
+/// `Int` when `formula` uses integers), for fact-free checks such as
+/// `model.trivial_holds` (W27). Returns `None` if `formula` uses `univ`/`iden`
+/// or mentions every relation in `full_bounds`.
+pub(crate) fn project_bounds_for_formula(
+    full_bounds: &Bounds,
+    formula: &Formula,
+) -> Option<Bounds> {
+    let all_rels: Vec<Relation> = full_bounds.relations().cloned().collect();
+    let mut keep = BTreeSet::new();
+    let mut has_univ_or_iden = false;
+    let mut uses_int = false;
+    collect_formula_rels(
+        formula,
+        &all_rels,
+        &mut keep,
+        &mut has_univ_or_iden,
+        &mut uses_int,
+    );
+    if has_univ_or_iden {
+        return None;
+    }
+    if uses_int && let Some(ir) = all_rels.iter().position(|r| r.name() == "Int") {
+        keep.insert(ir);
+    }
+    if keep.len() >= all_rels.len() {
+        return None;
+    }
+    project_bounds(full_bounds, &all_rels, &keep, uses_int)
 }
 
 fn project_bounds(

@@ -1426,6 +1426,8 @@ struct SqlAcceptsMeta {
     date_format: Option<String>,
     date_shifts: Vec<elinvar_als::SqlDateShift>,
     text_checks: Vec<elinvar_als::SqlTextCheck>,
+    /// Ordered lowercased SQL column names per lowercased table name (B59).
+    table_columns: std::collections::BTreeMap<String, Vec<String>>,
     unread_rules: usize,
 }
 
@@ -1458,6 +1460,18 @@ pub(crate) fn compile_sql_for_fuzz(
         _ => imp.model.clone(),
     };
     let model = read_model("fuzz", file, &combined, false)?;
+    let table_columns: std::collections::BTreeMap<String, Vec<String>> = imp
+        .table_columns
+        .iter()
+        .map(|(t, cols)| {
+            (
+                t.to_ascii_lowercase(),
+                cols.iter()
+                    .map(|c| c.sql_name.to_ascii_lowercase())
+                    .collect(),
+            )
+        })
+        .collect();
     let meta = SqlAcceptsMeta {
         alloy_to_sql_table: imp.alloy_to_sql_table.clone(),
         alloy_retired_to_sql_table: imp.alloy_retired_to_sql_table.clone(),
@@ -1470,6 +1484,7 @@ pub(crate) fn compile_sql_for_fuzz(
         date_format: imp.date_format.clone(),
         date_shifts: imp.date_shifts.clone(),
         text_checks: imp.text_checks.clone(),
+        table_columns,
         unread_rules: imp.skipped.len(),
     };
     Ok(CompiledSqlModel {
@@ -1531,6 +1546,18 @@ fn accepts_with_modules(
             Ok(m) => m,
             Err(out) => return out,
         };
+        let table_columns: std::collections::BTreeMap<String, Vec<String>> = imp
+            .table_columns
+            .iter()
+            .map(|(t, cols)| {
+                (
+                    t.to_ascii_lowercase(),
+                    cols.iter()
+                        .map(|c| c.sql_name.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
         let meta = SqlAcceptsMeta {
             alloy_to_sql_table: imp.alloy_to_sql_table,
             alloy_retired_to_sql_table: imp.alloy_retired_to_sql_table,
@@ -1543,6 +1570,7 @@ fn accepts_with_modules(
             date_format: imp.date_format,
             date_shifts: imp.date_shifts,
             text_checks: imp.text_checks,
+            table_columns,
             unread_rules: imp.skipped.len(),
         };
         (m, meta)
@@ -2167,7 +2195,10 @@ enum ParsedDml {
     },
 }
 
-fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
+fn parse_dml_stmt(
+    dstmt: &DmlStmt,
+    table_columns: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<ParsedDml, String> {
     let stmt = dstmt.sql.as_str();
     let up = stmt.to_ascii_uppercase();
     if up.starts_with("INSERT") {
@@ -2196,10 +2227,16 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
                 .collect::<Vec<_>>();
             (tn.trim().trim_matches('"').to_ascii_lowercase(), clist)
         } else {
-            return Err(format!(
-                "line {}: INSERT must name its column list: `{stmt}`",
-                dstmt.line
-            ));
+            // B59: allow `INSERT INTO t VALUES (...)` without a column list by
+            // using the table's declared column order from the SQL schema.
+            let tname = before_vals.trim().trim_matches('"').to_ascii_lowercase();
+            let Some(schema_cols) = table_columns.get(&tname) else {
+                return Err(format!(
+                    "line {}: INSERT must name its column list: `{stmt}`",
+                    dstmt.line
+                ));
+            };
+            (tname, schema_cols.clone())
         };
         let tuples = split_value_tuples(vals_part.trim())
             .ok_or_else(|| format!("line {}: malformed VALUES(...) in `{stmt}`", dstmt.line))?;
@@ -2996,7 +3033,7 @@ fn evaluate_sql_script(
     let mut parsed_stmts: Vec<ParsedDml> = Vec::with_capacity(stmts.len());
     let mut inserts_per_table: BTreeMap<String, usize> = BTreeMap::new();
     for dstmt in &stmts {
-        let p = parse_dml_stmt(dstmt).map_err(SqlScriptEvalError::Parse)?;
+        let p = parse_dml_stmt(dstmt, &meta.table_columns).map_err(SqlScriptEvalError::Parse)?;
         let (src_table, ev) = match &p {
             ParsedDml::Insert { table, .. } => {
                 *inserts_per_table.entry(table.clone()).or_insert(0) += 1;

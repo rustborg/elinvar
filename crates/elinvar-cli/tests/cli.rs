@@ -431,7 +431,7 @@ fn import_sql_produces_runnable_alloy_model() {
     let skipped_sql = dir.join("skipped.sql");
     std::fs::write(
         &skipped_sql,
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT CHECK (substr(code, 1, 1) = 'A'), note TEXT);\n",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT CHECK (hex(code) = '41'), note TEXT);\n",
     )
     .unwrap();
     let (code, json_out) = elinvar(&["import", skipped_sql.to_str().unwrap(), "--json"]);
@@ -1433,19 +1433,19 @@ fn n20_diff_real_sql_schemas_with_unchanged_skipped_and_triggers() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Both schemas have identical unread CHECKs (`substr`, `instr`), and
+    // Both schemas have identical unread CHECKs (`hex`, `instr`), and
     // `new.sql` adds a BEFORE DELETE trigger tightening what is allowed.
     let old_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    country TEXT NOT NULL CHECK (hex(country) = '55'),
     code TEXT NOT NULL CHECK (instr(code, '-') = 0)
 );
 ";
     let new_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    country TEXT NOT NULL CHECK (hex(country) = '55'),
     code TEXT NOT NULL CHECK (instr(code, '-') = 0)
 );
 CREATE TRIGGER items_kept BEFORE DELETE ON items
@@ -1456,7 +1456,7 @@ END;
     let changed_unread_sql = "\
 CREATE TABLE items (
     id INTEGER PRIMARY KEY,
-    country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U'),
+    country TEXT NOT NULL CHECK (hex(country) = '55'),
     code TEXT NOT NULL CHECK (instr(code, '_') = 0)
 );
 ";
@@ -2692,7 +2692,7 @@ fn accepts_sql_fidelity_b29_b30_b31_b32_b33() {
     let glob_schema = dir.join("unread.sql");
     std::fs::write(
         &glob_schema,
-        "CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (substr(name, 1, 1) = 'A'));\n",
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (hex(name) = '41'));\n",
     )
     .unwrap();
     let (c, text_out) = elinvar(&[
@@ -3343,7 +3343,7 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     assert_eq!(out1, out1b);
 
     // 2. B41: schema with unread rules (`GLOB` satisfied by synthesized samples, plus an
-    //    unread `substr` CHECK that SQLite refuses) -> fuzz counts explained refusals and
+    //    unread `hex` CHECK that SQLite refuses) -> fuzz counts explained refusals and
     //    finishes with exit 0 instead of stopping on the unread rule!
     let unread_schema = dir.join("unread.sql");
     std::fs::write(
@@ -3351,7 +3351,7 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
         "CREATE TABLE tags (\n\
            id INTEGER PRIMARY KEY,\n\
            code TEXT NOT NULL CHECK (code GLOB '[A-Z][A-Z]'),\n\
-           label TEXT NOT NULL CHECK (substr(label, 1, 1) = 'z')\n\
+           label TEXT NOT NULL CHECK (hex(label) = '7A')\n\
          );\n",
     )
     .unwrap();
@@ -3812,7 +3812,7 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
         "CREATE TABLE people (\n\
            id INTEGER PRIMARY KEY,\n\
            age INTEGER NOT NULL CHECK (age >= 18),\n\
-           country TEXT NOT NULL CHECK (substr(country, 1, 1) = 'U')\n\
+           country TEXT NOT NULL CHECK (hex(country) = '55')\n\
          );\n",
     )
     .unwrap();
@@ -3842,7 +3842,7 @@ fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
     assert_eq!(v2["verdict"], "tightened", "{out2}");
     let nc = v2["not_compared"].as_array().unwrap();
     assert_eq!(nc.len(), 1, "{out2}");
-    assert!(nc[0].as_str().unwrap().contains("substr"), "{out2}");
+    assert!(nc[0].as_str().unwrap().contains("hex"), "{out2}");
     assert!(
         v2["story"].as_str().unwrap().contains("not compared"),
         "{out2}"
@@ -6441,6 +6441,367 @@ fn query_equivalence_drops_unread_tables_and_columns_w27() {
     assert_eq!(cv, 2, "W27 contradictory unread fact must be vacuous: {ov}");
     let vv: Value = serde_json::from_str(&ov).unwrap();
     assert_eq!(vv["verdict"], "vacuous", "{ov}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("elinvar_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn b56_union_all_view_inherits_first_arm_column_names() {
+    let dir = temp_dir("b56_union_view");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL);\n\
+         CREATE TABLE sent (\n\
+           id INTEGER PRIMARY KEY,\n\
+           item_id INTEGER NOT NULL REFERENCES item(id),\n\
+           who INTEGER NOT NULL,\n\
+           ended INTEGER\n\
+         );\n\
+         CREATE TABLE note (\n\
+           id INTEGER PRIMARY KEY,\n\
+           item_id INTEGER NOT NULL REFERENCES item(id),\n\
+           who INTEGER NOT NULL\n\
+         );\n\
+         CREATE VIEW open_sent AS\n\
+         SELECT s.item_id AS item_id, s.who AS listener_id FROM sent s WHERE s.ended IS NULL\n\
+         UNION ALL\n\
+         SELECT i.id, i.owner FROM item i;\n\
+         CREATE TRIGGER note_fit BEFORE INSERT ON note\n\
+         WHEN NOT EXISTS (SELECT 1 FROM open_sent h WHERE h.item_id = NEW.item_id AND h.listener_id = NEW.who)\n\
+         BEGIN SELECT RAISE(ABORT, 'not sent to them'); END;\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&["import", schema.to_str().unwrap(), "--temporal", "--json"]);
+    assert_eq!(code, 0, "B56 import failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped.is_empty(),
+        "B56 UNION ALL view with bare second arm must be read cleanly, got skipped: {skipped:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b57_composite_fk_unifies_text_columns_with_different_enum_lists() {
+    let dir = temp_dir("b57_composite_fk_enum");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE doc (\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'guardian')),\n\
+           version INTEGER NOT NULL,\n\
+           PRIMARY KEY (what, version)\n\
+         ) WITHOUT ROWID;\n\
+         CREATE TABLE answer (\n\
+           id INTEGER PRIMARY KEY,\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'guardian', 'training')),\n\
+           version INTEGER,\n\
+           FOREIGN KEY (what, version) REFERENCES doc(what, version)\n\
+         );\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&["import", schema.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "B57 import failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped.is_empty(),
+        "B57 composite FK across different enum lists must be read, got skipped: {skipped:?}"
+    );
+
+    // Verify the model parses with zero type warnings and enforces the FK + per-column CHECKs.
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert AnswerDocExists {\n\
+           all a: answer | some a.version implies (some d: doc | d.what = a.what and d.version = a.version)\n\
+         }\n\
+         check AnswerDocExists for 3\n",
+    )
+    .unwrap();
+    let (cc, co) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "B57 check failed: {co}");
+    let cv: Value = serde_json::from_str(&co).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{co}");
+    let warnings = cv["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w["message"].as_str().unwrap_or("").contains("disjoint")),
+        "B57 must not emit disjoint-type warning: {warnings:?}"
+    );
+
+    // B59 + B57: `accepts` with columnless INSERT into `doc` enforces both
+    // `doc`'s narrower enum list and the composite FK.
+    let trace_ok = dir.join("ok.sql");
+    std::fs::write(
+        &trace_ok,
+        "INSERT INTO doc VALUES ('terms', 1);\n\
+         INSERT INTO answer VALUES (1, 'terms', 1);\n\
+         INSERT INTO answer VALUES (2, 'training', NULL);\n",
+    )
+    .unwrap();
+    let (ac, ao) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        trace_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(ac, 0, "B57/B59 valid script must be accepted: {ao}");
+
+    let trace_bad_doc = dir.join("bad_doc.sql");
+    std::fs::write(&trace_bad_doc, "INSERT INTO doc VALUES ('training', 1);\n").unwrap();
+    let (bc, bo) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        trace_bad_doc.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        bc, 1,
+        "B57 doc.what = 'training' must be refused by doc's narrower CHECK: {bo}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b58_after_insert_writing_trigger_when_is_not_null_in_accepts() {
+    let dir = temp_dir("b58_after_trigger_when");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE acct (id INTEGER PRIMARY KEY, plan INTEGER, since INTEGER);\n\
+         CREATE TABLE history (\n\
+           acct_id INTEGER NOT NULL REFERENCES acct(id),\n\
+           from_at INTEGER NOT NULL,\n\
+           plan INTEGER NOT NULL,\n\
+           PRIMARY KEY (acct_id, from_at)\n\
+         ) WITHOUT ROWID;\n\
+         CREATE TRIGGER acct_logged AFTER INSERT ON acct\n\
+         WHEN NEW.plan IS NOT NULL\n\
+         BEGIN INSERT INTO history VALUES (NEW.id, NEW.since, NEW.plan); END;\n",
+    )
+    .unwrap();
+
+    // Case 1: WHEN is false (plan IS NULL) -> trigger does not fire -> allowed.
+    let t1 = dir.join("t1.sql");
+    std::fs::write(
+        &t1,
+        "INSERT INTO acct (id, plan, since) VALUES (1, NULL, NULL);\n",
+    )
+    .unwrap();
+    let (c1, o1) = elinvar(&["accepts", schema.to_str().unwrap(), t1.to_str().unwrap()]);
+    assert_eq!(
+        c1, 0,
+        "B58 INSERT with NULL plan (WHEN false) must be accepted: {o1}"
+    );
+
+    // Case 2: WHEN is true (plan = 4, since = 20) -> trigger logs history row -> allowed.
+    let t2 = dir.join("t2.sql");
+    std::fs::write(
+        &t2,
+        "INSERT INTO acct (id, plan, since) VALUES (1, 4, 20);\n",
+    )
+    .unwrap();
+    let (c2, o2) = elinvar(&["accepts", schema.to_str().unwrap(), t2.to_str().unwrap()]);
+    assert_eq!(
+        c2, 0,
+        "B58 INSERT with non-NULL plan (WHEN true) must be accepted: {o2}"
+    );
+
+    // Case 3: both in sequence -> allowed.
+    let t3 = dir.join("t3.sql");
+    std::fs::write(
+        &t3,
+        "INSERT INTO acct (id, plan, since) VALUES (1, NULL, NULL);\n\
+         INSERT INTO acct (id, plan, since) VALUES (2, 4, 20);\n",
+    )
+    .unwrap();
+    let (c3, o3) = elinvar(&["accepts", schema.to_str().unwrap(), t3.to_str().unwrap()]);
+    assert_eq!(c3, 0, "B58 sequence of both inserts must be accepted: {o3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w28_substr_like_and_ifnull_unique_index_are_read() {
+    let dir = temp_dir("w28_last_unread");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE doc (\n\
+           id INTEGER PRIMARY KEY,\n\
+           owner_id INTEGER REFERENCES owner(id),\n\
+           name TEXT NOT NULL CHECK (name LIKE '%_._%'),\n\
+           ym TEXT NOT NULL CHECK (substr(ym, 6) BETWEEN '01' AND '12'),\n\
+           version INTEGER NOT NULL\n\
+         );\n\
+         CREATE UNIQUE INDEX doc_owner_name_ver ON doc (ifnull(owner_id, 0), name, version);\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&["import", schema.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "W28 import failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped.is_empty(),
+        "W28 substr, LIKE, and ifnull unique index must all be read, got skipped: {skipped:?}"
+    );
+
+    // Verify `accepts` enforces LIKE, substr BETWEEN, and ifnull NULLS-NOT-DISTINCT uniqueness.
+    let ok = dir.join("ok.sql");
+    std::fs::write(
+        &ok,
+        "INSERT INTO doc VALUES (1, NULL, 'a.txt', '2026-05', 1);\n\
+         INSERT INTO doc VALUES (2, NULL, 'a.txt', '2026-12', 2);\n",
+    )
+    .unwrap();
+    let (c_ok, o_ok) = elinvar(&["accepts", schema.to_str().unwrap(), ok.to_str().unwrap()]);
+    assert_eq!(c_ok, 0, "W28 valid inserts must be accepted: {o_ok}");
+
+    let bad_like = dir.join("bad_like.sql");
+    std::fs::write(
+        &bad_like,
+        "INSERT INTO doc VALUES (1, NULL, 'nodot', '2026-05', 1);\n",
+    )
+    .unwrap();
+    let (c_bl, o_bl) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_like.to_str().unwrap(),
+    ]);
+    assert_eq!(c_bl, 1, "W28 LIKE violation must be refused: {o_bl}");
+
+    let bad_sub = dir.join("bad_sub.sql");
+    std::fs::write(
+        &bad_sub,
+        "INSERT INTO doc VALUES (1, NULL, 'a.txt', '2026-13', 1);\n",
+    )
+    .unwrap();
+    let (c_bs, o_bs) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_sub.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c_bs, 1,
+        "W28 substr BETWEEN violation must be refused: {o_bs}"
+    );
+
+    let bad_uniq = dir.join("bad_uniq.sql");
+    std::fs::write(
+        &bad_uniq,
+        "INSERT INTO doc VALUES (1, NULL, 'a.txt', '2026-05', 1);\n\
+         INSERT INTO doc VALUES (2, NULL, 'a.txt', '2026-06', 1);\n",
+    )
+    .unwrap();
+    let (c_bu, o_bu) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_uniq.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c_bu, 1,
+        "W28 duplicate NULL owner_id in ifnull unique index must be refused: {o_bu}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w27_holds_warnings_fast_on_large_temporal_schema_at_scope_3() {
+    let dir = temp_dir("w27_holds_scope3");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, born TEXT NOT NULL, age INTEGER CHECK (age BETWEEN 13 AND 18));\n\
+         CREATE TABLE accounts (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id), code TEXT CHECK (code GLOB '[A-Z][A-Z]'));\n\
+         CREATE TABLE items (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id));\n\
+         CREATE TABLE followers (id INTEGER PRIMARY KEY, follower_id INTEGER NOT NULL REFERENCES accounts(id), followed_id INTEGER NOT NULL REFERENCES accounts(id), started_at INTEGER NOT NULL);\n\
+         CREATE TABLE shares (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), sender_id INTEGER NOT NULL REFERENCES accounts(id), who INTEGER NOT NULL REFERENCES accounts(id), created_at INTEGER NOT NULL, ended INTEGER);\n\
+         CREATE TABLE t6 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES accounts(id), tag TEXT CHECK (tag = lower(tag)));\n\
+         CREATE TABLE t7 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t6(id));\n\
+         CREATE TABLE t8 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t7(id));\n\
+         CREATE TABLE t9 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t8(id));\n\
+         CREATE TABLE t10 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t9(id));\n\
+         CREATE TABLE t11 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t10(id));\n\
+         CREATE TABLE t12 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t11(id));\n\
+         CREATE TABLE t13 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t12(id));\n\
+         CREATE TABLE t14 (id INTEGER PRIMARY KEY, a INTEGER REFERENCES t13(id));\n\
+         CREATE TABLE visits (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id), on_date TEXT NOT NULL);\n\
+         CREATE TRIGGER visit_age BEFORE INSERT ON visits\n\
+         WHEN NEW.on_date < strftime('%Y-%m-%d', (SELECT p.born FROM people p WHERE p.id = NEW.person_id), '+16 years')\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n\
+         CREATE VIEW heard_shares AS\n\
+         SELECT s.item_id AS item_id, s.who AS listener_id\n\
+         FROM shares s\n\
+         JOIN followers f ON f.followed_id = s.sender_id AND f.follower_id = s.who\n\
+         WHERE s.ended IS NULL AND f.started_at <= s.created_at\n\
+         UNION ALL\n\
+         SELECT i.id, i.owner_id FROM items i;\n",
+    )
+    .unwrap();
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "fun manual_heard: set items_row -> accounts_row {\n\
+           { i: items_row, a: accounts_row |\n\
+             (some s: shares, f: followers |\n\
+               f.followed_id = s.sender_id and f.follower_id = s.who\n\
+               and no s.ended and ord_time_ord/lte[f.started_at, s.created_at]\n\
+               and i = s.item_id and a = s.who)\n\
+             or (some it: items | i = it and a = it.owner_id)\n\
+           }\n\
+         }\n\
+         assert ViewMatchesManual {\n\
+           always (heard_shares = manual_heard)\n\
+         }\n\
+         assert ViewImpliesManual {\n\
+           always (all i: items, a: accounts | (i -> a in heard_shares) implies (i -> a in manual_heard))\n\
+         }\n\
+         check ViewMatchesManual for 3\n\
+         check ViewImpliesManual for 3\n",
+    )
+    .unwrap();
+
+    for cmd in ["ViewMatchesManual", "ViewImpliesManual"] {
+        let t0 = std::time::Instant::now();
+        let (code, out) = elinvar(&[
+            "check",
+            schema.to_str().unwrap(),
+            cmd,
+            "--with",
+            promises.to_str().unwrap(),
+            "--from-any",
+            "--json",
+        ]);
+        let elapsed = t0.elapsed();
+        assert_eq!(code, 0, "W27 scope-3 check {cmd} failed: {out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["verdict"], "holds", "{out}");
+        assert!(
+            elapsed.as_secs() < 10,
+            "W27 scope-3 {cmd} took {elapsed:?}, expected < 10s"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

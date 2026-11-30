@@ -30,6 +30,29 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every tenth-pass item in `ISSUES.md` (`B56`-`B59`, `W27`, `W28`):
+  - `B56`: propagated the first arm's resolved column names (or explicit view column
+    list) positionally to later `UNION` / `UNION ALL` arms in `view_branches` so bare
+    later arms expand cleanly in triggers, queries, and outer views.
+  - `B57`: unified connected text/enum columns joined by composite foreign keys or
+    equality into one shared Alloy `enum` (union of declared `IN` lists, or shared
+    open domain when mixed with open text) while keeping each column's own `CHECK`
+    fact and per-column `enum_values` metadata.
+  - `B58`: fixed inverted `IsNull` / `Is` polarity in `expr_to_trigger_when` so
+    `AFTER` writing triggers with `WHEN NEW.col IS NOT NULL` (or `IS NOT OLD.col`)
+    fire in `accepts` and `fuzz` on the exact same rows as SQLite and the Alloy model.
+  - `B59`: allowed `INSERT INTO t VALUES (...)` without an explicit column list in
+    `accepts` by falling back to `SqlImport::table_columns` declaration order.
+  - `W27`: projected `holds_warnings` (`model.trivial_holds` to formula-only relations
+    in 1 step; `model.vacuous_premise` via `try_check_coi`), prevented double-wrapped
+    `always` in `split_and_forall`, handled conjunctions of `always` in
+    `try_check_single_state_relaxed`, and added an empty-tables fast witness for
+    static SQL schemas.
+  - `W28`: read `LIKE`, `substr(...) BETWEEN ... AND ...` / comparisons as W26 text
+    checks (with SQLite evaluation in `eval_sql_text_check` and sample synthesis for
+    `LIKE`), and read `ifnull(col, lit)` / `coalesce(col, lit)` columns in
+    `CREATE UNIQUE INDEX`.
+
 - 2026-11-30: closed the follow-up items in `ISSUES.md` (`B55`, `W27`):
   - `B55`: expanded `CREATE VIEW` and named `SELECT` views referenced in `FROM` and
     `JOIN` clauses across triggers, parameterized named queries, and other views

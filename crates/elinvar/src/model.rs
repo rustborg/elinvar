@@ -2648,18 +2648,26 @@ impl<'m> Command<'m> {
             }
         };
 
-        let coi_part = crate::coi::partition_coi(&bounds, &facts, &self.formula);
-        let triv_bounds = coi_part.as_ref().map_or(&bounds, |p| &p.coi_bounds);
-
         // 1. Rule-free holds: `!assertion` is UNSAT under bounds alone (no facts).
+        // W27: with no facts, only relations mentioned in `assertion` matter,
+        // and `!(always P)` for non-temporal `P` is SAT iff `!P` is SAT in 1 step.
+        let (triv_body, triv_single_step) = match self.formula.kind() {
+            elinvar_logic::FormulaKind::Temporal(elinvar_logic::TemporalOp::Always, inner)
+                if !inner.is_temporal() =>
+            {
+                (inner.not(), true)
+            }
+            _ => (self.formula.not(), !self.formula.is_temporal()),
+        };
+        let triv_proj = crate::coi::project_bounds_for_formula(&bounds, &triv_body);
+        let triv_bounds = triv_proj.as_ref().unwrap_or(&bounds);
         let mut triv_opts = self.effective_options(&Formula::truth());
+        if triv_single_step {
+            triv_opts.steps = 1;
+        }
         triv_opts.budget = cap(triv_opts.budget);
-        if let Ok(res) = run_with_solver(
-            triv_bounds,
-            &self.formula.not(),
-            &triv_opts,
-            &mut *make_solver,
-        ) && res.verdict == crate::solve::Verdict::None
+        if let Ok(res) = run_with_solver(triv_bounds, &triv_body, &triv_opts, &mut *make_solver)
+            && res.verdict == crate::solve::Verdict::None
         {
             out.push(
                 model_error(
@@ -2675,20 +2683,42 @@ impl<'m> Command<'m> {
 
         // 2. Vacuous premise: for `A implies B` (under optional `always` / `all`),
         //    check whether `A` can ever hold in any allowed case.
+        //    W27: `facts and eventually P` is UNSAT iff `facts => always (not P)`
+        //    holds, so reuse `try_check_coi` to drop unread tables and collapse
+        //    stutter-admitting transitions before falling back to full solving.
         if let Some(witness) = premise_witness(&self.formula) {
             let mut prem_opts = self.effective_options(&facts);
             prem_opts.budget = cap(prem_opts.budget);
-            let prem_part = crate::coi::partition_coi(&bounds, &facts, &witness);
-            let (p_bounds, p_facts) = prem_part
-                .as_ref()
-                .map_or((&bounds, &facts), |p| (&p.coi_bounds, &p.coi_facts));
-            if let Ok(res) = run_with_solver(
-                p_bounds,
-                &p_facts.and(&witness),
+            let neg_witness = match witness.kind() {
+                elinvar_logic::FormulaKind::Temporal(
+                    elinvar_logic::TemporalOp::Eventually,
+                    inner,
+                ) if !inner.is_temporal() => inner.not().always(),
+                _ => witness.not(),
+            };
+            let vacuous = match crate::coi::try_check_coi(
+                &bounds,
+                &facts,
+                &neg_witness,
                 &prem_opts,
                 &mut *make_solver,
-            ) && res.verdict == crate::solve::Verdict::None
-            {
+            ) {
+                Ok(Some(res)) => res.verdict == crate::solve::Verdict::Holds,
+                _ => {
+                    let prem_part = crate::coi::partition_coi(&bounds, &facts, &witness);
+                    let (p_bounds, p_facts) = prem_part
+                        .as_ref()
+                        .map_or((&bounds, &facts), |p| (&p.coi_bounds, &p.coi_facts));
+                    run_with_solver(
+                        p_bounds,
+                        &p_facts.and(&witness),
+                        &prem_opts,
+                        &mut *make_solver,
+                    )
+                    .is_ok_and(|res| res.verdict == crate::solve::Verdict::None)
+                }
+            };
+            if vacuous {
                 out.push(
                     model_error(
                         "model.vacuous_premise",

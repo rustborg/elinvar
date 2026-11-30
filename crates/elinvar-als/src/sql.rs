@@ -312,6 +312,30 @@ pub enum SqlTextCheckKind {
     Upper,
     /// `col = trim(col)`.
     Trim,
+    /// SQLite case-insensitive ASCII `col LIKE 'pattern'` (W28).
+    Like(String),
+    /// `substr(col, start[, len]) BETWEEN lo AND hi` (W28).
+    SubstrBetween {
+        /// 1-based SQLite start offset (negative counts from end).
+        start: i64,
+        /// Optional substring length.
+        len: Option<i64>,
+        /// Inclusive lower bound string.
+        lo: String,
+        /// Inclusive upper bound string.
+        hi: String,
+    },
+    /// `substr(col, start[, len]) OP value` (W28).
+    SubstrCmp {
+        /// 1-based SQLite start offset (negative counts from end).
+        start: i64,
+        /// Optional substring length.
+        len: Option<i64>,
+        /// Comparison operator (`"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`).
+        op: String,
+        /// String literal bound.
+        value: String,
+    },
 }
 
 /// One subset signature emitted for a simple SQL text-shape check (W26).
@@ -356,7 +380,100 @@ pub fn eval_sql_text_check(s: &str, kind: &SqlTextCheckKind) -> bool {
         SqlTextCheckKind::Lower => s == s.to_ascii_lowercase(),
         SqlTextCheckKind::Upper => s == s.to_ascii_uppercase(),
         SqlTextCheckKind::Trim => s == s.trim_matches(' '),
+        SqlTextCheckKind::Like(pat) => sqlite_like_match(pat, s),
+        SqlTextCheckKind::SubstrBetween { start, len, lo, hi } => {
+            let sub = sqlite_substr(s, *start, *len);
+            sub.as_str() >= lo.as_str() && sub.as_str() <= hi.as_str()
+        }
+        SqlTextCheckKind::SubstrCmp {
+            start,
+            len,
+            op,
+            value,
+        } => {
+            let sub = sqlite_substr(s, *start, *len);
+            match op.as_str() {
+                "=" => sub.as_str() == value.as_str(),
+                "!=" | "<>" => sub.as_str() != value.as_str(),
+                "<" => sub.as_str() < value.as_str(),
+                "<=" => sub.as_str() <= value.as_str(),
+                ">" => sub.as_str() > value.as_str(),
+                ">=" => sub.as_str() >= value.as_str(),
+                _ => false,
+            }
+        }
     }
+}
+
+/// SQLite `substr(s, start[, len])` semantics over Unicode scalar values (W28).
+fn sqlite_substr(s: &str, start: i64, len: Option<i64>) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len() as i64;
+    let mut p = if start > 0 {
+        start - 1
+    } else if start < 0 {
+        n + start
+    } else {
+        -1
+    };
+    let mut rem = len;
+    if let Some(l) = rem
+        && l < 0
+    {
+        p += l;
+        rem = Some(-l);
+    }
+    if p < 0 {
+        if let Some(l) = rem {
+            let adj = l + p;
+            if adj <= 0 {
+                return String::new();
+            }
+            rem = Some(adj);
+        }
+        p = 0;
+    }
+    if p >= n {
+        return String::new();
+    }
+    let start_idx = p as usize;
+    let end_idx = match rem {
+        Some(l) if l <= 0 => start_idx,
+        Some(l) => (start_idx.saturating_add(l as usize)).min(chars.len()),
+        None => chars.len(),
+    };
+    chars[start_idx..end_idx].iter().collect()
+}
+
+/// Iterative O(|pat| * |s|) SQLite `LIKE` matcher (ASCII case-insensitive,
+/// `%` matches any sequence, `_` matches any single character, W28).
+fn sqlite_like_match(pat: &str, s: &str) -> bool {
+    let pchars: Vec<char> = pat.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let schars: Vec<char> = s.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < schars.len() {
+        if pi < pchars.len() && (pchars[pi] == '_' || pchars[pi] == schars[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < pchars.len() && pchars[pi] == '%' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pchars.len() && pchars[pi] == '%' {
+        pi += 1;
+    }
+    pi == pchars.len()
 }
 
 /// Iterative O(|pat| * |s|) SQLite `GLOB` matcher supporting `*`, `?`, and
@@ -895,6 +1012,9 @@ struct ParsedUniqueIndex {
     name: String,
     table: String,
     cols: Vec<String>,
+    /// Columns wrapped in `ifnull(col, lit)` / `coalesce(col, lit)` (W28),
+    /// keyed by lowercased column name.
+    ifnull_fallbacks: BTreeMap<String, SqlLit>,
     filter: Option<SqlExpr>,
     place: Place,
     sql: String,
@@ -1096,6 +1216,7 @@ enum TextFnKind {
     Trim,
     Length,
     LengthTrim,
+    Substr { start: i64, len: Option<i64> },
 }
 
 #[derive(Clone, Debug)]
@@ -1836,6 +1957,7 @@ impl<'a> Parser<'a> {
                     if w.eq_ignore_ascii_case("IN")
                         || w.eq_ignore_ascii_case("BETWEEN")
                         || w.eq_ignore_ascii_case("GLOB")
+                        || w.eq_ignore_ascii_case("LIKE")
             ) {
             self.bump();
             true
@@ -1849,6 +1971,16 @@ impl<'a> Parser<'a> {
             return Some(SqlExpr::TextCheck {
                 col: Box::new(lhs),
                 kind: SqlTextCheckKind::Glob(pat),
+                negated: not_prefix,
+            });
+        }
+        if self.eat_kw("LIKE") {
+            let SqlLit::Str(pat) = self.parse_lit()? else {
+                return None;
+            };
+            return Some(SqlExpr::TextCheck {
+                col: Box::new(lhs),
+                kind: SqlTextCheckKind::Like(pat),
                 negated: not_prefix,
             });
         }
@@ -1905,6 +2037,27 @@ impl<'a> Parser<'a> {
                         trimmed: *f == TextFnKind::LengthTrim,
                         lo: *a,
                         hi: *b,
+                    },
+                    negated: not_prefix,
+                });
+            }
+            // W28: fold `substr(col, start[, len]) BETWEEN 'lo' AND 'hi'`.
+            if let (
+                SqlExpr::TextFn {
+                    func: TextFnKind::Substr { start, len },
+                    arg,
+                },
+                SqlExpr::Lit(SqlLit::Str(a)),
+                SqlExpr::Lit(SqlLit::Str(b)),
+            ) = (&lhs, &lo, &hi)
+            {
+                return Some(SqlExpr::TextCheck {
+                    col: arg.clone(),
+                    kind: SqlTextCheckKind::SubstrBetween {
+                        start: *start,
+                        len: *len,
+                        lo: a.clone(),
+                        hi: b.clone(),
                     },
                     negated: not_prefix,
                 });
@@ -2507,7 +2660,39 @@ impl<'a> Parser<'a> {
                         arg: Box::new(arg),
                     });
                 }
-                // Reject unsupported function calls like `substr(...)` before advancing
+                // W28: `substr(col, start[, len])` / `substring(col, start[, len])`.
+                if matches!(upper.as_str(), "SUBSTR" | "SUBSTRING")
+                    && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(")
+                {
+                    let saved = self.pos;
+                    self.bump();
+                    let _ = self.eat_sym("(");
+                    if let Some(arg) = self.parse_expr()
+                        && self.eat_sym(",")
+                        && let Some(SqlLit::Num(start)) = self.parse_lit()
+                    {
+                        let len = if self.eat_sym(",") {
+                            match self.parse_lit() {
+                                Some(SqlLit::Num(l)) => Some(l),
+                                _ => {
+                                    self.pos = saved;
+                                    return None;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if self.eat_sym(")") {
+                            return Some(SqlExpr::TextFn {
+                                func: TextFnKind::Substr { start, len },
+                                arg: Box::new(arg),
+                            });
+                        }
+                    }
+                    self.pos = saved;
+                    return None;
+                }
+                // Reject unsupported function calls before advancing
                 // so `furthest_pos` points at the function name.
                 if matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "(") {
                     return None;
@@ -3101,13 +3286,32 @@ impl<'a> Parser<'a> {
             ));
         }
         let mut cols = Vec::new();
+        let mut ifnull_fallbacks = BTreeMap::new();
         let mut expr_index = false;
         while !self.is_sym(")") && self.pos < self.toks.len() {
             if let Ok(col) = self.word() {
                 if self.is_sym("(") {
-                    // Functional index like `lower(email)`.
-                    expr_index = true;
-                    self.skip_parens();
+                    // W28: support `ifnull(col, lit)` / `coalesce(col, lit)` in unique indexes.
+                    if col.eq_ignore_ascii_case("IFNULL") || col.eq_ignore_ascii_case("COALESCE") {
+                        let saved = self.pos;
+                        let _ = self.eat_sym("(");
+                        if let Ok(inner_col) = self.word()
+                            && self.eat_sym(",")
+                            && let Some(lit) = self.parse_lit()
+                            && self.eat_sym(")")
+                        {
+                            ifnull_fallbacks.insert(inner_col.to_ascii_lowercase(), lit);
+                            cols.push(inner_col);
+                        } else {
+                            self.pos = saved;
+                            expr_index = true;
+                            self.skip_parens();
+                        }
+                    } else {
+                        // Other functional index like `lower(email)`.
+                        expr_index = true;
+                        self.skip_parens();
+                    }
                 } else {
                     cols.push(col);
                 }
@@ -3161,6 +3365,7 @@ impl<'a> Parser<'a> {
             name,
             table,
             cols,
+            ifnull_fallbacks,
             filter,
             place,
             sql,
@@ -7737,13 +7942,23 @@ fn expand_views_in_schema(
             return None;
         }
         let mut out = Vec::with_capacity(raw_branches.len());
-        for vs in raw_branches {
+        let mut first_names: Vec<String> = Vec::new();
+        for (branch_idx, vs) in raw_branches.into_iter().enumerate() {
+            // B56: In SQL, a compound SELECT (`UNION` / `UNION ALL`) takes its
+            // output column names from the explicit view column list if given,
+            // otherwise from the first arm. Later arms inherit those names
+            // positionally even when they omit `AS` aliases.
+            let effective_names: &[String] = if branch_idx == 0 {
+                col_names
+            } else {
+                &first_names
+            };
             let cols = match &vs.proj {
                 SqlViewProj::Exprs(items) => items
                     .iter()
                     .enumerate()
                     .map(|(idx, (e, alias))| {
-                        let out_name = col_names
+                        let out_name = effective_names
                             .get(idx)
                             .cloned()
                             .or_else(|| alias.clone())
@@ -7756,9 +7971,12 @@ fn expand_views_in_schema(
                     })
                     .collect(),
                 SqlViewProj::Star(qual) => {
-                    star_cols_for_from(&vs.from, qual, col_names, table_cols)?
+                    star_cols_for_from(&vs.from, qual, effective_names, table_cols)?
                 }
             };
+            if branch_idx == 0 {
+                first_names = cols.iter().map(|(_, n)| n.clone()).collect();
+            }
             let sel = SqlSelect {
                 proj: SqlSelectProj::Any,
                 from: vs.from.clone(),
@@ -8739,12 +8957,23 @@ fn import_sql_with_peer(
             }
         }
         for idx in &raw_indexes {
-            if let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase())
-                && let Some(filter) = &idx.filter
-            {
-                let mut quals = BTreeMap::new();
-                quals.insert(raw_tables[ti].name.to_ascii_lowercase(), ti);
-                scanner.scan_expr(filter, Some(ti), &quals);
+            if let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase()) {
+                for (cname, lit) in &idx.ifnull_fallbacks {
+                    if let SqlLit::Str(s) = lit
+                        && let Some(&ci) = col_maps[ti].get(cname)
+                    {
+                        scanner
+                            .str_lits
+                            .entry((ti, ci))
+                            .or_default()
+                            .insert(s.clone());
+                    }
+                }
+                if let Some(filter) = &idx.filter {
+                    let mut quals = BTreeMap::new();
+                    quals.insert(raw_tables[ti].name.to_ascii_lowercase(), ti);
+                    scanner.scan_expr(filter, Some(ti), &quals);
+                }
             }
         }
         for tr in &raw_triggers {
@@ -8896,9 +9125,10 @@ fn import_sql_with_peer(
         vec![String::new(); table_alloy_names.len()]
     };
 
-    // Determine ordered groups (N7) and shared domain sig names.
+    // Determine ordered groups (N7), shared enum sigs (B57), and shared domain sig names.
     let mut ordered_groups: Vec<OrderedGroup> = Vec::new();
     let mut col_ordered: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut shared_enum_root: BTreeMap<(usize, usize), (String, Vec<String>)> = BTreeMap::new();
     let mut shared_domain_root: BTreeMap<(usize, usize), (String, BTreeSet<String>)> =
         BTreeMap::new();
 
@@ -8939,30 +9169,59 @@ fn import_sql_with_peer(
             }
             continue;
         }
-        let all_domain = members.iter().all(|&(ti, ci)| {
+        let all_text_or_ts = members.iter().all(|&(ti, ci)| {
             matches!(
                 raw_tables[ti].columns[ci].base,
                 BaseColKind::Domain | BaseColKind::Timestamp
             ) && !single_fks.contains_key(&(ti, ci))
-                && !enum_vals.contains_key(&(ti, ci))
         });
-        if all_domain && members.len() > 1 {
-            let (rti, rci) = *root;
-            let sig_name = alloc_unique(
-                &format!(
-                    "{}_{}_val",
-                    table_alloy_names[rti],
-                    sanitize_ident(&raw_tables[rti].columns[rci].name)
-                ),
-                &mut used_top,
-            );
-            let mut lits = BTreeSet::new();
-            for m in members {
-                if let Some(s) = str_lits.get(m) {
-                    lits.extend(s.iter().cloned());
+        if all_text_or_ts && members.len() > 1 {
+            let all_enum = members.iter().all(|m| enum_vals.contains_key(m));
+            if all_enum {
+                // B57: text columns with closed `IN` lists joined by a composite FK
+                // or equality share one enum (the union of their value lists), while
+                // each column's own `CHECK (col IN (...))` stays a fact.
+                let (rti, rci) = *root;
+                let sig_name = alloc_unique(
+                    &format!(
+                        "{}_{}_enum",
+                        table_alloy_names[rti],
+                        sanitize_ident(&raw_tables[rti].columns[rci].name)
+                    ),
+                    &mut used_top,
+                );
+                let mut vals = Vec::new();
+                for m in members {
+                    if let Some(vs) = enum_vals.get(m) {
+                        for v in vs {
+                            if !vals.contains(v) {
+                                vals.push(v.clone());
+                            }
+                        }
+                    }
                 }
+                shared_enum_root.insert(*root, (sig_name, vals));
+            } else {
+                let (rti, rci) = *root;
+                let sig_name = alloc_unique(
+                    &format!(
+                        "{}_{}_val",
+                        table_alloy_names[rti],
+                        sanitize_ident(&raw_tables[rti].columns[rci].name)
+                    ),
+                    &mut used_top,
+                );
+                let mut lits = BTreeSet::new();
+                for m in members {
+                    if let Some(vs) = enum_vals.get(m) {
+                        lits.extend(vs.iter().cloned());
+                    }
+                    if let Some(s) = str_lits.get(m) {
+                        lits.extend(s.iter().cloned());
+                    }
+                }
+                shared_domain_root.insert(*root, (sig_name, lits));
             }
-            shared_domain_root.insert(*root, (sig_name, lits));
         }
     }
 
@@ -8996,8 +9255,22 @@ fn import_sql_with_peer(
     // reserved words, or sibling columns in the same table) and column kinds.
     let mut enums_to_emit: Vec<(String, Vec<String>)> = Vec::new();
     let mut domains_to_emit: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut shared_enum_map: BTreeMap<(usize, usize), (String, BTreeMap<String, String>)> =
+        BTreeMap::new();
     let mut shared_domain_lit_names: BTreeMap<(usize, usize), BTreeMap<String, String>> =
         BTreeMap::new();
+
+    for (root, (sig_name, vals)) in &shared_enum_root {
+        let mut map = BTreeMap::new();
+        let mut evs = Vec::new();
+        for v in vals {
+            let ev = alloc_unique(&format!("{sig_name}_{}", sanitize_ident(v)), &mut used_top);
+            map.insert(v.clone(), ev.clone());
+            evs.push(ev);
+        }
+        enums_to_emit.push((sig_name.clone(), evs));
+        shared_enum_map.insert(*root, (sig_name.clone(), map));
+    }
 
     for (root, (sig_name, lits)) in &shared_domain_root {
         let mut lit_map = BTreeMap::new();
@@ -9035,6 +9308,20 @@ fn import_sql_with_peer(
                 }
             } else if let Some(&gid) = col_ordered.get(&(ti, ci)) {
                 ResolvedKind::Ordered(gid)
+            } else if let Some((sig_name, map)) = shared_enum_map.get(&uf.find((ti, ci))) {
+                ResolvedKind::Enum {
+                    sig_name: sig_name.clone(),
+                    values: map.clone(),
+                }
+            } else if let Some((sig_name, _)) = shared_domain_root.get(&uf.find((ti, ci))) {
+                let root = uf.find((ti, ci));
+                ResolvedKind::Domain {
+                    sig_name: sig_name.clone(),
+                    literals: shared_domain_lit_names
+                        .get(&root)
+                        .cloned()
+                        .unwrap_or_default(),
+                }
             } else if let Some(vals) = enum_vals.get(&(ti, ci)) {
                 let sig_name = alloc_unique(&format!("{tid}_{cid}_enum"), &mut used_top);
                 let mut map = BTreeMap::new();
@@ -9424,6 +9711,34 @@ fn import_sql_with_peer(
             let c = &t.columns[ci];
             if c.not_null {
                 conds.push(format!("a.{} = b.{}", c.alloy_name, c.alloy_name));
+            } else if let Some(fb) = idx.ifnull_fallbacks.get(&c.sql_name.to_ascii_lowercase()) {
+                // W28: `ifnull(col, lit)` / `coalesce(col, lit)` treats two NULLs
+                // as equal (`a.c = b.c` holds when both are empty in Alloy), and
+                // also matches NULL against the fallback literal when representable.
+                let ca = &c.alloy_name;
+                match (&c.kind, fb) {
+                    (ResolvedKind::Int, SqlLit::Num(n)) => {
+                        all_int_lits.push(*n);
+                        conds.push(format!(
+                            "(a.{ca} = b.{ca} or (no a.{ca} and some b.{ca} and int[b.{ca}] = {n}) or (some a.{ca} and int[a.{ca}] = {n} and no b.{ca}))"
+                        ));
+                    }
+                    (ResolvedKind::Enum { values, .. }, SqlLit::Str(s))
+                    | (
+                        ResolvedKind::Domain {
+                            literals: values, ..
+                        },
+                        SqlLit::Str(s),
+                    ) if values.contains_key(s) => {
+                        let ev = &values[s];
+                        conds.push(format!(
+                            "(a.{ca} = b.{ca} or (no a.{ca} and b.{ca} = {ev}) or (a.{ca} = {ev} and no b.{ca}))"
+                        ));
+                    }
+                    _ => {
+                        conds.push(format!("a.{ca} = b.{ca}"));
+                    }
+                }
             } else {
                 conds.push(format!(
                     "some a.{} and a.{} = b.{}",
@@ -9949,12 +10264,18 @@ fn import_sql_with_peer(
         }
     }
 
-    // B31: expose closed enum value lists (`CHECK (col IN (...))`).
+    // B31, B57: expose each column's own closed enum value list (`CHECK (col IN (...))`),
+    // even when multiple enum columns share a unified Alloy enum signature.
     let mut enum_values: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for t in &resolved_tables {
+    for (ti, t) in resolved_tables.iter().enumerate() {
         let t_low = t.sql_name.to_ascii_lowercase();
-        for c in &t.columns {
-            if let ResolvedKind::Enum { values, .. } = &c.kind {
+        for (ci, c) in t.columns.iter().enumerate() {
+            if let Some(vals) = enum_vals.get(&(ti, ci)) {
+                let mut sorted: Vec<String> = vals.clone();
+                sorted.sort();
+                sorted.dedup();
+                enum_values.insert((t_low.clone(), c.sql_name.to_ascii_lowercase()), sorted);
+            } else if let ResolvedKind::Enum { values, .. } = &c.kind {
                 enum_values.insert(
                     (t_low.clone(), c.sql_name.to_ascii_lowercase()),
                     values.keys().cloned().collect(),
@@ -11092,8 +11413,11 @@ fn expr_to_trigger_when(e: &SqlExpr, default_always: bool) -> SqlTriggerWhen {
             }
             fallback
         }
-        SqlExpr::Is(a, b, negated) => {
-            if *negated
+        SqlExpr::Is(a, b, is_pos) => {
+            // B58: `SqlExpr::Is(_, _, is_pos)` has `is_pos = true` for `IS` and
+            // `false` for `IS NOT`.
+            let negated = !*is_pos;
+            if negated
                 && let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
                     (a.as_ref(), b.as_ref())
                 && na.eq_ignore_ascii_case(nb)
@@ -11109,7 +11433,7 @@ fn expr_to_trigger_when(e: &SqlExpr, default_always: bool) -> SqlTriggerWhen {
             if let (Some(lhs), Some(rhs)) = (expr_to_trigger_value(a), expr_to_trigger_value(b)) {
                 return SqlTriggerWhen::Cmp {
                     lhs,
-                    op: if *negated {
+                    op: if negated {
                         "IS NOT".to_string()
                     } else {
                         "IS".to_string()
@@ -11119,21 +11443,23 @@ fn expr_to_trigger_when(e: &SqlExpr, default_always: bool) -> SqlTriggerWhen {
             }
             fallback
         }
-        SqlExpr::IsNull(a, negated) => {
+        SqlExpr::IsNull(a, is_null) => {
+            // B58: `SqlExpr::IsNull(_, is_null)` has `is_null = true` for
+            // `IS NULL` and `false` for `IS NOT NULL`.
             if let SqlExpr::Col { qual, name } = a.as_ref() {
                 let qlow = qual.as_deref().map(str::to_ascii_lowercase);
                 let cname = name.to_ascii_lowercase();
                 if qlow.as_deref() == Some("old") {
-                    return if *negated {
-                        SqlTriggerWhen::OldIsNotNull(cname)
-                    } else {
+                    return if *is_null {
                         SqlTriggerWhen::OldIsNull(cname)
+                    } else {
+                        SqlTriggerWhen::OldIsNotNull(cname)
                     };
                 }
-                return if *negated {
-                    SqlTriggerWhen::NewIsNotNull(cname)
-                } else {
+                return if *is_null {
                     SqlTriggerWhen::NewIsNull(cname)
+                } else {
+                    SqlTriggerWhen::NewIsNotNull(cname)
                 };
             }
             fallback
@@ -11511,6 +11837,7 @@ fn extract_table_shape_samples(
     #[derive(Default)]
     struct ColShape {
         glob: Option<String>,
+        like: Option<String>,
         lower: bool,
         upper: bool,
         min_len: Option<usize>,
@@ -11521,13 +11848,21 @@ fn extract_table_shape_samples(
         let s_low = s.to_ascii_lowercase();
         for &col in col_names {
             let clow = col.to_ascii_lowercase();
-            // 1. `col GLOB 'pattern'`
+            // 1. `col GLOB 'pattern'` and `col LIKE 'pattern'`
             let glob_needle = format!("{clow} glob '");
             if let Some(pos) = s_low.find(&glob_needle) {
                 let start = pos + glob_needle.len();
                 if let Some(end_rel) = s[start..].find('\'') {
                     let pat = s[start..start + end_rel].to_string();
                     shapes.entry(clow.clone()).or_default().glob = Some(pat);
+                }
+            }
+            let like_needle = format!("{clow} like '");
+            if let Some(pos) = s_low.find(&like_needle) {
+                let start = pos + like_needle.len();
+                if let Some(end_rel) = s[start..].find('\'') {
+                    let pat = s[start..start + end_rel].to_string();
+                    shapes.entry(clow.clone()).or_default().like = Some(pat);
                 }
             }
             // 2. `col = lower(col)` or `lower(col) = col`
@@ -11583,6 +11918,33 @@ fn extract_table_shape_samples(
         let mut samples = Vec::new();
         if let Some(pat) = &sh.glob {
             samples = synthesize_glob_samples(pat, 8);
+        } else if let Some(pat) = &sh.like {
+            for i in 0..8usize {
+                let ch = if sh.upper && !sh.lower {
+                    (b'A' + (i as u8 % 26)) as char
+                } else {
+                    (b'a' + (i as u8 % 26)) as char
+                };
+                let mut v = String::new();
+                for pc in pat.chars() {
+                    match pc {
+                        '%' => {}
+                        '_' => v.push(ch),
+                        other => v.push(other),
+                    }
+                }
+                if v.is_empty() {
+                    v.push(ch);
+                }
+                if sh.lower {
+                    v = v.to_ascii_lowercase();
+                } else if sh.upper {
+                    v = v.to_ascii_uppercase();
+                }
+                if !samples.contains(&v) {
+                    samples.push(v);
+                }
+            }
         }
         if samples.is_empty() {
             let target_len = match (sh.min_len, sh.max_len) {
@@ -12562,6 +12924,38 @@ fn fold_text_check_cmp(lhs: &SqlExpr, op: &str, rhs: &SqlExpr) -> Option<SqlExpr
                 negated: op != "=",
             })
         }
+        (
+            SqlExpr::TextFn {
+                func: TextFnKind::Substr { start, len },
+                arg,
+            },
+            SqlExpr::Lit(SqlLit::Str(s)),
+        ) => Some(SqlExpr::TextCheck {
+            col: arg.clone(),
+            kind: SqlTextCheckKind::SubstrCmp {
+                start: *start,
+                len: *len,
+                op: norm_op(op),
+                value: s.clone(),
+            },
+            negated: false,
+        }),
+        (
+            SqlExpr::Lit(SqlLit::Str(s)),
+            SqlExpr::TextFn {
+                func: TextFnKind::Substr { start, len },
+                arg,
+            },
+        ) => Some(SqlExpr::TextCheck {
+            col: arg.clone(),
+            kind: SqlTextCheckKind::SubstrCmp {
+                start: *start,
+                len: *len,
+                op: flip(op).to_string(),
+                value: s.clone(),
+            },
+            negated: false,
+        }),
         _ => None,
     }
 }
