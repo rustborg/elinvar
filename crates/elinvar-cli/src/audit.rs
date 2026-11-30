@@ -1006,6 +1006,25 @@ fn evaluate_dump_on_model(
         }
     }
 
+    // B61: expand ordered integer domains with `v + delta` for every `SqlOrdFn` shift.
+    for sh in &imp.ord_shifts {
+        let base_ints: Vec<i64> = ordered_vals
+            .get(&sh.ordered_sig)
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|v| match v {
+                        DumpVal::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entry = ordered_vals.entry(sh.ordered_sig.clone()).or_default();
+        for n in base_ints {
+            entry.insert(DumpVal::Int(n.saturating_add(sh.delta)));
+        }
+    }
+
     // Allocate ordered atoms in natural sorted order (`DumpVal` derives Ord so Ints sort numerically and Strs sort lexicographically!).
     let mut ordered_atom_map: BTreeMap<(String, DumpVal), String> = BTreeMap::new();
     let mut ordered_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1205,7 +1224,10 @@ fn evaluate_dump_on_model(
                 && singleton_atoms.contains_key("SqlDateFn")
                 && (rel.arity() == 3 || rel.arity() == 4)
                 && (short.starts_with("to_date_") || short.starts_with("add_"));
-            if !is_date_fn_rel {
+            let is_ord_fn_rel = singleton_atoms.contains_key("SqlOrdFn")
+                && rel.arity() == 3
+                && imp.ord_shifts.iter().any(|s| s.field == short);
+            if !is_date_fn_rel && !is_ord_fn_rel {
                 let ts = u.tuple_set(rel.arity(), &[]).map_err(|e| e.message)?;
                 fixed.set(rel, ts).map_err(|e| e.message)?;
             }
@@ -1235,6 +1257,20 @@ fn evaluate_dump_on_model(
             date_atoms,
             &ordered_int_pairs,
             &int_atom_pairs,
+        )?;
+    }
+
+    // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic.
+    if !imp.ord_shifts.is_empty()
+        && let Some(fn_atom) = singleton_atoms.get("SqlOrdFn")
+    {
+        crate::dates::populate_sql_ord_fn(
+            &mut fixed,
+            &u,
+            &relations,
+            fn_atom,
+            &imp.ord_shifts,
+            &ordered_int_pairs,
         )?;
     }
 

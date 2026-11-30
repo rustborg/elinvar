@@ -30,6 +30,13 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed `B61` in `ISSUES.md`:
+  - `B61`: read constant integer offsets on ordered columns (`col + N` / `col - N`,
+    including `CHECK (remove_after BETWEEN asked_at AND asked_at + 2419200)`) as
+    monotone shift functions on `SqlOrdFn` (`fact SqlOrdFn_monotone`, with closed-form
+    non-vacuity witness in `coi.rs`) and populated exact 64-bit integer shifts in
+    `accepts`, `fuzz`, and `audit` (`populate_sql_ord_fn`).
+
 - 2026-11-30: closed every eleventh-pass item in `ISSUES.md` (`B60`, `W27`):
   - `B60`: excluded W26 text-check subset signatures (`meta.text_checks` /
     `imp.text_checks`) from `singleton_rel_names` and `sig_children` in `accepts`,

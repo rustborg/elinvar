@@ -205,6 +205,9 @@ pub(crate) fn detect_date_sig_from_relations(
     relations: &[Relation],
     field_range_sig: &BTreeMap<String, String>,
 ) -> Option<String> {
+    if !relations.iter().any(|r| r.name() == "SqlDateFn") {
+        return None;
+    }
     for rel in relations {
         let name = rel.name();
         let short = name.rsplit('.').next().unwrap_or(name);
@@ -472,6 +475,62 @@ pub(crate) fn populate_sql_date_fn(
             let ts = u.tuple_set(4, &refs).map_err(|e| e.message)?;
             fixed.set(rel, ts).map_err(|e| e.message)?;
         }
+    }
+    Ok(())
+}
+
+/// Populates `SqlOrdFn` constant-offset shift relations (`add_<sig>_pos_<N>` /
+/// `add_<sig>_neg_<N>`) with exact 64-bit integer addition/subtraction (B61).
+pub(crate) fn populate_sql_ord_fn(
+    fixed: &mut elinvar::logic::Instance,
+    u: &elinvar::logic::Universe,
+    relations: &[elinvar::logic::Relation],
+    fn_atom: &str,
+    ord_shifts: &[elinvar_als::SqlOrdShift],
+    ord_int_values: &BTreeMap<String, Vec<(String, i64)>>,
+) -> Result<(), String> {
+    for sh in ord_shifts {
+        let Some(rel) = relations.iter().find(|r| {
+            !r.is_changing()
+                && r.arity() == 3
+                && r.name().rsplit('.').next() == Some(sh.field.as_str())
+        }) else {
+            continue;
+        };
+        let Some(pairs) = ord_int_values.get(&sh.ordered_sig) else {
+            continue;
+        };
+        if pairs.is_empty() {
+            continue;
+        }
+        let mut triples: Vec<(String, String, String)> = Vec::with_capacity(pairs.len());
+        for (atom, v) in pairs {
+            let target = v.saturating_add(sh.delta);
+            let target_atom = if sh.delta > 0 {
+                pairs
+                    .iter()
+                    .find(|(_, tv)| *tv >= target)
+                    .or_else(|| pairs.last())
+                    .map(|(ta, _)| ta.clone())
+                    .expect("non-empty pairs")
+            } else {
+                pairs
+                    .iter()
+                    .rev()
+                    .find(|(_, tv)| *tv <= target)
+                    .or_else(|| pairs.first())
+                    .map(|(ta, _)| ta.clone())
+                    .expect("non-empty pairs")
+            };
+            triples.push((fn_atom.to_string(), atom.clone(), target_atom));
+        }
+        let slices: Vec<[&str; 3]> = triples
+            .iter()
+            .map(|(a, b, c)| [a.as_str(), b.as_str(), c.as_str()])
+            .collect();
+        let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
+        let ts = u.tuple_set(3, &refs).map_err(|e| e.message)?;
+        fixed.set(rel, ts).map_err(|e| e.message)?;
     }
     Ok(())
 }

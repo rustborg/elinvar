@@ -1425,6 +1425,7 @@ struct SqlAcceptsMeta {
     before_update_of_triggers: Vec<elinvar_als::SqlBeforeUpdateOfTrigger>,
     date_format: Option<String>,
     date_shifts: Vec<elinvar_als::SqlDateShift>,
+    ord_shifts: Vec<elinvar_als::SqlOrdShift>,
     text_checks: Vec<elinvar_als::SqlTextCheck>,
     /// Ordered lowercased SQL column names per lowercased table name (B59).
     table_columns: std::collections::BTreeMap<String, Vec<String>>,
@@ -1483,6 +1484,7 @@ pub(crate) fn compile_sql_for_fuzz(
         before_update_of_triggers: imp.before_update_of_triggers.clone(),
         date_format: imp.date_format.clone(),
         date_shifts: imp.date_shifts.clone(),
+        ord_shifts: imp.ord_shifts.clone(),
         text_checks: imp.text_checks.clone(),
         table_columns,
         unread_rules: imp.skipped.len(),
@@ -1569,6 +1571,7 @@ fn accepts_with_modules(
             before_update_of_triggers: imp.before_update_of_triggers,
             date_format: imp.date_format,
             date_shifts: imp.date_shifts,
+            ord_shifts: imp.ord_shifts,
             text_checks: imp.text_checks,
             table_columns,
             unread_rules: imp.skipped.len(),
@@ -3466,6 +3469,25 @@ fn evaluate_sql_script(
         }
     }
 
+    // B61: expand ordered integer domains with `v + delta` for every `SqlOrdFn` shift.
+    for sh in &meta.ord_shifts {
+        let base_ints: Vec<i64> = ordered_vals
+            .get(&sh.ordered_sig)
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|v| match v {
+                        DmlVal::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entry = ordered_vals.entry(sh.ordered_sig.clone()).or_default();
+        for n in base_ints {
+            entry.insert(DmlVal::Int(n.saturating_add(sh.delta)));
+        }
+    }
+
     // Ensure every ordered sig has at least one atom so `first` is well-defined if empty.
     for osig in ordered_aliases.keys() {
         let entry = ordered_vals.entry(osig.clone()).or_default();
@@ -3690,7 +3712,10 @@ fn evaluate_sql_script(
                 && singleton_atoms.contains_key("SqlDateFn")
                 && (rel.arity() == 3 || rel.arity() == 4)
                 && (short.starts_with("to_date_") || short.starts_with("add_"));
-            if !is_date_fn_rel {
+            let is_ord_fn_rel = singleton_atoms.contains_key("SqlOrdFn")
+                && rel.arity() == 3
+                && meta.ord_shifts.iter().any(|s| s.field == short);
+            if !is_date_fn_rel && !is_ord_fn_rel {
                 let ts = u
                     .tuple_set(rel.arity(), &[])
                     .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
@@ -3724,6 +3749,21 @@ fn evaluate_sql_script(
             date_atoms,
             &ordered_int_pairs,
             &int_atom_pairs,
+        )
+        .map_err(SqlScriptEvalError::Parse)?;
+    }
+
+    // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic.
+    if !meta.ord_shifts.is_empty()
+        && let Some(fn_atom) = singleton_atoms.get("SqlOrdFn")
+    {
+        crate::dates::populate_sql_ord_fn(
+            &mut fixed,
+            &u,
+            &relations,
+            fn_atom,
+            &meta.ord_shifts,
+            &ordered_int_pairs,
         )
         .map_err(SqlScriptEvalError::Parse)?;
     }

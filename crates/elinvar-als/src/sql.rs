@@ -281,6 +281,18 @@ pub struct SqlDateShift {
     pub unit: String,
 }
 
+/// Metadata for one constant-offset shift field on `SqlOrdFn` (B61).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlOrdShift {
+    /// Field name on `SqlOrdFn` (for example `"add_time_ord_pos_2419200"`).
+    pub field: String,
+    /// Ordered Alloy signature name (for example `"time_ord"`).
+    pub ordered_sig: String,
+    /// Signed integer offset added to the ordered column (`+2419200` or `-3600`).
+    pub delta: i64,
+}
+
 /// Simple text-shape predicate read from SQL `CHECK` constraints (W26).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -661,6 +673,8 @@ pub struct SqlImport {
     pub date_format: Option<String>,
     /// Shift fields emitted on `SqlDateFn` with their real calendar units/amounts (B48, N30).
     pub date_shifts: Vec<SqlDateShift>,
+    /// Constant-offset shift fields emitted on `SqlOrdFn` for ordered columns (B61).
+    pub ord_shifts: Vec<SqlOrdShift>,
     /// Minimum `Int` bitwidth needed to represent every integer literal in the
     /// schema without wrapping (at least 4, B53).
     pub bitwidth: u32,
@@ -2126,12 +2140,31 @@ impl<'a> Parser<'a> {
 
     fn parse_add(&mut self) -> Option<SqlExpr> {
         let first = self.parse_primary()?;
-        if !self.is_sym("+") {
+        if !self.is_sym("+") && !self.is_sym("-") {
             return Some(first);
         }
         let mut terms = vec![first];
-        while self.eat_sym("+") {
-            terms.push(self.parse_primary()?);
+        loop {
+            if self.eat_sym("+") {
+                terms.push(self.parse_primary()?);
+            } else if self.is_sym("-") {
+                // B61: support `col - N` as `col + (-N)`.
+                let saved = self.pos;
+                self.bump();
+                if let Some(SqlExpr::Lit(SqlLit::Num(n))) = self.parse_primary()
+                    && let Some(neg) = n.checked_neg()
+                {
+                    terms.push(SqlExpr::Lit(SqlLit::Num(neg)));
+                } else {
+                    self.pos = saved;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if terms.len() == 1 {
+            return terms.pop();
         }
         Some(SqlExpr::Add(terms))
     }
@@ -5098,6 +5131,8 @@ struct EmitCtx<'a> {
     date_maps: BTreeSet<String>,
     /// Shift kinds applied to dates: key -> `(constant amount if fixed, unit)` (B48, N30).
     date_shifts: BTreeMap<String, (Option<i64>, String)>,
+    /// Constant-offset shifts on ordered columns: `field -> (ordered_gid, delta)` (B61).
+    ord_shifts: BTreeMap<String, (usize, i64)>,
     /// Default row binding for unqualified column names (e.g. `this` or subquery row).
     default: Option<RowBinding>,
     /// Default derived-table alias for unqualified column names when the sole `FROM` item is a subquery/view (B55).
@@ -5145,6 +5180,7 @@ impl<'a> EmitCtx<'a> {
             date_format: None,
             date_maps: BTreeSet::new(),
             date_shifts: BTreeMap::new(),
+            ord_shifts: BTreeMap::new(),
             default: Some(binding),
             default_derived_alias: None,
             quals,
@@ -5225,6 +5261,9 @@ impl<'a> EmitCtx<'a> {
             self.date_shifts
                 .entry(k.clone())
                 .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &sub.ord_shifts {
+            self.ord_shifts.entry(k.clone()).or_insert(*v);
         }
     }
 
@@ -6050,6 +6089,7 @@ impl<'a> EmitCtx<'a> {
             date_format: None,
             date_maps: BTreeSet::new(),
             date_shifts: BTreeMap::new(),
+            ord_shifts: BTreeMap::new(),
             default,
             default_derived_alias,
             quals: sub_quals,
@@ -6077,6 +6117,9 @@ impl<'a> EmitCtx<'a> {
             self.date_shifts
                 .entry(k.clone())
                 .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &sub_ctx.ord_shifts {
+            self.ord_shifts.entry(k.clone()).or_insert(*v);
         }
         Ok((decls, cond, sub_ctx))
     }
@@ -6544,6 +6587,59 @@ impl<'a> EmitCtx<'a> {
                 (AlloyF::False, AlloyF::True)
             };
             return Ok((AlloyF::True, AlloyF::True, ct, cf));
+        }
+
+        // B61: ordered column +/- constant integer offset (`remove_after <= asked_at + 2419200`).
+        let a_shift = extract_col_plus_const(a);
+        let b_shift = extract_col_plus_const(b);
+        if a_shift.is_some() || b_shift.is_some() {
+            let lhs_part = match a_shift {
+                Some((c, d)) => Some((c, d)),
+                None if matches!(a, SqlExpr::Col { .. }) => Some((a, 0)),
+                None => None,
+            };
+            let rhs_part = match b_shift {
+                Some((c, d)) => Some((c, d)),
+                None if matches!(b, SqlExpr::Col { .. }) => Some((b, 0)),
+                None => None,
+            };
+            if let (
+                Some((SqlExpr::Col { qual: qa, name: na }, da)),
+                Some((SqlExpr::Col { qual: qb, name: nb }, db)),
+            ) = (lhs_part, rhs_part)
+            {
+                let cra = self.resolve_col(qa, na)?;
+                let crb = self.resolve_col(qb, nb)?;
+                let nna = cra.binding.col_nonnull(self.tables, cra.col_idx);
+                let nnb = crb.binding.col_nonnull(self.tables, crb.col_idx);
+                let acc_a = cra.binding.col_access(self.tables, cra.col_idx);
+                let acc_b = crb.binding.col_access(self.tables, crb.col_idx);
+                let (ea, ka) = self.effective_col_expr(&cra, &acc_a);
+                let (eb, kb) = self.effective_col_expr(&crb, &acc_b);
+                if let (ResolvedKind::Ordered(ga), ResolvedKind::Ordered(gb)) = (&ka, &kb)
+                    && ga == gb
+                {
+                    let gid = *ga;
+                    let sig_name = self.ordered[gid].sig_name.clone();
+                    let alias = self.ordered[gid].alias.clone();
+                    let mut apply_shift = |expr: String, delta: i64| -> String {
+                        if delta == 0 {
+                            return expr;
+                        }
+                        let field = if delta > 0 {
+                            format!("shift_{sig_name}_pos_{delta}")
+                        } else {
+                            format!("shift_{sig_name}_neg_{}", delta.unsigned_abs())
+                        };
+                        self.ord_shifts.entry(field.clone()).or_insert((gid, delta));
+                        format!("({expr}).(SqlOrdFn.{field})")
+                    };
+                    let lhs_expr = apply_shift(ea, da);
+                    let rhs_expr = apply_shift(eb, db);
+                    let (ct, cf) = ordered_cmp_atoms(&alias, &lhs_expr, norm_op, &rhs_expr)?;
+                    return Ok((nna, nnb, ct, cf));
+                }
+            }
         }
 
         Err("unsupported operands in SQL comparison".to_string())
@@ -7586,11 +7682,16 @@ impl ScanCtx<'_> {
     }
 
     fn scan_pair_scope(&mut self, a: &SqlExpr, op: &str, b: &SqlExpr, scope: &ScanScope) {
-        if matches!(a, SqlExpr::Add(_)) || matches!(b, SqlExpr::Add(_)) {
+        // B61: unwrap `col + N` / `col - N` so `remove_after <= asked_at + 2419200`
+        // unifies both columns into a shared ordered signature without forcing `Int`.
+        let a_eff = extract_col_plus_const(a).map_or(a, |(c, _)| c);
+        let b_eff = extract_col_plus_const(b).map_or(b, |(c, _)| c);
+        if matches!(a_eff, SqlExpr::Add(_)) || matches!(b_eff, SqlExpr::Add(_)) {
             self.scan_expr_scope(a, scope);
             self.scan_expr_scope(b, scope);
             return;
         }
+        let (a, b) = (a_eff, b_eff);
         if a.is_boolean_expr() || b.is_boolean_expr() {
             self.scan_expr_scope(a, scope);
             self.scan_expr_scope(b, scope);
@@ -9249,9 +9350,13 @@ fn import_sql_with_peer(
         format: None,
         maps: BTreeSet::new(),
         shifts: BTreeMap::new(),
+        ord_shifts: BTreeMap::new(),
     };
     if uses_strftime {
         used_top.insert("SqlDateFn".to_string());
+    }
+    if !ordered_groups.is_empty() {
+        used_top.insert("SqlOrdFn".to_string());
     }
 
     // Allocate per-table column names (never colliding with top-level sigs,
@@ -9896,6 +10001,10 @@ fn import_sql_with_peer(
         out.push_str(&date_block);
         out.push('\n');
     }
+    if let Some(ord_block) = emit_ord_fn_block(&date_fn, &ordered_groups) {
+        out.push_str(&ord_block);
+        out.push('\n');
+    }
     for (ename, evs) in &enums_to_emit {
         let _ = writeln!(out, "enum {ename} {{ {} }}", evs.join(", "));
     }
@@ -10405,6 +10514,15 @@ fn import_sql_with_peer(
             unit: unit.clone(),
         })
         .collect();
+    let ord_shifts: Vec<SqlOrdShift> = date_fn
+        .ord_shifts
+        .iter()
+        .map(|(field, &(gid, delta))| SqlOrdShift {
+            field: field.clone(),
+            ordered_sig: ordered_groups[gid].sig_name.clone(),
+            delta,
+        })
+        .collect();
 
     // B52: extract CHECK bounds/order/distinctness and trigger column/table hints
     // so `elinvar fuzz` builds dependency-ordered rows that pass simple checks.
@@ -10498,6 +10616,7 @@ fn import_sql_with_peer(
         alloy_retired_to_sql_table,
         date_format: date_fn.format,
         date_shifts,
+        ord_shifts,
         bitwidth: if uses_int {
             bw
         } else {
@@ -10998,6 +11117,7 @@ struct DateFnSpec {
     format: Option<String>,
     maps: BTreeSet<String>,
     shifts: BTreeMap<String, (Option<i64>, String)>,
+    ord_shifts: BTreeMap<String, (usize, i64)>,
 }
 
 impl DateFnSpec {
@@ -11009,7 +11129,72 @@ impl DateFnSpec {
         for (k, v) in &ctx.date_shifts {
             self.shifts.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        for (k, v) in &ctx.ord_shifts {
+            self.ord_shifts.entry(k.clone()).or_insert(*v);
+        }
     }
+}
+
+/// Extracts `(col_expr, signed_delta)` from `SqlExpr::Add` when it consists of
+/// one column expression plus one or more integer literals (B61).
+fn extract_col_plus_const(e: &SqlExpr) -> Option<(&SqlExpr, i64)> {
+    let SqlExpr::Add(terms) = e else {
+        return None;
+    };
+    let mut col: Option<&SqlExpr> = None;
+    let mut delta: i64 = 0;
+    let mut has_lit = false;
+    for t in terms {
+        match t {
+            SqlExpr::Lit(SqlLit::Num(n)) => {
+                delta = delta.checked_add(*n)?;
+                has_lit = true;
+            }
+            SqlExpr::Col { .. } if col.is_none() => {
+                col = Some(t);
+            }
+            _ => return None,
+        }
+    }
+    if has_lit {
+        col.map(|c| (c, delta))
+    } else {
+        None
+    }
+}
+
+/// Emits `one sig SqlOrdFn` and its monotonicity fact when an ordered column is
+/// shifted by a constant integer offset (`col + N` / `col - N`, B61).
+fn emit_ord_fn_block(spec: &DateFnSpec, ordered: &[OrderedGroup]) -> Option<String> {
+    if spec.ord_shifts.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut rules = Vec::new();
+    for (field, &(gid, delta)) in &spec.ord_shifts {
+        let osig = &ordered[gid].sig_name;
+        let oalias = &ordered[gid].alias;
+        fields.push(format!("  {field}: {osig} -> one {osig}"));
+        if delta > 0 {
+            rules.push(format!(
+                "  all d: {osig} | d in {oalias}/prevs[d.(SqlOrdFn.{field})] or d.(SqlOrdFn.{field}) = {oalias}/last"
+            ));
+        } else {
+            rules.push(format!(
+                "  all d: {osig} | d.(SqlOrdFn.{field}) in {oalias}/prevs[d] or d.(SqlOrdFn.{field}) = {oalias}/first"
+            ));
+        }
+        rules.push(format!(
+            "  all a, b: {osig} | a in {oalias}/prevs[b] implies \
+             (a.(SqlOrdFn.{field}) = b.(SqlOrdFn.{field}) or \
+              a.(SqlOrdFn.{field}) in {oalias}/prevs[b.(SqlOrdFn.{field})])"
+        ));
+    }
+    Some(format!(
+        "one sig SqlOrdFn {{\n{}\n}}\nfact SqlOrdFn_monotone {{\n{}\n}}\n",
+        fields.join(",\n"),
+        rules.join("\n")
+    ))
 }
 
 /// Emits `one sig SqlDateFn` and its monotonicity fact when `strftime` is used (N30).
@@ -11145,6 +11330,7 @@ fn emit_view_query(
                 date_format: None,
                 date_maps: BTreeSet::new(),
                 date_shifts: BTreeMap::new(),
+                ord_shifts: BTreeMap::new(),
                 quals: BTreeMap::new(),
                 default: None,
                 default_derived_alias: None,
@@ -12150,6 +12336,7 @@ fn trigger_ctx<'a>(
         date_format: None,
         date_maps: BTreeSet::new(),
         date_shifts: BTreeMap::new(),
+        ord_shifts: BTreeMap::new(),
         default: None,
         default_derived_alias: None,
         quals,

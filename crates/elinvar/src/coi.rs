@@ -1003,13 +1003,14 @@ fn fill_sql_date_fn_rel(
         return None;
     }
     let f0 = *first_atoms.iter().next()?;
-    if u.atom(f0 as usize) != Some("SqlDateFn0") {
+    if !matches!(u.atom(f0 as usize), Some("SqlDateFn0" | "SqlOrdFn0")) {
         return None;
     }
     let fname = rel.name().rsplit('.').next().unwrap_or(rel.name());
     let mut out = TupleSet::empty(u, arity).ok()?;
     if arity == 3 {
-        let pick_min = fname == "add_neg" || fname.starts_with("add_neg_");
+        let pick_min =
+            fname == "add_neg" || fname.starts_with("add_neg_") || fname.contains("_neg_");
         let mut by_in: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         for mut idx in up.indices() {
             let a2 = idx % n;

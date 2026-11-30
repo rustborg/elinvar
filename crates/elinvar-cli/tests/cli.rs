@@ -6900,3 +6900,115 @@ fn b60_ordered_date_column_with_glob_check_in_accepts_and_audit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn b61_ordered_time_column_plus_constant_offset_check() {
+    let dir = temp_dir("b61_time_plus_const");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE removal (\n\
+           id INTEGER PRIMARY KEY,\n\
+           asked_at INTEGER NOT NULL,\n\
+           remove_after INTEGER NOT NULL,\n\
+           CHECK (remove_after BETWEEN asked_at AND asked_at + 2419200)\n\
+         );\n",
+    )
+    .unwrap();
+
+    // 1. Import reads the CHECK with 0 skipped rules and emits `SqlOrdFn` on `time_ord`.
+    let (ic, iout) = elinvar(&["import", schema.to_str().unwrap(), "--json"]);
+    assert_eq!(ic, 0, "B61 import failed: {iout}");
+    let iv: Value = serde_json::from_str(&iout).unwrap();
+    let skipped = iv["skipped"].as_array().unwrap();
+    assert!(
+        skipped.is_empty(),
+        "B61 CHECK (remove_after BETWEEN asked_at AND asked_at + 2419200) must be read, got skipped: {skipped:?}"
+    );
+    let model = iv["model"].as_str().unwrap();
+    assert!(
+        model.contains("one sig SqlOrdFn") && model.contains("fact SqlOrdFn_monotone"),
+        "expected SqlOrdFn in model:\n{model}"
+    );
+
+    // 2. `check` proves `asked_at <= remove_after` holds.
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert RemoveNotBeforeAsked {\n\
+           all r: removal | ord_time_ord/lte[r.asked_at, r.remove_after]\n\
+         }\n\
+         check RemoveNotBeforeAsked for 3\n",
+    )
+    .unwrap();
+    let (cc, co) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "B61 check failed: {co}");
+    let cv: Value = serde_json::from_str(&co).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{co}");
+
+    // 3. `accepts` enforces the exact 28-day (2419200 s) boundary.
+    let ok = dir.join("ok.sql");
+    std::fs::write(
+        &ok,
+        "INSERT INTO removal VALUES (1, 1000, 1000);\n\
+         INSERT INTO removal VALUES (2, 1000, 2420200);\n",
+    )
+    .unwrap();
+    let (c_ok, o_ok) = elinvar(&["accepts", schema.to_str().unwrap(), ok.to_str().unwrap()]);
+    assert_eq!(
+        c_ok, 0,
+        "B61 exact 28-day boundary must be accepted: {o_ok}"
+    );
+
+    let too_late = dir.join("too_late.sql");
+    std::fs::write(
+        &too_late,
+        "INSERT INTO removal VALUES (1, 1000, 2420201);\n",
+    )
+    .unwrap();
+    let (c_tl, o_tl) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        too_late.to_str().unwrap(),
+    ]);
+    assert_eq!(c_tl, 1, "B61 28 days + 1 second must be refused: {o_tl}");
+
+    let too_early = dir.join("too_early.sql");
+    std::fs::write(&too_early, "INSERT INTO removal VALUES (1, 1000, 999);\n").unwrap();
+    let (c_te, o_te) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        too_early.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c_te, 1,
+        "B61 remove_after < asked_at must be refused: {o_te}"
+    );
+
+    // 4. `audit` agrees on both valid and out-of-range dumps.
+    let (c_aok, o_aok) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        ok.to_str().unwrap(),
+    ]);
+    assert_eq!(c_aok, 0, "B61 audit on valid rows must pass: {o_aok}");
+    let (c_abad, o_abad) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        too_late.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c_abad, 1,
+        "B61 audit on > 28-day row must report violation: {o_abad}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
