@@ -124,7 +124,9 @@ reading.
 From phase 5, `crates/elinvar-als/tests/text.rs` also reads eight of these
 models straight from `target/upstream/`, unmodified, and checks they give
 the same verdicts as their Rust translations; the planted holes are read as
-text too.
+text too. Before `cargo x fetch`, `cargo x test` skips the models it cannot
+find, and `cargo x corpus` fails on them, so it never reports agreement on
+the planted holes alone.
 
 `cargo x test` runs every corpus command but those marked slow.
 `cargo x corpus` builds in release mode and runs all of them, slow ones

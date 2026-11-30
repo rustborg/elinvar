@@ -332,17 +332,20 @@ pub(crate) fn corpus(root: &Path) -> Result<Vec<String>, String> {
     // The same models read as text, unmodified (CORPUS.md section 3).
     run(
         "corpus",
-        cargo(root).args([
-            "test",
-            "--release",
-            "--locked",
-            "--package",
-            "elinvar-als",
-            "--test",
-            "text",
-            "--",
-            "--include-ignored",
-        ]),
+        cargo(root)
+            .args([
+                "test",
+                "--release",
+                "--locked",
+                "--package",
+                "elinvar-als",
+                "--test",
+                "text",
+                "--",
+                "--include-ignored",
+            ])
+            // Alloy's models must be there, not skipped (CORPUS.md section 3).
+            .env("ELINVAR_UPSTREAM", "required"),
     )?;
     Ok(stdout
         .lines()

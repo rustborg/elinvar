@@ -60,12 +60,18 @@ fn planted_holes_as_text() {
     }
 }
 
+/// An upstream model's path, or `None` before `cargo x fetch`. Under
+/// `cargo x corpus`, which sets `ELINVAR_UPSTREAM=required`, a missing model
+/// fails instead, so the corpus cannot pass on the planted holes alone
+/// (CORPUS.md section 3).
 fn upstream(rel: &str) -> Option<std::path::PathBuf> {
     let p = root()
         .join("target/upstream/alloy/org.alloytools.alloy.extra/extra/models")
         .join(rel);
     if p.exists() {
         Some(p)
+    } else if std::env::var("ELINVAR_UPSTREAM").as_deref() == Ok("required") {
+        panic!("{} is missing: run `cargo x fetch` first", p.display());
     } else {
         println!("skipped {rel}: run `cargo x fetch` first");
         None
