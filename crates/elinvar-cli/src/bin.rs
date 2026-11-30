@@ -174,11 +174,13 @@ exit status: 0 all candidates finished; 2 some candidates did not finish within 
 
 const DIFF_HELP: &str =
     "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+elinvar diff BASE --migration MIG.sql [...]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
-`.sql` schemas (including triggers and views when present; unread rules identical
-on both sides are listed once under `unchanged_skipped`, while changed unread
-rules stop with `sql.skipped` unless `--ignore-unread` is passed). Finds a
+`.sql` schemas (or directories of ordered `.sql` migration files; with
+`--migration MIG.sql`, compares BASE against BASE plus MIG.sql). Unread rules
+identical on both sides are listed once under `unchanged_skipped`, while changed
+unread rules stop with `sql.skipped` unless `--ignore-unread` is passed. Finds a
 minimal shrunk instance or trace allowed by OLD and forbidden by NEW (tightened),
 and one allowed by NEW and forbidden by OLD (loosened).
 
@@ -193,6 +195,7 @@ Verdicts:
   unknown     the budget ran out first
 
 flags:
+  --migration FILE     apply SQL migration FILE on top of BASE and diff BASE vs BASE+FILE
   --with FILE          append sidecar `.als` or `.sql` views/queries to both sides (repeatable)
   --of FUN             compare one function, view, parameterized predicate, or expression
   --tables A,B         for `.sql` schemas, compare only these tables plus their FK
@@ -209,12 +212,12 @@ flags:
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown or not_compared; 3 errors.";
 
 const IMPORT_HELP: &str =
-    "elinvar import FILE [--with FILE] [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
+    "elinvar import FILE|DIR [--with FILE] [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
 
-Reads SQL DDL (CREATE TABLE, CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL,
-UNIQUE, FOREIGN KEY / REFERENCES, CHECK constraints, and with `--temporal`,
-CREATE TRIGGER statements) from FILE and emits an Alloy 6 model in Elinvar's
-subset.
+Reads SQL DDL (CREATE TABLE, CREATE TYPE ... AS ENUM, ALTER TABLE, DROP TABLE/INDEX/TRIGGER,
+CREATE UNIQUE INDEX, PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY / REFERENCES, CHECK
+constraints, and with `--temporal`, CREATE TRIGGER statements) from FILE (or a directory
+of ordered `*.sql` migration files) and emits an Alloy 6 model in Elinvar's subset.
 
 Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
@@ -295,6 +298,7 @@ struct Args {
     all: bool,
     limit: Option<usize>,
     diff_of: Option<String>,
+    migration: Option<String>,
     against: Option<String>,
     seed: Option<u64>,
     scripts: Option<usize>,
@@ -324,6 +328,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         all: false,
         limit: None,
         diff_of: None,
+        migration: None,
         against: None,
         seed: None,
         scripts: None,
@@ -355,6 +360,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .next()
                     .ok_or("--of needs a function name or expression")?;
                 a.diff_of = Some(name.clone());
+            }
+            "--migration" => {
+                let path = it.next().ok_or("--migration needs a SQL file path")?;
+                a.migration = Some(path.clone());
             }
             "--against" => {
                 let cmd = it
@@ -485,6 +494,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.diff_of.is_some() && verb != "diff" {
         return Err(format!("`--of` is only valid for `diff`, not `{verb}`"));
+    }
+    if a.migration.is_some() && verb != "diff" {
+        return Err(format!(
+            "`--migration` is only valid for `diff`, not `{verb}`"
+        ));
     }
     if a.over.ignore_unread && verb != "diff" {
         return Err(format!(
@@ -624,6 +638,20 @@ fn parse_sample_values(
     Ok(out)
 }
 
+fn is_sql_input(path: &str) -> bool {
+    path.ends_with(".sql") || (path != "-" && std::path::Path::new(path).is_dir())
+}
+
+fn sql_display_path(path: &str) -> String {
+    if path == "-" {
+        "<stdin>".to_string()
+    } else if std::path::Path::new(path).is_dir() {
+        format!("{}.sql", path.trim_end_matches('/'))
+    } else {
+        path.to_string()
+    }
+}
+
 fn read(path: &str) -> Result<String, String> {
     if path == "-" {
         let mut buf = String::new();
@@ -631,6 +659,39 @@ fn read(path: &str) -> Result<String, String> {
             .read_to_string(&mut buf)
             .map_err(|e| format!("cannot read stdin: {e}"))?;
         Ok(buf)
+    } else if std::path::Path::new(path).is_dir() {
+        // N28: reading a migrations directory concatenates `*.sql` files in sorted filename order.
+        let entries =
+            std::fs::read_dir(path).map_err(|e| format!("cannot read directory `{path}`: {e}"))?;
+        let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for ent in entries {
+            let ent = ent.map_err(|e| format!("cannot read entry in `{path}`: {e}"))?;
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+            {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                files.push((fname, p));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        if files.is_empty() {
+            return Err(format!("directory `{path}` contains no `.sql` files"));
+        }
+        let mut out = String::new();
+        for (fname, fpath) in files {
+            let body = std::fs::read_to_string(&fpath)
+                .map_err(|e| format!("cannot read `{}`: {e}", fpath.display()))?;
+            out.push_str(&format!("-- migration: {fname}\n"));
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        Ok(out)
     } else {
         std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
     }
@@ -851,7 +912,9 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             let verb: &'static str = if verb == "check" { "check" } else { "run" };
-            let text = if file.ends_with(".sql") {
+            let file_disp = sql_display_path(file);
+            let is_sql = is_sql_input(file);
+            let text = if is_sql {
                 let full_sql = if extra_sql.is_empty() {
                     raw_text
                 } else {
@@ -859,7 +922,7 @@ fn main() -> ExitCode {
                 };
                 match verbs::compose_sql_model_text(
                     verb,
-                    display_path(file),
+                    &file_disp,
                     &full_sql,
                     extra_als.as_deref(),
                     &a.tables,
@@ -873,7 +936,7 @@ fn main() -> ExitCode {
             } else {
                 raw_text
             };
-            let allow_local = file != "-" && !file.ends_with(".sql");
+            let allow_local = file != "-" && !is_sql;
             let progress = ProgressReporter::start(format!("{verb} {}", display_path(file)));
             let out = if verb == "run" && a.all {
                 let as_sql = a.format_set && a.format == elinvar::DiagramFormat::Sql;
@@ -912,7 +975,9 @@ fn main() -> ExitCode {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let text = if file.ends_with(".sql") && !extra_sql.is_empty() {
+            let file_disp = sql_display_path(file);
+            let is_sql = is_sql_input(file);
+            let text = if is_sql && !extra_sql.is_empty() {
                 format!("{raw_text}\n{extra_sql}")
             } else {
                 raw_text
@@ -931,13 +996,13 @@ fn main() -> ExitCode {
                 extra_als,
             };
             if a.json {
-                let _progress = ProgressReporter::start(format!("tests {}", display_path(file)));
+                let _progress = ProgressReporter::start(format!("tests {file_disp}"));
                 let out = verbs::tests_with_options(
-                    display_path(file),
+                    &file_disp,
                     &text,
                     a.over,
                     &opts,
-                    file != "-",
+                    file != "-" && !is_sql,
                     None,
                 );
                 print(&out, true)
@@ -948,11 +1013,11 @@ fn main() -> ExitCode {
                     let _ = stdout.flush();
                 };
                 let out = verbs::tests_with_options(
-                    display_path(file),
+                    &file_disp,
                     &text,
                     a.over,
                     &opts,
-                    file != "-",
+                    file != "-" && !is_sql,
                     Some(&mut stream_cb),
                 );
                 // If parsing/import failed before streaming any case, print errors now.
@@ -974,16 +1039,18 @@ fn main() -> ExitCode {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let text = if file.ends_with(".sql") && !extra_sql.is_empty() {
+            let file_disp = sql_display_path(file);
+            let is_sql = is_sql_input(file);
+            let text = if is_sql && !extra_sql.is_empty() {
                 format!("{raw_text}\n{extra_sql}")
             } else {
                 raw_text
             };
             let out = verbs::accepts_with_options(
-                display_path(file),
+                &file_disp,
                 &text,
                 &trace_text,
-                file != "-",
+                file != "-" && !is_sql,
                 extra_als.as_deref(),
                 &a.tables,
                 a.with_referencing,
@@ -1064,52 +1131,79 @@ fn main() -> ExitCode {
             print(&out, a.json)
         }
         "diff" => {
-            let [old_file, new_file] = p[..] else {
-                return usage("expected OLD and NEW model files", help, a.json);
-            };
-            let (raw_old, raw_new) = match read_pair(old_file, new_file) {
-                Ok(pair) => pair,
-                Err(m) => return usage(&m, help, a.json),
-            };
+            let (old_disp, new_disp, raw_old, raw_new, old_local, new_local) =
+                if let Some(mig_file) = a.migration.as_deref() {
+                    let [base_file] = p[..] else {
+                        return usage(
+                            "with `--migration`, expected BASE schema file or directory",
+                            help,
+                            a.json,
+                        );
+                    };
+                    let (base_sql, mig_sql) = match read_pair(base_file, mig_file) {
+                        Ok(pair) => pair,
+                        Err(m) => return usage(&m, help, a.json),
+                    };
+                    let old_d = sql_display_path(base_file);
+                    let new_d = format!(
+                        "{}+{}.sql",
+                        old_d.trim_end_matches(".sql"),
+                        mig_file.trim_end_matches(".sql")
+                    );
+                    let new_sql = format!("{base_sql}\n-- migration: {mig_file}\n{mig_sql}\n");
+                    (old_d, new_d, base_sql, new_sql, false, false)
+                } else {
+                    let [old_file, new_file] = p[..] else {
+                        return usage("expected OLD and NEW model files", help, a.json);
+                    };
+                    let (ro, rn) = match read_pair(old_file, new_file) {
+                        Ok(pair) => pair,
+                        Err(m) => return usage(&m, help, a.json),
+                    };
+                    (
+                        sql_display_path(old_file),
+                        sql_display_path(new_file),
+                        ro,
+                        rn,
+                        old_file != "-" && !is_sql_input(old_file),
+                        new_file != "-" && !is_sql_input(new_file),
+                    )
+                };
             let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let old_text = if old_file.ends_with(".sql") && !extra_sql.is_empty() {
+            let old_text = if old_disp.ends_with(".sql") && !extra_sql.is_empty() {
                 format!("{raw_old}\n{extra_sql}")
             } else {
                 raw_old
             };
-            let new_text = if new_file.ends_with(".sql") && !extra_sql.is_empty() {
+            let new_text = if new_disp.ends_with(".sql") && !extra_sql.is_empty() {
                 format!("{raw_new}\n{extra_sql}")
             } else {
                 raw_new
             };
-            let _progress = ProgressReporter::start(format!(
-                "diff {} {}",
-                display_path(old_file),
-                display_path(new_file)
-            ));
+            let _progress = ProgressReporter::start(format!("diff {old_disp} {new_disp}"));
             let out = if let Some(fun_name) = a.diff_of.as_deref() {
                 verbs::diff_of_with_extra(
-                    display_path(old_file),
+                    &old_disp,
                     &old_text,
-                    old_file != "-",
-                    display_path(new_file),
+                    old_local,
+                    &new_disp,
                     &new_text,
-                    new_file != "-",
+                    new_local,
                     fun_name,
                     extra_als.as_deref(),
                     a.over,
                 )
             } else {
                 verbs::diff_with_options_and_extra(
-                    display_path(old_file),
+                    &old_disp,
                     &old_text,
-                    old_file != "-",
-                    display_path(new_file),
+                    old_local,
+                    &new_disp,
                     &new_text,
-                    new_file != "-",
+                    new_local,
                     &a.tables,
                     a.with_referencing,
                     extra_als.as_deref(),

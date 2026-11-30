@@ -375,6 +375,14 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
             }
             continue;
         }
+        // N29: psql meta-commands emitted by `pg_dump` (such as `\restrict` / `\connect`).
+        if b == b'\\' && col == 1 {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             col += 2;
@@ -436,7 +444,13 @@ fn lex(file: &str, src: &str) -> Result<Vec<Spanned>, Error> {
             });
             continue;
         }
-        if b == b'"' || b == b'`' || b == b'[' {
+        let is_pg_array_bracket = b == b'['
+            && (bytes.get(i + 1) == Some(&b']')
+                || matches!(
+                    out.last(),
+                    Some(Spanned { tok: Tok::Word(w), .. }) if w.eq_ignore_ascii_case("ARRAY")
+                ));
+        if b == b'"' || b == b'`' || (b == b'[' && !is_pg_array_bracket) {
             let close = if b == b'[' { b']' } else { b };
             i += 1;
             col += 1;
@@ -585,6 +599,7 @@ struct ParsedCol {
 
 #[derive(Clone, Debug)]
 struct ParsedFk {
+    constraint_name: Option<String>,
     cols: Vec<String>,
     target_table: String,
     target_cols: Vec<String>,
@@ -595,6 +610,7 @@ struct ParsedFk {
 
 #[derive(Clone, Debug)]
 struct ParsedCheck {
+    constraint_name: Option<String>,
     expr: SqlExpr,
     place: Place,
     sql: String,
@@ -652,7 +668,9 @@ struct ParsedTable {
     name: String,
     columns: Vec<ParsedCol>,
     pks: Vec<String>,
+    pk_constraint_name: Option<String>,
     uniques: Vec<Vec<String>>,
+    named_uniques: BTreeMap<String, Vec<String>>,
     fks: Vec<ParsedFk>,
     checks: Vec<ParsedCheck>,
     skipped: Vec<SqlSkipped>,
@@ -1250,6 +1268,50 @@ impl SqlViewQuery {
     }
 }
 
+fn rename_col_in_expr(expr: &mut SqlExpr, old_col: &str, new_col: &str) {
+    match expr {
+        SqlExpr::And(a, b) | SqlExpr::Or(a, b) | SqlExpr::Is(a, b, _) | SqlExpr::Cmp(a, _, b) => {
+            rename_col_in_expr(a, old_col, new_col);
+            rename_col_in_expr(b, old_col, new_col);
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a, _)
+        | SqlExpr::InList { expr: a, .. }
+        | SqlExpr::InSubquery { expr: a, .. } => {
+            rename_col_in_expr(a, old_col, new_col);
+        }
+        SqlExpr::Between { expr, lo, hi, .. } => {
+            rename_col_in_expr(expr, old_col, new_col);
+            rename_col_in_expr(lo, old_col, new_col);
+            rename_col_in_expr(hi, old_col, new_col);
+        }
+        SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+            for a in args {
+                rename_col_in_expr(a, old_col, new_col);
+            }
+        }
+        SqlExpr::Case { whens, else_expr } => {
+            for (w, t) in whens {
+                rename_col_in_expr(w, old_col, new_col);
+                rename_col_in_expr(t, old_col, new_col);
+            }
+            if let Some(e) = else_expr {
+                rename_col_in_expr(e, old_col, new_col);
+            }
+        }
+        SqlExpr::Strftime { base, shift, .. } => {
+            rename_col_in_expr(base, old_col, new_col);
+            if let Some(sh) = shift {
+                rename_col_in_expr(sh, old_col, new_col);
+            }
+        }
+        SqlExpr::Col { qual: None, name } if name.eq_ignore_ascii_case(old_col) => {
+            *name = new_col.to_string();
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ParsedView {
     name: String,
@@ -1273,6 +1335,8 @@ struct Parser<'a> {
     furthest_pos: usize,
     temporal: bool,
     anon_param_counter: usize,
+    /// Postgres `CREATE TYPE name AS ENUM (...)` definitions keyed by lowercase type name (N29).
+    enum_types: BTreeMap<String, Vec<String>>,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
 }
@@ -1527,6 +1591,40 @@ impl<'a> Parser<'a> {
             }
             _ => return Some(lhs),
         };
+        // N29: Postgres `pg_dump` rewrites `col IN ('a', 'b')` as
+        // `col = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])`.
+        if matches!(op.as_str(), "=" | "!=" | "<>") && self.eat_kw("ANY") {
+            let mut open_parens = 0usize;
+            while self.eat_sym("(") {
+                open_parens += 1;
+            }
+            if open_parens == 0 || !self.eat_kw("ARRAY") || !self.eat_sym("[") {
+                return None;
+            }
+            let mut list = Vec::new();
+            while !self.is_sym("]") && self.pos < self.toks.len() {
+                list.push(self.parse_lit()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if !self.eat_sym("]") || list.is_empty() {
+                return None;
+            }
+            self.skip_pg_type_cast();
+            while open_parens > 0 {
+                if !self.eat_sym(")") {
+                    return None;
+                }
+                open_parens -= 1;
+                self.skip_pg_type_cast();
+            }
+            return Some(SqlExpr::InList {
+                expr: Box::new(lhs),
+                list,
+                negated: op != "=",
+            });
+        }
         let rhs = self.parse_add()?;
         Some(SqlExpr::Cmp(Box::new(lhs), op, Box::new(rhs)))
     }
@@ -1543,40 +1641,77 @@ impl<'a> Parser<'a> {
         Some(SqlExpr::Add(terms))
     }
 
+    /// Consumes trailing Postgres type casts `::[schema.]type[(...)][[]]` (N29).
+    fn skip_pg_type_cast(&mut self) {
+        while self.eat_sym("::") {
+            if self.word().is_err() {
+                break;
+            }
+            while self.eat_sym(".") {
+                if self.word().is_err() {
+                    break;
+                }
+            }
+            while self.eat_kw("PRECISION")
+                || self.eat_kw("VARYING")
+                || self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+            if self.is_sym("(") {
+                self.skip_parens();
+            }
+            while self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+            while self.is_sym("[")
+                && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "]")
+            {
+                self.bump();
+                self.bump();
+            }
+        }
+    }
+
     fn parse_lit(&mut self) -> Option<SqlLit> {
-        match self.peek().cloned()? {
+        let lit = match self.peek().cloned()? {
             Spanned {
                 tok: Tok::Num(n), ..
             } => {
                 self.bump();
-                Some(SqlLit::Num(n))
+                SqlLit::Num(n)
             }
             Spanned {
                 tok: Tok::Str(s), ..
             } => {
                 self.bump();
-                Some(SqlLit::Str(s))
+                SqlLit::Str(s)
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("TRUE") => {
                 self.bump();
-                Some(SqlLit::Bool(true))
+                SqlLit::Bool(true)
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("FALSE") => {
                 self.bump();
-                Some(SqlLit::Bool(false))
+                SqlLit::Bool(false)
             }
             Spanned {
                 tok: Tok::Word(w), ..
             } if w.eq_ignore_ascii_case("NULL") => {
                 self.bump();
-                Some(SqlLit::Null)
+                SqlLit::Null
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        self.skip_pg_type_cast();
+        Some(lit)
     }
 
     fn is_clause_kw(&self) -> bool {
@@ -1848,6 +1983,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Option<SqlExpr> {
+        let expr = self.parse_primary_inner()?;
+        self.skip_pg_type_cast();
+        Some(expr)
+    }
+
+    fn parse_primary_inner(&mut self) -> Option<SqlExpr> {
         if self.eat_kw("EXISTS") {
             if !self.eat_sym("(") || !self.eat_kw("SELECT") {
                 return None;
@@ -2099,7 +2240,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_check_paren(&mut self, check_start: usize) -> Result<ParsedCheck, SqlSkipped> {
+    fn parse_check_paren(
+        &mut self,
+        check_start: usize,
+        constraint_name: Option<String>,
+    ) -> Result<ParsedCheck, SqlSkipped> {
         let place = self.place_at(check_start);
         if !self.is_sym("(") {
             let sql = self.slice_sql(check_start, self.pos.max(check_start + 1));
@@ -2116,7 +2261,12 @@ impl<'a> Parser<'a> {
             && self.eat_sym(")")
         {
             let sql = self.slice_sql(check_start, self.pos);
-            return Ok(ParsedCheck { expr, place, sql });
+            return Ok(ParsedCheck {
+                constraint_name,
+                expr,
+                place,
+                sql,
+            });
         }
         let detail = self.stop_detail(saved + 1);
         self.pos = saved;
@@ -2165,6 +2315,220 @@ impl<'a> Parser<'a> {
         (on_delete, unsupported)
     }
 
+    /// Parses one column definition inside `CREATE TABLE (...)` or `ALTER TABLE ADD COLUMN ...`.
+    fn parse_column_def(
+        &mut self,
+        checks: &mut Vec<ParsedCheck>,
+        skipped: &mut Vec<SqlSkipped>,
+        stop_at_semi: bool,
+    ) -> Result<ParsedCol, Error> {
+        let col_start = self.pos;
+        let col_name = self.word()?;
+        // N29: support schema-qualified types such as `public.order_status`
+        // as well as multi-word Postgres types (`character varying(n)`,
+        // `timestamp with time zone`, `double precision`).
+        let mut raw_ty = self.word().unwrap_or_default();
+        while self.eat_sym(".") {
+            if let Ok(next_w) = self.word() {
+                raw_ty = next_w;
+            }
+        }
+        let ty = raw_ty.to_ascii_uppercase();
+        if matches!(ty.as_str(), "DOUBLE" | "CHARACTER" | "TIMESTAMP" | "TIME")
+            && (self.is_kw("PRECISION")
+                || self.is_kw("VARYING")
+                || self.is_kw("WITH")
+                || self.is_kw("WITHOUT"))
+        {
+            while self.eat_kw("PRECISION")
+                || self.eat_kw("VARYING")
+                || self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+        }
+        if self.is_sym("(") {
+            self.skip_parens();
+        }
+        // `timestamp(6) with time zone` places `with time zone` after `(6)`.
+        if matches!(ty.as_str(), "TIMESTAMP" | "TIME") {
+            while self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+        }
+        // Skip optional array brackets `[]` on Postgres array columns.
+        while self.is_sym("[")
+            && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "]")
+        {
+            self.bump();
+            self.bump();
+        }
+        let enum_vals_opt = self.enum_types.get(&raw_ty.to_ascii_lowercase()).cloned();
+        let base = if enum_vals_opt.is_some() {
+            BaseColKind::Domain
+        } else {
+            match ty.as_str() {
+                "INT" | "INTEGER" | "INT2" | "INT4" | "INT8" | "BIGINT" | "SMALLINT"
+                | "TINYINT" | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" | "NUMERIC" | "DECIMAL"
+                | "REAL" | "DOUBLE" => BaseColKind::Int,
+                "TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME" | "DATE" | "TIME" | "TIMETZ" => {
+                    BaseColKind::Timestamp
+                }
+                "BOOL" | "BOOLEAN" => BaseColKind::Bool,
+                _ => BaseColKind::Domain,
+            }
+        };
+        if let Some(evals) = enum_vals_opt
+            && !evals.is_empty()
+        {
+            let list = evals.into_iter().map(SqlLit::Str).collect();
+            checks.push(ParsedCheck {
+                constraint_name: None,
+                expr: SqlExpr::InList {
+                    expr: Box::new(SqlExpr::Col {
+                        qual: None,
+                        name: col_name.clone(),
+                    }),
+                    list,
+                    negated: false,
+                },
+                place: self.place_at(col_start),
+                sql: format!("{col_name} {raw_ty}"),
+            });
+        }
+
+        let mut not_null = false;
+        let mut unique = false;
+        let mut primary_key = false;
+        let mut inline_fk = None;
+        let mut default_val = None;
+        let mut pending_cname: Option<String> = None;
+        while !self.is_sym(",")
+            && !self.is_sym(")")
+            && !(stop_at_semi && self.is_sym(";"))
+            && self.pos < self.toks.len()
+        {
+            let clause_start = self.pos;
+            if self.eat_kw("CONSTRAINT") {
+                pending_cname = self.word().ok();
+                continue;
+            }
+            if self.eat_kw("NOT") {
+                if self.eat_kw("NULL") {
+                    not_null = true;
+                }
+                pending_cname = None;
+            } else if self.eat_kw("NULL") {
+                not_null = false;
+                pending_cname = None;
+            } else if self.eat_kw("PRIMARY") {
+                let _ = self.eat_kw("KEY");
+                not_null = true;
+                unique = true;
+                primary_key = true;
+                let _ = self.eat_kw("AUTOINCREMENT");
+                pending_cname = None;
+            } else if self.eat_kw("UNIQUE") {
+                unique = true;
+                pending_cname = None;
+            } else if self.eat_kw("REFERENCES") {
+                let target_table = self.table_name()?;
+                let target_cols = if self.is_sym("(") {
+                    self.col_list()?
+                } else {
+                    Vec::new()
+                };
+                let (on_delete, _unsup) = self.parse_fk_actions();
+                let sql = self.slice_sql(clause_start, self.pos);
+                inline_fk = Some(ParsedFk {
+                    constraint_name: pending_cname.take(),
+                    cols: vec![col_name.clone()],
+                    target_table,
+                    target_cols,
+                    on_delete,
+                    place: self.place_at(clause_start),
+                    sql,
+                });
+            } else if self.eat_kw("CHECK") {
+                match self.parse_check_paren(clause_start, pending_cname.take()) {
+                    Ok(c) => checks.push(c),
+                    Err(s) => skipped.push(s),
+                }
+            } else if self.eat_kw("DEFAULT") {
+                pending_cname = None;
+                if self.is_sym("(") {
+                    let saved = self.pos;
+                    self.pos += 1;
+                    let neg = self.eat_sym("-");
+                    let inner = self.parse_default_atom(neg);
+                    self.skip_pg_type_cast();
+                    if inner.is_some() && self.eat_sym(")") {
+                        self.skip_pg_type_cast();
+                        default_val = inner;
+                    } else {
+                        self.pos = saved;
+                        self.skip_parens();
+                        self.skip_pg_type_cast();
+                    }
+                } else {
+                    let neg = self.eat_sym("-");
+                    if let Some(d) = self.parse_default_atom(neg) {
+                        self.skip_pg_type_cast();
+                        default_val = Some(d);
+                    } else if self.pos < self.toks.len() {
+                        // Skip function/expression default such as `nextval('seq'::regclass)` or `now()`.
+                        self.pos += 1;
+                        while self.eat_sym(".") {
+                            if self.pos < self.toks.len() {
+                                self.pos += 1;
+                            }
+                        }
+                        if self.is_sym("(") {
+                            self.skip_parens();
+                        }
+                        self.skip_pg_type_cast();
+                    }
+                }
+            } else if self.eat_kw("GENERATED") {
+                pending_cname = None;
+                while !self.is_sym(",")
+                    && !self.is_sym(")")
+                    && !(stop_at_semi && self.is_sym(";"))
+                    && self.pos < self.toks.len()
+                {
+                    if self.is_sym("(") {
+                        self.skip_parens();
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                skipped.push(SqlSkipped {
+                    place: self.place_at(clause_start),
+                    sql: self.slice_sql(clause_start, self.pos),
+                    reason: "GENERATED column expression is not read".to_string(),
+                });
+            } else if self.eat_kw("COLLATE") {
+                let _ = self.word();
+            } else if self.is_sym("(") {
+                self.skip_parens();
+            } else {
+                self.pos += 1;
+            }
+        }
+        Ok(ParsedCol {
+            name: col_name,
+            base,
+            not_null,
+            unique,
+            primary_key,
+            inline_fk,
+            default_val,
+        })
+    }
+
     fn parse_table(&mut self) -> Result<ParsedTable, Error> {
         if self.eat_kw("IF") {
             let _ = self.eat_kw("NOT");
@@ -2176,27 +2540,37 @@ impl<'a> Parser<'a> {
         }
         let mut columns: Vec<ParsedCol> = Vec::new();
         let mut uniques: Vec<Vec<String>> = Vec::new();
+        let mut named_uniques: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut fks: Vec<ParsedFk> = Vec::new();
         let mut pks: Vec<String> = Vec::new();
+        let mut pk_constraint_name: Option<String> = None;
         let mut checks: Vec<ParsedCheck> = Vec::new();
         let mut skipped: Vec<SqlSkipped> = Vec::new();
 
         while !self.is_sym(")") && self.pos < self.toks.len() {
             let item_start = self.pos;
-            if self.eat_kw("CONSTRAINT") {
-                let _ = self.word();
-            }
+            let cname = if self.eat_kw("CONSTRAINT") {
+                self.word().ok()
+            } else {
+                None
+            };
             if self.eat_kw("PRIMARY") {
                 let _ = self.eat_kw("KEY");
                 let cols = self.col_list()?;
                 if cols.len() > 1 {
                     uniques.push(cols.clone());
                 }
+                if pk_constraint_name.is_none() {
+                    pk_constraint_name = cname;
+                }
                 pks.extend(cols);
                 self.skip_item_tail();
             } else if self.eat_kw("UNIQUE") {
                 let cols = self.col_list()?;
                 if !cols.is_empty() {
+                    if let Some(cn) = cname {
+                        named_uniques.insert(cn.to_ascii_lowercase(), cols.clone());
+                    }
                     uniques.push(cols);
                 }
                 self.skip_item_tail();
@@ -2214,6 +2588,7 @@ impl<'a> Parser<'a> {
                     self.skip_item_tail();
                     let sql = self.slice_sql(item_start, self.pos);
                     fks.push(ParsedFk {
+                        constraint_name: cname,
                         cols,
                         target_table,
                         target_cols,
@@ -2230,146 +2605,21 @@ impl<'a> Parser<'a> {
                     });
                 }
             } else if self.eat_kw("CHECK") {
-                match self.parse_check_paren(item_start) {
+                match self.parse_check_paren(item_start, cname) {
                     Ok(c) => checks.push(c),
                     Err(s) => skipped.push(s),
                 }
                 self.skip_item_tail();
             } else {
-                let col_name = self.word()?;
-                let ty = self.word().unwrap_or_default().to_ascii_uppercase();
-                // Handle multi-word types like DOUBLE PRECISION or TIMESTAMP WITH TIME ZONE.
-                if matches!(ty.as_str(), "DOUBLE" | "CHARACTER" | "TIMESTAMP" | "TIME")
-                    && (self.is_kw("PRECISION")
-                        || self.is_kw("VARYING")
-                        || self.is_kw("WITH")
-                        || self.is_kw("WITHOUT"))
-                {
-                    while self.eat_kw("PRECISION")
-                        || self.eat_kw("VARYING")
-                        || self.eat_kw("WITH")
-                        || self.eat_kw("WITHOUT")
-                        || self.eat_kw("TIME")
-                        || self.eat_kw("ZONE")
-                    {}
-                }
-                if self.is_sym("(") {
-                    self.skip_parens();
-                }
-                let base = match ty.as_str() {
-                    "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "SERIAL"
-                    | "BIGSERIAL" | "NUMERIC" | "DECIMAL" => BaseColKind::Int,
-                    "TIMESTAMP" | "DATETIME" | "DATE" | "TIME" => BaseColKind::Timestamp,
-                    "BOOL" | "BOOLEAN" => BaseColKind::Bool,
-                    _ => BaseColKind::Domain,
-                };
-                let mut not_null = false;
-                let mut unique = false;
-                let mut primary_key = false;
-                let mut inline_fk = None;
-                let mut default_val = None;
-                while !self.is_sym(",") && !self.is_sym(")") && self.pos < self.toks.len() {
-                    let clause_start = self.pos;
-                    if self.eat_kw("CONSTRAINT") {
-                        let _ = self.word();
-                        continue;
-                    }
-                    if self.eat_kw("NOT") {
-                        if self.eat_kw("NULL") {
-                            not_null = true;
-                        }
-                    } else if self.eat_kw("NULL") {
-                        not_null = false;
-                    } else if self.eat_kw("PRIMARY") {
-                        let _ = self.eat_kw("KEY");
-                        not_null = true;
-                        unique = true;
-                        primary_key = true;
-                        let _ = self.eat_kw("AUTOINCREMENT");
-                    } else if self.eat_kw("UNIQUE") {
-                        unique = true;
-                    } else if self.eat_kw("REFERENCES") {
-                        let target_table = self.table_name()?;
-                        let target_cols = if self.is_sym("(") {
-                            self.col_list()?
-                        } else {
-                            Vec::new()
-                        };
-                        let (on_delete, _unsup) = self.parse_fk_actions();
-                        let sql = self.slice_sql(clause_start, self.pos);
-                        inline_fk = Some(ParsedFk {
-                            cols: vec![col_name.clone()],
-                            target_table,
-                            target_cols,
-                            on_delete,
-                            place: self.place_at(clause_start),
-                            sql,
-                        });
-                    } else if self.eat_kw("CHECK") {
-                        match self.parse_check_paren(clause_start) {
-                            Ok(c) => checks.push(c),
-                            Err(s) => skipped.push(s),
-                        }
-                    } else if self.eat_kw("DEFAULT") {
-                        if self.is_sym("(") {
-                            let saved = self.pos;
-                            self.pos += 1;
-                            let neg = self.eat_sym("-");
-                            let inner = self.parse_default_atom(neg);
-                            if inner.is_some() && self.eat_sym(")") {
-                                default_val = inner;
-                            } else {
-                                self.pos = saved;
-                                self.skip_parens();
-                            }
-                        } else {
-                            let neg = self.eat_sym("-");
-                            if let Some(d) = self.parse_default_atom(neg) {
-                                default_val = Some(d);
-                            } else if self.pos < self.toks.len() {
-                                self.pos += 1;
-                                if self.is_sym("(") {
-                                    self.skip_parens();
-                                }
-                            }
-                        }
-                    } else if self.eat_kw("GENERATED") {
-                        while !self.is_sym(",") && !self.is_sym(")") && self.pos < self.toks.len() {
-                            if self.is_sym("(") {
-                                self.skip_parens();
-                            } else {
-                                self.pos += 1;
-                            }
-                        }
-                        skipped.push(SqlSkipped {
-                            place: self.place_at(clause_start),
-                            sql: self.slice_sql(clause_start, self.pos),
-                            reason: "GENERATED column expression is not read".to_string(),
-                        });
-                    } else if self.eat_kw("COLLATE") {
-                        let _ = self.word();
-                    } else if self.is_sym("(") {
-                        self.skip_parens();
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-                columns.push(ParsedCol {
-                    name: col_name,
-                    base,
-                    not_null,
-                    unique,
-                    primary_key,
-                    inline_fk,
-                    default_val,
-                });
+                let col = self.parse_column_def(&mut checks, &mut skipped, false)?;
+                columns.push(col);
             }
             if !self.eat_sym(",") {
                 break;
             }
         }
         let _ = self.eat_sym(")");
-        // Skip optional SQLite table options like WITHOUT ROWID, STRICT.
+        // Skip optional SQLite/Postgres table options like WITHOUT ROWID, STRICT, WITH (...).
         while !self.is_sym(";") && self.pos < self.toks.len() {
             if self.is_kw("CREATE") || self.is_kw("DROP") || self.is_kw("ALTER") {
                 break;
@@ -2382,7 +2632,9 @@ impl<'a> Parser<'a> {
             name,
             columns,
             pks,
+            pk_constraint_name,
             uniques,
+            named_uniques,
             fks,
             checks,
             skipped,
@@ -2461,6 +2713,10 @@ impl<'a> Parser<'a> {
                 "CREATE UNIQUE INDEX is missing table name",
             ));
         };
+        // N29: Postgres `USING btree` / `USING hash` index method clause.
+        if self.eat_kw("USING") {
+            let _ = self.word();
+        }
         if !self.eat_sym("(") {
             return Err(self.skip_stmt_rest(
                 stmt_start,
@@ -2480,6 +2736,9 @@ impl<'a> Parser<'a> {
                     cols.push(col);
                 }
                 let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+                if self.eat_kw("NULLS") {
+                    let _ = self.eat_kw("FIRST") || self.eat_kw("LAST");
+                }
                 if self.eat_kw("COLLATE") {
                     let _ = self.word();
                     expr_index = true;
@@ -2991,6 +3250,596 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Parses `CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...);` (N29).
+    fn parse_type_enum(&mut self, stmt_start: usize) {
+        let place = self.place_at(stmt_start);
+        let Ok(tname) = self.table_name() else {
+            let sk = self.skip_stmt_rest(stmt_start, place, "malformed CREATE TYPE");
+            self.top_skipped.push(sk);
+            return;
+        };
+        if self.eat_kw("AS") && self.eat_kw("ENUM") && self.eat_sym("(") {
+            let mut vals = Vec::new();
+            while !self.is_sym(")") && self.pos < self.toks.len() {
+                if let Some(Spanned {
+                    tok: Tok::Str(s), ..
+                }) = self.peek().cloned()
+                {
+                    self.bump();
+                    vals.push(s);
+                } else {
+                    break;
+                }
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if self.eat_sym(")") && !vals.is_empty() {
+                let _ = self.eat_sym(";");
+                self.enum_types.insert(tname.to_ascii_lowercase(), vals);
+                return;
+            }
+        }
+        let sk = self.skip_stmt_rest(
+            stmt_start,
+            place,
+            "unsupported CREATE TYPE definition (only AS ENUM is read)",
+        );
+        self.top_skipped.push(sk);
+    }
+
+    fn skip_alter_action_tail(&mut self) {
+        while !self.is_sym(",") && !self.is_sym(";") && self.pos < self.toks.len() {
+            if self.is_sym("(") {
+                self.skip_parens();
+            } else {
+                self.pos += 1;
+            }
+        }
+    }
+
+    /// Applies `ALTER TABLE [ONLY] [schema.]name ...` to already-parsed schema items (N28, N29).
+    fn parse_alter_table(
+        &mut self,
+        stmt_start: usize,
+        tables: &mut [ParsedTable],
+        unique_indexes: &mut [ParsedUniqueIndex],
+        triggers: &mut [ParsedTrigger],
+    ) {
+        let place = self.place_at(stmt_start);
+        if self.eat_kw("IF") {
+            let _ = self.eat_kw("EXISTS");
+        }
+        let _ = self.eat_kw("ONLY");
+        let Ok(tname) = self.table_name() else {
+            let sk = self.skip_stmt_rest(stmt_start, place, "malformed ALTER TABLE");
+            self.top_skipped.push(sk);
+            return;
+        };
+        let tname_low = tname.to_ascii_lowercase();
+        let Some(ti) = tables
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(&tname_low))
+        else {
+            // Non-rule OWNER TO on a view/sequence/untracked table is ignored cleanly.
+            if self.is_kw("OWNER") {
+                self.advance_past_stmt();
+                let sql = self.slice_sql(stmt_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place,
+                    sql,
+                    reason: "non-rule ownership statement (nothing to model)".to_string(),
+                });
+                return;
+            }
+            let sk = self.skip_stmt_rest(
+                stmt_start,
+                place,
+                &format!("ALTER TABLE targets unknown table `{tname}`"),
+            );
+            self.top_skipped.push(sk);
+            return;
+        };
+
+        loop {
+            let action_start = self.pos;
+            if self.is_sym(";") || self.pos >= self.toks.len() {
+                break;
+            }
+            if self.eat_kw("OWNER") {
+                self.skip_alter_action_tail();
+                let sql = self.slice_sql(action_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql,
+                    reason: "non-rule ownership statement (nothing to model)".to_string(),
+                });
+            } else if self.eat_kw("ADD") {
+                let cname = if self.eat_kw("CONSTRAINT") {
+                    self.word().ok()
+                } else {
+                    None
+                };
+                if self.eat_kw("PRIMARY") {
+                    let _ = self.eat_kw("KEY");
+                    if let Ok(cols) = self.col_list() {
+                        let tbl = &mut tables[ti];
+                        if cols.len() > 1 {
+                            tbl.uniques.push(cols.clone());
+                        }
+                        if let Some(cn) = cname {
+                            tbl.pk_constraint_name = Some(cn.to_ascii_lowercase());
+                        }
+                        for c in &cols {
+                            if let Some(col) = tbl
+                                .columns
+                                .iter_mut()
+                                .find(|col| col.name.eq_ignore_ascii_case(c))
+                            {
+                                col.not_null = true;
+                                if cols.len() == 1 {
+                                    col.primary_key = true;
+                                    col.unique = true;
+                                }
+                            }
+                        }
+                        tbl.pks.extend(cols);
+                        self.skip_alter_action_tail();
+                    } else {
+                        self.skip_alter_action_tail();
+                        tables[ti].skipped.push(SqlSkipped {
+                            place: self.place_at(action_start),
+                            sql: self.slice_sql(action_start, self.pos),
+                            reason: "malformed ALTER TABLE ADD PRIMARY KEY".to_string(),
+                        });
+                    }
+                } else if self.eat_kw("UNIQUE") {
+                    if let Ok(cols) = self.col_list() {
+                        let tbl = &mut tables[ti];
+                        if !cols.is_empty() {
+                            if let Some(cn) = cname {
+                                tbl.named_uniques
+                                    .insert(cn.to_ascii_lowercase(), cols.clone());
+                            }
+                            tbl.uniques.push(cols);
+                        }
+                        self.skip_alter_action_tail();
+                    } else {
+                        self.skip_alter_action_tail();
+                        tables[ti].skipped.push(SqlSkipped {
+                            place: self.place_at(action_start),
+                            sql: self.slice_sql(action_start, self.pos),
+                            reason: "malformed ALTER TABLE ADD UNIQUE".to_string(),
+                        });
+                    }
+                } else if self.eat_kw("FOREIGN") {
+                    let _ = self.eat_kw("KEY");
+                    if let Ok(cols) = self.col_list()
+                        && self.eat_kw("REFERENCES")
+                        && let Ok(target_table) = self.table_name()
+                    {
+                        let target_cols = if self.is_sym("(") {
+                            self.col_list().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let (on_delete, _unsup) = self.parse_fk_actions();
+                        self.skip_alter_action_tail();
+                        let sql = self.slice_sql(action_start, self.pos);
+                        tables[ti].fks.push(ParsedFk {
+                            constraint_name: cname,
+                            cols,
+                            target_table,
+                            target_cols,
+                            on_delete,
+                            place: self.place_at(action_start),
+                            sql,
+                        });
+                    } else {
+                        self.skip_alter_action_tail();
+                        tables[ti].skipped.push(SqlSkipped {
+                            place: self.place_at(action_start),
+                            sql: self.slice_sql(action_start, self.pos),
+                            reason: "malformed ALTER TABLE ADD FOREIGN KEY".to_string(),
+                        });
+                    }
+                } else if self.eat_kw("CHECK") {
+                    match self.parse_check_paren(action_start, cname) {
+                        Ok(c) => tables[ti].checks.push(c),
+                        Err(s) => tables[ti].skipped.push(s),
+                    }
+                    self.skip_alter_action_tail();
+                } else {
+                    // `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col_def`
+                    let _ = self.eat_kw("COLUMN");
+                    if self.eat_kw("IF") {
+                        let _ = self.eat_kw("NOT");
+                        let _ = self.eat_kw("EXISTS");
+                    }
+                    let mut new_checks = Vec::new();
+                    let mut new_skipped = Vec::new();
+                    match self.parse_column_def(&mut new_checks, &mut new_skipped, true) {
+                        Ok(col) => {
+                            let tbl = &mut tables[ti];
+                            if !tbl
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+                            {
+                                tbl.columns.push(col);
+                            }
+                            tbl.checks.extend(new_checks);
+                            tbl.skipped.extend(new_skipped);
+                        }
+                        Err(_) => {
+                            self.skip_alter_action_tail();
+                            tables[ti].skipped.push(SqlSkipped {
+                                place: self.place_at(action_start),
+                                sql: self.slice_sql(action_start, self.pos),
+                                reason: "unsupported ALTER TABLE ADD clause".to_string(),
+                            });
+                        }
+                    }
+                }
+            } else if self.eat_kw("RENAME") {
+                if self.eat_kw("TO") {
+                    if let Ok(new_name) = self.table_name() {
+                        let old_name = tables[ti].name.clone();
+                        tables[ti].name = new_name.clone();
+                        for t in tables.iter_mut() {
+                            for fk in &mut t.fks {
+                                if fk.target_table.eq_ignore_ascii_case(&old_name) {
+                                    fk.target_table = new_name.clone();
+                                }
+                            }
+                            for c in &mut t.columns {
+                                if let Some(fk) = &mut c.inline_fk
+                                    && fk.target_table.eq_ignore_ascii_case(&old_name)
+                                {
+                                    fk.target_table = new_name.clone();
+                                }
+                            }
+                        }
+                        for idx in unique_indexes.iter_mut() {
+                            if idx.table.eq_ignore_ascii_case(&old_name) {
+                                idx.table = new_name.clone();
+                            }
+                        }
+                        for tr in triggers.iter_mut() {
+                            if tr.table.eq_ignore_ascii_case(&old_name) {
+                                tr.table = new_name.clone();
+                            }
+                        }
+                    }
+                    self.skip_alter_action_tail();
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    if let Ok(old_col) = self.word()
+                        && self.eat_kw("TO")
+                        && let Ok(new_col) = self.word()
+                    {
+                        let tbl = &mut tables[ti];
+                        let tname_cur = tbl.name.clone();
+                        for c in &mut tbl.columns {
+                            if c.name.eq_ignore_ascii_case(&old_col) {
+                                c.name = new_col.clone();
+                            }
+                            if let Some(fk) = &mut c.inline_fk {
+                                for fc in &mut fk.cols {
+                                    if fc.eq_ignore_ascii_case(&old_col) {
+                                        *fc = new_col.clone();
+                                    }
+                                }
+                            }
+                        }
+                        for pk in &mut tbl.pks {
+                            if pk.eq_ignore_ascii_case(&old_col) {
+                                *pk = new_col.clone();
+                            }
+                        }
+                        for u in &mut tbl.uniques {
+                            for uc in u {
+                                if uc.eq_ignore_ascii_case(&old_col) {
+                                    *uc = new_col.clone();
+                                }
+                            }
+                        }
+                        for u in tbl.named_uniques.values_mut() {
+                            for uc in u {
+                                if uc.eq_ignore_ascii_case(&old_col) {
+                                    *uc = new_col.clone();
+                                }
+                            }
+                        }
+                        for fk in &mut tbl.fks {
+                            for fc in &mut fk.cols {
+                                if fc.eq_ignore_ascii_case(&old_col) {
+                                    *fc = new_col.clone();
+                                }
+                            }
+                        }
+                        for chk in &mut tbl.checks {
+                            rename_col_in_expr(&mut chk.expr, &old_col, &new_col);
+                        }
+                        for idx in unique_indexes.iter_mut() {
+                            if idx.table.eq_ignore_ascii_case(&tname_cur) {
+                                for ic in &mut idx.cols {
+                                    if ic.eq_ignore_ascii_case(&old_col) {
+                                        *ic = new_col.clone();
+                                    }
+                                }
+                                if let Some(flt) = &mut idx.filter {
+                                    rename_col_in_expr(flt, &old_col, &new_col);
+                                }
+                            }
+                        }
+                    }
+                    self.skip_alter_action_tail();
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("CONSTRAINT") {
+                    if self.eat_kw("IF") {
+                        let _ = self.eat_kw("EXISTS");
+                    }
+                    if let Ok(cname) = self.word() {
+                        let cn_low = cname.to_ascii_lowercase();
+                        let tbl = &mut tables[ti];
+                        tbl.checks.retain(|c| {
+                            !c.constraint_name
+                                .as_ref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                        });
+                        tbl.fks.retain(|fk| {
+                            !fk.constraint_name
+                                .as_ref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                        });
+                        for col in &mut tbl.columns {
+                            if col
+                                .inline_fk
+                                .as_ref()
+                                .and_then(|fk| fk.constraint_name.as_ref())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                            {
+                                col.inline_fk = None;
+                            }
+                        }
+                        if let Some(ucols) = tbl.named_uniques.remove(&cn_low) {
+                            tbl.uniques.retain(|u| u != &ucols);
+                        }
+                        if tbl
+                            .pk_constraint_name
+                            .as_ref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                        {
+                            tbl.pk_constraint_name = None;
+                            tbl.pks.clear();
+                        }
+                    }
+                    self.skip_alter_action_tail();
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    if self.eat_kw("IF") {
+                        let _ = self.eat_kw("EXISTS");
+                    }
+                    if let Ok(col_name) = self.word() {
+                        let tbl = &mut tables[ti];
+                        let tname_cur = tbl.name.clone();
+                        tbl.columns
+                            .retain(|c| !c.name.eq_ignore_ascii_case(&col_name));
+                        tbl.pks.retain(|c| !c.eq_ignore_ascii_case(&col_name));
+                        tbl.uniques
+                            .retain(|u| !u.iter().any(|c| c.eq_ignore_ascii_case(&col_name)));
+                        tbl.fks.retain(|fk| {
+                            !fk.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name))
+                        });
+                        tbl.checks.retain(|chk| {
+                            let mut refs = BTreeSet::new();
+                            chk.expr.collect_cols(&mut refs);
+                            !refs.contains(&col_name.to_ascii_lowercase())
+                        });
+                        for idx in unique_indexes.iter_mut() {
+                            if idx.table.eq_ignore_ascii_case(&tname_cur)
+                                && idx.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name))
+                            {
+                                idx.cols.clear();
+                            }
+                        }
+                    }
+                    self.skip_alter_action_tail();
+                }
+            } else if self.eat_kw("ALTER") {
+                let _ = self.eat_kw("COLUMN");
+                if let Ok(col_name) = self.word() {
+                    if self.eat_kw("SET") {
+                        if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                            if let Some(c) = tables[ti]
+                                .columns
+                                .iter_mut()
+                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                            {
+                                c.not_null = true;
+                            }
+                            self.skip_alter_action_tail();
+                        } else if self.eat_kw("DEFAULT") {
+                            let neg = self.eat_sym("-");
+                            if let Some(d) = self.parse_default_atom(neg) {
+                                self.skip_pg_type_cast();
+                                if let Some(c) = tables[ti]
+                                    .columns
+                                    .iter_mut()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                                {
+                                    c.default_val = Some(d);
+                                }
+                                self.skip_alter_action_tail();
+                            } else {
+                                // `SET DEFAULT nextval(...)` from `pg_dump` is non-rule sequence plumbing.
+                                self.skip_alter_action_tail();
+                                let sql = self.slice_sql(action_start, self.pos);
+                                self.top_ignored.push(SqlSkipped {
+                                    place: self.place_at(action_start),
+                                    sql,
+                                    reason: "non-literal DEFAULT expression (nothing to model)"
+                                        .to_string(),
+                                });
+                            }
+                        } else {
+                            self.skip_alter_action_tail();
+                            let sql = self.slice_sql(action_start, self.pos);
+                            self.top_ignored.push(SqlSkipped {
+                                place: self.place_at(action_start),
+                                sql,
+                                reason: "non-rule ALTER COLUMN setting (nothing to model)"
+                                    .to_string(),
+                            });
+                        }
+                    } else if self.eat_kw("DROP") {
+                        if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                            if let Some(c) = tables[ti]
+                                .columns
+                                .iter_mut()
+                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                            {
+                                c.not_null = false;
+                            }
+                        } else if self.eat_kw("DEFAULT")
+                            && let Some(c) = tables[ti]
+                                .columns
+                                .iter_mut()
+                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                        {
+                            c.default_val = None;
+                        }
+                        self.skip_alter_action_tail();
+                    } else {
+                        self.skip_alter_action_tail();
+                        tables[ti].skipped.push(SqlSkipped {
+                            place: self.place_at(action_start),
+                            sql: self.slice_sql(action_start, self.pos),
+                            reason: "unsupported ALTER COLUMN clause".to_string(),
+                        });
+                    }
+                } else {
+                    self.skip_alter_action_tail();
+                }
+            } else if self.eat_kw("VALIDATE")
+                || self.eat_kw("ENABLE")
+                || self.eat_kw("DISABLE")
+                || self.eat_kw("CLUSTER")
+                || self.eat_kw("REPLICA")
+            {
+                self.skip_alter_action_tail();
+                let sql = self.slice_sql(action_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql,
+                    reason: "non-rule ALTER TABLE statement (nothing to model)".to_string(),
+                });
+            } else {
+                self.skip_alter_action_tail();
+                tables[ti].skipped.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql: self.slice_sql(action_start, self.pos),
+                    reason: "unsupported ALTER TABLE clause".to_string(),
+                });
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let _ = self.eat_sym(";");
+    }
+
+    /// Applies `DROP TRIGGER / DROP INDEX / DROP TABLE` migrations to parsed state (N28).
+    fn parse_drop_stmt(
+        &mut self,
+        stmt_start: usize,
+        tables: &mut Vec<ParsedTable>,
+        unique_indexes: &mut Vec<ParsedUniqueIndex>,
+        triggers: &mut Vec<ParsedTrigger>,
+    ) {
+        let place = self.place_at(stmt_start);
+        if self.eat_kw("TRIGGER") {
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            let before = triggers.len();
+            if let Ok(tr_name) = self.table_name() {
+                let on_table = if self.eat_kw("ON") {
+                    self.table_name().ok()
+                } else {
+                    None
+                };
+                triggers.retain(|tr| {
+                    let name_eq = tr.name.eq_ignore_ascii_case(&tr_name);
+                    let tbl_ok = on_table
+                        .as_ref()
+                        .is_none_or(|t| tr.table.eq_ignore_ascii_case(t));
+                    !(name_eq && tbl_ok)
+                });
+            }
+            self.advance_past_stmt();
+            if triggers.len() == before {
+                let sql = self.slice_sql(stmt_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place,
+                    sql,
+                    reason: "non-rule statement (nothing to model)".to_string(),
+                });
+            }
+            return;
+        }
+        if self.eat_kw("INDEX") {
+            let _ = self.eat_kw("CONCURRENTLY");
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            let before = unique_indexes.len();
+            if let Ok(idx_name) = self.table_name() {
+                unique_indexes.retain(|idx| !idx.name.eq_ignore_ascii_case(&idx_name));
+            }
+            self.advance_past_stmt();
+            if unique_indexes.len() == before {
+                let sql = self.slice_sql(stmt_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place,
+                    sql,
+                    reason: "non-rule statement (nothing to model)".to_string(),
+                });
+            }
+            return;
+        }
+        if self.eat_kw("TABLE") {
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            let before = tables.len();
+            if let Ok(tname) = self.table_name() {
+                tables.retain(|t| !t.name.eq_ignore_ascii_case(&tname));
+                unique_indexes.retain(|idx| !idx.table.eq_ignore_ascii_case(&tname));
+                triggers.retain(|tr| !tr.table.eq_ignore_ascii_case(&tname));
+            }
+            self.advance_past_stmt();
+            if tables.len() == before {
+                let sql = self.slice_sql(stmt_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place,
+                    sql,
+                    reason: "non-rule statement (nothing to model)".to_string(),
+                });
+            }
+            return;
+        }
+        self.advance_past_stmt();
+        let sql = self.slice_sql(stmt_start, self.pos);
+        self.top_ignored.push(SqlSkipped {
+            place,
+            sql,
+            reason: "non-rule statement (nothing to model)".to_string(),
+        });
+    }
+
     fn parse_all(&mut self) -> Result<ParsedSchema, Error> {
         let mut tables = Vec::new();
         let mut unique_indexes = Vec::new();
@@ -3006,6 +3855,9 @@ impl<'a> Parser<'a> {
             let place = self.place_at(stmt_start);
             let tok_start = self.toks[stmt_start].start;
             if self.eat_kw("CREATE") {
+                if self.eat_kw("OR") {
+                    let _ = self.eat_kw("REPLACE");
+                }
                 let _ = self.eat_kw("TEMP") || self.eat_kw("TEMPORARY");
                 if self.eat_kw("TABLE") {
                     tables.push(self.parse_table()?);
@@ -3015,9 +3867,35 @@ impl<'a> Parser<'a> {
                         .map_or(prev_byte_end, |t| t.end);
                     continue;
                 }
+                if self.eat_kw("TYPE") {
+                    self.parse_type_enum(stmt_start);
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+                if self.eat_kw("SEQUENCE") || self.eat_kw("SCHEMA") || self.eat_kw("EXTENSION") {
+                    self.advance_past_stmt();
+                    let sql = self.slice_sql(stmt_start, self.pos);
+                    self.top_ignored.push(SqlSkipped {
+                        place,
+                        sql,
+                        reason: "non-rule statement (nothing to model)".to_string(),
+                    });
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
                 if self.eat_kw("VIEW") {
                     match self.parse_view(stmt_start) {
-                        Ok(v) => views.push(v),
+                        Ok(v) => {
+                            views
+                                .retain(|old: &ParsedView| !old.name.eq_ignore_ascii_case(&v.name));
+                            views.push(v);
+                        }
                         Err(s) => self.top_skipped.push(s),
                     }
                     prev_byte_end = self
@@ -3074,6 +3952,50 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
+            if self.eat_kw("ALTER") {
+                if self.eat_kw("TABLE") {
+                    self.parse_alter_table(
+                        stmt_start,
+                        &mut tables,
+                        &mut unique_indexes,
+                        &mut triggers,
+                    );
+                    unique_indexes.retain(|idx| !idx.cols.is_empty());
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+                if self.eat_kw("SEQUENCE")
+                    || self.eat_kw("TYPE")
+                    || self.eat_kw("SCHEMA")
+                    || self.eat_kw("VIEW")
+                    || self.eat_kw("FUNCTION")
+                    || self.eat_kw("DATABASE")
+                {
+                    self.advance_past_stmt();
+                    let sql = self.slice_sql(stmt_start, self.pos);
+                    self.top_ignored.push(SqlSkipped {
+                        place,
+                        sql,
+                        reason: "non-rule statement (nothing to model)".to_string(),
+                    });
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+            }
+            if self.eat_kw("DROP") {
+                self.parse_drop_stmt(stmt_start, &mut tables, &mut unique_indexes, &mut triggers);
+                prev_byte_end = self
+                    .toks
+                    .get(self.pos.saturating_sub(1))
+                    .map_or(prev_byte_end, |t| t.end);
+                continue;
+            }
             let first_kw = match self.toks.get(stmt_start) {
                 Some(Spanned {
                     tok: Tok::Word(w), ..
@@ -3125,19 +4047,27 @@ impl<'a> Parser<'a> {
                 .map_or(prev_byte_end, |t| t.end);
             let sql = self.slice_sql(stmt_start, self.pos);
             if !sql.is_empty() {
-                // B9: non-rule statements (PRAGMA, DROP, transaction wrappers,
-                // ANALYZE, VACUUM, COMMENT) hold no constraint on rows.
-                if matches!(
-                    first_kw.as_str(),
-                    "PRAGMA"
-                        | "DROP"
-                        | "BEGIN"
-                        | "COMMIT"
-                        | "END"
-                        | "ANALYZE"
-                        | "VACUUM"
-                        | "COMMENT"
-                ) {
+                // B9/N29: non-rule statements (PRAGMA, SET, SELECT set_config,
+                // transaction wrappers, ANALYZE, VACUUM, COMMENT, GRANT, REVOKE)
+                // hold no constraint on rows.
+                let is_pg_set_config =
+                    first_kw == "SELECT" && sql.to_ascii_lowercase().contains("set_config(");
+                if is_pg_set_config
+                    || matches!(
+                        first_kw.as_str(),
+                        "PRAGMA"
+                            | "DROP"
+                            | "BEGIN"
+                            | "COMMIT"
+                            | "END"
+                            | "ANALYZE"
+                            | "VACUUM"
+                            | "COMMENT"
+                            | "SET"
+                            | "GRANT"
+                            | "REVOKE"
+                    )
+                {
                     self.top_ignored.push(SqlSkipped {
                         place,
                         sql,
@@ -5836,6 +6766,7 @@ pub fn import_sql_with(
         furthest_pos: 0,
         temporal: opts.temporal,
         anon_param_counter: 0,
+        enum_types: BTreeMap::new(),
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
     };
@@ -8379,6 +9310,7 @@ pub fn changed_sql_tables(
             furthest_pos: 0,
             temporal: true,
             anon_param_counter: 0,
+            enum_types: BTreeMap::new(),
             top_skipped: Vec::new(),
             top_ignored: Vec::new(),
         };

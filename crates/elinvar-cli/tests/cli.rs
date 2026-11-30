@@ -3993,3 +3993,169 @@ fn sql_deleted_row_atom_is_never_reused_n24() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_migrations_dir_alter_drop_and_pg_dump_dialect_n28_n29() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n28_n29_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mig_dir = dir.join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+
+    // 1. N29: Realistic `pg_dump --schema-only` output with SET, set_config,
+    //    CREATE TYPE ... AS ENUM, CREATE SEQUENCE, ALTER TABLE ONLY ... ADD CONSTRAINT,
+    //    casts (`::public.order_status`, `(0)::numeric`, `= ANY ((ARRAY[...])::text[])`),
+    //    USING btree, character varying(n), timestamp with time zone, OWNER TO.
+    let pg_file = dir.join("pg_dump.sql");
+    std::fs::write(
+        &pg_file,
+        "SET statement_timeout = 0;\n\
+         SET lock_timeout = 0;\n\
+         SELECT pg_catalog.set_config('search_path', '', false);\n\
+         CREATE TYPE public.order_status AS ENUM ('open', 'closed', 'cancelled');\n\
+         ALTER TYPE public.order_status OWNER TO postgres;\n\
+         CREATE TABLE public.customers (\n\
+             id integer NOT NULL,\n\
+             email character varying(255) NOT NULL,\n\
+             created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL\n\
+         );\n\
+         ALTER TABLE public.customers OWNER TO postgres;\n\
+         CREATE SEQUENCE public.customers_id_seq AS integer START WITH 1 INCREMENT BY 1;\n\
+         ALTER SEQUENCE public.customers_id_seq OWNER TO postgres;\n\
+         ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('public.customers_id_seq'::regclass);\n\
+         CREATE TABLE public.orders (\n\
+             id integer NOT NULL,\n\
+             customer_id integer NOT NULL,\n\
+             status public.order_status DEFAULT 'open'::public.order_status NOT NULL,\n\
+             tier character varying(32) NOT NULL,\n\
+             amount numeric(10,2) DEFAULT (0)::numeric NOT NULL,\n\
+             CONSTRAINT orders_amount_check CHECK ((amount >= (0)::numeric)),\n\
+             CONSTRAINT orders_tier_check CHECK (((tier)::text = ANY ((ARRAY['free'::character varying, 'pro'::character varying])::text[])))\n\
+         );\n\
+         ALTER TABLE ONLY public.customers ADD CONSTRAINT customers_pkey PRIMARY KEY (id);\n\
+         ALTER TABLE ONLY public.customers ADD CONSTRAINT customers_email_key UNIQUE (email);\n\
+         ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);\n\
+         ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_customer_fk FOREIGN KEY (customer_id) REFERENCES public.customers(id) ON DELETE RESTRICT;\n\
+         CREATE UNIQUE INDEX orders_one_open_idx ON public.orders USING btree (customer_id) WHERE (status = 'open'::public.order_status);\n",
+    )
+    .unwrap();
+
+    let (pc, p_out) = elinvar(&["import", pg_file.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(pc, 0, "N29 pg_dump strict import failed: {p_out}");
+    let pv: Value = serde_json::from_str(&p_out).unwrap();
+    assert_eq!(pv["skipped"].as_array().unwrap().len(), 0, "{p_out}");
+    assert!(
+        pv["ignored"].as_array().unwrap().len() >= 5,
+        "expected SET/set_config/SEQUENCE/OWNER/nextval under ignored, got: {p_out}"
+    );
+    let pg_model = pv["model"].as_str().unwrap();
+    assert!(
+        pg_model.contains("orders_status_enum") && pg_model.contains("orders_status_open"),
+        "expected closed enum from CREATE TYPE AS ENUM:\n{pg_model}"
+    );
+    assert!(
+        pg_model.contains("orders_tier_enum") && pg_model.contains("orders_tier_pro"),
+        "expected closed enum from = ANY (ARRAY[...]):\n{pg_model}"
+    );
+    assert!(
+        pg_model.contains("customer_id: one customers"),
+        "expected FK from ALTER TABLE ONLY ADD CONSTRAINT:\n{pg_model}"
+    );
+    // The pg_dump model must also solve cleanly via `run`.
+    let (prc, pr_out) = elinvar(&["run", pg_file.to_str().unwrap(), "--scope", "2", "--json"]);
+    assert_eq!(prc, 0, "N29 pg_dump run failed: {pr_out}");
+
+    // 2. N28: Ordered migrations directory with ALTER TABLE ADD/RENAME/DROP and DROP TRIGGER/INDEX.
+    std::fs::write(
+        mig_dir.join("0001_init.sql"),
+        "CREATE TABLE items (\n\
+           id INTEGER PRIMARY KEY,\n\
+           old_name TEXT NOT NULL,\n\
+           temp_col INTEGER,\n\
+           price INTEGER NOT NULL,\n\
+           CONSTRAINT chk_pos CHECK (price >= 0)\n\
+         );\n\
+         CREATE UNIQUE INDEX idx_old ON items (old_name);\n\
+         CREATE TRIGGER tr_old BEFORE DELETE ON items BEGIN\n\
+           SELECT RAISE(ABORT, 'no delete');\n\
+         END;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("0002_evolve.sql"),
+        "ALTER TABLE items RENAME COLUMN old_name TO label;\n\
+         ALTER TABLE items DROP COLUMN temp_col;\n\
+         ALTER TABLE items ADD COLUMN qty INTEGER NOT NULL DEFAULT 1 CHECK (qty >= 0);\n\
+         DROP TRIGGER tr_old;\n\
+         DROP INDEX idx_old;\n",
+    )
+    .unwrap();
+
+    let (mc, m_out) = elinvar(&[
+        "import",
+        mig_dir.to_str().unwrap(),
+        "--temporal",
+        "--from-empty",
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(mc, 0, "N28 migrations dir import failed: {m_out}");
+    let mv: Value = serde_json::from_str(&m_out).unwrap();
+    let m_model = mv["model"].as_str().unwrap();
+    assert!(
+        m_model.contains("label:"),
+        "expected renamed column:\n{m_model}"
+    );
+    assert!(
+        !m_model.contains("old_name"),
+        "old_name should be renamed:\n{m_model}"
+    );
+    assert!(
+        !m_model.contains("temp_col"),
+        "temp_col should be dropped:\n{m_model}"
+    );
+    assert!(
+        m_model.contains("qty:"),
+        "expected added column:\n{m_model}"
+    );
+    assert!(
+        !m_model.contains("tr_old"),
+        "tr_old should be dropped:\n{m_model}"
+    );
+    assert!(
+        !m_model.contains("idx_old"),
+        "idx_old should be dropped:\n{m_model}"
+    );
+
+    // 3. N28: `elinvar diff migrations/ --migration 0003_tighten.sql` reports `tightened`.
+    let mig3 = dir.join("0003_tighten.sql");
+    std::fs::write(
+        &mig3,
+        "ALTER TABLE items ADD CONSTRAINT chk_qty_nonzero CHECK (qty > 0);\n",
+    )
+    .unwrap();
+    let (dc, d_out) = elinvar(&[
+        "diff",
+        mig_dir.to_str().unwrap(),
+        "--migration",
+        mig3.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        dc, 1,
+        "N28 diff --migration should report tightened: {d_out}"
+    );
+    let dv: Value = serde_json::from_str(&d_out).unwrap();
+    assert_eq!(dv["verdict"], "tightened", "{d_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
