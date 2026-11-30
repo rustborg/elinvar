@@ -26,39 +26,50 @@ fn rel_idx(all_rels: &[Relation], r: &Relation) -> Option<usize> {
     all_rels.iter().position(|x| x == r)
 }
 
-/// Attempts to solve a `check` command using cone-of-influence reduction.
-/// Returns `Ok(Some(outcome))` when COI reduced the problem and produced a
-/// verified answer, or `Ok(None)` when no reduction applied or fallback to
-/// the full solve is needed.
-pub(crate) fn try_check_coi<S, F>(
+/// A sound cone-of-influence partition of a model into kept (`coi_*`) and
+/// dropped (`dropped_*`) components (N15, W25).
+pub(crate) struct CoiPartition {
+    pub(crate) all_rels: Vec<Relation>,
+    pub(crate) coi_var_rels: BTreeSet<usize>,
+    pub(crate) dropped_var_rels: BTreeSet<usize>,
+    pub(crate) fixed_const_rels: BTreeSet<usize>,
+    int_rel_idx: Option<usize>,
+    pub(crate) coi_bounds: Bounds,
+    pub(crate) coi_facts: Formula,
+    pub(crate) dropped_bounds: Bounds,
+    pub(crate) dropped_facts: Formula,
+    /// Dropped non-transition conjuncts `(formula, rel_indices, uses_int)` used
+    /// to split `dropped_var_rels` into independent connected components (W25).
+    dropped_items: Vec<(Formula, BTreeSet<usize>, bool)>,
+}
+
+/// Computes a cone-of-influence partition of `(full_bounds, full_facts)` with
+/// respect to `seed` (typically the assertion or induction formula).
+/// Returns `None` when no variable relations can be dropped or when `univ`/`iden`
+/// or shared non-constant atoms prevent sound splitting.
+pub(crate) fn partition_coi(
     full_bounds: &Bounds,
     full_facts: &Formula,
-    assertion: &Formula,
-    opts: &Options,
-    mut make_solver: F,
-) -> Result<Option<Outcome>, Vec<elinvar_logic::Error>>
-where
-    S: crate::sat::Solver + 'static,
-    F: FnMut() -> S,
-{
+    seed: &Formula,
+) -> Option<CoiPartition> {
     let all_rels: Vec<Relation> = full_bounds.relations().cloned().collect();
     // Skip tiny models where COI overhead is not worthwhile.
     if all_rels.len() < 4 {
-        return Ok(None);
+        return None;
     }
 
     let mut has_univ_or_iden = false;
-    let mut assertion_rels = BTreeSet::new();
-    let mut assertion_uses_int = false;
+    let mut seed_rels = BTreeSet::new();
+    let mut seed_uses_int = false;
     collect_formula_rels(
-        assertion,
+        seed,
         &all_rels,
-        &mut assertion_rels,
+        &mut seed_rels,
         &mut has_univ_or_iden,
-        &mut assertion_uses_int,
+        &mut seed_uses_int,
     );
-    if has_univ_or_iden || assertion_rels.is_empty() {
-        return Ok(None);
+    if has_univ_or_iden || seed_rels.is_empty() {
+        return None;
     }
 
     let mut raw_conjuncts = Vec::new();
@@ -87,7 +98,7 @@ where
             &mut c_int,
         );
         if has_univ_or_iden {
-            return Ok(None);
+            return None;
         }
         if let Some(arms) = extract_stutter_transition(&c, &all_rels) {
             items.push(FactItem::Transition(arms));
@@ -107,7 +118,6 @@ where
         is_stutter: bool,
     }
 
-    // Precompute arm read/write sets for each transition conjunct.
     let mut trans_info: Vec<Vec<ArmInfo>> = Vec::new();
     for item in &items {
         if let FactItem::Transition(arms) = item {
@@ -128,11 +138,9 @@ where
         }
     }
 
-    // Fixed-point closure of the cone of influence.
     // Exact static relations (`lower == upper`, such as `Int`, `SqlTrue`,
-    // `SqlFalse`, `SqlBool`) have zero solver variables and can never couple
-    // otherwise independent tables (B23), so propagate only through variable
-    // relations while keeping constant relations available on both sides.
+    // `SqlFalse`, `SqlBool`, `time_ord`) have zero solver variables and can
+    // never couple otherwise independent tables (B23).
     let fixed_const_rels: BTreeSet<usize> = all_rels
         .iter()
         .enumerate()
@@ -145,13 +153,13 @@ where
         .collect();
     let int_rel_idx = all_rels.iter().position(|r| r.name() == "Int");
 
-    let mut coi_var_rels: BTreeSet<usize> = assertion_rels
+    let mut coi_var_rels: BTreeSet<usize> = seed_rels
         .iter()
         .copied()
         .filter(|r| !fixed_const_rels.contains(r))
         .collect();
-    let mut coi_all_rels: BTreeSet<usize> = assertion_rels;
-    let mut coi_uses_int = assertion_uses_int;
+    let mut coi_all_rels: BTreeSet<usize> = seed_rels;
+    let mut coi_uses_int = seed_uses_int;
 
     loop {
         let prev_len = coi_var_rels.len();
@@ -199,12 +207,11 @@ where
         .filter(|i| !coi_var_rels.contains(i) && !fixed_const_rels.contains(i))
         .collect();
     if dropped_var_rels.is_empty() {
-        return Ok(None);
+        return None;
     }
 
     // Verify that kept and dropped variable relations do not share any
-    // non-constant atoms in their upper bounds (e.g. an abstract parent or
-    // sub-sig not pulled in).
+    // non-constant atoms in their upper bounds.
     let mut const_atoms: BTreeSet<u64> = full_bounds
         .universe()
         .int_atoms()
@@ -226,12 +233,12 @@ where
     let coi_atoms = upper_atoms_for(full_bounds, &all_rels, &coi_var_rels, &const_atoms);
     let dropped_atoms = upper_atoms_for(full_bounds, &all_rels, &dropped_var_rels, &const_atoms);
     if !coi_atoms.is_disjoint(&dropped_atoms) {
-        return Ok(None);
+        return None;
     }
 
-    // Partition facts into `coi_facts` and `dropped_facts`.
     let mut coi_conjuncts = Vec::new();
     let mut dropped_conjuncts = Vec::new();
+    let mut dropped_items = Vec::new();
     let mut dropped_all_rels: BTreeSet<usize> = dropped_var_rels.clone();
     let mut dropped_uses_int = false;
     let mut t_idx = 0usize;
@@ -249,6 +256,7 @@ where
                     coi_uses_int |= *uses_int;
                 } else {
                     dropped_conjuncts.push(formula.clone());
+                    dropped_items.push((formula.clone(), rels.clone(), *uses_int));
                     dropped_all_rels.extend(rels.iter().copied());
                     dropped_uses_int |= *uses_int;
                 }
@@ -256,6 +264,8 @@ where
             FactItem::Transition(arms) => {
                 let mut coi_arms = Vec::new();
                 let mut drop_stutter = Vec::new();
+                let mut drop_stutter_rels = BTreeSet::new();
+                let mut drop_stutter_int = false;
                 for (arm, info) in arms.iter().zip(&trans_info[t_idx]) {
                     if info.is_stutter {
                         let c_arm = strip_frames_outside(arm, &all_rels, &coi_var_rels);
@@ -271,10 +281,12 @@ where
                         collect_formula_rels(
                             &d_arm,
                             &all_rels,
-                            &mut dropped_all_rels,
+                            &mut drop_stutter_rels,
                             &mut dummy,
-                            &mut dropped_uses_int,
+                            &mut drop_stutter_int,
                         );
+                        dropped_all_rels.extend(drop_stutter_rels.iter().copied());
+                        dropped_uses_int |= drop_stutter_int;
                         coi_arms.push(c_arm);
                         drop_stutter.push(d_arm);
                     } else if info.written.iter().any(|r| coi_var_rels.contains(r)) {
@@ -308,22 +320,298 @@ where
         dropped_all_rels.insert(ir);
     }
 
-    let Some(coi_bounds) = project_bounds(full_bounds, &all_rels, &coi_all_rels, coi_uses_int)
-    else {
-        return Ok(None);
-    };
-    let Some(dropped_bounds) =
-        project_bounds(full_bounds, &all_rels, &dropped_all_rels, dropped_uses_int)
-    else {
-        return Ok(None);
-    };
+    let coi_bounds = project_bounds(full_bounds, &all_rels, &coi_all_rels, coi_uses_int)?;
+    let dropped_bounds =
+        project_bounds(full_bounds, &all_rels, &dropped_all_rels, dropped_uses_int)?;
 
-    let coi_facts = Formula::and_all(coi_conjuncts);
-    let dropped_facts = Formula::and_all(dropped_conjuncts);
+    Some(CoiPartition {
+        all_rels,
+        coi_var_rels,
+        dropped_var_rels,
+        fixed_const_rels,
+        int_rel_idx,
+        coi_bounds,
+        coi_facts: Formula::and_all(coi_conjuncts),
+        dropped_bounds,
+        dropped_facts: Formula::and_all(dropped_conjuncts),
+        dropped_items,
+    })
+}
+
+/// Builds the trivial lower-bound 1-state instance on `bounds` (every relation
+/// set to its lower bound: exact for constants, empty for variable tables).
+fn lower_bound_instance(bounds: &Bounds) -> Option<Instance> {
+    let mut inst = Instance::new(bounds.universe());
+    for rel in bounds.relations() {
+        let lo = bounds.lower(rel)?.clone();
+        inst.set(rel, lo).ok()?;
+    }
+    Some(inst)
+}
+
+type DroppedWitness = (Option<Instance>, Option<Trace>);
+
+impl CoiPartition {
+    /// Finds a 1-state stuttering witness for `self.dropped_facts` on
+    /// `self.dropped_bounds` (confirming the dropped component is non-vacuous
+    /// and providing concrete values for merging counterexamples).
+    ///
+    /// Fast paths (W25):
+    /// 1. Evaluates the trivial lower-bound instance directly via `elinvar-logic`
+    ///    (zero SAT calls, ~0.01 ms when dropped tables admit empty rows).
+    /// 2. Splits `dropped_var_rels` into connected components so independent
+    ///    dropped tables resolve without SAT while any non-trivial component
+    ///    (such as `SqlDateFn`) solves in isolation.
+    /// 3. Falls back to `run_with_solver` on `self.dropped_bounds`.
+    pub(crate) fn find_dropped_stutter_witness<S, F>(
+        &self,
+        full_bounds: &Bounds,
+        opts: &Options,
+        make_solver: &mut F,
+    ) -> Result<Option<DroppedWitness>, Vec<elinvar_logic::Error>>
+    where
+        S: crate::sat::Solver + 'static,
+        F: FnMut() -> S,
+    {
+        // Fast path 1: trivial lower-bound instance refereed by `elinvar-logic`.
+        if let Some(lo_inst) = lower_bound_instance(&self.dropped_bounds) {
+            let tr = Trace::of_instance(&lo_inst);
+            if evaluate_trace(&tr, &self.dropped_facts) == Ok(true) {
+                return Ok(Some((Some(lo_inst), Some(tr))));
+            }
+        }
+
+        // Fast path 2: split `dropped_var_rels` into connected components via
+        // `dropped_items` and solve each tiny component independently.
+        let mut parent: BTreeMap<usize, usize> =
+            self.dropped_var_rels.iter().map(|&r| (r, r)).collect();
+        fn uf_find(p: &mut BTreeMap<usize, usize>, mut x: usize) -> usize {
+            while let Some(&px) = p.get(&x) {
+                if px == x {
+                    break;
+                }
+                x = px;
+            }
+            x
+        }
+        for (_, rels, _) in &self.dropped_items {
+            let mut first: Option<usize> = None;
+            for &r in rels {
+                if !self.dropped_var_rels.contains(&r) {
+                    continue;
+                }
+                if let Some(f) = first {
+                    let rf = uf_find(&mut parent, f);
+                    let rr = uf_find(&mut parent, r);
+                    if rf != rr {
+                        let (lo, hi) = if rf < rr { (rf, rr) } else { (rr, rf) };
+                        parent.insert(hi, lo);
+                    }
+                } else {
+                    first = Some(r);
+                }
+            }
+        }
+        let mut comps: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &r in &self.dropped_var_rels {
+            let root = uf_find(&mut parent, r);
+            comps.entry(root).or_default().insert(r);
+        }
+
+        if comps.len() >= 2 {
+            let drop_u = self.dropped_bounds.universe();
+            let drop_n = drop_u.size() as u64;
+            let mut merged = lower_bound_instance(&self.dropped_bounds);
+            let mut all_ok = merged.is_some();
+
+            if all_ok {
+                let mut drop_opts = *opts;
+                drop_opts.steps = 1;
+                for comp_vars in comps.values() {
+                    let mut comp_all_rels: BTreeSet<usize> = comp_vars.clone();
+                    let mut comp_conjuncts = Vec::new();
+                    let mut comp_uses_int = false;
+                    for (f, rels, uses_int) in &self.dropped_items {
+                        if rels.iter().any(|r| comp_vars.contains(r)) {
+                            comp_conjuncts.push(f.clone());
+                            comp_all_rels.extend(rels.iter().copied());
+                            comp_uses_int |= *uses_int;
+                        }
+                    }
+                    if comp_uses_int && let Some(ir) = self.int_rel_idx {
+                        comp_all_rels.insert(ir);
+                    }
+                    let Some(comp_bounds) =
+                        project_bounds(full_bounds, &self.all_rels, &comp_all_rels, comp_uses_int)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    let comp_facts = Formula::and_all(comp_conjuncts);
+                    let comp_inst = if let Some(lo_i) = lower_bound_instance(&comp_bounds)
+                        && evaluate_trace(&Trace::of_instance(&lo_i), &comp_facts) == Ok(true)
+                    {
+                        Some(lo_i)
+                    } else {
+                        let out = run_with_solver(
+                            &comp_bounds,
+                            &comp_facts,
+                            &drop_opts,
+                            &mut *make_solver,
+                        )?;
+                        if out.verdict == Verdict::Found {
+                            out.instance.or_else(|| {
+                                out.trace.as_ref().map(|tr| {
+                                    let mut inst = tr.fixed().clone();
+                                    if let Some(st) = tr.states().first() {
+                                        for r in comp_bounds.relations() {
+                                            if r.is_changing()
+                                                && let Some(ts) = st.get(r)
+                                            {
+                                                let _ = inst.set(r, ts.clone());
+                                            }
+                                        }
+                                    }
+                                    inst
+                                })
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(ci) = comp_inst else {
+                        all_ok = false;
+                        break;
+                    };
+                    let comp_u = ci.universe();
+                    let comp_n = comp_u.size() as u64;
+                    let amap = atom_name_map(comp_u, drop_u);
+                    if let Some(m) = merged.as_mut() {
+                        for &ri in comp_vars {
+                            let rel = &self.all_rels[ri];
+                            if let Some(src) = ci.get(rel)
+                                && let Some(ts) = map_tupleset(src, comp_n, drop_u, drop_n, &amap)
+                            {
+                                let _ = m.set(rel, ts);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if all_ok && let Some(m) = merged {
+                let tr = Trace::of_instance(&m);
+                if evaluate_trace(&tr, &self.dropped_facts) == Ok(true) {
+                    return Ok(Some((Some(m), Some(tr))));
+                }
+            }
+        }
+
+        // Fallback: solve the full dropped component in 1 step.
+        let mut drop_opts = *opts;
+        drop_opts.steps = 1;
+        let drop_out = run_with_solver(
+            &self.dropped_bounds,
+            &self.dropped_facts,
+            &drop_opts,
+            make_solver,
+        )?;
+        if drop_out.verdict == Verdict::Found {
+            Ok(Some((drop_out.instance, drop_out.trace)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Projects named rules onto `self.coi_var_rels` for `explain_holds` (W25).
+    pub(crate) fn project_named_rules(
+        &self,
+        rules: &[(String, Formula)],
+    ) -> Vec<(String, Formula)> {
+        let mut out = Vec::new();
+        for (name, f) in rules {
+            let mut conjs = Vec::new();
+            split_and(f, &mut conjs);
+            let mut kept = Vec::new();
+            for c in conjs {
+                if let Some(arms) = extract_stutter_transition(&c, &self.all_rels) {
+                    let mut coi_arms = Vec::new();
+                    for arm in arms {
+                        if let Some(a) = self.strip_arm_to_coi(&arm) {
+                            coi_arms.push(a);
+                        }
+                    }
+                    if !coi_arms.is_empty() {
+                        kept.push(Formula::or_all(coi_arms).always());
+                    }
+                } else {
+                    let mut rels = BTreeSet::new();
+                    let mut dummy_u = false;
+                    let mut dummy_i = false;
+                    collect_formula_rels(&c, &self.all_rels, &mut rels, &mut dummy_u, &mut dummy_i);
+                    let is_const_only = rels.iter().all(|r| self.fixed_const_rels.contains(r));
+                    if is_const_only || rels.iter().any(|r| self.coi_var_rels.contains(r)) {
+                        kept.push(c);
+                    }
+                }
+            }
+            if !kept.is_empty() {
+                out.push((name.clone(), Formula::and_all(kept)));
+            }
+        }
+        out
+    }
+
+    /// Strips a single transition arm onto `self.coi_var_rels`, returning
+    /// `None` if the arm belongs exclusively to dropped tables.
+    pub(crate) fn strip_arm_to_coi(&self, arm: &Formula) -> Option<Formula> {
+        if is_pure_stutter_arm(arm, &self.all_rels) {
+            return Some(strip_frames_outside(
+                arm,
+                &self.all_rels,
+                &self.coi_var_rels,
+            ));
+        }
+        let (written, _, _) = arm_written_and_read(arm, &self.all_rels);
+        if written.iter().any(|r| self.coi_var_rels.contains(r)) {
+            Some(strip_frames_outside(
+                arm,
+                &self.all_rels,
+                &self.coi_var_rels,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Attempts to solve a `check` command using cone-of-influence reduction.
+/// Returns `Ok(Some(outcome))` when COI reduced the problem and produced a
+/// verified answer, or `Ok(None)` when no reduction applied or fallback to
+/// the full solve is needed.
+pub(crate) fn try_check_coi<S, F>(
+    full_bounds: &Bounds,
+    full_facts: &Formula,
+    assertion: &Formula,
+    opts: &Options,
+    mut make_solver: F,
+) -> Result<Option<Outcome>, Vec<elinvar_logic::Error>>
+where
+    S: crate::sat::Solver + 'static,
+    F: FnMut() -> S,
+{
+    let Some(part) = partition_coi(full_bounds, full_facts, assertion) else {
+        return Ok(None);
+    };
 
     // Solve the reduced `check` problem first.
-    let mut reduced =
-        check_with_solver(&coi_bounds, &coi_facts, assertion, opts, &mut make_solver)?;
+    let mut reduced = check_with_solver(
+        &part.coi_bounds,
+        &part.coi_facts,
+        assertion,
+        opts,
+        &mut make_solver,
+    )?;
     match reduced.verdict {
         Verdict::Unknown => Ok(Some(reduced)),
         Verdict::Vacuous => {
@@ -334,34 +622,23 @@ where
         Verdict::Holds => {
             // Verify the dropped component has a 1-state stuttering witness so
             // we never mask a vacuous dropped component as `Holds`.
-            let mut drop_opts = *opts;
-            drop_opts.steps = 1;
-            let drop_out = run_with_solver(
-                &dropped_bounds,
-                &dropped_facts,
-                &drop_opts,
-                &mut make_solver,
-            )?;
-            if drop_out.verdict == Verdict::Found {
+            if part
+                .find_dropped_stutter_witness(full_bounds, opts, &mut make_solver)?
+                .is_some()
+            {
                 Ok(Some(reduced))
             } else {
                 Ok(None)
             }
         }
         Verdict::Counterexample => {
-            let mut drop_opts = *opts;
-            drop_opts.steps = 1;
-            let drop_out = run_with_solver(
-                &dropped_bounds,
-                &dropped_facts,
-                &drop_opts,
-                &mut make_solver,
-            )?;
-            if drop_out.verdict != Verdict::Found {
+            let Some((drop_inst_opt, drop_trace_opt)) =
+                part.find_dropped_stutter_witness(full_bounds, opts, &mut make_solver)?
+            else {
                 return Ok(None);
-            }
+            };
             let ref_formula = full_facts.and(&assertion.not());
-            let full_is_temporal = all_rels.iter().any(Relation::is_changing)
+            let full_is_temporal = part.all_rels.iter().any(Relation::is_changing)
                 || full_facts.is_temporal()
                 || assertion.is_temporal();
             if full_is_temporal {
@@ -370,13 +647,13 @@ where
                     (None, Some(i)) => Trace::of_instance(i),
                     _ => return Ok(None),
                 };
-                let drop_trace = match (&drop_out.trace, &drop_out.instance) {
+                let drop_trace = match (&drop_trace_opt, &drop_inst_opt) {
                     (Some(t), _) => t.clone(),
                     (None, Some(i)) => Trace::of_instance(i),
                     _ => return Ok(None),
                 };
                 let Some(full_trace) =
-                    merge_traces(full_bounds, &all_rels, &coi_trace, &drop_trace)
+                    merge_traces(full_bounds, &part.all_rels, &coi_trace, &drop_trace)
                 else {
                     return Ok(None);
                 };
@@ -389,11 +666,11 @@ where
                     Ok(None)
                 }
             } else {
-                let (Some(coi_inst), Some(drop_inst)) = (&reduced.instance, &drop_out.instance)
-                else {
+                let (Some(coi_inst), Some(drop_inst)) = (&reduced.instance, &drop_inst_opt) else {
                     return Ok(None);
                 };
-                let Some(full_inst) = merge_instances(full_bounds, &all_rels, coi_inst, drop_inst)
+                let Some(full_inst) =
+                    merge_instances(full_bounds, &part.all_rels, coi_inst, drop_inst)
                 else {
                     return Ok(None);
                 };

@@ -549,7 +549,10 @@ impl Command<'_> {
                 report.note = out.note.clone();
                 report.stats = out.stats;
                 report.instance = out.instance.clone();
-                if self.is_check && matches!(out.verdict, Verdict::Holds | Verdict::Proved) {
+                if self.is_check
+                    && !self.skip_holds_warnings
+                    && matches!(out.verdict, Verdict::Holds | Verdict::Proved)
+                {
                     report
                         .warnings
                         .extend(self.holds_warnings(&mut make_solver));
@@ -634,11 +637,22 @@ impl Command<'_> {
             Verdict::Found
         };
         let sets = cmd.top_sizes();
+        let can_fast_skip_unused = !formula_mentions_univ_or_iden(&cmd.facts_for(None))
+            && !formula_mentions_univ_or_iden(&cmd.formula);
         'sets: for (set, _, start, exact) in sets {
             if exact {
                 continue;
             }
             let mut k = start;
+            if can_fast_skip_unused
+                && start > 0
+                && used_atoms_for_top_set(&cmd, &best, &set, start) == 0
+            {
+                // W25: `best` already uses 0 atoms of `set` and no formula
+                // mentions `univ`/`iden`, so shrinking `set` to 0 needs no SAT call.
+                cmd = cmd.with_scope(&set, 0);
+                continue 'sets;
+            }
             while k > 0 {
                 let Some(budget) = left(spent) else {
                     fully = false;
@@ -1087,4 +1101,124 @@ fn format_story(r: &Report, brief: bool) -> String {
         let _ = writeln!(out, "    fix: {}", w.fix);
     }
     out
+}
+
+fn expr_mentions_univ_or_iden(e: &elinvar_logic::Expr) -> bool {
+    use elinvar_logic::ExprKind as K;
+    match e.kind() {
+        K::Univ | K::Iden => true,
+        K::Relation(_) | K::Variable(_) | K::None => false,
+        K::Unary(_, a) | K::Prime(a) => expr_mentions_univ_or_iden(a),
+        K::Binary(_, a, b) => expr_mentions_univ_or_iden(a) || expr_mentions_univ_or_iden(b),
+        K::Comprehension(ds, body) => {
+            ds.iter().any(|d| expr_mentions_univ_or_iden(&d.expr))
+                || formula_mentions_univ_or_iden(body)
+        }
+        K::IfThenElse(c, a, b) => {
+            formula_mentions_univ_or_iden(c)
+                || expr_mentions_univ_or_iden(a)
+                || expr_mentions_univ_or_iden(b)
+        }
+        K::IntToSet(i) => int_mentions_univ_or_iden(i),
+    }
+}
+
+fn int_mentions_univ_or_iden(i: &elinvar_logic::IntExpr) -> bool {
+    use elinvar_logic::IntExprKind as K;
+    match i.kind() {
+        K::Constant(_) => false,
+        K::Count(e) | K::Sum(e) => expr_mentions_univ_or_iden(e),
+        K::Binary(_, a, b) => int_mentions_univ_or_iden(a) || int_mentions_univ_or_iden(b),
+        K::Negate(a) => int_mentions_univ_or_iden(a),
+        K::IfThenElse(c, a, b) => {
+            formula_mentions_univ_or_iden(c)
+                || int_mentions_univ_or_iden(a)
+                || int_mentions_univ_or_iden(b)
+        }
+        K::SumOver(ds, body) => {
+            ds.iter().any(|d| expr_mentions_univ_or_iden(&d.expr))
+                || int_mentions_univ_or_iden(body)
+        }
+    }
+}
+
+fn formula_mentions_univ_or_iden(f: &elinvar_logic::Formula) -> bool {
+    use elinvar_logic::FormulaKind as K;
+    match f.kind() {
+        K::Constant(_) => false,
+        K::Subset(a, b) | K::Equal(a, b) => {
+            expr_mentions_univ_or_iden(a) || expr_mentions_univ_or_iden(b)
+        }
+        K::Multiplicity(_, a) => expr_mentions_univ_or_iden(a),
+        K::Not(g) | K::Temporal(_, g) => formula_mentions_univ_or_iden(g),
+        K::And(fs) | K::Or(fs) => fs.iter().any(formula_mentions_univ_or_iden),
+        K::Implies(a, b) | K::Iff(a, b) | K::TemporalBinary(_, a, b) => {
+            formula_mentions_univ_or_iden(a) || formula_mentions_univ_or_iden(b)
+        }
+        K::Quantified(_, ds, body) => {
+            ds.iter().any(|d| expr_mentions_univ_or_iden(&d.expr))
+                || formula_mentions_univ_or_iden(body)
+        }
+        K::IntCompare(_, a, b) => int_mentions_univ_or_iden(a) || int_mentions_univ_or_iden(b),
+    }
+}
+
+/// Counts how many distinct atoms from top-level set `set`'s upper bound
+/// actually appear in any relation tuple of `best` (W25).
+fn used_atoms_for_top_set(
+    cmd: &Command<'_>,
+    best: &Outcome,
+    set: &elinvar_logic::Expr,
+    fallback: usize,
+) -> usize {
+    let elinvar_logic::ExprKind::Relation(set_rel) = set.kind() else {
+        return fallback;
+    };
+    let Ok(bounds) = cmd.bounds() else {
+        return fallback;
+    };
+    let Some(up) = bounds.upper(set_rel) else {
+        return fallback;
+    };
+    let bu = bounds.universe();
+    let pool_names: std::collections::BTreeSet<&str> = up
+        .indices()
+        .filter_map(|idx| bu.atom(idx as usize))
+        .collect();
+    if pool_names.is_empty() {
+        return 0;
+    }
+    let mut used_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut scan_inst = |inst: &elinvar_logic::Instance| {
+        let u = inst.universe();
+        let n = u.size() as u64;
+        if n == 0 {
+            return;
+        }
+        for (rel, ts) in inst.entries() {
+            let arity = rel.arity();
+            for mut idx in ts.indices() {
+                for _ in 0..arity {
+                    let a = (idx % n) as usize;
+                    if let Some(name) = u.atom(a)
+                        && let Some(&pname) = pool_names.get(name)
+                    {
+                        used_names.insert(pname);
+                    }
+                    idx /= n;
+                }
+            }
+        }
+    };
+    if let Some(inst) = &best.instance {
+        scan_inst(inst);
+    } else if let Some(tr) = &best.trace {
+        scan_inst(tr.fixed());
+        for st in tr.states() {
+            scan_inst(st);
+        }
+    } else {
+        return fallback;
+    }
+    used_names.len()
 }

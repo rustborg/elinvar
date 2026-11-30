@@ -1194,6 +1194,11 @@ pub struct Command<'m> {
     /// before model-wide `step_labels` so two designs in one file never steal
     /// each other's step names.
     pub(crate) extra_step_labels: Vec<Action>,
+    /// Internal replacement for `model.all_facts()` used by `diff` when
+    /// one-step transition reduction drops unchanged transition arms (W25).
+    override_model_facts: Option<Formula>,
+    /// Internal flag to skip `holds_warnings` on internal `diff` checks (W25).
+    pub(crate) skip_holds_warnings: bool,
 }
 
 impl<'m> Command<'m> {
@@ -1215,7 +1220,19 @@ impl<'m> Command<'m> {
             shrink: is_check,
             extra_facts: Vec::new(),
             extra_step_labels: Vec::new(),
+            override_model_facts: None,
+            skip_holds_warnings: false,
         }
+    }
+
+    pub(crate) fn with_override_model_facts(mut self, facts: Formula) -> Command<'m> {
+        self.override_model_facts = Some(facts);
+        self
+    }
+
+    pub(crate) fn without_holds_warnings(mut self) -> Command<'m> {
+        self.skip_holds_warnings = true;
+        self
     }
 
     /// Registers a named step predicate scoped to this command alone (B12).
@@ -1397,7 +1414,11 @@ impl<'m> Command<'m> {
     }
 
     pub(crate) fn facts_for(&self, bounds: Option<&Bounds>) -> Formula {
-        let mut fs = vec![self.model.all_facts()];
+        let base = self
+            .override_model_facts
+            .clone()
+            .unwrap_or_else(|| self.model.all_facts());
+        let mut fs = vec![base];
         fs.extend(self.scope_facts(bounds).into_iter().map(|(_, f)| f));
         fs.extend(self.extra_facts.iter().map(|(_, f)| f.clone()));
         Formula::and_all(fs)
@@ -2044,6 +2065,18 @@ impl<'m> Command<'m> {
             Some(Formula::and_all(helper_parts))
         };
 
+        let mut coi_seed_parts = vec![joint.clone()];
+        if let Some(h) = &helpers_joint {
+            coi_seed_parts.push(h.clone());
+        }
+        if let Some(ei) = &extra_init {
+            coi_seed_parts.push(ei.clone());
+        }
+        let coi_seed = Formula::and_all(coi_seed_parts);
+        let coi_part = crate::coi::partition_coi(bounds, facts, &coi_seed);
+        let eff_bounds = coi_part.as_ref().map_or(bounds, |p| &p.coi_bounds);
+        let eff_facts = coi_part.as_ref().map_or(facts, |p| &p.coi_facts);
+
         let mut static_facts = Vec::new();
         let mut init_only = Vec::new();
         let mut state_invs = Vec::new();
@@ -2052,7 +2085,7 @@ impl<'m> Command<'m> {
             init_only.push(ei);
         }
         let mut conjuncts = Vec::new();
-        flatten_and_conjuncts(facts, &mut conjuncts);
+        flatten_and_conjuncts(eff_facts, &mut conjuncts);
         for c in conjuncts {
             if !c.is_temporal() {
                 if formula_mentions_changing(&c) {
@@ -2117,7 +2150,7 @@ impl<'m> Command<'m> {
         }
         let base_bad = Formula::or_all(base_bad_arms);
         let (base_next, st1) = solve_fixed_states(
-            bounds,
+            eff_bounds,
             &base_facts.and(&base_bad),
             base_states,
             opts,
@@ -2173,7 +2206,7 @@ impl<'m> Command<'m> {
         };
         let step_facts = Formula::and_all(step_parts);
         let (step_next, st2) = solve_fixed_states(
-            bounds,
+            eff_bounds,
             &step_facts.and(&step_bad),
             k + 1,
             opts,
@@ -2186,8 +2219,13 @@ impl<'m> Command<'m> {
         match step_next {
             Next::Done => {
                 // Verify initial prefix is satisfiable so Vacuous is never masked.
-                let (vac_next, st_v) =
-                    solve_fixed_states(bounds, &base_facts, base_states, opts, &mut *make_solver)?;
+                let (vac_next, st_v) = solve_fixed_states(
+                    eff_bounds,
+                    &base_facts,
+                    base_states,
+                    opts,
+                    &mut *make_solver,
+                )?;
                 total_stats.conflicts += st_v.conflicts;
                 match vac_next {
                     Next::Done if k == 1 => {
@@ -2207,6 +2245,19 @@ impl<'m> Command<'m> {
                         ));
                     }
                     Next::Instance(_) | Next::Trace(_) => {}
+                }
+                // W25: when COI dropped unrelated tables, confirm the dropped
+                // component admits a 1-state stuttering witness so we never
+                // mask a vacuous dropped component as `Proved`.
+                if let Some(part) = &coi_part
+                    && part
+                        .find_dropped_stutter_witness(bounds, opts, &mut *make_solver)?
+                        .is_none()
+                {
+                    return Ok(Err(
+                        "dropped COI component could not confirm a 1-state witness; fell back to bounded traces"
+                            .to_string(),
+                    ));
                 }
                 let kind = if k == 1 {
                     "induction".to_string()
@@ -2259,6 +2310,58 @@ impl<'m> Command<'m> {
             .budget
             .conflicts
             .unwrap_or(crate::solve::DEFAULT_CONFLICTS);
+        let bounds = self.bounds()?;
+        let mut rules = self.model.named_facts();
+        rules.extend(self.scope_facts(Some(&bounds)));
+        rules.extend(self.extra_facts.iter().cloned());
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
+        let mut make_solver = crate::sat::Cdcl::new;
+
+        // W25: when COI drops unrelated tables and the dropped component has a
+        // 1-state stuttering witness, both vacuity and assertion core extraction
+        // run strictly on the smaller COI slice.
+        if let Some(part) = crate::coi::partition_coi(&bounds, &facts, &self.formula)
+            && part
+                .find_dropped_stutter_witness(&bounds, &opts, &mut make_solver)?
+                .is_some()
+        {
+            let coi_rules = part.project_named_rules(&rules);
+            if let crate::solve::CoreResult::Complete(core) = crate::solve::explain_core_budgeted(
+                &part.coi_bounds,
+                &coi_rules,
+                &Formula::falsity(),
+                &opts,
+                &mut remaining,
+            )? {
+                return Ok(Some(core));
+            }
+            let res = crate::solve::explain_core_budgeted(
+                &part.coi_bounds,
+                &coi_rules,
+                &self.formula,
+                &opts,
+                &mut remaining,
+            )?;
+            if let crate::solve::CoreResult::Complete(mut core) = res {
+                if self
+                    .refine_guard_core(
+                        &part.coi_bounds,
+                        &coi_rules,
+                        &opts,
+                        &mut core,
+                        &mut remaining,
+                        Some(&part),
+                    )
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(core));
+            }
+            return Ok(None);
+        }
+
         if let crate::solve::CoreResult::Complete(core) =
             self.explain_vacuous_budgeted(&mut remaining)?
         {
@@ -2299,15 +2402,30 @@ impl<'m> Command<'m> {
         rules.extend(self.extra_facts.iter().cloned());
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
-        let res =
-            crate::solve::explain_core_budgeted(&bounds, &rules, &self.formula, &opts, remaining)?;
+        let coi_part = crate::coi::partition_coi(&bounds, &facts, &self.formula);
+        let (eff_bounds, eff_rules, eff_part) = if let Some(part) = &coi_part {
+            (
+                &part.coi_bounds,
+                part.project_named_rules(&rules),
+                Some(part),
+            )
+        } else {
+            (&bounds, rules, None)
+        };
+        let res = crate::solve::explain_core_budgeted(
+            eff_bounds,
+            &eff_rules,
+            &self.formula,
+            &opts,
+            remaining,
+        )?;
         match res {
             crate::solve::CoreResult::Complete(mut core) => {
                 // N14 & B13: refine any transition fact in `core.used` down to individual
                 // step guards under the same shared conflict budget.
-                if let Some(note) =
-                    self.refine_guard_core(&bounds, &rules, &opts, &mut core, remaining)
-                {
+                if let Some(note) = self.refine_guard_core(
+                    eff_bounds, &eff_rules, &opts, &mut core, remaining, eff_part,
+                ) {
                     Ok(crate::solve::CoreResult::Incomplete {
                         core: Some(core),
                         note,
@@ -2327,6 +2445,7 @@ impl<'m> Command<'m> {
         opts: &Options,
         core: &mut HoldsCore,
         remaining: &mut u64,
+        coi_part: Option<&crate::coi::CoiPartition>,
     ) -> Option<String> {
         if self.model.step_specs.is_empty() {
             return None;
@@ -2365,17 +2484,38 @@ impl<'m> Command<'m> {
                     extract_init_conjuncts(f, &mut init_conjuncts);
                 }
             }
-            let extras = self
+            let extras: Vec<Formula> = self
                 .model
                 .transition_extras
                 .get(&fact_name)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|arm| match coi_part {
+                    Some(part) => part.strip_arm_to_coi(&arm),
+                    None => Some(arm),
+                })
+                .collect();
+            let specs: Vec<&StepSpec> = if let Some(part) = coi_part {
+                specs
+                    .into_iter()
+                    .filter(|s| part.strip_arm_to_coi(&s.full_arm()).is_some())
+                    .collect()
+            } else {
+                specs
+            };
 
             let rebuild = |active: &[Vec<bool>], include_init: bool| -> Formula {
                 let mut arms = extras.clone();
                 for (spec, flags) in specs.iter().zip(active) {
-                    arms.push(spec.with_active_guards(flags));
+                    let arm = spec.with_active_guards(flags);
+                    if let Some(part) = coi_part {
+                        if let Some(stripped) = part.strip_arm_to_coi(&arm) {
+                            arms.push(stripped);
+                        }
+                    } else {
+                        arms.push(arm);
+                    }
                 }
                 let trans = Formula::or_all(arms).always();
                 if include_init && !init_conjuncts.is_empty() {
@@ -2508,12 +2648,18 @@ impl<'m> Command<'m> {
             }
         };
 
+        let coi_part = crate::coi::partition_coi(&bounds, &facts, &self.formula);
+        let triv_bounds = coi_part.as_ref().map_or(&bounds, |p| &p.coi_bounds);
+
         // 1. Rule-free holds: `!assertion` is UNSAT under bounds alone (no facts).
         let mut triv_opts = self.effective_options(&Formula::truth());
         triv_opts.budget = cap(triv_opts.budget);
-        if let Ok(res) =
-            run_with_solver(&bounds, &self.formula.not(), &triv_opts, &mut *make_solver)
-            && res.verdict == crate::solve::Verdict::None
+        if let Ok(res) = run_with_solver(
+            triv_bounds,
+            &self.formula.not(),
+            &triv_opts,
+            &mut *make_solver,
+        ) && res.verdict == crate::solve::Verdict::None
         {
             out.push(
                 model_error(
@@ -2532,9 +2678,16 @@ impl<'m> Command<'m> {
         if let Some(witness) = premise_witness(&self.formula) {
             let mut prem_opts = self.effective_options(&facts);
             prem_opts.budget = cap(prem_opts.budget);
-            if let Ok(res) =
-                run_with_solver(&bounds, &facts.and(&witness), &prem_opts, &mut *make_solver)
-                && res.verdict == crate::solve::Verdict::None
+            let prem_part = crate::coi::partition_coi(&bounds, &facts, &witness);
+            let (p_bounds, p_facts) = prem_part
+                .as_ref()
+                .map_or((&bounds, &facts), |p| (&p.coi_bounds, &p.coi_facts));
+            if let Ok(res) = run_with_solver(
+                p_bounds,
+                &p_facts.and(&witness),
+                &prem_opts,
+                &mut *make_solver,
+            ) && res.verdict == crate::solve::Verdict::None
             {
                 out.push(
                     model_error(

@@ -9567,10 +9567,13 @@ fn emit_date_fn_block(spec: &DateFnSpec, ordered: &[OrderedGroup]) -> Option<Str
     for src in &spec.maps {
         fields.push(format!("  to_date_{src}: {src} -> one {dsig}"));
         if src == "Int" {
+            // Adjacent-step monotonicity over Int is equivalent to pairwise
+            // monotonicity by transitivity of `<=`, with O(|Int|) instead of
+            // O(|Int|^2) clauses (W25).
             rules.push(format!(
-                "  all a, b: Int | int[a] < int[b] implies \
-                 (a.(SqlDateFn.to_date_Int) = b.(SqlDateFn.to_date_Int) or \
-                  a.(SqlDateFn.to_date_Int) in {dalias}/prevs[b.(SqlDateFn.to_date_Int)])"
+                "  all a: Int | int[a] < int[plus[int[a], 1]] implies \
+                 (a.(SqlDateFn.to_date_Int) = (plus[int[a], 1]).(SqlDateFn.to_date_Int) or \
+                  a.(SqlDateFn.to_date_Int) in {dalias}/prevs[(plus[int[a], 1]).(SqlDateFn.to_date_Int)])"
             ));
         } else if let Some(src_og) = ordered.iter().find(|og| &og.sig_name == src) {
             let salias = &src_og.alias;
@@ -9617,10 +9620,12 @@ fn emit_date_fn_block(spec: &DateFnSpec, ordered: &[OrderedGroup]) -> Option<Str
                  (n.(a.(SqlDateFn.add_Int)) = n.(b.(SqlDateFn.add_Int)) or \
                   n.(a.(SqlDateFn.add_Int)) in {dalias}/prevs[n.(b.(SqlDateFn.add_Int))])"
             ));
+            // Adjacent-step monotonicity in `n` is equivalent to pairwise
+            // monotonicity by transitivity of `<=`, cutting O(|Int|^2) to O(|Int|) (W25).
             rules.push(format!(
-                "  all d: {dsig}, n1, n2: Int | int[n1] < int[n2] implies \
-                 (n1.(d.(SqlDateFn.add_Int)) = n2.(d.(SqlDateFn.add_Int)) or \
-                  n1.(d.(SqlDateFn.add_Int)) in {dalias}/prevs[n2.(d.(SqlDateFn.add_Int))])"
+                "  all d: {dsig}, n: Int | int[n] < int[plus[int[n], 1]] implies \
+                 (n.(d.(SqlDateFn.add_Int)) = (plus[int[n], 1]).(d.(SqlDateFn.add_Int)) or \
+                  n.(d.(SqlDateFn.add_Int)) in {dalias}/prevs[(plus[int[n], 1]).(d.(SqlDateFn.add_Int))])"
             ));
         } else if let Some(sh_og) = ordered.iter().find(|og| &og.sig_name == sh) {
             let salias = &sh_og.alias;

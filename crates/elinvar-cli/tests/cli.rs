@@ -5526,3 +5526,255 @@ fn fuzz_fk_dependency_order_and_require_coverage_b52() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_schema_diff_and_discover_speed_w25() {
+    // W25: On a realistic multi-table schema (14 tables, 16 triggers, 6-bit Int
+    // `age BETWEEN 13 AND 18`, and `SqlDateFn` column date shifts), schema `diff`
+    // (both a rewritten trigger and a `--migration` DELETE trigger on a hub table)
+    // and `discover` on two tables must answer accurately and quickly.
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_w25_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let base_schema = "\
+CREATE TABLE people (
+  id INTEGER PRIMARY KEY,
+  born TEXT NOT NULL,
+  age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18)
+);
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY,
+  person_id INTEGER NOT NULL REFERENCES people(id),
+  status TEXT NOT NULL CHECK (status IN ('active', 'closed')),
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE consents (
+  id INTEGER PRIMARY KEY,
+  person_id INTEGER NOT NULL REFERENCES people(id),
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  granted_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  CHECK (revoked_at IS NULL OR revoked_at >= granted_at)
+);
+CREATE TABLE followers (
+  id INTEGER PRIMARY KEY,
+  follower_id INTEGER NOT NULL REFERENCES accounts(id),
+  followee_id INTEGER NOT NULL REFERENCES accounts(id),
+  since_at INTEGER NOT NULL,
+  CHECK (follower_id != followee_id)
+);
+CREATE TABLE takes (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  state TEXT NOT NULL CHECK (state IN ('draft', 'published')),
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE notes (
+  id INTEGER PRIMARY KEY,
+  author_id INTEGER NOT NULL REFERENCES accounts(id),
+  recipient_id INTEGER NOT NULL REFERENCES accounts(id),
+  sent_at INTEGER NOT NULL,
+  body_kind TEXT NOT NULL CHECK (body_kind IN ('text', 'voice'))
+);
+CREATE TABLE blocks (
+  id INTEGER PRIMARY KEY,
+  blocker_id INTEGER NOT NULL REFERENCES accounts(id),
+  blocked_id INTEGER NOT NULL REFERENCES accounts(id),
+  CHECK (blocker_id != blocked_id)
+);
+CREATE TABLE flags (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  reason TEXT NOT NULL CHECK (reason IN ('spam', 'abuse'))
+);
+CREATE TABLE mutes (
+  id INTEGER PRIMARY KEY,
+  muter_id INTEGER NOT NULL REFERENCES accounts(id),
+  muted_id INTEGER NOT NULL REFERENCES accounts(id),
+  CHECK (muter_id != muted_id)
+);
+CREATE TABLE reactions (
+  id INTEGER PRIMARY KEY,
+  take_id INTEGER NOT NULL REFERENCES takes(id),
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL CHECK (kind IN ('like', 'reply'))
+);
+CREATE TABLE bookmarks (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  take_id INTEGER NOT NULL REFERENCES takes(id)
+);
+CREATE TABLE sessions (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+CREATE TABLE invites (
+  id INTEGER PRIMARY KEY,
+  sender_id INTEGER NOT NULL REFERENCES accounts(id),
+  code TEXT NOT NULL UNIQUE
+);
+CREATE TABLE audit_log (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  at INTEGER NOT NULL
+);
+
+CREATE TRIGGER consent_age BEFORE INSERT ON consents
+WHEN EXISTS (
+  SELECT 1 FROM people p
+  WHERE p.id = NEW.person_id
+    AND strftime('%Y-%m', NEW.granted_at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+' || p.age || ' years')
+)
+BEGIN SELECT RAISE(ABORT, 'too young'); END;
+
+CREATE TRIGGER no_delete_people BEFORE DELETE ON people
+BEGIN SELECT RAISE(ABORT, 'immutable people'); END;
+
+CREATE TRIGGER no_delete_audit BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'append only audit'); END;
+
+CREATE TRIGGER no_unrevoke_consent BEFORE UPDATE ON consents
+WHEN OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'cannot unrevoke'); END;
+
+CREATE TRIGGER no_publish_closed BEFORE INSERT ON takes
+WHEN NEW.state = 'published' AND EXISTS (
+  SELECT 1 FROM accounts a WHERE a.id = NEW.account_id AND a.status = 'closed'
+)
+BEGIN SELECT RAISE(ABORT, 'closed account'); END;
+
+CREATE TRIGGER no_unpublish_take BEFORE UPDATE ON takes
+WHEN OLD.state = 'published' AND NEW.state = 'draft'
+BEGIN SELECT RAISE(ABORT, 'cannot unpublish'); END;
+
+CREATE TRIGGER no_delete_published_take BEFORE DELETE ON takes
+WHEN OLD.state = 'published'
+BEGIN SELECT RAISE(ABORT, 'cannot delete published'); END;
+
+CREATE TRIGGER no_react_closed BEFORE INSERT ON reactions
+WHEN EXISTS (
+  SELECT 1 FROM accounts a WHERE a.id = NEW.account_id AND a.status = 'closed'
+)
+BEGIN SELECT RAISE(ABORT, 'closed account cannot react'); END;
+
+CREATE TRIGGER no_delete_sessions BEFORE DELETE ON sessions
+BEGIN SELECT RAISE(ABORT, 'sessions append only'); END;
+
+CREATE TRIGGER no_reopen_session BEFORE UPDATE ON sessions
+WHEN OLD.ended_at IS NOT NULL AND NEW.ended_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'cannot reopen session'); END;
+
+CREATE TRIGGER no_note_if_blocked BEFORE INSERT ON notes
+WHEN EXISTS (
+  SELECT 1 FROM blocks b
+  WHERE b.blocker_id = NEW.recipient_id AND b.blocked_id = NEW.author_id
+)
+BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+";
+
+    let old_path = dir.join("old.sql");
+    let new_path = dir.join("new.sql");
+    let mig_path = dir.join("mig.sql");
+
+    // 1. Rewritten trigger on `notes` (tightened: also require active follow before sent_at).
+    let old_note_guard = "\
+CREATE TRIGGER note_guard BEFORE INSERT ON notes
+WHEN NOT EXISTS (
+  SELECT 1 FROM followers f
+  WHERE f.follower_id = NEW.recipient_id AND f.followee_id = NEW.author_id
+)
+BEGIN SELECT RAISE(ABORT, 'not following'); END;
+";
+    let new_note_guard = "\
+CREATE TRIGGER note_guard BEFORE INSERT ON notes
+WHEN NOT EXISTS (
+  SELECT 1 FROM followers f
+  WHERE f.follower_id = NEW.recipient_id
+    AND f.followee_id = NEW.author_id
+    AND f.since_at <= NEW.sent_at
+)
+BEGIN SELECT RAISE(ABORT, 'not following at time'); END;
+";
+    std::fs::write(&old_path, format!("{base_schema}\n{old_note_guard}")).unwrap();
+    std::fs::write(&new_path, format!("{base_schema}\n{new_note_guard}")).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let (c1, out1) = elinvar(&[
+        "diff",
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let d1 = t0.elapsed();
+    assert_eq!(
+        c1, 1,
+        "W25 note-guard diff must find tightened (exit 1): {out1}"
+    );
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["verdict"], "tightened", "{out1}");
+    assert!(
+        d1 < std::time::Duration::from_secs(30),
+        "W25 note-guard diff took too long ({d1:?}):\n{out1}"
+    );
+
+    // 2. `--migration` adding a `BEFORE DELETE ON accounts` guard (hub table with 10 referencing tables!).
+    std::fs::write(
+        &mig_path,
+        "CREATE TRIGGER guard_delete_active_account BEFORE DELETE ON accounts\n\
+         WHEN OLD.status = 'active'\n\
+         BEGIN SELECT RAISE(ABORT, 'cannot delete active account'); END;\n",
+    )
+    .unwrap();
+    let t1 = std::time::Instant::now();
+    let (c2, out2) = elinvar(&[
+        "diff",
+        old_path.to_str().unwrap(),
+        "--migration",
+        mig_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let d2 = t1.elapsed();
+    assert_eq!(
+        c2, 1,
+        "W25 migration DELETE guard on hub table must find tightened (exit 1): {out2}"
+    );
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["verdict"], "tightened", "{out2}");
+    assert!(
+        d2 < std::time::Duration::from_secs(30),
+        "W25 migration DELETE guard diff took too long ({d2:?}):\n{out2}"
+    );
+
+    // 3. `discover` on two tables (`takes,sessions`) inside the 14-table + SqlDateFn + 6-bit Int schema.
+    let t2 = std::time::Instant::now();
+    let (c3, out3) = elinvar(&[
+        "discover",
+        old_path.to_str().unwrap(),
+        "--tables",
+        "takes,sessions",
+        "--json",
+    ]);
+    let d3 = t2.elapsed();
+    assert_eq!(c3, 0, "W25 discover must succeed: {out3}");
+    let v3: Value = serde_json::from_str(&out3).unwrap();
+    assert!(
+        v3["invariants"].as_array().is_some_and(|a| a.len() >= 2),
+        "W25 discover should prove invariants on takes/sessions:\n{out3}"
+    );
+    assert!(
+        d3 < std::time::Duration::from_secs(30),
+        "W25 discover on 2 tables took too long ({d3:?}):\n{out3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

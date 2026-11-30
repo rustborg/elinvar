@@ -475,70 +475,31 @@ pub fn discover(
         .timeout_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
-    let mut dead_tables: BTreeSet<String> = BTreeSet::new();
-    let mut never_deleted_tables: BTreeSet<String> = BTreeSet::new();
-    let mut immutable_cols: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut immutable_once_cols: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut unique_cols: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(cb) = on_progress {
+        cb(&format!(
+            "discover {file}: checking {} candidate(s) across {} table(s)",
+            candidates.len(),
+            target_tables.len()
+        ));
+    }
 
-    let mut proved = Vec::new();
-    let mut rejected = Vec::new();
-    let mut candidates_checked = 0usize;
-    let mut candidates_unfinished = 0usize;
-
-    for (idx, cand) in candidates.iter().enumerate() {
-        // Subsumption skips: avoid redundant or vacuous invariants when a stronger one was proved.
-        if cand.kind != "never_populated" && dead_tables.contains(&cand.table) {
-            continue;
-        }
-        if cand.kind == "protected_by_reference" && never_deleted_tables.contains(&cand.table) {
-            continue;
-        }
-        if let Some(col) = &cand.column {
-            let key = (cand.table.clone(), col.clone());
-            if matches!(
-                cand.kind,
-                "immutable_once_set" | "never_cleared" | "non_decreasing"
-            ) && immutable_cols.contains(&key)
-            {
-                continue;
-            }
-            if matches!(cand.kind, "never_cleared" | "non_decreasing")
-                && immutable_once_cols.contains(&key)
-            {
-                continue;
-            }
-        }
-        if cand.kind == "at_most_one_open"
-            && cand.key_columns.len() == 1
-            && unique_cols.contains(&(cand.table.clone(), cand.key_columns[0].clone()))
-        {
-            continue;
-        }
-
+    // Evaluates one candidate and extracts its minimal rule core when proved.
+    let eval_candidate = |cand: &Candidate| -> (
+        Option<Verdict>,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+    ) {
         let Some(&spec) = spec_by_name.get(cand.name.as_str()) else {
-            continue;
+            return (None, None, None);
         };
-
         let mut cand_budget = Budget::conflicts(per_cand_conflicts);
         if let Some(d) = deadline {
             let Some(rem) = d.checked_duration_since(Instant::now()) else {
-                candidates_unfinished += 1;
-                continue;
+                return (Some(Verdict::Unknown), None, None);
             };
             cand_budget = cand_budget.with_time(rem);
         }
 
-        if let Some(cb) = on_progress {
-            cb(&format!(
-                "discover {file}: `{}` ({}/{})",
-                cand.table,
-                idx + 1,
-                candidates.len()
-            ));
-        }
-
-        candidates_checked += 1;
         // W23: when `--show-rejected` is off (the default), run k-induction
         // directly without falling back to bounded trace checking or shrinking
         // counterexamples for rejected candidates. When `--show-rejected` is
@@ -569,31 +530,6 @@ pub fn discover(
 
         match verdict {
             Some(Verdict::Proved) => {
-                match cand.kind {
-                    "never_populated" => {
-                        dead_tables.insert(cand.table.clone());
-                    }
-                    "never_deleted" => {
-                        never_deleted_tables.insert(cand.table.clone());
-                    }
-                    "immutable" => {
-                        if let Some(col) = &cand.column {
-                            immutable_cols.insert((cand.table.clone(), col.clone()));
-                        }
-                    }
-                    "immutable_once_set" => {
-                        if let Some(col) = &cand.column {
-                            immutable_once_cols.insert((cand.table.clone(), col.clone()));
-                        }
-                    }
-                    "unique" => {
-                        if let Some(col) = &cand.column {
-                            unique_cols.insert((cand.table.clone(), col.clone()));
-                        }
-                    }
-                    _ => {}
-                }
-
                 // B42/W23: extract the minimal unsat core WITHOUT `fact StartEmpty`
                 // at scope <= 2 first (2 rows suffice for all unary/binary checks
                 // and uniqueness invariants while running much faster than scope 3).
@@ -629,35 +565,40 @@ pub fn discover(
                         .map(|core| core.used)
                         .unwrap_or_default()
                 };
-
-                proved.push(json!({
-                    "table": cand.table,
-                    "column": cand.column,
-                    "kind": cand.kind,
-                    "sentence": cand.sentence,
-                    "formula": cand.formula,
-                    "rules": rules,
-                }));
+                (
+                    verdict,
+                    Some(json!({
+                        "table": cand.table,
+                        "column": cand.column,
+                        "kind": cand.kind,
+                        "sentence": cand.sentence,
+                        "formula": cand.formula,
+                        "rules": rules,
+                    })),
+                    None,
+                )
             }
-            Some(Verdict::Unknown) => {
-                candidates_unfinished += 1;
-            }
+            Some(Verdict::Unknown) => (verdict, None, None),
             Some(Verdict::Counterexample) if opts.show_rejected => {
                 let cx = rejected_rep.as_ref().map(story_brief);
-                rejected.push(json!({
-                    "table": cand.table,
-                    "column": cand.column,
-                    "kind": cand.kind,
-                    "sentence": cand.sentence,
-                    "formula": cand.formula,
-                    "reason": "counterexample",
-                    "counterexample": cx,
-                }));
+                (
+                    verdict,
+                    None,
+                    Some(json!({
+                        "table": cand.table,
+                        "column": cand.column,
+                        "kind": cand.kind,
+                        "sentence": cand.sentence,
+                        "formula": cand.formula,
+                        "reason": "counterexample",
+                        "counterexample": cx,
+                    })),
+                )
             }
             _ => {
-                if opts.show_rejected {
+                let rej = if opts.show_rejected {
                     let note = rejected_rep.and_then(|r| r.note);
-                    rejected.push(json!({
+                    Some(json!({
                         "table": cand.table,
                         "column": cand.column,
                         "kind": cand.kind,
@@ -665,9 +606,190 @@ pub fn discover(
                         "formula": cand.formula,
                         "reason": "not_inductive",
                         "counterexample": note,
-                    }));
+                    }))
+                } else {
+                    None
+                };
+                (verdict, None, rej)
+            }
+        }
+    };
+
+    // Per-candidate outcome slots indexed by original candidate order (Law 16:
+    // deterministic output order regardless of worker scheduling).
+    #[derive(Default)]
+    struct CandSlot {
+        checked: bool,
+        unfinished: bool,
+        proved: Option<serde_json::Value>,
+        rejected: Option<serde_json::Value>,
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8);
+
+    // Phase 1: check `never_populated` across all target tables in parallel so
+    // dead tables skip all remaining candidates cleanly.
+    let dead_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == "never_populated")
+        .map(|(i, _)| i)
+        .collect();
+    let slots: Vec<std::sync::Mutex<CandSlot>> = (0..candidates.len())
+        .map(|_| std::sync::Mutex::new(CandSlot::default()))
+        .collect();
+    let dead_tables_mu: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+    if !dead_indices.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let n_threads = workers.min(dead_indices.len());
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= dead_indices.len() {
+                            break;
+                        }
+                        let idx = dead_indices[k];
+                        let cand = &candidates[idx];
+                        let (verdict, prov, rej) = eval_candidate(cand);
+                        if verdict == Some(Verdict::Proved)
+                            && let Ok(mut dt) = dead_tables_mu.lock()
+                        {
+                            dt.insert(cand.table.clone());
+                        }
+                        if let Ok(mut sl) = slots[idx].lock() {
+                            sl.checked = true;
+                            sl.unfinished = verdict == Some(Verdict::Unknown);
+                            sl.proved = prov;
+                            sl.rejected = rej;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let dead_tables = dead_tables_mu.into_inner().unwrap_or_default();
+
+    // Phase 2: partition remaining candidates on live tables into independent
+    // subsumption chains (per table delete-chain, per (table, col) mutation-chain,
+    // per (table, col) unique+open-chain) and execute chains in parallel (W25).
+    let mut chains: BTreeMap<(String, u8, String), Vec<usize>> = BTreeMap::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if cand.kind == "never_populated" || dead_tables.contains(&cand.table) {
+            continue;
+        }
+        let key = match cand.kind {
+            "never_deleted" | "protected_by_reference" => (cand.table.clone(), 0u8, String::new()),
+            "always_present" => (
+                cand.table.clone(),
+                1u8,
+                cand.column.clone().unwrap_or_default(),
+            ),
+            "immutable" | "immutable_once_set" | "never_cleared" | "non_decreasing" => (
+                cand.table.clone(),
+                2u8,
+                cand.column.clone().unwrap_or_default(),
+            ),
+            "unique" => (
+                cand.table.clone(),
+                3u8,
+                cand.column.clone().unwrap_or_default(),
+            ),
+            "at_most_one_open" => {
+                if cand.key_columns.len() == 1 {
+                    (cand.table.clone(), 3u8, cand.key_columns[0].clone())
+                } else {
+                    (cand.table.clone(), 4u8, format!("{idx}"))
                 }
             }
+            _ => (cand.table.clone(), 5u8, format!("{idx}")),
+        };
+        chains.entry(key).or_default().push(idx);
+    }
+    let chain_list: Vec<Vec<usize>> = chains.into_values().collect();
+    if !chain_list.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let n_threads = workers.min(chain_list.len());
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= chain_list.len() {
+                            break;
+                        }
+                        let mut never_deleted = false;
+                        let mut immutable = false;
+                        let mut immutable_once = false;
+                        let mut unique = false;
+                        for &idx in &chain_list[k] {
+                            let cand = &candidates[idx];
+                            if cand.kind == "protected_by_reference" && never_deleted {
+                                continue;
+                            }
+                            if matches!(
+                                cand.kind,
+                                "immutable_once_set" | "never_cleared" | "non_decreasing"
+                            ) && immutable
+                            {
+                                continue;
+                            }
+                            if matches!(cand.kind, "never_cleared" | "non_decreasing")
+                                && immutable_once
+                            {
+                                continue;
+                            }
+                            if cand.kind == "at_most_one_open"
+                                && cand.key_columns.len() == 1
+                                && unique
+                            {
+                                continue;
+                            }
+                            let (verdict, prov, rej) = eval_candidate(cand);
+                            if verdict == Some(Verdict::Proved) {
+                                match cand.kind {
+                                    "never_deleted" => never_deleted = true,
+                                    "immutable" => immutable = true,
+                                    "immutable_once_set" => immutable_once = true,
+                                    "unique" => unique = true,
+                                    _ => {}
+                                }
+                            }
+                            if let Ok(mut sl) = slots[idx].lock() {
+                                sl.checked = true;
+                                sl.unfinished = verdict == Some(Verdict::Unknown);
+                                sl.proved = prov;
+                                sl.rejected = rej;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut proved = Vec::new();
+    let mut rejected = Vec::new();
+    let mut candidates_checked = 0usize;
+    let mut candidates_unfinished = 0usize;
+    for sl_mu in slots {
+        let sl = sl_mu.into_inner().unwrap_or_default();
+        if sl.checked {
+            candidates_checked += 1;
+        }
+        if sl.unfinished {
+            candidates_unfinished += 1;
+        }
+        if let Some(p) = sl.proved {
+            proved.push(p);
+        }
+        if let Some(r) = sl.rejected {
+            rejected.push(r);
         }
     }
 
