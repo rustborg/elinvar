@@ -108,6 +108,12 @@ pub struct SqlImport {
     /// constraints (`GLOB`, `lower`, `length`, `trim`), keyed by `table.col`
     /// in lowercase (B16).
     pub sample_values: BTreeMap<String, Vec<String>>,
+    /// Map from lowercase Alloy table name to lowercase SQL table name when
+    /// import renamed a table (B18).
+    pub alloy_to_sql_table: BTreeMap<String, String>,
+    /// Map from `(lowercase Alloy table name, lowercase Alloy field name)` to
+    /// lowercase SQL column name when import renamed a column (B18).
+    pub alloy_to_sql_col: BTreeMap<(String, String), String>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -5775,6 +5781,23 @@ pub fn import_sql_with(
             .then_with(|| a.place.column.cmp(&b.place.column))
     });
 
+    // B18: record Alloy -> SQL table and column renames so `accepts` maps
+    // renamed fields (such as `marks_sql` when a table `marks` exists) back to
+    // the SQL columns written in DML scripts.
+    let mut alloy_to_sql_table: BTreeMap<String, String> = BTreeMap::new();
+    let mut alloy_to_sql_col: BTreeMap<(String, String), String> = BTreeMap::new();
+    for t in &resolved_tables {
+        let t_alloy = t.alloy_name.to_ascii_lowercase();
+        let t_sql = t.sql_name.to_ascii_lowercase();
+        alloy_to_sql_table.insert(t_alloy.clone(), t_sql);
+        for c in &t.columns {
+            alloy_to_sql_col.insert(
+                (t_alloy.clone(), c.alloy_name.to_ascii_lowercase()),
+                c.sql_name.to_ascii_lowercase(),
+            );
+        }
+    }
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -5783,6 +5806,8 @@ pub fn import_sql_with(
         outside_referencing_tables,
         dropped_triggers,
         sample_values,
+        alloy_to_sql_table,
+        alloy_to_sql_col,
     })
 }
 

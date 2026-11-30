@@ -1522,3 +1522,85 @@ fn diff_reads_modules_beside_the_models() {
     assert_eq!(v["only_in_new"]["verdict"], "counterexample", "{json}");
     assert_eq!(v["only_in_old"]["verdict"], "holds", "{json}");
 }
+
+/// DESIGN.md section 9.3 / B18: `accepts` maps columns renamed by SQL import
+/// (such as `marks` -> `marks_sql` when a table `marks` exists) back to the
+/// SQL names in DML scripts.
+#[test]
+fn accepts_maps_sql_renamed_columns_b18() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b18-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("r.sql");
+    let flow = dir.join("flow.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE marks (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE owner (id INTEGER PRIMARY KEY, marks INTEGER NOT NULL CHECK (marks IN (0, 1)));\n",
+    )
+    .unwrap();
+    std::fs::write(&flow, "INSERT INTO owner (id, marks) VALUES (1, 1);\n").unwrap();
+
+    let (code, out) = elinvar(&["accepts", schema.to_str().unwrap(), flow.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("accepts: ALLOWED"), "{out}");
+
+    // Bad value on the renamed column is still refused by the CHECK constraint.
+    let bad_flow = dir.join("bad.sql");
+    std::fs::write(&bad_flow, "INSERT INTO owner (id, marks) VALUES (1, 2);\n").unwrap();
+    let (code_bad, out_bad) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_flow.to_str().unwrap(),
+    ]);
+    assert_eq!(code_bad, 1, "{out_bad}");
+    assert!(out_bad.contains("accepts: REFUSED"), "{out_bad}");
+    assert!(out_bad.contains("owner_checks"), "{out_bad}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DESIGN.md section 9.3 / B19: `accepts` rolls back a refused SQL statement
+/// before judging later statements, so one refusal does not cascade onto every
+/// following line.
+#[test]
+fn accepts_rolls_back_refused_statement_b19() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b19-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("s.sql");
+    let flow = dir.join("flow.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 18));\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &flow,
+        "INSERT INTO people (id, age) VALUES (1, 5);\n\
+         INSERT INTO people (id, age) VALUES (2, 20);\n\
+         INSERT INTO people (id, age) VALUES (3, 30);\n\
+         INSERT INTO people (id, age) VALUES (4, 10);\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        flow.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["allowed"], false);
+    let refused = v["refused_statements"].as_array().unwrap();
+    let lines: Vec<u64> = refused
+        .iter()
+        .map(|r| r["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![1, 4],
+        "only lines 1 and 4 should be refused: {v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
