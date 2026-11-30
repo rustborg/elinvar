@@ -2,7 +2,7 @@
 //! is a verb, modes are flags, subjects are arguments (AGENTS.md law 32).
 //! This is the one crate that reads files and stdin (AGENTS.md law 8).
 
-use elinvar_cli::{discover, fuzz, mcp, verbs};
+use elinvar_cli::{ci, discover, fuzz, mcp, verbs};
 
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
@@ -21,6 +21,7 @@ verbs:
   accepts FILE TRACE       check whether a model allows a trace JSON or SQL DML script
   fuzz FILE --against CMD  run seeded random SQL scripts on both a real database and the model
   discover FILE            discover and prove common invariants of a `.sql` schema by induction
+  ci [MANIFEST]            run a repository manifest under one timeout (Markdown, JUnit, SARIF, JSON)
   diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
   import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
   render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
@@ -266,13 +267,31 @@ or `false`.
 
 exit status: 0 evaluated; 3 errors.";
 
+const CI_HELP: &str =
+    "elinvar ci [MANIFEST] [--timeout DUR] [--junit | --sarif | --json]
+
+Runs every entry (`[[check]]`, `[[run]]`, `[[accepts]]`, `[[diff]]`,
+`[[discover]]`, `[[tests]]`) in MANIFEST (default `elinvar.toml`) under one
+shared wall-clock time limit, checking each entry against its `expect` verdict.
+
+Outputs a Markdown summary table by default, or JUnit XML (`--junit`),
+SARIF 2.1.0 (`--sarif`), or JSON (`--json`, schema: `elinvar explain schema:ci`).
+
+flags:
+  --timeout DUR   shared wall-clock time limit overriding manifest `timeout` (e.g. `60s`, `5m`)
+  --junit         write a JUnit XML report
+  --sarif         write a SARIF 2.1.0 report
+  --json          print the full CI report as JSON
+
+exit status: 0 all entries met expectations; 1 at least one entry failed; 2 at least one timed out / unknown; 3 manifest or argument error.";
+
 const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema[:NAME] | skill] [--json]
 
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
 With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:render`,
-`schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`, `schema:discover`), prints
-that verb's JSON Schema; with `schema`, lists all schemas. With `skill`, prints the embedded
-agent guide (SKILL.md). With nothing, lists every code.";
+`schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`, `schema:discover`,
+`schema:ci`), prints that verb's JSON Schema; with `schema`, lists all schemas. With
+`skill`, prints the embedded agent guide (SKILL.md). With nothing, lists every code.";
 
 const SERVE_HELP: &str = "elinvar serve --mcp
 
@@ -304,6 +323,8 @@ struct Args {
     scripts: Option<usize>,
     length: Option<usize>,
     show_rejected: bool,
+    junit: bool,
+    sarif: bool,
     over: Overrides,
     state: Option<usize>,
     format: elinvar::DiagramFormat,
@@ -334,6 +355,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         scripts: None,
         length: None,
         show_rejected: false,
+        junit: false,
+        sarif: false,
         over: Overrides::default(),
         state: None,
         format: elinvar::DiagramFormat::Dot,
@@ -375,6 +398,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--scripts" => a.scripts = Some(number("--scripts")?),
             "--length" => a.length = Some(number("--length")?),
             "--show-rejected" => a.show_rejected = true,
+            "--junit" => a.junit = true,
+            "--sarif" => a.sarif = true,
             "--ignore-unread" => a.over.ignore_unread = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
@@ -505,6 +530,14 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--ignore-unread` is only valid for `diff`, not `{verb}`"
         ));
     }
+    if (a.junit || a.sarif) && verb != "ci" {
+        return Err(format!(
+            "`--junit` and `--sarif` are only valid for `ci`, not `{verb}`"
+        ));
+    }
+    if a.junit && a.sarif {
+        return Err("cannot pass both `--junit` and `--sarif`".to_string());
+    }
     if a.over.brief && !matches!(verb, "check" | "run") {
         return Err(format!(
             "`--brief` is only valid for `check` and `run`, not `{verb}`"
@@ -523,7 +556,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.over.timeout_ms.is_some()
         && !matches!(
             verb,
-            "check" | "run" | "diff" | "tests" | "fuzz" | "discover"
+            "check" | "run" | "diff" | "tests" | "fuzz" | "discover" | "ci"
         )
     {
         return Err(format!("`--timeout` is not valid for `{verb}`"));
@@ -711,6 +744,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
         "accepts" => ACCEPTS_HELP,
         "fuzz" => FUZZ_HELP,
         "discover" => DISCOVER_HELP,
+        "ci" => CI_HELP,
         "diff" => DIFF_HELP,
         "import" => IMPORT_HELP,
         "render" => RENDER_HELP,
@@ -1124,6 +1158,39 @@ fn main() -> ExitCode {
             let out = discover::discover(
                 display_path(file),
                 &full_sql,
+                &opts,
+                Some(&|m| progress.set(m)),
+            );
+            drop(progress);
+            print(&out, a.json)
+        }
+        "ci" => {
+            let manifest_file = match p[..] {
+                [] => "elinvar.toml",
+                [f] => f,
+                _ => return usage("expected at most one MANIFEST file", help, a.json),
+            };
+            let manifest_text = match read(manifest_file) {
+                Ok(t) => t,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let format = if a.junit {
+                Some(ci::CiFormat::Junit)
+            } else if a.sarif {
+                Some(ci::CiFormat::Sarif)
+            } else if a.json {
+                Some(ci::CiFormat::Json)
+            } else {
+                Some(ci::CiFormat::Markdown)
+            };
+            let opts = ci::CiOptions {
+                timeout_ms: a.over.timeout_ms,
+                format,
+            };
+            let progress = ProgressReporter::start(format!("ci {}", display_path(manifest_file)));
+            let out = ci::run_manifest(
+                display_path(manifest_file),
+                &manifest_text,
                 &opts,
                 Some(&|m| progress.set(m)),
             );

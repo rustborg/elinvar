@@ -329,7 +329,8 @@ fn mcp_session() {
             "elinvar://schema/tests-v1.json",
             "elinvar://schema/accepts-v1.json",
             "elinvar://schema/fuzz-v1.json",
-            "elinvar://schema/discover-v1.json"
+            "elinvar://schema/discover-v1.json",
+            "elinvar://schema/ci-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2065,12 +2066,12 @@ fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> 
 /// responses (success and error) validate against their schemas.
 #[test]
 fn all_verb_schemas_validate_real_outputs() {
-    // 1. `explain schema` lists all 9 schemas, each `schema:<name>` is valid JSON,
+    // 1. `explain schema` lists all 10 schemas, each `schema:<name>` is valid JSON,
     //    and unknown `schema:nope` returns exit 3.
     let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
     assert_eq!(c_list, 0, "{out_list}");
     let v_list: Value = serde_json::from_str(&out_list).unwrap();
-    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 9);
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 10);
 
     let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
     assert_eq!(c_bad, 3);
@@ -2088,6 +2089,7 @@ fn all_verb_schemas_validate_real_outputs() {
     let s_accepts = load_schema("schema:accepts");
     let s_fuzz = load_schema("schema:fuzz");
     let s_discover = load_schema("schema:discover");
+    let s_ci = load_schema("schema:ci");
     let _ = load_schema("schema:result");
 
     let check = |name: &str, schema: &Value, raw: &str| {
@@ -2266,8 +2268,10 @@ fn all_verb_schemas_validate_real_outputs() {
     check("fuzz err", &s_fuzz, &f_err);
     let (_, d_err) = elinvar(&["discover", empty_sql.to_str().unwrap(), "--json"]);
     check("discover err", &s_discover, &d_err);
+    let (_, ci_err) = elinvar(&["ci", empty_sql.to_str().unwrap(), "--json"]);
+    check("ci err", &s_ci, &ci_err);
 
-    // 8. MCP `resources/list` exposes skill + all 9 schemas, and `resources/read` serves them.
+    // 8. MCP `resources/list` exposes skill + all 10 schemas, and `resources/read` serves them.
     let mcp_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
@@ -2279,7 +2283,11 @@ fn all_verb_schemas_validate_real_outputs() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(res_arr.len(), 10, "expected skill + 9 schemas: {res_arr:?}");
+    assert_eq!(
+        res_arr.len(),
+        11,
+        "expected skill + 10 schemas: {res_arr:?}"
+    );
     let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
@@ -4156,6 +4164,130 @@ fn sql_migrations_dir_alter_drop_and_pg_dump_dialect_n28_n29() {
     );
     let dv: Value = serde_json::from_str(&d_out).unwrap();
     assert_eq!(dv["verdict"], "tightened", "{d_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ci_manifest_runner_markdown_junit_sarif_and_json_n31() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n31_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("model.als"),
+        "sig Node { next: lone Node }\n\
+         fact { no next & iden }\n\
+         assert NoSelfLoop { all n: Node | n not in n.next }\n\
+         check NoSelfLoop for 3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schema.sql"),
+        "CREATE TABLE items (\n\
+           id INTEGER PRIMARY KEY,\n\
+           qty INTEGER NOT NULL CHECK (qty >= 0)\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("promises.als"),
+        "assert QtyNonNeg { always (all i: items | int[i.qty] >= 0) }\n\
+         check QtyNonNeg for 2 but 2 steps\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("good_flow.sql"),
+        "INSERT INTO items (id, qty) VALUES (1, 5);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("bad_flow.sql"),
+        "INSERT INTO items (id, qty) VALUES (1, -2);\n",
+    )
+    .unwrap();
+
+    let manifest = dir.join("elinvar.toml");
+    std::fs::write(
+        &manifest,
+        "timeout = \"30s\"\n\
+         \n\
+         [[check]]\n\
+         name = \"no_self_loop\"\n\
+         file = \"model.als\"\n\
+         expect = \"holds\"\n\
+         \n\
+         [[check]]\n\
+         name = \"schema_qty_nonneg\"\n\
+         file = \"schema.sql\"\n\
+         with = [\"promises.als\"]\n\
+         expect = \"holds\"\n\
+         \n\
+         [[accepts]]\n\
+         name = \"good_insert\"\n\
+         file = \"schema.sql\"\n\
+         trace = \"good_flow.sql\"\n\
+         expect = \"allowed\"\n\
+         \n\
+         [[accepts]]\n\
+         name = \"bad_insert_refused\"\n\
+         file = \"schema.sql\"\n\
+         trace = \"bad_flow.sql\"\n\
+         expect = \"refused\"\n",
+    )
+    .unwrap();
+
+    // 1. Default Markdown summary passes with exit 0.
+    let (mc, md_out) = elinvar(&["ci", manifest.to_str().unwrap()]);
+    assert_eq!(mc, 0, "N31 ci markdown failed: {md_out}");
+    assert!(
+        md_out.contains("| Entry | Kind | Expected | Actual | Result | Time |")
+            && md_out.contains("verdict: passed (4 passed, 0 failed, 0 unknown"),
+        "unexpected markdown:\n{md_out}"
+    );
+
+    // 2. `--json` validates against `schema:ci`.
+    let (_, ci_schema_raw) = elinvar(&["explain", "schema:ci"]);
+    let ci_schema: Value = serde_json::from_str(&ci_schema_raw).unwrap();
+    let (jc, json_out) = elinvar(&["ci", manifest.to_str().unwrap(), "--json"]);
+    assert_eq!(jc, 0, "N31 ci --json failed: {json_out}");
+    let jv: Value = serde_json::from_str(&json_out).unwrap();
+    validate_json_schema(&ci_schema, &ci_schema, &jv, "$").unwrap();
+    assert_eq!(jv["verdict"], "passed");
+    assert_eq!(jv["passed"], 4);
+
+    // 3. `--junit` emits valid JUnit XML.
+    let (xc, junit_out) = elinvar(&["ci", manifest.to_str().unwrap(), "--junit"]);
+    assert_eq!(xc, 0, "N31 ci --junit failed: {junit_out}");
+    assert!(
+        junit_out.contains("<testsuites tests=\"4\" failures=\"0\" errors=\"0\"")
+            && junit_out.contains("name=\"schema_qty_nonneg\""),
+        "unexpected junit:\n{junit_out}"
+    );
+
+    // 4. Failing expectation exits 1 and emits a SARIF 2.1.0 error result.
+    let failing = dir.join("failing.toml");
+    std::fs::write(
+        &failing,
+        "[[accepts]]\n\
+         name = \"wrong_expectation\"\n\
+         file = \"schema.sql\"\n\
+         trace = \"bad_flow.sql\"\n\
+         expect = \"allowed\"\n",
+    )
+    .unwrap();
+    let (sc, sarif_out) = elinvar(&["ci", failing.to_str().unwrap(), "--sarif"]);
+    assert_eq!(sc, 1, "N31 failing ci should exit 1: {sarif_out}");
+    let sv: Value = serde_json::from_str(&sarif_out).unwrap();
+    assert_eq!(sv["version"], "2.1.0");
+    assert_eq!(sv["runs"][0]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(sv["runs"][0]["results"][0]["level"], "error");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

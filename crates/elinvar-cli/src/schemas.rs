@@ -869,6 +869,76 @@ pub const DISCOVER_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for `elinvar ci --json` (version 1).
+pub const CI_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/ci-v1.json",
+  "title": "Elinvar ci response, version 1",
+  "description": "The JSON output of `elinvar ci` (repository manifest runner).",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "manifest", "verdict", "passed", "failed", "unknown", "elapsed_ms", "entries", "markdown"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "ci" },
+        "manifest": { "type": "string" },
+        "verdict": { "enum": ["passed", "failed", "unknown"] },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "unknown": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "kind", "file", "expected", "actual", "outcome", "elapsed_ms"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "kind": { "enum": ["check", "run", "accepts", "diff", "discover", "tests"] },
+              "file": { "type": "string" },
+              "expected": { "type": "string" },
+              "actual": { "type": "string" },
+              "outcome": { "enum": ["passed", "failed", "unknown"] },
+              "elapsed_ms": { "type": "integer", "minimum": 0 },
+              "message": { "type": "string" }
+            }
+          }
+        },
+        "markdown": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "manifest", "errors", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "ci" },
+        "manifest": { "type": "string" },
+        "errors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["code", "message"],
+            "additionalProperties": true,
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "fix": { "type": "string" }
+            }
+          }
+        },
+        "story": { "type": "string" }
+      }
+    }
+  ]
+}
+"##;
+
 /// All versioned JSON Schemas exposed by `elinvar explain schema:<name>`,
 /// MCP `resources/list`, and `cargo x generate`.
 pub const SCHEMAS: &[SchemaSpec] = &[
@@ -952,6 +1022,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar Discover JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for discovered and proved SQL schema invariants.",
         text: DISCOVER_SCHEMA,
+    },
+    SchemaSpec {
+        name: "ci",
+        subject: "schema:ci",
+        file: "docs/schema/ci-v1.json",
+        uri: "elinvar://schema/ci-v1.json",
+        title: "Elinvar CI JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for repository CI manifest runner responses.",
+        text: CI_SCHEMA,
     },
 ];
 
