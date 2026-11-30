@@ -154,7 +154,15 @@ fn emit_mermaid_body(out: &mut String, snap: &Snapshot, prefix: &str, indent: &s
 #[must_use]
 pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(instance, &[], &[], None, None, &BTreeMap::new());
+        return render_sql_states(
+            instance,
+            &[],
+            &[],
+            None,
+            None,
+            SqlStop::All,
+            &BTreeMap::new(),
+        );
     }
     let snap = snapshot_of(&[instance]);
     let mut out = String::new();
@@ -193,7 +201,15 @@ fn render_states_with_notes(
     format: DiagramFormat,
 ) -> String {
     if format == DiagramFormat::Sql {
-        return render_sql_states(fixed, states, notes, state, None, &BTreeMap::new());
+        return render_sql_states(
+            fixed,
+            states,
+            notes,
+            state,
+            None,
+            SqlStop::All,
+            &BTreeMap::new(),
+        );
     }
     let mut out = String::new();
     if let Some(k) = state {
@@ -766,12 +782,22 @@ fn emit_sql_step_diff(
     emitted
 }
 
+#[derive(Clone, Copy)]
+enum SqlStop {
+    All,
+    /// Stop right after executing transition `k -> next(k)` (B20).
+    AfterStep(usize),
+    /// Stop upon arriving at state `k`, before executing any transition out of state `k` (B20/B21).
+    AtState(usize),
+}
+
 fn render_sql_states(
     fixed: &Instance,
     states: &[Instance],
     notes: &[String],
     state: Option<usize>,
     loop_to: Option<usize>,
+    stop: SqlStop,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let meta = build_sql_meta(fixed, states);
@@ -812,7 +838,13 @@ fn render_sql_states(
         }
     }
 
-    for k in 0..states.len().saturating_sub(1) {
+    let forward_limit = match stop {
+        SqlStop::All => states.len().saturating_sub(1),
+        SqlStop::AfterStep(target_k) => (target_k + 1).min(states.len().saturating_sub(1)),
+        SqlStop::AtState(target_k) => target_k.min(states.len().saturating_sub(1)),
+    };
+
+    for k in 0..forward_limit {
         let next = extract_state_rows(&meta, fixed, states.get(k + 1));
         let note = notes.get(k).map(String::as_str).unwrap_or("");
         let _ = writeln!(out, "-- step {}{note}", k + 1);
@@ -822,9 +854,15 @@ fn render_sql_states(
         }
         prev = next;
     }
-    // If the lasso loop-back edge modifies rows (for example `INSERT` in step 1
-    // followed by `DELETE` returning to state 0 in step 2), emit that step too.
-    if let Some(lt) = loop_to
+    // Emit the lasso loop-back edge only when rendering the full trace or when
+    // the step under test itself fired on the loop-back transition (B20).
+    let emit_loop = match stop {
+        SqlStop::All => true,
+        SqlStop::AfterStep(target_k) => target_k + 1 == states.len(),
+        SqlStop::AtState(_) => false,
+    };
+    if emit_loop
+        && let Some(lt) = loop_to
         && states.len() >= 2
         && lt + 1 < states.len()
     {
@@ -853,7 +891,7 @@ pub fn render_states_sql_with_values(
     state: Option<usize>,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(fixed, states, &[], state, None, sample_values)
+    render_sql_states(fixed, states, &[], state, None, SqlStop::All, sample_values)
 }
 
 /// Renders a single static [`Instance`] as executable SQL using `sample_values`
@@ -863,7 +901,23 @@ pub fn render_instance_sql_with_values(
     instance: &Instance,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(instance, &[], &[], None, None, sample_values)
+    render_sql_states(instance, &[], &[], None, None, SqlStop::All, sample_values)
+}
+
+fn trace_step_notes(trace: &TraceReport) -> Vec<String> {
+    (0..trace.states.len())
+        .map(|k| {
+            trace
+                .steps
+                .get(k)
+                .and_then(|st| {
+                    st.action
+                        .as_ref()
+                        .map(|a| format!(" - next: {a}({})", st.args.join(", ")))
+                })
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Renders a [`Report`]'s instance or trace as executable SQL using optional
@@ -875,7 +929,15 @@ pub fn render_report_sql_with_values(
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
     if let Some(inst) = &report.instance {
-        return Ok(render_sql_states(inst, &[], &[], None, None, sample_values));
+        return Ok(render_sql_states(
+            inst,
+            &[],
+            &[],
+            None,
+            None,
+            SqlStop::All,
+            sample_values,
+        ));
     }
     if let Some(trace) = &report.trace {
         if let Some(k) = state
@@ -886,84 +948,186 @@ pub fn render_report_sql_with_values(
                 trace.states.len()
             ));
         }
-        let notes: Vec<String> = (0..trace.states.len())
-            .map(|k| {
-                trace
-                    .steps
-                    .get(k)
-                    .and_then(|st| {
-                        st.action
-                            .as_ref()
-                            .map(|a| format!(" - next: {a}({})", st.args.join(", ")))
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
+        let notes = trace_step_notes(trace);
         return Ok(render_sql_states(
             &trace.fixed,
             &trace.states,
             &notes,
             state,
             Some(trace.loop_to),
+            SqlStop::All,
             sample_values,
         ));
     }
     Err("the report has no instance and no trace to render".to_string())
 }
 
-/// Renders a `tests --sql` refusal script, ensuring that even a no-op `update_T`
-/// step (such as a `BEFORE UPDATE` frozen-table trigger) or a pre-state
-/// `delete_T` fallback (such as a `RESTRICT` foreign-key check) emits an
-/// executable statement under test (B16).
+/// Renders a `tests --sql` allowed-step script, stopping right after
+/// `target_step` so no trailing loop-back or extra statements appear after the
+/// statement under test (B20).
+pub(crate) fn render_allowed_sql_with_values(
+    report: &Report,
+    step_name: &str,
+    target_step: Option<usize>,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) -> Result<String, String> {
+    let mut sql = if let Some(trace) = &report.trace {
+        let notes = trace_step_notes(trace);
+        let stop = target_step.map_or(SqlStop::All, SqlStop::AfterStep);
+        render_sql_states(
+            &trace.fixed,
+            &trace.states,
+            &notes,
+            None,
+            Some(trace.loop_to),
+            stop,
+            sample_values,
+        )
+    } else {
+        render_report_sql_with_values(report, None, sample_values)?
+    };
+    let _ = writeln!(sql, "-- expect: ALLOWED ({step_name})");
+    Ok(sql)
+}
+
+fn pick_witness_row<'a>(
+    trows: &'a BTreeMap<String, BTreeMap<String, String>>,
+    witness_row: Option<&str>,
+) -> Option<&'a BTreeMap<String, String>> {
+    witness_row
+        .and_then(|w| trows.get(w))
+        .or_else(|| trows.values().next())
+}
+
+fn synthesize_refused_stmt(
+    out: &mut String,
+    meta: &SqlMeta,
+    rows: &StateRows,
+    step_name: &str,
+    guard_label: &str,
+    witness_row: Option<&str>,
+    sample_values: &BTreeMap<String, Vec<String>>,
+) {
+    if let Some(table) = step_name.strip_prefix("update_") {
+        if let Some(trows) = rows.get(table)
+            && let Some(row_cols) = pick_witness_row(trows, witness_row)
+            && let Some(cols) = meta.table_cols.get(table)
+            && let Some((_, chosen_col)) = cols
+                .iter()
+                .find(|(_, c)| c != "id" && guard_label.contains(c.as_str()))
+                .or_else(|| cols.iter().find(|(_, c)| c != "id"))
+                .or(cols.first())
+        {
+            let val = row_cols
+                .get(chosen_col)
+                .map(|v| format_sql_val(meta, rows, None, table, chosen_col, v, sample_values))
+                .unwrap_or_else(|| "NULL".to_string());
+            let wh = where_clause(meta, rows, table, row_cols, sample_values);
+            let _ = writeln!(out, "UPDATE {table} SET {chosen_col} = {val} WHERE {wh};");
+        }
+    } else if let Some(table) = step_name.strip_prefix("delete_")
+        && let Some(trows) = rows.get(table)
+        && let Some(row_cols) = pick_witness_row(trows, witness_row)
+    {
+        let wh = where_clause(meta, rows, table, row_cols, sample_values);
+        let _ = writeln!(out, "DELETE FROM {table} WHERE {wh};");
+    }
+}
+
+/// Renders a `tests --sql` refusal script (B16, B20, B21):
+/// - stops right after the step under test (no trailing loop-back statements);
+/// - checks only the step under test itself (never earlier setup steps) when
+///   deciding whether a no-op `UPDATE`/`DELETE` must be synthesized;
+/// - targets the exact `witness_row` atom that violated the guard.
 pub(crate) fn render_refused_sql_with_values(
     report: &Report,
     step_name: &str,
     guard_label: &str,
+    target_step: Option<usize>,
+    pre_state_only: bool,
+    witness_row: Option<&str>,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
-    let mut sql = render_report_sql_with_values(report, None, sample_values)?;
-    if let Some(trace) = &report.trace
-        && let Some(last_state) = trace.states.last()
-    {
-        if let Some(table) = step_name.strip_prefix("update_") {
-            let has_update_stmt = sql
+    let Some(trace) = &report.trace else {
+        let mut sql = render_report_sql_with_values(report, None, sample_values)?;
+        let _ = writeln!(sql, "-- expect: REFUSED by {step_name}: `{guard_label}`");
+        return Ok(sql);
+    };
+    let k = target_step
+        .unwrap_or(trace.states.len().saturating_sub(1))
+        .min(trace.states.len().saturating_sub(1));
+    let notes = trace_step_notes(trace);
+    let mut sql = render_sql_states(
+        &trace.fixed,
+        &trace.states,
+        &notes,
+        None,
+        Some(trace.loop_to),
+        SqlStop::AtState(k),
+        sample_values,
+    );
+    let meta = build_sql_meta(&trace.fixed, &trace.states);
+    let prev = extract_state_rows(&meta, &trace.fixed, trace.states.get(k));
+
+    if pre_state_only {
+        // Pre-state fallback (e.g. RESTRICT FK check on `delete_T`): `state[k]`
+        // already satisfies `!guard`, so synthesize the refused statement on
+        // the exact witness row.
+        let _ = writeln!(sql, "-- step {} (refused)", k + 1);
+        synthesize_refused_stmt(
+            &mut sql,
+            &meta,
+            &prev,
+            step_name,
+            guard_label,
+            witness_row,
+            sample_values,
+        );
+    } else {
+        // Relaxed-guard trace: render ONLY step `k -> next_k` and verify that
+        // this step itself (not an earlier setup step) emits the statement
+        // under test.
+        let next_k = if k + 1 < trace.states.len() {
+            k + 1
+        } else {
+            trace.loop_to
+        };
+        let next = extract_state_rows(&meta, &trace.fixed, trace.states.get(next_k));
+        let mut step_buf = String::new();
+        let emitted = emit_sql_step_diff(&mut step_buf, &meta, &prev, &next, sample_values);
+
+        let needs_synth = if let Some(table) = step_name.strip_prefix("update_") {
+            !step_buf
                 .lines()
-                .any(|l| l.trim_start().starts_with(&format!("UPDATE {table} ")));
-            if !has_update_stmt {
-                let meta = build_sql_meta(&trace.fixed, &trace.states);
-                let rows = extract_state_rows(&meta, &trace.fixed, Some(last_state));
-                if let Some(trows) = rows.get(table)
-                    && let Some((_, row_cols)) = trows.iter().next()
-                    && let Some(cols) = meta.table_cols.get(table)
-                    && let Some((_, first_col)) =
-                        cols.iter().find(|(_, c)| c != "id").or(cols.first())
-                {
-                    let val = row_cols
-                        .get(first_col)
-                        .map(|v| {
-                            format_sql_val(&meta, &rows, None, table, first_col, v, sample_values)
-                        })
-                        .unwrap_or_else(|| "NULL".to_string());
-                    let wh = where_clause(&meta, &rows, table, row_cols, sample_values);
-                    let _ = writeln!(sql, "UPDATE {table} SET {first_col} = {val} WHERE {wh};");
-                }
-            }
+                .any(|l| l.trim_start().starts_with(&format!("UPDATE {table} ")))
         } else if let Some(table) = step_name.strip_prefix("delete_") {
-            let has_delete_stmt = sql
+            !step_buf
                 .lines()
-                .any(|l| l.trim_start().starts_with(&format!("DELETE FROM {table} ")));
-            if !has_delete_stmt {
-                let meta = build_sql_meta(&trace.fixed, &trace.states);
-                let rows = extract_state_rows(&meta, &trace.fixed, Some(last_state));
-                if let Some(trows) = rows.get(table)
-                    && let Some((_, row_cols)) = trows.iter().next()
-                {
-                    let wh = where_clause(&meta, &rows, table, row_cols, sample_values);
-                    let _ = writeln!(sql, "DELETE FROM {table} WHERE {wh};");
-                }
-            }
+                .any(|l| l.trim_start().starts_with(&format!("DELETE FROM {table} ")))
+        } else {
+            false
+        };
+
+        let note = notes.get(k).map(String::as_str).unwrap_or("");
+        let _ = writeln!(sql, "-- step {}{note}", k + 1);
+        if needs_synth {
+            sql.push_str(&step_buf);
+            synthesize_refused_stmt(
+                &mut sql,
+                &meta,
+                &prev,
+                step_name,
+                guard_label,
+                witness_row,
+                sample_values,
+            );
+        } else if emitted {
+            sql.push_str(&step_buf);
+        } else {
+            sql.push_str("-- (no row changes)\n");
         }
     }
+
     let _ = writeln!(sql, "-- expect: REFUSED by {step_name}: `{guard_label}`");
     Ok(sql)
 }

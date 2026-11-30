@@ -1604,3 +1604,261 @@ fn accepts_rolls_back_refused_statement_b19() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// DESIGN.md section 9.3 / B20: `tests --sql` stops right after the statement
+/// under test and never emits a trailing lasso loop-back statement.
+#[test]
+fn tests_sql_stops_at_statement_under_test_b20() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b20-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("accounts.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, role TEXT NOT NULL CHECK (role IN ('parent', 'therapist')));\n\
+         CREATE TRIGGER accounts_fixed BEFORE UPDATE ON accounts\n\
+           WHEN NEW.role != OLD.role\n\
+         BEGIN SELECT RAISE(ABORT, 'role is fixed'); END;\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&[
+        "tests",
+        schema.to_str().unwrap(),
+        "--sql",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    let refused = cases
+        .iter()
+        .find(|c| {
+            c["kind"] == "refused"
+                && c["step"] == "update_accounts"
+                && c["rule"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("accounts_fixed"))
+        })
+        .expect("expected update_accounts accounts_fixed refusal test");
+    let sql = refused["sql"].as_str().unwrap();
+    assert!(
+        !sql.contains("(back to state"),
+        "must not emit trailing lasso loop-back statement:\n{sql}"
+    );
+    let update_count = sql
+        .lines()
+        .filter(|l| l.trim_start().starts_with("UPDATE accounts "))
+        .count();
+    assert_eq!(
+        update_count, 1,
+        "expected exactly one UPDATE accounts (no loop-back undo):\n{sql}"
+    );
+    // Last non-comment statement before `-- expect:` must be the UPDATE.
+    let stmts: Vec<&str> = sql
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("--") && !l.starts_with("PRAGMA"))
+        .collect();
+    assert!(
+        stmts
+            .last()
+            .is_some_and(|s| s.starts_with("UPDATE accounts ")),
+        "last statement must be UPDATE accounts:\n{sql}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DESIGN.md section 9.3 / B21: `tests --sql` targets the exact witness row on
+/// `delete_T` RESTRICT FK refusals and emits the refused second `UPDATE` on
+/// frozen-after-edit triggers instead of being fooled by an earlier setup `UPDATE`.
+#[test]
+fn tests_sql_witness_row_and_second_update_b21() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b21-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Self-FK `people(id, guardian_id)`: `delete_people` must delete the guardian row.
+    let people_sql = dir.join("people.sql");
+    std::fs::write(
+        &people_sql,
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           guardian_id INTEGER REFERENCES people(id) ON DELETE RESTRICT\n\
+         );\n",
+    )
+    .unwrap();
+    let (c1, out1) = elinvar(&[
+        "tests",
+        people_sql.to_str().unwrap(),
+        "--sql",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(c1, 0, "{out1}");
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    let del_case = v1["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "refused" && c["step"] == "delete_people")
+        .expect("expected delete_people RESTRICT FK refusal test");
+    let del_sql = del_case["sql"].as_str().unwrap();
+    // Find which id is referenced as a non-NULL guardian_id by an INSERT.
+    let mut referenced_guardian: Option<String> = None;
+    for line in del_sql.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("INSERT INTO people (")
+            && let Some((cols_s, vals_s)) = after.split_once(") VALUES (")
+        {
+            let cols: Vec<&str> = cols_s.split(',').map(str::trim).collect();
+            let vals: Vec<&str> = vals_s
+                .trim_end_matches(");")
+                .split(',')
+                .map(str::trim)
+                .collect();
+            for (c, val) in cols.iter().zip(vals.iter()) {
+                if *c == "guardian_id" && *val != "NULL" {
+                    referenced_guardian = Some((*val).to_string());
+                }
+            }
+        }
+    }
+    let guardian_id = referenced_guardian
+        .unwrap_or_else(|| panic!("expected a ward row referencing a guardian:\n{del_sql}"));
+    let delete_line = del_sql
+        .lines()
+        .find(|l| l.trim_start().starts_with("DELETE FROM people "))
+        .unwrap_or_else(|| panic!("expected DELETE FROM people:\n{del_sql}"));
+    assert!(
+        delete_line.contains(&format!("id = {guardian_id}")),
+        "DELETE must target guardian id={guardian_id}, got `{delete_line}`:\n{del_sql}"
+    );
+
+    // 2. `group_members_frozen`: INSERT (ended_at NULL), setup UPDATE (sets ended_at),
+    //    then refused second UPDATE on the now-frozen row.
+    let gm_sql = dir.join("gm.sql");
+    std::fs::write(
+        &gm_sql,
+        "CREATE TABLE group_members (id INTEGER PRIMARY KEY, ended_at INTEGER);\n\
+         CREATE TRIGGER gm_insert_open BEFORE INSERT ON group_members\n\
+           WHEN NEW.ended_at IS NOT NULL\n\
+         BEGIN SELECT RAISE(ABORT, 'must start open'); END;\n\
+         CREATE TRIGGER group_members_frozen BEFORE UPDATE ON group_members\n\
+           WHEN OLD.ended_at IS NOT NULL\n\
+         BEGIN SELECT RAISE(ABORT, 'frozen'); END;\n",
+    )
+    .unwrap();
+    let (c2, out2) = elinvar(&[
+        "tests",
+        gm_sql.to_str().unwrap(),
+        "--sql",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(c2, 0, "{out2}");
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    let frozen_case = v2["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["kind"] == "refused"
+                && c["step"] == "update_group_members"
+                && c["rule"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("group_members_frozen"))
+        })
+        .expect("expected update_group_members group_members_frozen refusal test");
+    let frozen_sql = frozen_case["sql"].as_str().unwrap();
+    let update_lines: Vec<&str> = frozen_sql
+        .lines()
+        .filter(|l| l.trim_start().starts_with("UPDATE group_members "))
+        .collect();
+    assert_eq!(
+        update_lines.len(),
+        2,
+        "expected setup UPDATE plus refused second UPDATE:\n{frozen_sql}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DESIGN.md section 9.3 / B22: `tests` scales default `--steps` with SQL FK
+/// chain depth, and reports bounded non-reach as `not_reached` (exit 2) rather
+/// than `dead_step` / `unreachable_guard` (exit 1).
+#[test]
+fn tests_fk_depth_default_steps_and_not_reached_b22() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b22-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chain = dir.join("chain.sql");
+    std::fs::write(
+        &chain,
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE t2 (id INTEGER PRIMARY KEY, p INTEGER NOT NULL REFERENCES t1(id));\n\
+         CREATE TABLE t3 (id INTEGER PRIMARY KEY, p INTEGER NOT NULL REFERENCES t2(id));\n\
+         CREATE TABLE t4 (id INTEGER PRIMARY KEY, p INTEGER NOT NULL REFERENCES t3(id));\n\
+         CREATE TABLE t5 (id INTEGER PRIMARY KEY, p INTEGER NOT NULL REFERENCES t4(id));\n",
+    )
+    .unwrap();
+
+    // 1. Without `--steps`, default scales with FK depth (4 + 3 = 7) and reaches t5.
+    let (c_auto, out_auto) = elinvar(&["tests", chain.to_str().unwrap(), "--scope", "1", "--json"]);
+    assert_eq!(c_auto, 0, "{out_auto}");
+    let v_auto: Value = serde_json::from_str(&out_auto).unwrap();
+    assert!(
+        v_auto["steps"].as_u64().unwrap() >= 7,
+        "expected FK-depth default steps >= 7: {v_auto}"
+    );
+    assert!(
+        v_auto["dead_steps"].as_array().unwrap().is_empty(),
+        "{v_auto}"
+    );
+    assert!(
+        v_auto["not_reached"].as_array().unwrap().is_empty(),
+        "{v_auto}"
+    );
+    assert!(
+        v_auto["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["step"] == "insert_t5" && c["kind"] == "allowed"),
+        "insert_t5 must be reached automatically: {v_auto}"
+    );
+
+    // 2. With an explicit `--steps 2`, deeper tables are reported as `not_reached` (exit 2),
+    //    NOT `dead_steps` / `unreachable_guards`.
+    let (c_short, out_short) = elinvar(&[
+        "tests",
+        chain.to_str().unwrap(),
+        "--scope",
+        "1",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(c_short, 2, "{out_short}");
+    let v_short: Value = serde_json::from_str(&out_short).unwrap();
+    assert!(
+        v_short["dead_steps"].as_array().unwrap().is_empty(),
+        "bounded non-reach must not be flagged as dead_steps: {v_short}"
+    );
+    assert!(
+        v_short["unreachable_guards"].as_array().unwrap().is_empty(),
+        "bounded non-reach must not be flagged as unreachable_guards: {v_short}"
+    );
+    assert!(
+        v_short["not_reached"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "insert_t5"),
+        "expected insert_t5 in not_reached: {v_short}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

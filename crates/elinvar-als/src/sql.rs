@@ -114,6 +114,9 @@ pub struct SqlImport {
     /// Map from `(lowercase Alloy table name, lowercase Alloy field name)` to
     /// lowercase SQL column name when import renamed a column (B18).
     pub alloy_to_sql_col: BTreeMap<(String, String), String>,
+    /// Maximum foreign-key dependency depth among imported tables (0 when no
+    /// table references another table; self-references add 1) (B22).
+    pub max_fk_depth: usize,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -5798,6 +5801,54 @@ pub fn import_sql_with(
         }
     }
 
+    // B22: compute maximum FK chain depth across imported tables so `tests`
+    // defaults `--steps` deep enough to populate the deepest table.
+    let n_tables = resolved_tables.len();
+    let mut fk_targets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_tables];
+    let mut has_self_fk: Vec<bool> = vec![false; n_tables];
+    for (&(ti, _), &(target_ti, _, _)) in &single_fks {
+        if target_ti == ti {
+            has_self_fk[ti] = true;
+        } else {
+            fk_targets[ti].insert(target_ti);
+        }
+    }
+    for (ti, cfks) in composite_fks.iter().enumerate() {
+        for cfk in cfks {
+            if cfk.target_table == ti {
+                has_self_fk[ti] = true;
+            } else {
+                fk_targets[ti].insert(cfk.target_table);
+            }
+        }
+    }
+    fn longest_fk_path(
+        u: usize,
+        adj: &[BTreeSet<usize>],
+        self_fk: &[bool],
+        visiting: &mut Vec<bool>,
+    ) -> usize {
+        visiting[u] = true;
+        let mut best = 0usize;
+        for &v in &adj[u] {
+            if !visiting[v] {
+                best = best.max(1 + longest_fk_path(v, adj, self_fk, visiting));
+            }
+        }
+        visiting[u] = false;
+        best + usize::from(self_fk[u])
+    }
+    let mut max_fk_depth = 0usize;
+    let mut visiting = vec![false; n_tables];
+    for ti in 0..n_tables {
+        max_fk_depth = max_fk_depth.max(longest_fk_path(
+            ti,
+            &fk_targets,
+            &has_self_fk,
+            &mut visiting,
+        ));
+    }
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -5808,6 +5859,7 @@ pub fn import_sql_with(
         sample_values,
         alloy_to_sql_table,
         alloy_to_sql_col,
+        max_fk_depth,
     })
 }
 

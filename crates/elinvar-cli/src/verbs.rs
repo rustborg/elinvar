@@ -687,6 +687,16 @@ fn format_test_case(n: usize, c: &elinvar::TestCase, expected_dead: bool) -> Str
                 c.note.as_deref().unwrap_or("never decides")
             ));
         }
+        elinvar::TestKind::NotReached => {
+            let what = match &c.rule {
+                Some(r) => format!("`{}`: `{r}`", c.step),
+                None => format!("`{}`", c.step),
+            };
+            s.push_str(&format!(
+                "test {n}: NOT REACHED  {what} ({})\n",
+                c.note.as_deref().unwrap_or("not reached within step bound")
+            ));
+        }
         elinvar::TestKind::Unknown => {
             let what = match &c.rule {
                 Some(r) => format!("`{}`: `{r}`", c.step),
@@ -745,6 +755,7 @@ pub fn tests_with_options(
     mut stream: Option<&mut dyn FnMut(&str)>,
 ) -> Output {
     let mut sample_values = std::collections::BTreeMap::new();
+    let mut max_fk_depth = 0usize;
     let is_sql = file.ends_with(".sql");
     let model = if is_sql {
         let imp = match elinvar_als::import_sql_with(
@@ -760,6 +771,7 @@ pub fn tests_with_options(
             Err(errors) => return error_output("tests", errors),
         };
         sample_values = imp.sample_values;
+        max_fk_depth = imp.max_fk_depth;
         match read_model("tests", file, &imp.model, false) {
             Ok(m) => m,
             Err(out) => return out,
@@ -781,7 +793,10 @@ pub fn tests_with_options(
         }
     }
     let scope = over.scope.unwrap_or(3);
-    let steps = over.steps.unwrap_or(if is_sql { 5 } else { 4 });
+    // B22: default `--steps` for SQL schemas scales with the deepest FK chain
+    // so every table can be populated from an empty database.
+    let default_steps = if is_sql { (max_fk_depth + 3).max(5) } else { 4 };
+    let steps = over.steps.unwrap_or(default_steps);
     let budget = over.budget.map(Budget::conflicts).unwrap_or_default();
     let mut out_text = String::new();
     let mut idx = 0usize;
@@ -808,6 +823,7 @@ pub fn tests_with_options(
     let mut dead_steps = Vec::new();
     let mut expected_dead_steps = Vec::new();
     let mut unreachable_guards = Vec::new();
+    let mut not_reached = Vec::new();
     let mut unfinished = Vec::new();
     for c in &cases {
         match c.kind {
@@ -821,6 +837,13 @@ pub fn tests_with_options(
             elinvar::TestKind::UnreachableGuard => {
                 let rule = c.rule.as_deref().unwrap_or("");
                 unreachable_guards.push(format!("{}: `{rule}`", c.step));
+            }
+            elinvar::TestKind::NotReached => {
+                let label = match &c.rule {
+                    Some(r) => format!("{}: `{r}`", c.step),
+                    None => c.step.clone(),
+                };
+                not_reached.push(label);
             }
             elinvar::TestKind::Unknown => {
                 let label = match &c.rule {
@@ -839,6 +862,16 @@ pub fn tests_with_options(
             cb(msg);
         }
     }
+    if !not_reached.is_empty() {
+        let tail = format!(
+            "not reached within {steps} steps (raise --steps): {}\n",
+            not_reached.join(", ")
+        );
+        out_text.push_str(&tail);
+        if let Some(cb) = stream.as_deref_mut() {
+            cb(&tail);
+        }
+    }
     if !unfinished.is_empty() {
         let tail = format!("unfinished (budget ran out): {}\n", unfinished.join(", "));
         out_text.push_str(&tail);
@@ -846,7 +879,7 @@ pub fn tests_with_options(
             cb(&tail);
         }
     }
-    let status = if !unfinished.is_empty() {
+    let status = if !unfinished.is_empty() || !not_reached.is_empty() {
         2
     } else if !dead_steps.is_empty() || !unreachable_guards.is_empty() {
         1
@@ -862,6 +895,7 @@ pub fn tests_with_options(
         "dead_steps": dead_steps,
         "expected_dead_steps": expected_dead_steps,
         "unreachable_guards": unreachable_guards,
+        "not_reached": not_reached,
         "unfinished": unfinished,
     });
     Output {

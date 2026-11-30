@@ -1008,6 +1008,33 @@ impl Model {
         }
     }
 
+    /// Clones this model with initial-state constraints on changing relations
+    /// removed (such as `fact StartEmpty` or the `init` conjunct of a
+    /// transition fact), while keeping every `always` invariant, transition
+    /// rule, and static-relation fact intact (B22).
+    pub(crate) fn without_initial_constraints(&self) -> Model {
+        let mut cloned = self.clone();
+        for (_, f) in &mut cloned.facts {
+            let mut parts = Vec::new();
+            flatten_and_conjuncts(f, &mut parts);
+            let kept: Vec<Formula> = parts
+                .into_iter()
+                .filter(|p| {
+                    matches!(
+                        p.kind(),
+                        elinvar_logic::FormulaKind::Temporal(elinvar_logic::TemporalOp::Always, _)
+                    ) || !formula_mentions_changing(p)
+                })
+                .collect();
+            *f = if kept.is_empty() {
+                Formula::truth()
+            } else {
+                Formula::and_all(kept)
+            };
+        }
+        cloned
+    }
+
     /// The sets declared on this model (name, parent name if any, changing).
     #[must_use]
     pub fn set_summaries(&self) -> Vec<(String, Option<String>, bool)> {

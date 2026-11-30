@@ -6,13 +6,16 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::model::{Model, StepSpec};
-use crate::render::{render_refused_sql_with_values, render_report_sql_with_values};
-use crate::report::TraceReport;
+use crate::render::{render_allowed_sql_with_values, render_refused_sql_with_values};
+use crate::report::{Report, TraceReport};
 use crate::sat::Budget;
 use crate::solve::Verdict;
-use elinvar_logic::{Error, Formula, FormulaKind, TemporalOp};
+use elinvar_logic::{
+    Error, Formula, FormulaKind, TemporalOp, Trace, Variable, evaluate_trace_at,
+    evaluate_trace_expr_at,
+};
 
-/// Outcome kind of one generated test case (N11).
+/// Outcome kind of one generated test case (N11, B22).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -21,10 +24,12 @@ pub enum TestKind {
     Allowed,
     /// Shortest trace reaching a state/attempt where only the named guard refuses the step.
     Refused,
-    /// No trace within the scope lets the step fire.
+    /// Proved impossible within the scope even from any valid state (not just bounded non-reach).
     DeadStep,
-    /// No trace within the scope makes this guard decide on its own.
+    /// Proved unable to decide on its own within the scope even from any valid state.
     UnreachableGuard,
+    /// Not reached from the initial state within `--steps`, though reachable from a valid state (B22).
+    NotReached,
     /// The solver budget ran out before deciding.
     Unknown,
 }
@@ -93,6 +98,12 @@ impl Model {
 
         for (si, spec) in specs.iter().enumerate() {
             // 1. Shortest trace where this step happens.
+            let allow_body = {
+                let mut parts: Vec<Formula> =
+                    spec.guards.iter().map(|g| g.formula.clone()).collect();
+                parts.push(spec.effect.clone());
+                Formula::and_all(parts)
+            };
             let reach_goal = spec.full_arm().eventually();
             let rep = self
                 .run(&reach_goal)
@@ -106,10 +117,10 @@ impl Model {
             }
             match rep.verdict {
                 Some(Verdict::Found) => {
+                    let target_step = find_step_witness(&rep, spec, &allow_body).map(|(k, _)| k);
                     let sql = if with_sql {
-                        render_report_sql_with_values(&rep, None, sample_values)
+                        render_allowed_sql_with_values(&rep, &spec.name, target_step, sample_values)
                             .ok()
-                            .map(|s| format!("{s}\n-- expect: ALLOWED ({})\n", spec.name))
                     } else {
                         None
                     };
@@ -123,17 +134,43 @@ impl Model {
                     });
                 }
                 Some(Verdict::None) => {
-                    emit(TestCase {
-                        kind: TestKind::DeadStep,
-                        step: spec.name.clone(),
-                        rule: None,
-                        trace: None,
-                        sql: None,
-                        note: Some(format!(
-                            "step `{}` can never fire within scope {scope} and {steps} steps",
-                            spec.name
-                        )),
-                    });
+                    // B22: probe from any valid state (without initial-state
+                    // constraints such as StartEmpty) in 2 steps. Only report
+                    // `DeadStep` if it cannot fire even from any valid state;
+                    // otherwise report `NotReached` within `steps`.
+                    let probe = self
+                        .without_initial_constraints()
+                        .run(&reach_goal)
+                        .named(&format!("probe_allow_{}", spec.name))
+                        .scope(scope)
+                        .steps(2)
+                        .budget(budget)
+                        .report();
+                    if probe.verdict == Some(Verdict::None) {
+                        emit(TestCase {
+                            kind: TestKind::DeadStep,
+                            step: spec.name.clone(),
+                            rule: None,
+                            trace: None,
+                            sql: None,
+                            note: Some(format!(
+                                "step `{}` cannot fire from any valid state within scope {scope}",
+                                spec.name
+                            )),
+                        });
+                    } else {
+                        emit(TestCase {
+                            kind: TestKind::NotReached,
+                            step: spec.name.clone(),
+                            rule: None,
+                            trace: None,
+                            sql: None,
+                            note: Some(format!(
+                                "step `{}` was not reached within {steps} steps (raise --steps)",
+                                spec.name
+                            )),
+                        });
+                    }
                 }
                 _ => {
                     emit(TestCase {
@@ -154,7 +191,7 @@ impl Model {
                 // step's effect so the witness trace actually executes the
                 // refused INSERT/UPDATE/DELETE statement!
                 let use_relaxed = with_sql || guard.formula.is_temporal();
-                let mut rep = if !use_relaxed {
+                let pre_state_body = {
                     let mut parts: Vec<Formula> = spec
                         .guards
                         .iter()
@@ -163,15 +200,9 @@ impl Model {
                         .map(|(_, g)| g.formula.clone())
                         .collect();
                     parts.push(guard.formula.not());
-                    let goal = spec.quantify(Formula::and_all(parts)).eventually();
-                    self.run(&goal)
-                        .named(&format!("refuse_{}_{gi}", spec.name))
-                        .scope(scope)
-                        .steps(steps)
-                        .budget(budget)
-                        .report()
-                } else {
-                    let relaxed = self.with_relaxed_guard(si, gi, specs);
+                    Formula::and_all(parts)
+                };
+                let relaxed_body = {
                     let mut parts: Vec<Formula> = spec
                         .guards
                         .iter()
@@ -181,8 +212,27 @@ impl Model {
                         .collect();
                     parts.push(guard.formula.not());
                     parts.push(spec.effect.clone());
-                    let goal = spec.quantify(Formula::and_all(parts)).eventually();
-                    relaxed
+                    Formula::and_all(parts)
+                };
+                let relaxed_model = if use_relaxed {
+                    Some(self.with_relaxed_guard(si, gi, specs))
+                } else {
+                    None
+                };
+                let mut pre_state_only = !use_relaxed;
+                let mut rep = if !use_relaxed {
+                    let goal = spec.quantify(pre_state_body.clone()).eventually();
+                    self.run(&goal)
+                        .named(&format!("refuse_{}_{gi}", spec.name))
+                        .scope(scope)
+                        .steps(steps)
+                        .budget(budget)
+                        .report()
+                } else {
+                    let goal = spec.quantify(relaxed_body.clone()).eventually();
+                    relaxed_model
+                        .as_ref()
+                        .expect("relaxed model built when use_relaxed")
                         .run(&goal)
                         .named(&format!("refuse_{}_{gi}", spec.name))
                         .scope(scope)
@@ -197,33 +247,42 @@ impl Model {
                 // and synthesize the refused SQL statement from that state.
                 if use_relaxed && !guard.formula.is_temporal() && rep.verdict == Some(Verdict::None)
                 {
-                    let mut parts: Vec<Formula> = spec
-                        .guards
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, g)| j != gi && !g.formula.is_temporal())
-                        .map(|(_, g)| g.formula.clone())
-                        .collect();
-                    parts.push(guard.formula.not());
-                    let goal = spec.quantify(Formula::and_all(parts)).eventually();
-                    rep = self
+                    let goal = spec.quantify(pre_state_body.clone()).eventually();
+                    let fallback = self
                         .run(&goal)
                         .named(&format!("refuse_{}_{gi}", spec.name))
                         .scope(scope)
                         .steps(steps)
                         .budget(budget)
                         .report();
+                    if fallback.verdict == Some(Verdict::Found) {
+                        pre_state_only = true;
+                        rep = fallback;
+                    }
                 }
                 if !rep.errors.is_empty() {
                     return Err(rep.errors);
                 }
                 match rep.verdict {
                     Some(Verdict::Found) => {
+                        let active_body = if pre_state_only {
+                            &pre_state_body
+                        } else {
+                            &relaxed_body
+                        };
+                        let witness = find_step_witness(&rep, spec, active_body);
+                        let target_step = witness.as_ref().map(|(k, _)| *k);
+                        let witness_row = witness
+                            .as_ref()
+                            .and_then(|(_, atoms)| atoms.first().map(String::as_str));
                         let sql = if with_sql {
                             render_refused_sql_with_values(
                                 &rep,
                                 &spec.name,
                                 &guard.label,
+                                target_step,
+                                pre_state_only,
+                                witness_row,
                                 sample_values,
                             )
                             .ok()
@@ -240,17 +299,69 @@ impl Model {
                         });
                     }
                     Some(Verdict::None) => {
-                        emit(TestCase {
-                            kind: TestKind::UnreachableGuard,
-                            step: spec.name.clone(),
-                            rule: Some(guard.label.clone()),
-                            trace: None,
-                            sql: None,
-                            note: Some(format!(
-                                "guard `{}` of `{}` never decides on its own within scope {scope} and {steps} steps",
-                                guard.label, spec.name
-                            )),
-                        });
+                        // B22: probe from any valid state in 2 steps before
+                        // claiming `UnreachableGuard`.
+                        let proved_unreachable = if let Some(rel) = &relaxed_model {
+                            let goal = spec.quantify(relaxed_body.clone()).eventually();
+                            let p1 = rel
+                                .without_initial_constraints()
+                                .run(&goal)
+                                .named(&format!("probe_refuse_{}_{gi}", spec.name))
+                                .scope(scope)
+                                .steps(2)
+                                .budget(budget)
+                                .report();
+                            if p1.verdict == Some(Verdict::None) && !guard.formula.is_temporal() {
+                                let p2_goal = spec.quantify(pre_state_body.clone()).eventually();
+                                let p2 = self
+                                    .without_initial_constraints()
+                                    .run(&p2_goal)
+                                    .named(&format!("probe_pre_{}_{gi}", spec.name))
+                                    .scope(scope)
+                                    .steps(2)
+                                    .budget(budget)
+                                    .report();
+                                p2.verdict == Some(Verdict::None)
+                            } else {
+                                p1.verdict == Some(Verdict::None)
+                            }
+                        } else {
+                            let goal = spec.quantify(pre_state_body.clone()).eventually();
+                            let p = self
+                                .without_initial_constraints()
+                                .run(&goal)
+                                .named(&format!("probe_refuse_{}_{gi}", spec.name))
+                                .scope(scope)
+                                .steps(2)
+                                .budget(budget)
+                                .report();
+                            p.verdict == Some(Verdict::None)
+                        };
+                        if proved_unreachable {
+                            emit(TestCase {
+                                kind: TestKind::UnreachableGuard,
+                                step: spec.name.clone(),
+                                rule: Some(guard.label.clone()),
+                                trace: None,
+                                sql: None,
+                                note: Some(format!(
+                                    "guard `{}` of `{}` cannot decide from any valid state within scope {scope}",
+                                    guard.label, spec.name
+                                )),
+                            });
+                        } else {
+                            emit(TestCase {
+                                kind: TestKind::NotReached,
+                                step: spec.name.clone(),
+                                rule: Some(guard.label.clone()),
+                                trace: None,
+                                sql: None,
+                                note: Some(format!(
+                                    "guard `{}` of `{}` was not reached within {steps} steps (raise --steps)",
+                                    guard.label, spec.name
+                                )),
+                            });
+                        }
                     }
                     _ => {
                         emit(TestCase {
@@ -314,4 +425,69 @@ impl Model {
         }
         cloned
     }
+}
+
+/// Finds the earliest state/step `k` and concrete atom bindings for `spec.vars`
+/// where `body` evaluates to `true` on `rep.trace` (B20, B21).
+fn find_step_witness(
+    rep: &Report,
+    spec: &StepSpec,
+    body: &Formula,
+) -> Option<(usize, Vec<String>)> {
+    let tr = rep.trace.as_ref()?;
+    let trace = Trace::new(tr.fixed.clone(), tr.states.clone(), tr.loop_to).ok()?;
+    let u = trace.fixed().universe();
+    for k in 0..trace.states().len() {
+        if spec.vars.is_empty() {
+            if evaluate_trace_at(&trace, body, k, &[]) == Ok(true) {
+                return Some((k, Vec::new()));
+            }
+            continue;
+        }
+        let mut domains: Vec<Vec<usize>> = Vec::with_capacity(spec.vars.len());
+        let mut empty = false;
+        for r in &spec.ranges {
+            let atoms: Vec<usize> = match evaluate_trace_expr_at(&trace, r, k) {
+                Ok(ts) => ts.indices().map(|i| i as usize).collect(),
+                Err(_) => Vec::new(),
+            };
+            if atoms.is_empty() {
+                empty = true;
+                break;
+            }
+            domains.push(atoms);
+        }
+        if empty {
+            continue;
+        }
+        let total: usize = domains
+            .iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(d.len()))
+            .unwrap_or(0);
+        if total == 0 || total > 1024 {
+            continue;
+        }
+        for code in 0..total {
+            let mut atoms = vec![0usize; domains.len()];
+            let mut c = code;
+            for (slot, dom) in atoms.iter_mut().zip(&domains).rev() {
+                *slot = dom[c % dom.len()];
+                c /= dom.len();
+            }
+            let bindings: Vec<(Variable, usize)> = spec
+                .vars
+                .iter()
+                .cloned()
+                .zip(atoms.iter().copied())
+                .collect();
+            if evaluate_trace_at(&trace, body, k, &bindings) == Ok(true) {
+                let names: Vec<String> = atoms
+                    .iter()
+                    .filter_map(|&idx| u.atom(idx).map(str::to_string))
+                    .collect();
+                return Some((k, names));
+            }
+        }
+    }
+    None
 }
