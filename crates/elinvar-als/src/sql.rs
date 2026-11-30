@@ -83,6 +83,73 @@ impl SqlImportOptions {
     }
 }
 
+/// Trigger event kind for an `AFTER` writing trigger (`SqlAfterTrigger`, B24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlTriggerEvent {
+    /// `AFTER INSERT`
+    Insert,
+    /// `AFTER UPDATE`
+    Update,
+    /// `AFTER DELETE`
+    Delete,
+}
+
+/// One column value written by an `AFTER` trigger `INSERT INTO` action (B24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlTriggerValue {
+    /// Copies `NEW.<col>` from the triggering row (lowercase column name).
+    NewCol(String),
+    /// Copies `OLD.<col>` from the triggering row (lowercase column name).
+    OldCol(String),
+    /// Constant integer literal.
+    Int(i64),
+    /// Constant text literal.
+    Str(String),
+    /// Constant boolean literal.
+    Bool(bool),
+    /// SQL `NULL`.
+    Null,
+}
+
+/// Simple `WHEN` condition for an `AFTER` writing trigger (B24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlTriggerWhen {
+    /// Fires unconditionally.
+    Always,
+    /// Fires when `NEW.<col>` differs from `OLD.<col>`.
+    NewNeqOld(String),
+    /// Fires when `NEW.<col>` is not `NULL`.
+    NewIsNotNull(String),
+    /// Fires when `NEW.<col>` is `NULL`.
+    NewIsNull(String),
+    /// Fires when all sub-conditions hold.
+    And(Vec<SqlTriggerWhen>),
+}
+
+/// An `AFTER` trigger that automatically inserts a row into `target_table`
+/// whenever a row is written to `source_table` (B24).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SqlAfterTrigger {
+    /// Trigger name.
+    pub name: String,
+    /// Lowercase SQL source table name.
+    pub source_table: String,
+    /// Event that fires this trigger (`Insert`, `Update`, or `Delete`).
+    pub event: SqlTriggerEvent,
+    /// Lowercase SQL target table name that receives the automatic `INSERT`.
+    pub target_table: String,
+    /// Target column names (lowercase) paired with their value expressions.
+    pub assignments: Vec<(String, SqlTriggerValue)>,
+    /// Optional `UPDATE OF col1, col2` filter (lowercase); empty means any column.
+    pub update_cols: Vec<String>,
+    /// Condition guarding whether the trigger fires.
+    pub when: SqlTriggerWhen,
+}
+
 /// Result of importing SQL DDL into an Alloy 6 model.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -117,6 +184,8 @@ pub struct SqlImport {
     /// Maximum foreign-key dependency depth among imported tables (0 when no
     /// table references another table; self-references add 1) (B22).
     pub max_fk_depth: usize,
+    /// `AFTER` triggers that automatically write a row into another table (B24).
+    pub after_triggers: Vec<SqlAfterTrigger>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -5958,6 +6027,75 @@ pub fn import_sql_with(
         ));
     }
 
+    // B24: collect `AFTER` triggers that automatically insert a row into a
+    // target table so `accepts` applies them and `tests --sql` omits duplicate
+    // statements for trigger-written rows.
+    let mut after_triggers: Vec<SqlAfterTrigger> = Vec::new();
+    for tr in &raw_triggers {
+        if let TriggerAction::Insert {
+            target_table,
+            cols,
+            values,
+        } = &tr.action
+        {
+            let src_low = tr.table.to_ascii_lowercase();
+            let tgt_low = target_table.to_ascii_lowercase();
+            let Some(&tgt_ti) = table_by_lower.get(&tgt_low) else {
+                continue;
+            };
+            if !table_by_lower.contains_key(&src_low) {
+                continue;
+            }
+            let target_col_names: Vec<String> = if cols.is_empty() {
+                resolved_tables[tgt_ti]
+                    .columns
+                    .iter()
+                    .map(|c| c.sql_name.to_ascii_lowercase())
+                    .collect()
+            } else {
+                cols.iter().map(|c| c.to_ascii_lowercase()).collect()
+            };
+            if target_col_names.len() != values.len() {
+                continue;
+            }
+            let mut assignments = Vec::with_capacity(values.len());
+            let mut ok = true;
+            for (cname, expr) in target_col_names.into_iter().zip(values.iter()) {
+                match expr_to_trigger_value(expr) {
+                    Some(v) => assignments.push((cname, v)),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let (event, update_cols) = match &tr.event {
+                TriggerEvent::Insert => (SqlTriggerEvent::Insert, Vec::new()),
+                TriggerEvent::Delete => (SqlTriggerEvent::Delete, Vec::new()),
+                TriggerEvent::Update { cols } => (
+                    SqlTriggerEvent::Update,
+                    cols.iter().map(|c| c.to_ascii_lowercase()).collect(),
+                ),
+            };
+            let when = tr
+                .when
+                .as_ref()
+                .map_or(SqlTriggerWhen::Always, expr_to_trigger_when);
+            after_triggers.push(SqlAfterTrigger {
+                name: tr.name.clone(),
+                source_table: src_low,
+                event,
+                target_table: tgt_low,
+                assignments,
+                update_cols,
+                when,
+            });
+        }
+    }
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -5969,7 +6107,247 @@ pub fn import_sql_with(
         alloy_to_sql_table,
         alloy_to_sql_col,
         max_fk_depth,
+        after_triggers,
     })
+}
+
+fn expr_to_trigger_value(e: &SqlExpr) -> Option<SqlTriggerValue> {
+    match e {
+        SqlExpr::Col { qual, name } => {
+            let low = name.to_ascii_lowercase();
+            match qual.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("old") => Some(SqlTriggerValue::OldCol(low)),
+                _ => Some(SqlTriggerValue::NewCol(low)),
+            }
+        }
+        SqlExpr::Lit(SqlLit::Num(n)) => Some(SqlTriggerValue::Int(*n)),
+        SqlExpr::Lit(SqlLit::Str(s)) => Some(SqlTriggerValue::Str(s.clone())),
+        SqlExpr::Lit(SqlLit::Bool(b)) => Some(SqlTriggerValue::Bool(*b)),
+        SqlExpr::Lit(SqlLit::Null) => Some(SqlTriggerValue::Null),
+        _ => None,
+    }
+}
+
+fn expr_to_trigger_when(e: &SqlExpr) -> SqlTriggerWhen {
+    match e {
+        SqlExpr::And(a, b) => {
+            let mut parts = Vec::new();
+            for sub in [a.as_ref(), b.as_ref()] {
+                match expr_to_trigger_when(sub) {
+                    SqlTriggerWhen::Always => {}
+                    SqlTriggerWhen::And(more) => parts.extend(more),
+                    other => parts.push(other),
+                }
+            }
+            if parts.is_empty() {
+                SqlTriggerWhen::Always
+            } else {
+                SqlTriggerWhen::And(parts)
+            }
+        }
+        SqlExpr::Cmp(a, op, b) if op == "!=" || op == "<>" => {
+            if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
+                (a.as_ref(), b.as_ref())
+                && na.eq_ignore_ascii_case(nb)
+            {
+                let qal = qa.as_deref().map(str::to_ascii_lowercase);
+                let qbl = qb.as_deref().map(str::to_ascii_lowercase);
+                if (qal.as_deref() == Some("new") && qbl.as_deref() == Some("old"))
+                    || (qal.as_deref() == Some("old") && qbl.as_deref() == Some("new"))
+                {
+                    return SqlTriggerWhen::NewNeqOld(na.to_ascii_lowercase());
+                }
+            }
+            SqlTriggerWhen::Always
+        }
+        SqlExpr::Is(a, b, negated) if *negated => {
+            if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) =
+                (a.as_ref(), b.as_ref())
+                && na.eq_ignore_ascii_case(nb)
+            {
+                let qal = qa.as_deref().map(str::to_ascii_lowercase);
+                let qbl = qb.as_deref().map(str::to_ascii_lowercase);
+                if (qal.as_deref() == Some("new") && qbl.as_deref() == Some("old"))
+                    || (qal.as_deref() == Some("old") && qbl.as_deref() == Some("new"))
+                {
+                    return SqlTriggerWhen::NewNeqOld(na.to_ascii_lowercase());
+                }
+            }
+            SqlTriggerWhen::Always
+        }
+        SqlExpr::IsNull(a, negated) => {
+            if let SqlExpr::Col { qual, name } = a.as_ref()
+                && qual
+                    .as_deref()
+                    .is_none_or(|q| q.eq_ignore_ascii_case("new"))
+            {
+                return if *negated {
+                    SqlTriggerWhen::NewIsNotNull(name.to_ascii_lowercase())
+                } else {
+                    SqlTriggerWhen::NewIsNull(name.to_ascii_lowercase())
+                };
+            }
+            SqlTriggerWhen::Always
+        }
+        _ => SqlTriggerWhen::Always,
+    }
+}
+
+/// Identifies tables whose DDL, unique indexes, or triggers differ between two
+/// SQL schemas sharing the same table set (B25).
+///
+/// Returns `Ok(None)` when the two schemas declare different sets of tables
+/// (so `diff` falls through and reports `model.diff_mismatch`), or
+/// `Ok(Some((changed_tables, needs_referencing)))` where `needs_referencing`
+/// is true if any changed rule involves `DELETE` triggers or `ON DELETE`
+/// foreign-key actions.
+pub fn changed_sql_tables(
+    old_file: &str,
+    old_sql: &str,
+    new_file: &str,
+    new_sql: &str,
+) -> Result<Option<(Vec<String>, bool)>, Vec<Error>> {
+    fn parse_schema(file: &str, sql: &str) -> Result<(ParsedSchema, Vec<SqlSkipped>), Vec<Error>> {
+        let toks = lex(file, sql).map_err(|e| vec![e])?;
+        let mut parser = Parser {
+            file,
+            src: sql,
+            toks,
+            pos: 0,
+            furthest_pos: 0,
+            temporal: true,
+            top_skipped: Vec::new(),
+            top_ignored: Vec::new(),
+        };
+        let schema = parser.parse_all().map_err(|e| vec![e])?;
+        Ok((schema, parser.top_skipped))
+    }
+    fn norm(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn table_sig(
+        t: &ParsedTable,
+        indexes: &[ParsedUniqueIndex],
+        triggers: &[ParsedTrigger],
+    ) -> (String, String) {
+        let mut s = String::new();
+        let mut del = String::new();
+        for c in &t.columns {
+            let fk = c
+                .inline_fk
+                .as_ref()
+                .map(|f| format!("{:?}:{}:{}", f.on_delete, f.target_table, norm(&f.sql)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "col:{}:{:?}:{}:{}:{}:{}",
+                c.name.to_ascii_lowercase(),
+                c.base,
+                c.not_null,
+                c.unique,
+                c.primary_key,
+                fk
+            );
+            if let Some(f) = &c.inline_fk {
+                let _ = writeln!(del, "fk:{}:{:?}", c.name.to_ascii_lowercase(), f.on_delete);
+            }
+        }
+        let _ = writeln!(s, "pks:{:?}", t.pks);
+        let _ = writeln!(s, "uniques:{:?}", t.uniques);
+        for f in &t.fks {
+            let _ = writeln!(s, "fk:{:?}:{}", f.on_delete, norm(&f.sql));
+            let _ = writeln!(del, "tfk:{:?}:{:?}", f.cols, f.on_delete);
+        }
+        let mut chks: Vec<String> = t.checks.iter().map(|c| norm(&c.sql)).collect();
+        chks.sort();
+        for c in chks {
+            let _ = writeln!(s, "chk:{c}");
+        }
+        let mut sk: Vec<String> = t.skipped.iter().map(|x| norm(&x.sql)).collect();
+        sk.sort();
+        for x in sk {
+            let _ = writeln!(s, "sk:{x}");
+        }
+        let tlow = t.name.to_ascii_lowercase();
+        let mut idxs: Vec<String> = indexes
+            .iter()
+            .filter(|i| i.table.to_ascii_lowercase() == tlow)
+            .map(|i| norm(&i.sql))
+            .collect();
+        idxs.sort();
+        for i in idxs {
+            let _ = writeln!(s, "idx:{i}");
+        }
+        let mut trs: Vec<String> = triggers
+            .iter()
+            .filter(|tr| tr.table.to_ascii_lowercase() == tlow)
+            .map(|tr| norm(&tr.sql))
+            .collect();
+        trs.sort();
+        for tr in trs {
+            let _ = writeln!(s, "tr:{tr}");
+        }
+        let mut del_trs: Vec<String> = triggers
+            .iter()
+            .filter(|tr| {
+                tr.table.to_ascii_lowercase() == tlow && matches!(tr.event, TriggerEvent::Delete)
+            })
+            .map(|tr| norm(&tr.sql))
+            .collect();
+        del_trs.sort();
+        for tr in del_trs {
+            let _ = writeln!(del, "dtr:{tr}");
+        }
+        (s, del)
+    }
+
+    let (old_s, old_top_skipped) = parse_schema(old_file, old_sql)?;
+    let (new_s, new_top_skipped) = parse_schema(new_file, new_sql)?;
+    let old_names: BTreeSet<String> = old_s
+        .tables
+        .iter()
+        .map(|t| t.name.to_ascii_lowercase())
+        .collect();
+    let new_names: BTreeSet<String> = new_s
+        .tables
+        .iter()
+        .map(|t| t.name.to_ascii_lowercase())
+        .collect();
+    if old_names != new_names || old_names.len() <= 1 {
+        return Ok(None);
+    }
+    let mut old_top: Vec<String> = old_top_skipped.iter().map(|x| norm(&x.sql)).collect();
+    let mut new_top: Vec<String> = new_top_skipped.iter().map(|x| norm(&x.sql)).collect();
+    old_top.sort();
+    new_top.sort();
+    if old_top != new_top {
+        return Ok(None);
+    }
+    let old_map: BTreeMap<String, (String, String)> = old_s
+        .tables
+        .iter()
+        .map(|t| {
+            (
+                t.name.to_ascii_lowercase(),
+                table_sig(t, &old_s.unique_indexes, &old_s.triggers),
+            )
+        })
+        .collect();
+    let mut changed = Vec::new();
+    let mut needs_referencing = false;
+    for t in &new_s.tables {
+        let low = t.name.to_ascii_lowercase();
+        let new_sig = table_sig(t, &new_s.unique_indexes, &new_s.triggers);
+        if let Some(old_sig) = old_map.get(&low)
+            && old_sig.0 != new_sig.0
+        {
+            changed.push(t.name.clone());
+            if old_sig.1 != new_sig.1 {
+                needs_referencing = true;
+            }
+        }
+    }
+    Ok(Some((changed, needs_referencing)))
 }
 
 /// B16: extracts simple string-shape constraints (`GLOB '...'`, `x = lower(x)`,

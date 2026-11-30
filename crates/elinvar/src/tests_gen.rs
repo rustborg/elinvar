@@ -45,6 +45,9 @@ pub struct TestCase {
     /// For `Refused` and `UnreachableGuard`, the guard condition or trigger name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Concrete witness argument atoms bound to the step under test (B40).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     /// The witness trace, for `Allowed` and `Refused`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceReport>,
@@ -87,6 +90,38 @@ impl Model {
         budget: Budget,
         with_sql: bool,
         sample_values: &BTreeMap<String, Vec<String>>,
+        on_case: impl FnMut(&TestCase),
+    ) -> Result<Vec<TestCase>, Vec<Error>> {
+        self.generate_tests_for_tables(
+            scope,
+            steps,
+            budget,
+            with_sql,
+            sample_values,
+            &[],
+            &BTreeMap::new(),
+            on_case,
+        )
+    }
+
+    /// Table-filtered, trigger-aware variant of [`Self::generate_tests_with`]
+    /// (B24, B25, B40):
+    /// - When `only_tables` is non-empty, only generates cases for steps
+    ///   (`insert_<t>`, `update_<t>`, `delete_<t>`) belonging to those tables,
+    ///   while keeping all other imported tables and rules active in the model.
+    /// - Uses `trigger_targets` (`source_table -> [target_table]`) when
+    ///   rendering SQL so rows written automatically by `AFTER` triggers are
+    ///   not emitted as duplicate `INSERT` statements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_tests_for_tables(
+        &self,
+        scope: usize,
+        steps: usize,
+        budget: Budget,
+        with_sql: bool,
+        sample_values: &BTreeMap<String, Vec<String>>,
+        only_tables: &[String],
+        trigger_targets: &BTreeMap<String, Vec<String>>,
         mut on_case: impl FnMut(&TestCase),
     ) -> Result<Vec<TestCase>, Vec<Error>> {
         let specs = self.step_specs();
@@ -97,6 +132,22 @@ impl Model {
         };
 
         for (si, spec) in specs.iter().enumerate() {
+            if !only_tables.is_empty() {
+                let s_low = spec.name.to_ascii_lowercase();
+                let target_table = s_low
+                    .strip_prefix("insert_")
+                    .or_else(|| s_low.strip_prefix("update_"))
+                    .or_else(|| s_low.strip_prefix("delete_"));
+                let keep = target_table.is_some_and(|t| {
+                    let t_clean = t.strip_suffix("_sql").unwrap_or(t);
+                    only_tables
+                        .iter()
+                        .any(|req| req.eq_ignore_ascii_case(t) || req.eq_ignore_ascii_case(t_clean))
+                });
+                if !keep {
+                    continue;
+                }
+            }
             // 1. Shortest trace where this step happens.
             let allow_body = {
                 let mut parts: Vec<Formula> =
@@ -117,10 +168,18 @@ impl Model {
             }
             match rep.verdict {
                 Some(Verdict::Found) => {
-                    let target_step = find_step_witness(&rep, spec, &allow_body).map(|(k, _)| k);
+                    let witness = find_step_witness(&rep, spec, &allow_body);
+                    let target_step = witness.as_ref().map(|(k, _)| *k);
+                    let args = witness.map(|(_, a)| a).unwrap_or_default();
                     let sql = if with_sql {
-                        render_allowed_sql_with_values(&rep, &spec.name, target_step, sample_values)
-                            .ok()
+                        render_allowed_sql_with_values(
+                            &rep,
+                            &spec.name,
+                            target_step,
+                            sample_values,
+                            trigger_targets,
+                        )
+                        .ok()
                     } else {
                         None
                     };
@@ -128,6 +187,7 @@ impl Model {
                         kind: TestKind::Allowed,
                         step: spec.name.clone(),
                         rule: None,
+                        args,
                         trace: rep.trace,
                         sql,
                         note: None,
@@ -151,6 +211,7 @@ impl Model {
                             kind: TestKind::DeadStep,
                             step: spec.name.clone(),
                             rule: None,
+                            args: Vec::new(),
                             trace: None,
                             sql: None,
                             note: Some(format!(
@@ -163,6 +224,7 @@ impl Model {
                             kind: TestKind::NotReached,
                             step: spec.name.clone(),
                             rule: None,
+                            args: Vec::new(),
                             trace: None,
                             sql: None,
                             note: Some(format!(
@@ -177,6 +239,7 @@ impl Model {
                         kind: TestKind::Unknown,
                         step: spec.name.clone(),
                         rule: None,
+                        args: Vec::new(),
                         trace: None,
                         sql: None,
                         note: rep.note,
@@ -272,9 +335,8 @@ impl Model {
                         };
                         let witness = find_step_witness(&rep, spec, active_body);
                         let target_step = witness.as_ref().map(|(k, _)| *k);
-                        let witness_row = witness
-                            .as_ref()
-                            .and_then(|(_, atoms)| atoms.first().map(String::as_str));
+                        let args = witness.as_ref().map(|(_, a)| a.clone()).unwrap_or_default();
+                        let witness_row = args.first().map(String::as_str);
                         let sql = if with_sql {
                             render_refused_sql_with_values(
                                 &rep,
@@ -284,6 +346,7 @@ impl Model {
                                 pre_state_only,
                                 witness_row,
                                 sample_values,
+                                trigger_targets,
                             )
                             .ok()
                         } else {
@@ -293,6 +356,7 @@ impl Model {
                             kind: TestKind::Refused,
                             step: spec.name.clone(),
                             rule: Some(guard.label.clone()),
+                            args,
                             trace: rep.trace,
                             sql,
                             note: None,
@@ -342,6 +406,7 @@ impl Model {
                                 kind: TestKind::UnreachableGuard,
                                 step: spec.name.clone(),
                                 rule: Some(guard.label.clone()),
+                                args: Vec::new(),
                                 trace: None,
                                 sql: None,
                                 note: Some(format!(
@@ -354,6 +419,7 @@ impl Model {
                                 kind: TestKind::NotReached,
                                 step: spec.name.clone(),
                                 rule: Some(guard.label.clone()),
+                                args: Vec::new(),
                                 trace: None,
                                 sql: None,
                                 note: Some(format!(
@@ -368,6 +434,7 @@ impl Model {
                             kind: TestKind::Unknown,
                             step: spec.name.clone(),
                             rule: Some(guard.label.clone()),
+                            args: Vec::new(),
                             trace: None,
                             sql: None,
                             note: rep.note,

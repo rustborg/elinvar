@@ -755,6 +755,8 @@ pub fn tests_with_options(
     mut stream: Option<&mut dyn FnMut(&str)>,
 ) -> Output {
     let mut sample_values = std::collections::BTreeMap::new();
+    let mut trigger_targets: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut max_fk_depth = 0usize;
     let is_sql = file.ends_with(".sql");
     let model = if is_sql {
@@ -772,6 +774,25 @@ pub fn tests_with_options(
         };
         sample_values = imp.sample_values;
         max_fk_depth = imp.max_fk_depth;
+        let mut sql_to_alloy: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for (a, s) in &imp.alloy_to_sql_table {
+            sql_to_alloy.insert(s.clone(), a.clone());
+        }
+        for tr in &imp.after_triggers {
+            let src_alloy = sql_to_alloy
+                .get(&tr.source_table)
+                .cloned()
+                .unwrap_or_else(|| tr.source_table.clone());
+            let tgt_alloy = sql_to_alloy
+                .get(&tr.target_table)
+                .cloned()
+                .unwrap_or_else(|| tr.target_table.clone());
+            let entry = trigger_targets.entry(src_alloy).or_default();
+            if !entry.contains(&tgt_alloy) {
+                entry.push(tgt_alloy);
+            }
+        }
         match read_model("tests", file, &imp.model, false) {
             Ok(m) => m,
             Err(out) => return out,
@@ -800,12 +821,14 @@ pub fn tests_with_options(
     let budget = over.budget.map(Budget::conflicts).unwrap_or_default();
     let mut out_text = String::new();
     let mut idx = 0usize;
-    let cases = match model.model.generate_tests_with(
+    let cases = match model.model.generate_tests_for_tables(
         scope,
         steps,
         budget,
         opts.as_sql,
         &sample_values,
+        &opts.tables,
+        &trigger_targets,
         |c| {
             idx += 1;
             let expected_dead =
@@ -922,7 +945,7 @@ fn accepts_with_modules(
     trace_text: &str,
     allow_local_modules: bool,
 ) -> Output {
-    let (model, alloy_to_sql_table, alloy_to_sql_col) = if file.ends_with(".sql") {
+    let (model, alloy_to_sql_table, alloy_to_sql_col, after_triggers) = if file.ends_with(".sql") {
         let imp = match elinvar_als::import_sql_with(
             file,
             text,
@@ -935,7 +958,12 @@ fn accepts_with_modules(
             Ok(m) => m,
             Err(out) => return out,
         };
-        (m, imp.alloy_to_sql_table, imp.alloy_to_sql_col)
+        (
+            m,
+            imp.alloy_to_sql_table,
+            imp.alloy_to_sql_col,
+            imp.after_triggers,
+        )
     } else {
         let m = match read_model("accepts", file, text, allow_local_modules) {
             Ok(m) => m,
@@ -945,6 +973,7 @@ fn accepts_with_modules(
             m,
             std::collections::BTreeMap::new(),
             std::collections::BTreeMap::new(),
+            Vec::new(),
         )
     };
     let relations = model.model.relations();
@@ -973,7 +1002,13 @@ fn accepts_with_modules(
             std::collections::BTreeMap::new(),
         )
     } else {
-        match evaluate_sql_script(&model, trace_text, &alloy_to_sql_table, &alloy_to_sql_col) {
+        match evaluate_sql_script(
+            &model,
+            trace_text,
+            &alloy_to_sql_table,
+            &alloy_to_sql_col,
+            &after_triggers,
+        ) {
             Ok(res) => res,
             Err(SqlScriptEvalError::Parse(m)) => return eval_error(m),
             Err(SqlScriptEvalError::Logic(errors)) => return error_output("accepts", errors),
@@ -1301,12 +1336,116 @@ fn parse_dml_stmt(dstmt: &DmlStmt) -> Result<ParsedDml, String> {
     }
 }
 
+fn trigger_when_holds(
+    when: &elinvar_als::SqlTriggerWhen,
+    old_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+    new_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+) -> bool {
+    match when {
+        elinvar_als::SqlTriggerWhen::Always => true,
+        elinvar_als::SqlTriggerWhen::NewNeqOld(c) => {
+            new_row.and_then(|r| r.get(c)) != old_row.and_then(|r| r.get(c))
+        }
+        elinvar_als::SqlTriggerWhen::NewIsNotNull(c) => new_row
+            .and_then(|r| r.get(c))
+            .is_some_and(|v| !matches!(v, DmlVal::Null)),
+        elinvar_als::SqlTriggerWhen::NewIsNull(c) => new_row
+            .and_then(|r| r.get(c))
+            .is_none_or(|v| matches!(v, DmlVal::Null)),
+        elinvar_als::SqlTriggerWhen::And(parts) => parts
+            .iter()
+            .all(|p| trigger_when_holds(p, old_row, new_row)),
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_after_triggers(
+    state: &mut DmlSnap,
+    source_table: &str,
+    event: elinvar_als::SqlTriggerEvent,
+    updated_cols: &[String],
+    old_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+    new_row: Option<&std::collections::BTreeMap<String, DmlVal>>,
+    after_triggers: &[elinvar_als::SqlAfterTrigger],
+    next_row_id: &mut std::collections::BTreeMap<String, usize>,
+    sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
+    table_row_pool: &std::collections::BTreeMap<String, Vec<String>>,
+) {
+    for tr in after_triggers {
+        if tr.source_table != source_table || tr.event != event {
+            continue;
+        }
+        if event == elinvar_als::SqlTriggerEvent::Update
+            && !tr.update_cols.is_empty()
+            && !tr
+                .update_cols
+                .iter()
+                .any(|c| updated_cols.iter().any(|u| u == c))
+        {
+            continue;
+        }
+        if !trigger_when_holds(&tr.when, old_row, new_row) {
+            continue;
+        }
+        let target = &tr.target_table;
+        let idx = *next_row_id.entry(target.clone()).or_insert(0);
+        next_row_id.insert(target.clone(), idx + 1);
+        let t_alloy = sql_to_alloy_table
+            .get(target)
+            .map(String::as_str)
+            .unwrap_or(target.as_str());
+        let atom = table_row_pool
+            .get(t_alloy)
+            .and_then(|pool| pool.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("{t_alloy}_row{idx}"));
+        let mut row = std::collections::BTreeMap::new();
+        for (col, val_expr) in &tr.assignments {
+            let v = match val_expr {
+                elinvar_als::SqlTriggerValue::NewCol(c) => new_row
+                    .and_then(|r| r.get(c))
+                    .cloned()
+                    .unwrap_or(DmlVal::Null),
+                elinvar_als::SqlTriggerValue::OldCol(c) => old_row
+                    .and_then(|r| r.get(c))
+                    .cloned()
+                    .unwrap_or(DmlVal::Null),
+                elinvar_als::SqlTriggerValue::Int(n) => DmlVal::Int(*n),
+                elinvar_als::SqlTriggerValue::Str(s) => DmlVal::Str(s.clone()),
+                elinvar_als::SqlTriggerValue::Bool(b) => DmlVal::Bool(*b),
+                elinvar_als::SqlTriggerValue::Null | _ => DmlVal::Null,
+            };
+            row.insert(col.clone(), v);
+        }
+        // Synthesize a fresh integer PK `id` when the trigger INSERT omits `id`
+        // (matching SQLite autoincrement rowid behavior on `id INTEGER PRIMARY KEY`).
+        if !row.contains_key("id") {
+            let max_id = state
+                .get(target)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|(_, r)| match r.get("id") {
+                            Some(DmlVal::Int(n)) => Some(*n),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            row.insert("id".to_string(), DmlVal::Int(max_id + 1));
+        }
+        state.entry(target.clone()).or_default().push((atom, row));
+    }
+}
+
 fn apply_parsed_dml(
     state: &mut DmlSnap,
     parsed: &ParsedDml,
     next_row_id: &mut std::collections::BTreeMap<String, usize>,
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
     table_row_pool: &std::collections::BTreeMap<String, Vec<String>>,
+    after_triggers: &[elinvar_als::SqlAfterTrigger],
 ) {
     match parsed {
         ParsedDml::Insert { table, cols, vals } => {
@@ -1325,26 +1464,79 @@ fn apply_parsed_dml(
             for (c, v) in cols.iter().zip(vals.iter()) {
                 row.insert(c.clone(), v.clone());
             }
+            let new_row = row.clone();
             state.entry(table.clone()).or_default().push((atom, row));
+            fire_after_triggers(
+                state,
+                table,
+                elinvar_als::SqlTriggerEvent::Insert,
+                &[],
+                None,
+                Some(&new_row),
+                after_triggers,
+                next_row_id,
+                sql_to_alloy_table,
+                table_row_pool,
+            );
         }
         ParsedDml::Update {
             table,
             assigns,
             filters,
         } => {
+            let mut changed_rows = Vec::new();
+            let updated_cols: Vec<String> = assigns.iter().map(|(k, _)| k.clone()).collect();
             if let Some(rows) = state.get_mut(table) {
                 for (_, row) in rows.iter_mut() {
                     if row_matches(row, filters) {
+                        let old_row = row.clone();
                         for (k, v) in assigns {
                             row.insert(k.clone(), v.clone());
                         }
+                        changed_rows.push((old_row, row.clone()));
                     }
                 }
             }
+            for (old_row, new_row) in &changed_rows {
+                fire_after_triggers(
+                    state,
+                    table,
+                    elinvar_als::SqlTriggerEvent::Update,
+                    &updated_cols,
+                    Some(old_row),
+                    Some(new_row),
+                    after_triggers,
+                    next_row_id,
+                    sql_to_alloy_table,
+                    table_row_pool,
+                );
+            }
         }
         ParsedDml::Delete { table, filters } => {
+            let mut deleted_rows = Vec::new();
             if let Some(rows) = state.get_mut(table) {
-                rows.retain(|(_, row)| !row_matches(row, filters));
+                rows.retain(|(_, row)| {
+                    if row_matches(row, filters) {
+                        deleted_rows.push(row.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            for old_row in &deleted_rows {
+                fire_after_triggers(
+                    state,
+                    table,
+                    elinvar_als::SqlTriggerEvent::Delete,
+                    &[],
+                    Some(old_row),
+                    None,
+                    after_triggers,
+                    next_row_id,
+                    sql_to_alloy_table,
+                    table_row_pool,
+                );
             }
         }
     }
@@ -1479,6 +1671,7 @@ fn evaluate_sql_script(
     script: &str,
     alloy_to_sql_table: &std::collections::BTreeMap<String, String>,
     alloy_to_sql_col: &std::collections::BTreeMap<(String, String), String>,
+    after_triggers: &[elinvar_als::SqlAfterTrigger],
 ) -> Result<
     (
         Trace,
@@ -1565,15 +1758,18 @@ fn evaluate_sql_script(
     };
     for dstmt in &stmts {
         let p = parse_dml_stmt(dstmt).map_err(SqlScriptEvalError::Parse)?;
-        match &p {
+        let (src_table, ev) = match &p {
             ParsedDml::Insert { table, vals, .. } => {
                 *inserts_per_table.entry(table.clone()).or_insert(0) += 1;
                 for v in vals {
                     note_val(v);
                 }
+                (table.as_str(), elinvar_als::SqlTriggerEvent::Insert)
             }
             ParsedDml::Update {
-                assigns, filters, ..
+                table,
+                assigns,
+                filters,
             } => {
                 for (_, v) in assigns {
                     note_val(v);
@@ -1581,10 +1777,26 @@ fn evaluate_sql_script(
                 for (_, v) in filters {
                     note_val(v);
                 }
+                (table.as_str(), elinvar_als::SqlTriggerEvent::Update)
             }
-            ParsedDml::Delete { filters, .. } => {
+            ParsedDml::Delete { table, filters } => {
                 for (_, v) in filters {
                     note_val(v);
+                }
+                (table.as_str(), elinvar_als::SqlTriggerEvent::Delete)
+            }
+        };
+        for tr in after_triggers {
+            if tr.source_table == src_table && tr.event == ev {
+                let c = inserts_per_table
+                    .entry(tr.target_table.clone())
+                    .or_insert(0);
+                *c += 1;
+                note_val(&DmlVal::Int(*c as i64));
+                for (_, v) in &tr.assignments {
+                    if let elinvar_als::SqlTriggerValue::Int(n) = v {
+                        note_val(&DmlVal::Int(*n));
+                    }
                 }
             }
         }
@@ -1718,6 +1930,7 @@ fn evaluate_sql_script(
             &mut cand_next_row,
             &sql_to_alloy_table,
             &table_row_pool,
+            after_triggers,
         );
         let mut cand_domain_alloc = domain_alloc.clone();
         let mut cand_domain_next = domain_next.clone();
@@ -2097,34 +2310,80 @@ fn import_sql_pair_for_diff(
         AlsModel,
         Vec<String>,
         std::collections::BTreeMap<String, Vec<String>>,
+        Vec<String>,
     ),
     Output,
 > {
     let temporal = sql_has_triggers(old_sql) || sql_has_triggers(new_sql);
-    let make_opts = |tlist: Vec<String>| {
+    let make_opts = |tlist: Vec<String>, with_ref: bool| {
         elinvar_als::SqlImportOptions::new()
             .temporal(temporal)
             .from_empty(temporal)
             .tables(tlist)
-            .with_referencing(with_referencing)
+            .with_referencing(with_ref)
     };
-    let imp_opts = make_opts(tables.to_vec());
+
+    // B25: when `--tables` is not passed and both schemas share the same table
+    // set, automatically slice to only the tables whose DDL, indexes, or
+    // triggers changed (plus their FK/trigger dependencies) so large schemas
+    // finish in seconds instead of timing out.
+    let mut effective_tables = tables.to_vec();
+    let mut effective_with_ref = with_referencing;
+    let mut auto_sliced = false;
+    let mut identical_full_unchanged: Option<Vec<String>> = None;
+    if effective_tables.is_empty()
+        && let Ok(Some((changed, needs_ref))) =
+            elinvar_als::changed_sql_tables(old_file, old_sql, new_file, new_sql)
+    {
+        if !changed.is_empty() {
+            effective_tables = changed;
+            effective_with_ref = with_referencing || needs_ref;
+            auto_sliced = true;
+        } else {
+            // Identical DDL/indexes/triggers/top-level skipped across all tables.
+            // Quickly import full schemas (non-SAT) to gather `unchanged_skipped`
+            // and pick one representative table so the SAT check confirms
+            // equivalence immediately.
+            let full_opts = make_opts(Vec::new(), false);
+            if let (Ok(of), Ok(nf)) = (
+                elinvar_als::import_sql_with(old_file, old_sql, &full_opts),
+                elinvar_als::import_sql_with(new_file, new_sql, &full_opts),
+            ) && of.tables.len() > 1
+            {
+                let mut unch = Vec::new();
+                for s in &of.skipped {
+                    let key = normalize_sql_rule(&s.sql);
+                    if !unch.contains(&key) {
+                        unch.push(key);
+                    }
+                }
+                if of.skipped.len() == nf.skipped.len() {
+                    identical_full_unchanged = Some(unch);
+                    effective_tables = vec![of.tables[0].clone()];
+                    effective_with_ref = false;
+                    auto_sliced = true;
+                }
+            }
+        }
+    }
+
+    let imp_opts = make_opts(effective_tables.clone(), effective_with_ref);
     let mut old_imp = elinvar_als::import_sql_with(old_file, old_sql, &imp_opts)
         .map_err(|e| error_output("diff", e))?;
     let mut new_imp = elinvar_als::import_sql_with(new_file, new_sql, &imp_opts)
         .map_err(|e| error_output("diff", e))?;
 
-    // B23: when `--tables` is given and one schema's trigger or FK pulled in
+    // B23: when slicing is active and one schema's trigger or FK pulled in
     // extra tables (for example a newly added trigger querying another table),
     // re-import both sides with the union of kept tables so their signatures match.
-    if !tables.is_empty() && old_imp.tables != new_imp.tables {
+    if !effective_tables.is_empty() && old_imp.tables != new_imp.tables {
         let mut union_tables: Vec<String> = old_imp.tables.clone();
         for t in &new_imp.tables {
             if !union_tables.iter().any(|x| x.eq_ignore_ascii_case(t)) {
                 union_tables.push(t.clone());
             }
         }
-        let u_opts = make_opts(union_tables);
+        let u_opts = make_opts(union_tables, effective_with_ref);
         if let (Ok(o2), Ok(n2)) = (
             elinvar_als::import_sql_with(old_file, old_sql, &u_opts),
             elinvar_als::import_sql_with(new_file, new_sql, &u_opts),
@@ -2146,7 +2405,7 @@ fn import_sql_pair_for_diff(
         *new_counts.entry(normalize_sql_rule(&s.sql)).or_insert(0) += 1;
     }
 
-    let mut unchanged_skipped = Vec::new();
+    let mut unchanged_skipped = identical_full_unchanged.unwrap_or_default();
     let mut differing_errors = Vec::new();
     let mut matched_old = new_counts.clone();
     for s in &old_imp.skipped {
@@ -2199,7 +2458,18 @@ fn import_sql_pair_for_diff(
     for (k, v) in new_imp.sample_values {
         sample_values.entry(k).or_insert(v);
     }
-    Ok((old_model, new_model, unchanged_skipped, sample_values))
+    let sliced_tables = if auto_sliced {
+        old_imp.tables
+    } else {
+        Vec::new()
+    };
+    Ok((
+        old_model,
+        new_model,
+        unchanged_skipped,
+        sample_values,
+        sliced_tables,
+    ))
 }
 
 /// `diff` where either side may come from stdin (`allow_local == false`).
@@ -2243,7 +2513,7 @@ pub fn diff_with_options(
     over: Overrides,
 ) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
-    let (old_model, new_model, unchanged_skipped, sample_values) = if sql_mode {
+    let (old_model, new_model, unchanged_skipped, sample_values, sliced_tables) = if sql_mode {
         match import_sql_pair_for_diff(
             old_file,
             old_text,
@@ -2252,7 +2522,7 @@ pub fn diff_with_options(
             tables,
             with_referencing,
         ) {
-            Ok(quad) => quad,
+            Ok(res) => res,
             Err(out) => return out,
         }
     } else {
@@ -2264,7 +2534,13 @@ pub fn diff_with_options(
             Ok(m) => m,
             Err(out) => return out,
         };
-        (om, nm, Vec::new(), std::collections::BTreeMap::new())
+        (
+            om,
+            nm,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+        )
     };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
@@ -2312,6 +2588,12 @@ pub fn diff_with_options(
         }
     };
     let mut text = report.story.clone();
+    if !sliced_tables.is_empty() {
+        text.push_str(&format!(
+            "\nsliced to changed table(s) and dependencies: {}\n",
+            sliced_tables.join(", ")
+        ));
+    }
     if !unchanged_skipped.is_empty() {
         text.push_str("\nunchanged unread rules (identical in both schemas):\n");
         for u in &unchanged_skipped {
@@ -2333,10 +2615,13 @@ pub fn diff_with_options(
         }
     }
     let mut json = serde_json::to_value(&report).unwrap_or(Value::Null);
-    if !unchanged_skipped.is_empty()
-        && let Some(obj) = json.as_object_mut()
-    {
-        obj.insert("unchanged_skipped".to_string(), json!(unchanged_skipped));
+    if let Some(obj) = json.as_object_mut() {
+        if !sliced_tables.is_empty() {
+            obj.insert("sliced_tables".to_string(), json!(sliced_tables));
+        }
+        if !unchanged_skipped.is_empty() {
+            obj.insert("unchanged_skipped".to_string(), json!(unchanged_skipped));
+        }
     }
     Output { json, text, status }
 }

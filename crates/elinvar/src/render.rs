@@ -162,6 +162,7 @@ pub fn render_instance(instance: &Instance, format: DiagramFormat) -> String {
             None,
             SqlStop::All,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
     }
     let snap = snapshot_of(&[instance]);
@@ -208,6 +209,7 @@ fn render_states_with_notes(
             state,
             None,
             SqlStop::All,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
     }
@@ -721,10 +723,46 @@ fn emit_sql_step_diff(
     prev: &StateRows,
     next: &StateRows,
     sample_values: &BTreeMap<String, Vec<String>>,
+    trigger_targets: &BTreeMap<String, Vec<String>>,
 ) -> bool {
+    // B24: if a table changed in this step and has an AFTER trigger that
+    // automatically inserts into a target table, suppress the duplicate
+    // `INSERT INTO target` because the database executes it automatically.
+    let mut suppressed_insert_tables: BTreeSet<String> = BTreeSet::new();
+    if !trigger_targets.is_empty() {
+        let empty = BTreeMap::new();
+        for t in &meta.tables {
+            let pmap = prev.get(t).unwrap_or(&empty);
+            let nmap = next.get(t).unwrap_or(&empty);
+            let has_insert = nmap.keys().any(|r| !pmap.contains_key(r));
+            let has_delete = pmap.keys().any(|r| !nmap.contains_key(r));
+            let has_update = !has_insert
+                && !has_delete
+                && nmap.iter().any(|(r, new_cols)| {
+                    pmap.get(r).is_some_and(|old_cols| {
+                        let cols = meta.table_cols.get(t).map(Vec::as_slice).unwrap_or(&[]);
+                        cols.iter().any(|(_, c)| old_cols.get(c) != new_cols.get(c))
+                    })
+                });
+            if has_insert || has_update || has_delete {
+                let t_low = t.to_ascii_lowercase();
+                if let Some(targets) = trigger_targets.get(&t_low) {
+                    for tgt in targets {
+                        if tgt != &t_low {
+                            suppressed_insert_tables.insert(tgt.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut emitted = false;
     // 1. Inserts (parent-first topological order).
     for t in &meta.tables {
+        if suppressed_insert_tables.contains(&t.to_ascii_lowercase()) {
+            continue;
+        }
         let empty = BTreeMap::new();
         let pmap = prev.get(t).unwrap_or(&empty);
         let nmap = next.get(t).unwrap_or(&empty);
@@ -791,6 +829,7 @@ enum SqlStop {
     AtState(usize),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sql_states(
     fixed: &Instance,
     states: &[Instance],
@@ -799,6 +838,7 @@ fn render_sql_states(
     loop_to: Option<usize>,
     stop: SqlStop,
     sample_values: &BTreeMap<String, Vec<String>>,
+    trigger_targets: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let meta = build_sql_meta(fixed, states);
     let mut out = String::from("PRAGMA foreign_keys = ON;\n");
@@ -848,7 +888,14 @@ fn render_sql_states(
         let next = extract_state_rows(&meta, fixed, states.get(k + 1));
         let note = notes.get(k).map(String::as_str).unwrap_or("");
         let _ = writeln!(out, "-- step {}{note}", k + 1);
-        let emitted = emit_sql_step_diff(&mut out, &meta, &prev, &next, sample_values);
+        let emitted = emit_sql_step_diff(
+            &mut out,
+            &meta,
+            &prev,
+            &next,
+            sample_values,
+            trigger_targets,
+        );
         if !emitted {
             out.push_str("-- (no row changes)\n");
         }
@@ -868,7 +915,14 @@ fn render_sql_states(
     {
         let target = extract_state_rows(&meta, fixed, states.get(lt));
         let mut loop_buf = String::new();
-        if emit_sql_step_diff(&mut loop_buf, &meta, &prev, &target, sample_values) {
+        if emit_sql_step_diff(
+            &mut loop_buf,
+            &meta,
+            &prev,
+            &target,
+            sample_values,
+            trigger_targets,
+        ) {
             let note = notes
                 .get(states.len() - 1)
                 .map(String::as_str)
@@ -891,7 +945,16 @@ pub fn render_states_sql_with_values(
     state: Option<usize>,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(fixed, states, &[], state, None, SqlStop::All, sample_values)
+    render_sql_states(
+        fixed,
+        states,
+        &[],
+        state,
+        None,
+        SqlStop::All,
+        sample_values,
+        &BTreeMap::new(),
+    )
 }
 
 /// Renders a single static [`Instance`] as executable SQL using `sample_values`
@@ -901,7 +964,16 @@ pub fn render_instance_sql_with_values(
     instance: &Instance,
     sample_values: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    render_sql_states(instance, &[], &[], None, None, SqlStop::All, sample_values)
+    render_sql_states(
+        instance,
+        &[],
+        &[],
+        None,
+        None,
+        SqlStop::All,
+        sample_values,
+        &BTreeMap::new(),
+    )
 }
 
 fn trace_step_notes(trace: &TraceReport) -> Vec<String> {
@@ -937,6 +1009,7 @@ pub fn render_report_sql_with_values(
             None,
             SqlStop::All,
             sample_values,
+            &BTreeMap::new(),
         ));
     }
     if let Some(trace) = &report.trace {
@@ -957,6 +1030,7 @@ pub fn render_report_sql_with_values(
             Some(trace.loop_to),
             SqlStop::All,
             sample_values,
+            &BTreeMap::new(),
         ));
     }
     Err("the report has no instance and no trace to render".to_string())
@@ -964,12 +1038,13 @@ pub fn render_report_sql_with_values(
 
 /// Renders a `tests --sql` allowed-step script, stopping right after
 /// `target_step` so no trailing loop-back or extra statements appear after the
-/// statement under test (B20).
+/// statement under test (B20, B24).
 pub(crate) fn render_allowed_sql_with_values(
     report: &Report,
     step_name: &str,
     target_step: Option<usize>,
     sample_values: &BTreeMap<String, Vec<String>>,
+    trigger_targets: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
     let mut sql = if let Some(trace) = &report.trace {
         let notes = trace_step_notes(trace);
@@ -982,6 +1057,7 @@ pub(crate) fn render_allowed_sql_with_values(
             Some(trace.loop_to),
             stop,
             sample_values,
+            trigger_targets,
         )
     } else {
         render_report_sql_with_values(report, None, sample_values)?
@@ -1039,6 +1115,7 @@ fn synthesize_refused_stmt(
 /// - checks only the step under test itself (never earlier setup steps) when
 ///   deciding whether a no-op `UPDATE`/`DELETE` must be synthesized;
 /// - targets the exact `witness_row` atom that violated the guard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_refused_sql_with_values(
     report: &Report,
     step_name: &str,
@@ -1047,6 +1124,7 @@ pub(crate) fn render_refused_sql_with_values(
     pre_state_only: bool,
     witness_row: Option<&str>,
     sample_values: &BTreeMap<String, Vec<String>>,
+    trigger_targets: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, String> {
     let Some(trace) = &report.trace else {
         let mut sql = render_report_sql_with_values(report, None, sample_values)?;
@@ -1065,6 +1143,7 @@ pub(crate) fn render_refused_sql_with_values(
         Some(trace.loop_to),
         SqlStop::AtState(k),
         sample_values,
+        trigger_targets,
     );
     let meta = build_sql_meta(&trace.fixed, &trace.states);
     let prev = extract_state_rows(&meta, &trace.fixed, trace.states.get(k));
@@ -1094,7 +1173,14 @@ pub(crate) fn render_refused_sql_with_values(
         };
         let next = extract_state_rows(&meta, &trace.fixed, trace.states.get(next_k));
         let mut step_buf = String::new();
-        let emitted = emit_sql_step_diff(&mut step_buf, &meta, &prev, &next, sample_values);
+        let emitted = emit_sql_step_diff(
+            &mut step_buf,
+            &meta,
+            &prev,
+            &next,
+            sample_values,
+            trigger_targets,
+        );
 
         let needs_synth = if let Some(table) = step_name.strip_prefix("update_") {
             !step_buf

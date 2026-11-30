@@ -21,4 +21,7 @@ pub use read::{
     read_with_expression, read_with_expression_loader, read_with_function,
     read_with_function_loader, read_with_loader,
 };
-pub use sql::{SqlImport, SqlImportOptions, SqlSkipped, import_sql, import_sql_with};
+pub use sql::{
+    SqlAfterTrigger, SqlImport, SqlImportOptions, SqlSkipped, SqlTriggerEvent, SqlTriggerValue,
+    SqlTriggerWhen, changed_sql_tables, import_sql, import_sql_with,
+};

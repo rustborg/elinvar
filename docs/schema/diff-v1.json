@@ -22,6 +22,11 @@
           "description": "for SQL schema diff, unread rules identical in both schemas",
           "type": "array",
           "items": { "type": "string" }
+        },
+        "sliced_tables": {
+          "description": "for SQL schema diff, tables included when auto-sliced to changed tables and their dependencies",
+          "type": "array",
+          "items": { "type": "string" }
         }
       }
     },

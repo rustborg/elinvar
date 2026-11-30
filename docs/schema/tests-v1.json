@@ -119,6 +119,11 @@
         },
         "step": { "type": "string" },
         "rule": { "type": "string" },
+        "args": {
+          "description": "concrete witness argument atoms bound to the step under test",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "trace": { "$ref": "#/$defs/trace" },
         "sql": { "type": "string" },
         "note": { "type": "string" }

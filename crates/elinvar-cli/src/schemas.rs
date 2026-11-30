@@ -46,6 +46,11 @@ pub const DIFF_SCHEMA: &str = r##"{
           "description": "for SQL schema diff, unread rules identical in both schemas",
           "type": "array",
           "items": { "type": "string" }
+        },
+        "sliced_tables": {
+          "description": "for SQL schema diff, tables included when auto-sliced to changed tables and their dependencies",
+          "type": "array",
+          "items": { "type": "string" }
         }
       }
     },
@@ -552,6 +557,11 @@ pub const TESTS_SCHEMA: &str = r##"{
         },
         "step": { "type": "string" },
         "rule": { "type": "string" },
+        "args": {
+          "description": "concrete witness argument atoms bound to the step under test",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "trace": { "$ref": "#/$defs/trace" },
         "sql": { "type": "string" },
         "note": { "type": "string" }

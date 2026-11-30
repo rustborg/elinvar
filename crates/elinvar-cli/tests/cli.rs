@@ -2270,3 +2270,148 @@ fn all_verb_schemas_validate_real_outputs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_after_trigger_auto_slice_table_filter_and_refusal_args_b24_b25_b40() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b24_b25_b40_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // B24: AFTER INSERT writing trigger works in both `accepts` and `tests --sql`.
+    let trig_schema = dir.join("after_trig.sql");
+    let trig_flow = dir.join("after_flow.sql");
+    std::fs::write(
+        &trig_schema,
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE log (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES owner(id));\n\
+         CREATE TRIGGER log_owner AFTER INSERT ON owner BEGIN\n\
+           INSERT INTO log (owner_id) VALUES (NEW.id);\n\
+         END;\n",
+    )
+    .unwrap();
+    std::fs::write(&trig_flow, "INSERT INTO owner (id) VALUES (1);\n").unwrap();
+
+    let (ac, a_out) = elinvar(&[
+        "accepts",
+        trig_schema.to_str().unwrap(),
+        trig_flow.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac, 0, "B24 accepts should allow AFTER trigger row: {a_out}");
+    let av: Value = serde_json::from_str(&a_out).unwrap();
+    assert_eq!(av["allowed"], true, "{a_out}");
+
+    // B24 + B25: `tests --sql --tables owner` only tests `owner` steps and does
+    // not emit a duplicate `INSERT INTO log` for the AFTER trigger row.
+    let (tc, t_out) = elinvar(&[
+        "tests",
+        trig_schema.to_str().unwrap(),
+        "--tables",
+        "owner",
+        "--sql",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(tc, 0, "B24/B25 tests failed: {t_out}");
+    let tv: Value = serde_json::from_str(&t_out).unwrap();
+    let cases = tv["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for c in cases {
+        let step = c["step"].as_str().unwrap();
+        assert!(
+            step.ends_with("_owner"),
+            "B25 --tables owner should only test owner steps, got {step}"
+        );
+    }
+    let allow_owner = cases
+        .iter()
+        .find(|c| c["kind"] == "allowed" && c["step"] == "insert_owner")
+        .expect("insert_owner allowed case");
+    let sql_script = allow_owner["sql"].as_str().unwrap();
+    assert!(
+        sql_script.contains("INSERT INTO owner"),
+        "expected INSERT INTO owner: {sql_script}"
+    );
+    assert!(
+        !sql_script.contains("INSERT INTO log"),
+        "B24 should suppress duplicate INSERT INTO log written by AFTER trigger: {sql_script}"
+    );
+    // B40: witness args are exposed in JSON.
+    let args = allow_owner["args"].as_array().unwrap();
+    assert!(!args.is_empty(), "B40 expected witness args: {allow_owner}");
+
+    // B40: refused case also exposes concrete witness `args`.
+    let guard_schema = dir.join("guard.sql");
+    std::fs::write(
+        &guard_schema,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0);\n\
+         CREATE TRIGGER no_del BEFORE DELETE ON items WHEN OLD.locked = 1 BEGIN\n\
+           SELECT RAISE(ABORT, 'locked');\n\
+         END;\n",
+    )
+    .unwrap();
+    let (gc, g_out) = elinvar(&[
+        "tests",
+        guard_schema.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(gc, 0, "{g_out}");
+    let gv: Value = serde_json::from_str(&g_out).unwrap();
+    let refused_del = gv["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "refused" && c["step"] == "delete_items")
+        .expect("refused delete_items case");
+    assert!(
+        !refused_del["args"].as_array().unwrap().is_empty(),
+        "B40 refused case must include witness args: {refused_del}"
+    );
+
+    // B25: full-schema diff auto-slices to changed tables and finishes quickly.
+    let mut old_big = String::new();
+    let mut new_big = String::new();
+    for i in 1..=12 {
+        let ddl = format!(
+            "CREATE TABLE t{i} (id INTEGER PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 0));\n"
+        );
+        old_big.push_str(&ddl);
+        if i == 12 {
+            new_big.push_str(
+                "CREATE TABLE t12 (id INTEGER PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 5));\n",
+            );
+        } else {
+            new_big.push_str(&ddl);
+        }
+    }
+    let old_big_p = dir.join("old_big.sql");
+    let new_big_p = dir.join("new_big.sql");
+    std::fs::write(&old_big_p, &old_big).unwrap();
+    std::fs::write(&new_big_p, &new_big).unwrap();
+    let (dc, d_out) = elinvar(&[
+        "diff",
+        old_big_p.to_str().unwrap(),
+        new_big_p.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(dc, 1, "B25 diff should find tightening: {d_out}");
+    let dv: Value = serde_json::from_str(&d_out).unwrap();
+    assert_eq!(dv["verdict"], "tightened", "{d_out}");
+    let sliced = dv["sliced_tables"].as_array().unwrap();
+    assert_eq!(
+        sliced,
+        &[serde_json::json!("t12")],
+        "B25 diff should auto-slice to only t12: {d_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
