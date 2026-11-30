@@ -1129,3 +1129,33 @@ fun by_tag[t: Tag]: set Item { { x: Item | x.tag = t } }
     let (_m1, e1) = elinvar_als::read_with_function("f.als", f_model, "by_tag").unwrap();
     assert_eq!(e1.arity(), Some(2));
 }
+
+/// LOGIC.md 14.1: the rules of an explained core carry the names the model
+/// text gives them. Each check below follows from one rule alone: a field's
+/// multiplicity, a scope's count, and an abstract signature's children.
+#[test]
+fn explained_cores_name_declarations_scopes_and_facts() {
+    let text = "abstract sig Animal {}
+sig Cat, Dog extends Animal {}
+sig Person { pet: one Animal }
+fact Owners { some Person }
+fact { some Dog }
+check OnePet { all p: Person | one p.pet } for 3
+check OneCat { lone Cat } for 3 but 1 Cat
+check Covered { Animal in Cat + Dog } for 3
+";
+    let m = elinvar_als::read("labels.als", text).unwrap();
+    for (check, used) in [
+        ("OnePet", "field pet"),
+        ("OneCat", "scope Cat"),
+        ("Covered", "sig Animal"),
+    ] {
+        let r = m.command(m.find(check).unwrap()).report_explained();
+        assert_eq!(r.verdict, Some(Verdict::Holds), "{check}: {}", r.story);
+        let core = r.core.as_ref().expect("an explained holds has a core");
+        assert_eq!(core.used, vec![used.to_string()], "{check}");
+        for unused in ["fact Owners", "fact 2"] {
+            assert!(core.unused.iter().any(|u| u == unused), "{check}: {core:?}");
+        }
+    }
+}

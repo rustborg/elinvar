@@ -831,6 +831,15 @@ writes and `cargo x verify` checks is current. Its fields:
 A field with nothing to hold is `null`, or an empty list. Atoms, relations,
 and tuples are named, never numbered.
 
+The rules in `core` carry the names the model gives them. Through the
+library a fact is the name given to `fact_named`. In model text it is
+`fact F`, or `fact n` for the nth unnamed fact. A signature's declaration
+is `sig S`: its parent, its children being disjoint and, if it is abstract,
+covering it, and its multiplicity. A field's type and multiplicity are
+`field f`, and the count a scope adds ([section 12.9](#129-the-model-builder)) is `scope S`. The
+frame of a model's actions is `actions`. A transition fact in `used` is
+split into its step guards, each named `step: guard`.
+
 ### 14.2 Stories
 
 The text of a result is made from the data, never the other way round. Its
