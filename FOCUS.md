@@ -30,6 +30,24 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-29: closed every fifth- and sixth-pass bug in `ISSUES.md` (`B24`-`B40`):
+  fixed Alloy soundness on reflexive transitive closure `*r` (intersected with `univ`,
+  excluding unused placeholder atoms), `enum` ordering (`util/ordering` opened in
+  declaration order plus `als.empty_by_type` warnings on non-`Int` integer helper calls),
+  signature facts over changing (`var`) fields (wrapped in `always`), and `0 steps`
+  rejection (`model.invalid_steps`); fired `AFTER` writing triggers in `accepts` (with
+  rollback on refusal) and suppressed duplicate trigger-written `INSERT`s in `tests --sql`;
+  auto-sliced full-schema SQL `diff` to changed tables and their dependencies (`sliced_tables`),
+  restricted `tests --tables` to testing only requested tables, and exposed witness `args`
+  on `TestCase`; enforced strict foreign-key targets (plus `ON DELETE CASCADE`/`SET NULL`),
+  column `DEFAULT` literals, closed enum `CHECK IN` lists, `UPDATE SET` arithmetic,
+  `BEFORE UPDATE OF` no-op triggers, unread-rule warnings (`unread_rules`), and dedicated
+  `sql.script` errors in `accepts`; rewrote the Alloy expression parser to iterative
+  precedence climbing with a nesting depth cap and flat `and`/`or` chains (preventing stack
+  overflows), capped huge scopes (`model.scope_too_large`), canonicalized `run --all`
+  enumeration to eliminate isomorphic duplicates, handled `eval` on integer-free results
+  (stripping internal `.rs` error places), and fixed `docs/guide/history.md` with an
+  automated test running every Alloy guide example.
 - 2026-11-29: closed every fourth-pass item in `ISSUES.md` (`B18`-`B23`): mapped SQL
   import-renamed tables and columns (`marks` -> `marks_sql`) in `accepts`, and rolled
   back refused SQL statements before judging later lines so one refusal does not
