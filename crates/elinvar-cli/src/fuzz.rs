@@ -9,9 +9,9 @@ use crate::verbs::{
     CompiledSqlModel, Output, compile_sql_for_fuzz, error_output, eval_sql_script_on_compiled,
 };
 use elinvar::logic::Error;
-use elinvar_als::{SqlColInfo, SqlColKind, SqlImport};
+use elinvar_als::{SqlColInfo, SqlColKind, SqlImport, SqlOnDelete};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,6 +36,8 @@ pub struct FuzzOptions {
     pub extra_als: Option<String>,
     /// Optional wall-clock time limit in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Exit with status 2 if any table receives 0 rows or any read rule never fires (B52).
+    pub require_coverage: bool,
 }
 
 impl Default for FuzzOptions {
@@ -49,6 +51,7 @@ impl Default for FuzzOptions {
             with_referencing: false,
             extra_als: None,
             timeout_ms: None,
+            require_coverage: false,
         }
     }
 }
@@ -366,6 +369,10 @@ impl ScriptTracker {
         id
     }
 
+    fn row_count(&self, table: &str) -> usize {
+        self.rows.get(table).map_or(0, Vec::len)
+    }
+
     fn live_col_values(&self, table_lower: &str, col_lower: &str) -> Vec<String> {
         let mut vals = Vec::new();
         for (t, trows) in &self.rows {
@@ -387,7 +394,363 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Kind of SQL rule tracked by `FuzzPlan` to steer mutations toward unfired rules (B52).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RuleKind {
+    Check,
+    Unique,
+    InsertTrigger,
+    UpdateTrigger,
+    DeleteTrigger,
+}
+
+/// Precomputed dependency graph and rule-to-table map for FK-ordered,
+/// coverage-guided SQL fuzzing (B52).
+struct FuzzPlan {
+    /// Lowercase table name -> canonical SQL table name in `imp.tables`.
+    sql_by_lower: BTreeMap<String, String>,
+    /// Table -> list of `(parent_table, min_rows_needed)` from foreign keys.
+    fk_parents: BTreeMap<String, Vec<(String, usize)>>,
+    /// Table -> non-cyclic sibling tables read by `BEFORE INSERT` triggers.
+    soft_prereqs: BTreeMap<String, Vec<String>>,
+    /// Table -> FK dependency depth (0 = root table with no FKs).
+    fk_depth: BTreeMap<String, usize>,
+    /// Canonical names of tables explicitly requested via `--tables`.
+    requested_tables: Vec<String>,
+    /// Known rule name -> `(canonical SQL table name, RuleKind)`.
+    rule_targets: BTreeMap<String, (String, RuleKind)>,
+}
+
+impl FuzzPlan {
+    fn build(compiled: &CompiledSqlModel, requested: &[String]) -> Self {
+        let imp = &compiled.import;
+        let mut sql_by_lower = BTreeMap::new();
+        for t in &imp.tables {
+            sql_by_lower.insert(t.to_ascii_lowercase(), t.clone());
+        }
+
+        // Count how many FK columns of `T` reference each parent `P`.
+        let mut fk_parents: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+        for t in &imp.tables {
+            let t_low = t.to_ascii_lowercase();
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            if let Some(cols) = imp.table_columns.get(t) {
+                for c in cols {
+                    let c_low = c.sql_name.to_ascii_lowercase();
+                    if let Some(fk) = imp.fk_targets.get(&(t_low.clone(), c_low))
+                        && let Some(parent) = sql_by_lower.get(&fk.target_table)
+                        && parent != t
+                    {
+                        *counts.entry(parent.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let parents: Vec<(String, usize)> = counts
+                .into_iter()
+                .map(|(p, n)| (p, if n >= 2 { 2 } else { 1 }))
+                .collect();
+            fk_parents.insert(t.clone(), parents);
+        }
+
+        // Transitive FK ancestors (to avoid cycles when adding soft prereqs) and FK depth.
+        let mut ancestors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut fk_depth: BTreeMap<String, usize> = BTreeMap::new();
+        for t in &imp.tables {
+            let mut vis = BTreeSet::new();
+            let mut stack: Vec<(String, usize)> = vec![(t.clone(), 0)];
+            let mut max_d = 0usize;
+            while let Some((cur, d)) = stack.pop() {
+                if let Some(ps) = fk_parents.get(&cur) {
+                    for (p, _) in ps {
+                        if vis.insert(p.clone()) {
+                            let nd = d + 1;
+                            if nd > max_d {
+                                max_d = nd;
+                            }
+                            stack.push((p.clone(), nd));
+                        }
+                    }
+                }
+            }
+            ancestors.insert(t.clone(), vis);
+            fk_depth.insert(t.clone(), max_d);
+        }
+
+        // Non-cyclic trigger-read tables as soft prerequisites (e.g. `takes` reading `consents`).
+        let mut soft_prereqs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for t in &imp.tables {
+            let t_low = t.to_ascii_lowercase();
+            let mut list = Vec::new();
+            if let Some(reads) = imp.trigger_read_tables.get(&t_low) {
+                for r_low in reads {
+                    if let Some(r_canon) = sql_by_lower.get(r_low)
+                        && r_canon != t
+                        && !ancestors.get(r_canon).is_some_and(|a| a.contains(t))
+                        && !fk_parents
+                            .get(t)
+                            .is_some_and(|ps| ps.iter().any(|(p, _)| p == r_canon))
+                    {
+                        list.push(r_canon.clone());
+                    }
+                }
+            }
+            soft_prereqs.insert(t.clone(), list);
+        }
+
+        let requested_tables: Vec<String> = requested
+            .iter()
+            .filter_map(|r| sql_by_lower.get(&r.to_ascii_lowercase()).cloned())
+            .collect();
+
+        // Map Alloy table names back to canonical SQL table names for rule lookup.
+        let mut alloy_to_sql: BTreeMap<String, String> = BTreeMap::new();
+        for (sql_t, alloy_t) in &imp.sql_to_alloy_table {
+            alloy_to_sql.insert(alloy_t.clone(), sql_t.clone());
+        }
+
+        let mut rule_targets: BTreeMap<String, (String, RuleKind)> = BTreeMap::new();
+        for (name, _) in compiled.model.model.all_facts_named() {
+            let short = name.strip_prefix("fact ").unwrap_or(name.as_str());
+            if let Some(base) = short.strip_suffix("_checks") {
+                if let Some(sql_t) = alloy_to_sql.get(base) {
+                    rule_targets.insert(short.to_string(), (sql_t.clone(), RuleKind::Check));
+                }
+            } else if let Some((base, _)) = short.split_once("_unique_")
+                && let Some(sql_t) = alloy_to_sql.get(base)
+            {
+                rule_targets.insert(short.to_string(), (sql_t.clone(), RuleKind::Unique));
+            }
+        }
+        for spec in compiled.model.model.step_specs() {
+            let (kind, rest) = if let Some(r) = spec.name.strip_prefix("insert_") {
+                (RuleKind::InsertTrigger, r)
+            } else if let Some(r) = spec.name.strip_prefix("update_") {
+                (RuleKind::UpdateTrigger, r)
+            } else if let Some(r) = spec.name.strip_prefix("delete_") {
+                (RuleKind::DeleteTrigger, r)
+            } else {
+                continue;
+            };
+            let Some(sql_t) = alloy_to_sql.get(rest) else {
+                continue;
+            };
+            for g in &spec.guards {
+                let lbl = g.label.trim();
+                if !lbl.is_empty() && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    rule_targets.insert(lbl.to_string(), (sql_t.clone(), kind));
+                }
+            }
+        }
+        for tr in &imp.before_update_of_triggers {
+            if let Some(sql_t) = sql_by_lower.get(&tr.table) {
+                rule_targets.insert(tr.name.clone(), (sql_t.clone(), RuleKind::UpdateTrigger));
+            }
+        }
+
+        Self {
+            sql_by_lower,
+            fk_parents,
+            soft_prereqs,
+            fk_depth,
+            requested_tables,
+            rule_targets,
+        }
+    }
+
+    /// Picks the target table and any unfired `RuleKind`s for script `script_idx`.
+    fn choose_script_target(
+        &self,
+        imp: &SqlImport,
+        cov: &FuzzCoverage,
+        script_idx: usize,
+    ) -> (String, Vec<RuleKind>) {
+        // 1. Prioritize any table with 0 rows inserted (requested tables first, then shallowest).
+        let mut zero_req: Vec<String> = self
+            .requested_tables
+            .iter()
+            .filter(|t| cov.rows_inserted.get(*t).copied().unwrap_or(0) == 0)
+            .cloned()
+            .collect();
+        if !zero_req.is_empty() {
+            zero_req.sort_by_key(|t| (self.fk_depth.get(t).copied().unwrap_or(0), t.clone()));
+            let t = zero_req[script_idx % zero_req.len()].clone();
+            let kinds = self.unfired_kinds_for(&t, cov);
+            return (t, kinds);
+        }
+        let mut zero_any: Vec<String> = imp
+            .tables
+            .iter()
+            .filter(|t| cov.rows_inserted.get(*t).copied().unwrap_or(0) == 0)
+            .cloned()
+            .collect();
+        if !zero_any.is_empty() {
+            zero_any.sort_by_key(|t| (self.fk_depth.get(t).copied().unwrap_or(0), t.clone()));
+            let t = zero_any[script_idx % zero_any.len()].clone();
+            let kinds = self.unfired_kinds_for(&t, cov);
+            return (t, kinds);
+        }
+
+        // 2. Prioritize tables that own rules that have never fired yet.
+        let mut unfired_by_table: BTreeMap<String, BTreeSet<RuleKind>> = BTreeMap::new();
+        for rule in cov.rules_never_fired() {
+            if let Some((t, k)) = self.rule_targets.get(&rule) {
+                unfired_by_table.entry(t.clone()).or_default().insert(*k);
+            }
+        }
+        if !unfired_by_table.is_empty() {
+            let candidates: Vec<String> = {
+                let req_unfired: Vec<String> = self
+                    .requested_tables
+                    .iter()
+                    .filter(|t| unfired_by_table.contains_key(*t))
+                    .cloned()
+                    .collect();
+                if !req_unfired.is_empty() {
+                    req_unfired
+                } else {
+                    unfired_by_table.keys().cloned().collect()
+                }
+            };
+            let t = candidates[script_idx % candidates.len()].clone();
+            let kinds = unfired_by_table
+                .get(&t)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            return (t, kinds);
+        }
+
+        // 3. All tables populated and all read rules fired: cycle requested tables (or all tables).
+        let pool = if !self.requested_tables.is_empty() && script_idx % 3 != 2 {
+            &self.requested_tables
+        } else {
+            &imp.tables
+        };
+        let t = pool[script_idx % pool.len()].clone();
+        (t, Vec::new())
+    }
+
+    fn unfired_kinds_for(&self, table: &str, cov: &FuzzCoverage) -> Vec<RuleKind> {
+        let mut set = BTreeSet::new();
+        for rule in cov.rules_never_fired() {
+            if let Some((t, k)) = self.rule_targets.get(&rule)
+                && t == table
+            {
+                set.insert(*k);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Recursively finds the next prerequisite table to populate cleanly before
+    /// `target` can receive a row (parents before children).
+    fn next_setup_table(
+        &self,
+        target: &str,
+        tracker: &ScriptTracker,
+        failed_setup: &BTreeMap<String, usize>,
+        include_soft: bool,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<String> {
+        if !visited.insert(target.to_string()) {
+            return None;
+        }
+        if let Some(parents) = self.fk_parents.get(target) {
+            for (p, min_needed) in parents {
+                if tracker.row_count(p) < *min_needed
+                    && failed_setup.get(p).copied().unwrap_or(0) < 2
+                {
+                    if let Some(deeper) =
+                        self.next_setup_table(p, tracker, failed_setup, false, visited)
+                    {
+                        return Some(deeper);
+                    }
+                    return Some(p.clone());
+                }
+            }
+        }
+        if include_soft
+            && tracker.row_count(target) == 0
+            && let Some(soft) = self.soft_prereqs.get(target)
+        {
+            for r in soft {
+                if tracker.row_count(r) == 0 && failed_setup.get(r).copied().unwrap_or(0) < 1 {
+                    if let Some(deeper) =
+                        self.next_setup_table(r, tracker, failed_setup, false, visited)
+                    {
+                        return Some(deeper);
+                    }
+                    return Some(r.clone());
+                }
+            }
+        }
+        if tracker.row_count(target) == 0 && failed_setup.get(target).copied().unwrap_or(0) < 2 {
+            return Some(target.to_string());
+        }
+        None
+    }
+
+    /// Returns true when every hard FK parent of `table` has at least one live row.
+    fn fk_parents_ready(&self, table: &str, tracker: &ScriptTracker) -> bool {
+        self.fk_parents
+            .get(table)
+            .is_none_or(|ps| ps.iter().all(|(p, _)| tracker.row_count(p) > 0))
+    }
+}
+
+/// Picks an integer literal inside `bounds` (inclusive) when `clean` is true,
+/// or a value across the full test range otherwise.
+fn pick_bounded_int(
+    rng: &mut Rng,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    allowed: Option<&[i64]>,
+) -> i64 {
+    if let Some(vals) = allowed
+        && !vals.is_empty()
+    {
+        return vals[rng.range(vals.len())];
+    }
+    match bounds {
+        Some((Some(lo), Some(hi))) if lo <= hi => {
+            let span = (hi as i128 - lo as i128) as u128;
+            if span <= 8 {
+                lo + (rng.range((span as usize) + 1) as i64)
+            } else {
+                let mid = lo + (span / 2) as i64;
+                let choices = [lo, lo + 1, mid, hi - 1, hi];
+                choices[rng.range(choices.len())]
+            }
+        }
+        Some((Some(lo), None)) => {
+            let choices = [
+                lo,
+                lo.saturating_add(1),
+                lo.saturating_add(2),
+                lo.saturating_add(5),
+            ];
+            choices[rng.range(choices.len())]
+        }
+        Some((None, Some(hi))) => {
+            let choices = [
+                hi,
+                hi.saturating_sub(1),
+                hi.saturating_sub(2),
+                hi.saturating_sub(5),
+            ];
+            choices[rng.range(choices.len())]
+        }
+        _ => {
+            let choices = [0, 1, 2, 3, 5, 18, 20];
+            choices[rng.range(choices.len())]
+        }
+    }
+}
+
 /// Picks a SQL literal for column `col` of `table`.
+///
+/// When `clean` is true, the value satisfies every known FK, enum, `sample_values`,
+/// `int_bounds`, and uniqueness constraint so dependency-ordered setup rows get
+/// inserted cleanly (B52).
+#[allow(clippy::too_many_arguments)]
 fn pick_value(
     rng: &mut Rng,
     imp: &SqlImport,
@@ -395,20 +758,24 @@ fn pick_value(
     table: &str,
     col: &SqlColInfo,
     for_pk_insert: bool,
+    clean: bool,
+    prefer_permissive_dates: bool,
 ) -> String {
     let t_low = table.to_ascii_lowercase();
     let c_low = col.sql_name.to_ascii_lowercase();
 
-    // 1. Foreign key column: usually pick a live target row, sometimes a missing FK or NULL.
+    // 1. Foreign key column: in clean mode always pick a live parent value.
     if let Some(fk) = imp.fk_targets.get(&(t_low.clone(), c_low.clone())) {
-        if !col.not_null && rng.percent(12) {
+        if !col.not_null && !clean && rng.percent(12) {
             return "NULL".to_string();
         }
         let live = tracker.live_col_values(&fk.target_table, &fk.target_col);
-        if !live.is_empty() && rng.percent(75) {
+        if !live.is_empty() && (clean || rng.percent(85)) {
             return live[rng.range(live.len())].clone();
         }
-        // Missing FK or fallback small int/text.
+        if !col.not_null && clean {
+            return "NULL".to_string();
+        }
         return match col.kind {
             SqlColKind::Int => {
                 let choices = [1, 2, 3, 99];
@@ -422,55 +789,81 @@ fn pick_value(
         };
     }
 
-    // 2. Closed CHECK IN enum column: mostly pick an allowed value, sometimes invalid or NULL.
+    // 2. Closed CHECK IN enum column: in clean mode always pick an allowed value.
     if let Some(vals) = imp.enum_values.get(&(t_low.clone(), c_low.clone()))
         && !vals.is_empty()
     {
-        if !col.not_null && rng.percent(10) {
+        if !col.not_null && rng.percent(if clean { 10 } else { 15 }) {
             return "NULL".to_string();
         }
-        if rng.percent(82) {
+        if clean || rng.percent(85) {
             return sql_quote(&vals[rng.range(vals.len())]);
         }
         return "'__invalid_enum__'".to_string();
     }
 
-    // 3. Inferred sample strings (e.g. from GLOB/lower/length CHECKs): always
-    //    pick a shape-valid sample so inserts get past unread formatting checks (B41).
+    // 3. Inferred sample strings (e.g. from GLOB/lower/length CHECKs): pick a
+    //    shape-valid sample, avoiding collisions on UNIQUE columns.
     let key = format!("{t_low}.{c_low}");
     if let Some(samples) = imp.sample_values.get(&key)
         && !samples.is_empty()
     {
-        if !col.not_null && rng.percent(10) {
+        if !col.not_null && !col.primary_key && rng.percent(10) {
             return "NULL".to_string();
+        }
+        if clean && (col.unique || col.primary_key) {
+            let used: BTreeSet<String> = tracker
+                .live_col_values(&t_low, &c_low)
+                .into_iter()
+                .collect();
+            let unused: Vec<&String> = samples
+                .iter()
+                .filter(|s| !used.contains(&sql_quote(s)))
+                .collect();
+            if !unused.is_empty() {
+                return sql_quote(unused[rng.range(unused.len())]);
+            }
         }
         return sql_quote(&samples[rng.range(samples.len())]);
     }
 
     // 4. General column value by kind.
-    if !col.not_null && !col.primary_key && rng.percent(15) {
+    if !col.not_null && !col.primary_key && rng.percent(if clean { 20 } else { 15 }) {
         return "NULL".to_string();
     }
+    let bounds = imp.int_bounds.get(&(t_low.clone(), c_low.clone())).copied();
+    let allowed = imp
+        .int_allowed
+        .get(&(t_low.clone(), c_low.clone()))
+        .map(Vec::as_slice);
     match col.kind {
         SqlColKind::Int => {
-            if for_pk_insert && col.primary_key {
-                if rng.percent(72) {
-                    tracker.alloc_id().to_string()
+            if (for_pk_insert && col.primary_key) || (clean && col.unique) {
+                if clean || rng.percent(80) {
+                    let id = tracker.alloc_id();
+                    if let Some((Some(lo), hi)) = bounds {
+                        let cand = lo.saturating_add(id - 1);
+                        if hi.is_none_or(|h| cand <= h) {
+                            return cand.to_string();
+                        }
+                    }
+                    id.to_string()
                 } else {
                     let choices = [1, 2, 3];
                     choices[rng.range(choices.len())].to_string()
                 }
-            } else if imp.date_format.is_some() && !col.is_alloy_int {
-                // B48: ordered time column in a schema with date guards: generate
-                // realistic Unix timestamps spanning decades so age/date guards
-                // exercise both allow and refuse branches against SQLite.
-                let choices = [
-                    1_200_000_000i64,
-                    1_500_000_000,
-                    1_700_000_000,
-                    1_850_000_000,
-                ];
+            } else if imp.date_format.is_some() && !col.is_alloy_int && bounds.is_none() {
+                // B48/B52: ordered time column in a schema with date guards:
+                // prefer recent timestamps on first setup row so age checks pass,
+                // and span decades afterwards so both allow and refuse fire.
+                let choices: &[i64] = if prefer_permissive_dates {
+                    &[1_700_000_000, 1_850_000_000]
+                } else {
+                    &[1_200_000_000, 1_500_000_000, 1_700_000_000, 1_850_000_000]
+                };
                 choices[rng.range(choices.len())].to_string()
+            } else if clean || bounds.is_some() || allowed.is_some() {
+                pick_bounded_int(rng, bounds, allowed).to_string()
             } else {
                 let choices = [-1, 0, 1, 2, 3, 5, 18, 20];
                 choices[rng.range(choices.len())].to_string()
@@ -478,8 +871,8 @@ fn pick_value(
         }
         SqlColKind::Bool => if rng.percent(50) { "1" } else { "0" }.to_string(),
         SqlColKind::Text | _ => {
-            if for_pk_insert && col.primary_key {
-                if rng.percent(72) {
+            if (for_pk_insert && col.primary_key) || (clean && col.unique) {
+                if clean || rng.percent(80) {
                     let id = tracker.alloc_id();
                     format!("'k{id}'")
                 } else {
@@ -488,16 +881,33 @@ fn pick_value(
                 }
             } else if let Some(fmt) = imp.date_format.as_deref() {
                 let choices: &[&str] = if fmt.contains("%d") {
-                    &[
-                        "'2000-01-01'",
-                        "'2006-06-15'",
-                        "'2012-01-01'",
-                        "'2020-03-01'",
-                    ]
+                    if prefer_permissive_dates {
+                        &["'1990-01-01'", "'2000-01-01'"]
+                    } else {
+                        &[
+                            "'1990-01-01'",
+                            "'2000-01-01'",
+                            "'2006-06-15'",
+                            "'2012-01-01'",
+                            "'2020-03-01'",
+                        ]
+                    }
                 } else if fmt.contains("%m") {
-                    &["'2000-01'", "'2006-06'", "'2012-01'", "'2020-03'"]
+                    if prefer_permissive_dates {
+                        &["'1990-01'", "'2000-01'"]
+                    } else {
+                        &[
+                            "'1990-01'",
+                            "'2000-01'",
+                            "'2006-06'",
+                            "'2012-01'",
+                            "'2020-03'",
+                        ]
+                    }
+                } else if prefer_permissive_dates {
+                    &["'1990'", "'2000'"]
                 } else {
-                    &["'2000'", "'2006'", "'2012'", "'2020'"]
+                    &["'1990'", "'2000'", "'2006'", "'2012'", "'2020'"]
                 };
                 choices[rng.range(choices.len())].to_string()
             } else {
@@ -508,11 +918,329 @@ fn pick_value(
     }
 }
 
+/// Adjusts an assembled clean row so same-table `col_order_checks` (`lo <= hi` /
+/// `lo < hi`) and `col_neq_checks` (`a != b`) hold (B52).
+fn repair_clean_row(
+    rng: &mut Rng,
+    imp: &SqlImport,
+    tracker: &ScriptTracker,
+    table: &str,
+    cols: &[SqlColInfo],
+    row_map: &mut BTreeMap<String, String>,
+) {
+    let t_low = table.to_ascii_lowercase();
+    let col_by_lower: BTreeMap<String, &SqlColInfo> = cols
+        .iter()
+        .map(|c| (c.sql_name.to_ascii_lowercase(), c))
+        .collect();
+
+    // 1. Enforce `a != b` (e.g. `follower_id != followee_id`).
+    if let Some(pairs) = imp.col_neq_checks.get(&t_low) {
+        for (a_low, b_low) in pairs {
+            let (Some(ca), Some(cb)) = (col_by_lower.get(a_low), col_by_lower.get(b_low)) else {
+                continue;
+            };
+            let (Some(va), Some(vb)) = (row_map.get(&ca.sql_name), row_map.get(&cb.sql_name))
+            else {
+                continue;
+            };
+            if va == "NULL" || vb == "NULL" || va != vb {
+                continue;
+            }
+            let va_owned = va.clone();
+            if let Some(fk) = imp.fk_targets.get(&(t_low.clone(), b_low.clone())) {
+                let alts: Vec<String> = tracker
+                    .live_col_values(&fk.target_table, &fk.target_col)
+                    .into_iter()
+                    .filter(|v| v != &va_owned)
+                    .collect();
+                if !alts.is_empty() {
+                    row_map.insert(cb.sql_name.clone(), alts[rng.range(alts.len())].clone());
+                    continue;
+                }
+            }
+            if let Ok(n) = va_owned.parse::<i64>() {
+                row_map.insert(cb.sql_name.clone(), n.saturating_add(1).to_string());
+            } else if let Some(vals) = imp.enum_values.get(&(t_low.clone(), b_low.clone())) {
+                if let Some(alt) = vals.iter().find(|v| sql_quote(v) != va_owned) {
+                    row_map.insert(cb.sql_name.clone(), sql_quote(alt));
+                }
+            } else if va_owned.starts_with('\'') && va_owned.ends_with('\'') {
+                let alt = if va_owned == "'a'" { "'b'" } else { "'a'" };
+                row_map.insert(cb.sql_name.clone(), alt.to_string());
+            }
+        }
+    }
+
+    // 2. Enforce `lo_col <= hi_col` (or `<` when strict).
+    if let Some(pairs) = imp.col_order_checks.get(&t_low) {
+        for (lo_low, hi_low, strict) in pairs {
+            let (Some(clo), Some(chi)) = (col_by_lower.get(lo_low), col_by_lower.get(hi_low))
+            else {
+                continue;
+            };
+            let (Some(vlo), Some(vhi)) = (row_map.get(&clo.sql_name), row_map.get(&chi.sql_name))
+            else {
+                continue;
+            };
+            if vlo == "NULL" || vhi == "NULL" {
+                continue;
+            }
+            if let (Ok(a), Ok(b)) = (vlo.parse::<i64>(), vhi.parse::<i64>()) {
+                let bad = if *strict { a >= b } else { a > b };
+                if bad {
+                    let target_hi = if *strict { a.saturating_add(1) } else { a };
+                    let hi_max = imp
+                        .int_bounds
+                        .get(&(t_low.clone(), hi_low.clone()))
+                        .and_then(|(_, mx)| *mx);
+                    if hi_max.is_none_or(|mx| target_hi <= mx) {
+                        row_map.insert(chi.sql_name.clone(), target_hi.to_string());
+                    } else {
+                        let target_lo = if *strict { b.saturating_sub(1) } else { b };
+                        row_map.insert(clo.sql_name.clone(), target_lo.to_string());
+                    }
+                }
+            } else if vlo.starts_with('\'') && vhi.starts_with('\'') {
+                let bad = if *strict { vlo >= vhi } else { vlo > vhi };
+                if bad {
+                    let a_s = vlo.clone();
+                    let b_s = vhi.clone();
+                    if a_s > b_s {
+                        row_map.insert(clo.sql_name.clone(), b_s);
+                        row_map.insert(chi.sql_name.clone(), a_s);
+                    } else if *strict {
+                        row_map.insert(chi.sql_name.clone(), "'2025-12-31'".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Mutates a single column of an already-valid row to probe checks, uniques,
+/// FKs, or `BEFORE INSERT` triggers without tripping unrelated rules first (B52).
+fn apply_single_insert_mutation(
+    rng: &mut Rng,
+    imp: &SqlImport,
+    tracker: &ScriptTracker,
+    table: &str,
+    cols: &[SqlColInfo],
+    row_map: &mut BTreeMap<String, String>,
+    prefer_kind: Option<RuleKind>,
+) {
+    let t_low = table.to_ascii_lowercase();
+    let mode = match prefer_kind {
+        Some(RuleKind::Unique) => 0,
+        Some(RuleKind::Check) => 1,
+        Some(RuleKind::InsertTrigger) => 2,
+        _ => {
+            let r = rng.range(100);
+            if r < 18 {
+                0
+            } else if r < 45 {
+                1
+            } else if r < 85 {
+                2
+            } else {
+                3
+            }
+        }
+    };
+
+    // Mode 0: duplicate a live PK or UNIQUE value.
+    if mode == 0
+        && let Some(live_rows) = tracker.rows.get(table)
+        && !live_rows.is_empty()
+    {
+        let existing = &live_rows[rng.range(live_rows.len())];
+        let mut mutated = false;
+        for c in cols {
+            if (c.primary_key || c.unique)
+                && let Some(v) = existing.get(&c.sql_name)
+            {
+                row_map.insert(c.sql_name.clone(), v.clone());
+                mutated = true;
+                if !c.primary_key {
+                    break;
+                }
+            }
+        }
+        if mutated {
+            return;
+        }
+    }
+
+    // Mode 1: violate one CHECK constraint (int bound, enum, col order, or col_neq).
+    if mode == 1 {
+        // 1a. Violate a column order check (`hi = lo - 1`).
+        if let Some(pairs) = imp.col_order_checks.get(&t_low)
+            && !pairs.is_empty()
+            && rng.percent(45)
+        {
+            let (lo_low, hi_low, _) = &pairs[rng.range(pairs.len())];
+            let clo = cols
+                .iter()
+                .find(|c| c.sql_name.eq_ignore_ascii_case(lo_low));
+            let chi = cols
+                .iter()
+                .find(|c| c.sql_name.eq_ignore_ascii_case(hi_low));
+            if let (Some(clo), Some(chi)) = (clo, chi)
+                && let Some(vlo) = row_map.get(&clo.sql_name).cloned()
+                && vlo != "NULL"
+            {
+                if let Ok(n) = vlo.parse::<i64>() {
+                    row_map.insert(chi.sql_name.clone(), n.saturating_sub(1).to_string());
+                    return;
+                } else if vlo.starts_with('\'') {
+                    row_map.insert(chi.sql_name.clone(), "'1900-01-01'".to_string());
+                    return;
+                }
+            }
+        }
+        // 1b. Violate a `a != b` check (`b = a`).
+        if let Some(pairs) = imp.col_neq_checks.get(&t_low)
+            && !pairs.is_empty()
+            && rng.percent(45)
+        {
+            let (a_low, b_low) = &pairs[rng.range(pairs.len())];
+            let ca = cols.iter().find(|c| c.sql_name.eq_ignore_ascii_case(a_low));
+            let cb = cols.iter().find(|c| c.sql_name.eq_ignore_ascii_case(b_low));
+            if let (Some(ca), Some(cb)) = (ca, cb)
+                && let Some(va) = row_map.get(&ca.sql_name).cloned()
+                && va != "NULL"
+            {
+                row_map.insert(cb.sql_name.clone(), va);
+                return;
+            }
+        }
+        // 1c. Violate an integer bound or allowed-int check.
+        let bounded: Vec<&SqlColInfo> = cols
+            .iter()
+            .filter(|c| {
+                let cl = c.sql_name.to_ascii_lowercase();
+                imp.int_bounds.contains_key(&(t_low.clone(), cl.clone()))
+                    || imp.int_allowed.contains_key(&(t_low.clone(), cl))
+            })
+            .collect();
+        if !bounded.is_empty() && rng.percent(60) {
+            let c = bounded[rng.range(bounded.len())];
+            let cl = c.sql_name.to_ascii_lowercase();
+            let bad = if let Some((lo, hi)) = imp.int_bounds.get(&(t_low.clone(), cl.clone())) {
+                match (lo, hi) {
+                    (Some(l), Some(h)) => {
+                        if rng.percent(50) {
+                            l.saturating_sub(1)
+                        } else {
+                            h.saturating_add(1)
+                        }
+                    }
+                    (Some(l), None) => l.saturating_sub(1),
+                    (None, Some(h)) => h.saturating_add(1),
+                    (None, None) => -1,
+                }
+            } else {
+                99
+            };
+            row_map.insert(c.sql_name.clone(), bad.to_string());
+            return;
+        }
+        // 1d. Violate an enum check.
+        let enums: Vec<&SqlColInfo> = cols
+            .iter()
+            .filter(|c| {
+                imp.enum_values
+                    .contains_key(&(t_low.clone(), c.sql_name.to_ascii_lowercase()))
+            })
+            .collect();
+        if !enums.is_empty() {
+            let c = enums[rng.range(enums.len())];
+            row_map.insert(c.sql_name.clone(), "'__invalid_enum__'".to_string());
+            return;
+        }
+    }
+
+    // Mode 2: mutate a trigger-referenced column (keeping unrelated FKs valid).
+    if mode == 2
+        && let Some(tcols) = imp.trigger_cols.get(&t_low)
+        && !tcols.is_empty()
+    {
+        let candidates: Vec<&SqlColInfo> = cols
+            .iter()
+            .filter(|c| tcols.iter().any(|tc| tc.eq_ignore_ascii_case(&c.sql_name)))
+            .collect();
+        if !candidates.is_empty() {
+            let c = candidates[rng.range(candidates.len())];
+            let cl = c.sql_name.to_ascii_lowercase();
+            if let Some(vals) = imp.enum_values.get(&(t_low.clone(), cl.clone()))
+                && !vals.is_empty()
+            {
+                row_map.insert(c.sql_name.clone(), sql_quote(&vals[rng.range(vals.len())]));
+                return;
+            }
+            if !c.not_null && rng.percent(30) {
+                row_map.insert(c.sql_name.clone(), "NULL".to_string());
+                return;
+            }
+            if c.kind == SqlColKind::Int {
+                let v = if imp.date_format.is_some() && !c.is_alloy_int {
+                    let choices = [
+                        1_200_000_000i64,
+                        1_500_000_000,
+                        1_700_000_000,
+                        1_850_000_000,
+                    ];
+                    choices[rng.range(choices.len())].to_string()
+                } else {
+                    let choices = [0, 1, 2, 5, 10, 18, 20];
+                    choices[rng.range(choices.len())].to_string()
+                };
+                row_map.insert(c.sql_name.clone(), v);
+                return;
+            }
+            if imp.date_format.is_some() && c.kind == SqlColKind::Text {
+                let fmt = imp.date_format.as_deref().unwrap_or("%Y-%m-%d");
+                let v = if fmt.contains("%d") {
+                    let choices = ["'2000-01-01'", "'2010-06-15'", "'2020-03-01'"];
+                    choices[rng.range(choices.len())]
+                } else if fmt.contains("%m") {
+                    let choices = ["'2000-01'", "'2010-06'", "'2020-03'"];
+                    choices[rng.range(choices.len())]
+                } else {
+                    let choices = ["'2000'", "'2010'", "'2020'"];
+                    choices[rng.range(choices.len())]
+                };
+                row_map.insert(c.sql_name.clone(), v.to_string());
+                return;
+            }
+        }
+    }
+
+    // Mode 3 (fallback): try a missing FK on one FK column so FK rules also get tested.
+    let fks: Vec<&SqlColInfo> = cols
+        .iter()
+        .filter(|c| {
+            imp.fk_targets
+                .contains_key(&(t_low.clone(), c.sql_name.to_ascii_lowercase()))
+        })
+        .collect();
+    if !fks.is_empty() {
+        let c = fks[rng.range(fks.len())];
+        let missing = match c.kind {
+            SqlColKind::Int => "999".to_string(),
+            SqlColKind::Bool => "1".to_string(),
+            SqlColKind::Text | _ => "'__missing_fk__'".to_string(),
+        };
+        row_map.insert(c.sql_name.clone(), missing);
+    }
+}
+
 /// Records the effect of an accepted statement on `tracker`.
 enum PendingEffect {
     Insert {
         table: String,
         row: BTreeMap<String, String>,
+        is_setup: bool,
     },
     Update {
         table: String,
@@ -526,106 +1254,221 @@ enum PendingEffect {
     },
 }
 
-fn generate_statement(
+fn build_insert_statement(
     rng: &mut Rng,
     imp: &SqlImport,
     tracker: &mut ScriptTracker,
-    step_idx: usize,
+    table: &str,
+    clean: bool,
+    is_setup: bool,
+    prefer_kind: Option<RuleKind>,
+) -> Option<(String, PendingEffect)> {
+    let cols = imp.table_columns.get(table)?;
+    let t_low = table.to_ascii_lowercase();
+    let prefer_permissive_dates = is_setup && tracker.row_count(table) == 0;
+    let mut row_map = BTreeMap::new();
+    let mut chosen_cols = Vec::new();
+    for c in cols {
+        let c_low = c.sql_name.to_ascii_lowercase();
+        let has_default = imp
+            .col_defaults
+            .contains_key(&(t_low.clone(), c_low.clone()));
+        let is_fk = imp.fk_targets.contains_key(&(t_low.clone(), c_low));
+        // Sometimes omit columns with explicit DEFAULT or nullable non-FK non-PK columns.
+        if !c.primary_key
+            && !is_fk
+            && ((has_default && rng.percent(if clean { 35 } else { 25 }))
+                || (!c.not_null && rng.percent(if clean { 20 } else { 15 })))
+        {
+            continue;
+        }
+        let val = pick_value(
+            rng,
+            imp,
+            tracker,
+            table,
+            c,
+            true,
+            true,
+            prefer_permissive_dates,
+        );
+        chosen_cols.push(c.sql_name.clone());
+        row_map.insert(c.sql_name.clone(), val);
+    }
+    if chosen_cols.is_empty() {
+        let c = &cols[0];
+        let val = pick_value(
+            rng,
+            imp,
+            tracker,
+            table,
+            c,
+            true,
+            true,
+            prefer_permissive_dates,
+        );
+        chosen_cols.push(c.sql_name.clone());
+        row_map.insert(c.sql_name.clone(), val);
+    }
+    repair_clean_row(rng, imp, tracker, table, cols, &mut row_map);
+
+    if !clean {
+        apply_single_insert_mutation(rng, imp, tracker, table, cols, &mut row_map, prefer_kind);
+        // Ensure every mutated key is present in `chosen_cols`.
+        for k in row_map.keys() {
+            if !chosen_cols.contains(k) {
+                chosen_cols.push(k.clone());
+            }
+        }
+    }
+
+    let chosen_vals: Vec<String> = chosen_cols
+        .iter()
+        .map(|k| {
+            row_map
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| "NULL".to_string())
+        })
+        .collect();
+    let sql = format!(
+        "INSERT INTO {table} ({}) VALUES ({});",
+        chosen_cols.join(", "),
+        chosen_vals.join(", ")
+    );
+    Some((
+        sql,
+        PendingEffect::Insert {
+            table: table.to_string(),
+            row: row_map,
+            is_setup,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_statement(
+    rng: &mut Rng,
+    imp: &SqlImport,
+    plan: &FuzzPlan,
+    tracker: &mut ScriptTracker,
+    focus_table: &str,
+    unfired_kinds: &[RuleKind],
+    failed_setup: &BTreeMap<String, usize>,
 ) -> Option<(String, PendingEffect)> {
     if imp.tables.is_empty() {
         return None;
     }
-    let has_any_rows = tracker.rows.values().any(|r| !r.is_empty());
 
-    // Early steps bias heavily toward INSERT so tables get populated first.
-    let op_roll = rng.range(100);
-    let do_insert = !has_any_rows || step_idx < 2 || op_roll < 55;
-    let do_update = !do_insert && op_roll < 82;
-
-    if do_insert {
-        // Prefer tables with fewer FKs early on so parents exist before children.
-        let table = if step_idx == 0 {
-            imp.tables
-                .iter()
-                .min_by_key(|t| {
-                    let tl = t.to_ascii_lowercase();
-                    imp.fk_targets.keys().filter(|(ft, _)| ft == &tl).count()
-                })
-                .cloned()
-                .unwrap_or_else(|| imp.tables[0].clone())
-        } else {
-            imp.tables[rng.range(imp.tables.len())].clone()
-        };
-        let cols = imp.table_columns.get(&table)?;
-        let t_low = table.to_ascii_lowercase();
-        let mut chosen_cols = Vec::new();
-        let mut chosen_vals = Vec::new();
-        let mut row_map = BTreeMap::new();
-        for c in cols {
-            let c_low = c.sql_name.to_ascii_lowercase();
-            let has_default = imp.col_defaults.contains_key(&(t_low.clone(), c_low));
-            // Sometimes omit columns with explicit DEFAULT or nullable non-PK columns.
-            if !c.primary_key
-                && ((has_default && rng.percent(40)) || (!c.not_null && rng.percent(20)))
-            {
-                continue;
-            }
-            let val = pick_value(rng, imp, tracker, &table, c, true);
-            chosen_cols.push(c.sql_name.clone());
-            chosen_vals.push(val.clone());
-            row_map.insert(c.sql_name.clone(), val);
-        }
-        if chosen_cols.is_empty() {
-            let c = &cols[0];
-            let val = pick_value(rng, imp, tracker, &table, c, true);
-            chosen_cols.push(c.sql_name.clone());
-            chosen_vals.push(val.clone());
-            row_map.insert(c.sql_name.clone(), val);
-        }
-        let sql = format!(
-            "INSERT INTO {table} ({}) VALUES ({});",
-            chosen_cols.join(", "),
-            chosen_vals.join(", ")
-        );
-        return Some((
-            sql,
-            PendingEffect::Insert {
-                table,
-                row: row_map,
-            },
-        ));
+    // Phase A: Dependency-ordered clean setup for `focus_table` and its FK ancestors.
+    let mut visited = BTreeSet::new();
+    if let Some(setup_table) =
+        plan.next_setup_table(focus_table, tracker, failed_setup, true, &mut visited)
+    {
+        return build_insert_statement(rng, imp, tracker, &setup_table, true, true, None);
     }
 
-    // Collect tables that currently have at least one live row.
+    // Phase B: `focus_table` (and its parents) are populated; exercise trigger
+    // columns, checks, uniques, UPDATEs, and DELETEs on live rows.
     let populated: Vec<String> = imp
         .tables
         .iter()
-        .filter(|t| tracker.rows.get(*t).is_some_and(|r| !r.is_empty()))
+        .filter(|t| tracker.row_count(t) > 0)
         .cloned()
         .collect();
     if populated.is_empty() {
-        return generate_statement(rng, imp, tracker, 0);
+        let root = imp
+            .tables
+            .iter()
+            .min_by_key(|t| plan.fk_depth.get(*t).copied().unwrap_or(0))
+            .cloned()?;
+        return build_insert_statement(rng, imp, tracker, &root, true, true, None);
     }
-    let table = populated[rng.range(populated.len())].clone();
-    let cols = imp.table_columns.get(&table)?;
-    let rows = tracker.rows.get(&table)?;
+
+    let active_table = if (tracker.row_count(focus_table) > 0 && rng.percent(65))
+        || (plan.fk_parents_ready(focus_table, tracker) && rng.percent(55))
+    {
+        focus_table.to_string()
+    } else {
+        populated[rng.range(populated.len())].clone()
+    };
+
+    let active_has_rows = tracker.row_count(&active_table) > 0;
+    let chosen_unfired = if active_table == focus_table && !unfired_kinds.is_empty() {
+        Some(unfired_kinds[rng.range(unfired_kinds.len())])
+    } else {
+        None
+    };
+
+    let op_roll = rng.range(100);
+    let (do_insert, do_update) = if !active_has_rows {
+        (true, false)
+    } else {
+        match chosen_unfired {
+            Some(RuleKind::DeleteTrigger) if rng.percent(65) => (false, false),
+            Some(RuleKind::UpdateTrigger) if rng.percent(65) => (false, true),
+            Some(RuleKind::InsertTrigger | RuleKind::Check | RuleKind::Unique)
+                if rng.percent(65) =>
+            {
+                (true, false)
+            }
+            _ => {
+                if op_roll < 42 {
+                    (true, false)
+                } else if op_roll < 78 {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+        }
+    };
+
+    if do_insert {
+        let prefer_clean = chosen_unfired.is_none() && rng.percent(45);
+        return build_insert_statement(
+            rng,
+            imp,
+            tracker,
+            &active_table,
+            prefer_clean,
+            false,
+            chosen_unfired,
+        );
+    }
+
+    let cols = imp.table_columns.get(&active_table)?;
+    let rows = tracker.rows.get(&active_table)?;
     let row_idx = rng.range(rows.len());
     let row = &rows[row_idx];
     let pk_cols: Vec<&SqlColInfo> = cols.iter().filter(|c| c.primary_key).collect();
     let where_clause = build_where_clause(&pk_cols, cols, row)?;
 
     if do_update {
-        // Pick a non-PK column if available, else any column.
+        let t_low = active_table.to_ascii_lowercase();
         let updatable: Vec<&SqlColInfo> = cols.iter().filter(|c| !c.primary_key).collect();
-        let target_col = if !updatable.is_empty() {
+        // Bias UPDATE column selection toward trigger-referenced columns (B52).
+        let trigger_updatable: Vec<&SqlColInfo> = imp
+            .trigger_cols
+            .get(&t_low)
+            .map(|tcs| {
+                updatable
+                    .iter()
+                    .copied()
+                    .filter(|c| tcs.iter().any(|tc| tc.eq_ignore_ascii_case(&c.sql_name)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_col = if !trigger_updatable.is_empty() && rng.percent(65) {
+            trigger_updatable[rng.range(trigger_updatable.len())]
+        } else if !updatable.is_empty() {
             updatable[rng.range(updatable.len())]
         } else {
             &cols[rng.range(cols.len())]
         };
-        let t_low = table.to_ascii_lowercase();
         let c_low = target_col.sql_name.to_ascii_lowercase();
-        let is_fk = imp.fk_targets.contains_key(&(t_low, c_low));
-        // Exercise arithmetic UPDATE (`SET col = col + 1`), no-op UPDATE, and value UPDATE.
+        let is_fk = imp.fk_targets.contains_key(&(t_low.clone(), c_low.clone()));
+        // Exercise arithmetic UPDATE (`SET col = col + 1`), no-op UPDATE, toggle NULL, and value UPDATE.
         let (rhs, tracked_val) = if target_col.kind == SqlColKind::Int
             && !is_fk
             && !target_col.primary_key
@@ -634,21 +1477,51 @@ fn generate_statement(
             let delta = if rng.percent(60) { "+ 1" } else { "- 1" };
             (format!("{} {delta}", target_col.sql_name), None)
         } else if let Some(cur) = row.get(&target_col.sql_name)
-            && rng.percent(20)
+            && rng.percent(18)
         {
             (cur.clone(), Some(cur.clone()))
+        } else if !target_col.not_null
+            && row.get(&target_col.sql_name).is_some_and(|v| v != "NULL")
+            && rng.percent(25)
+        {
+            ("NULL".to_string(), Some("NULL".to_string()))
+        } else if let Some(vals) = imp.enum_values.get(&(t_low, c_low))
+            && vals.len() >= 2
+            && rng.percent(75)
+        {
+            let cur = row.get(&target_col.sql_name);
+            let diff: Vec<&String> = vals
+                .iter()
+                .filter(|v| cur.is_none_or(|c| c != &sql_quote(v)))
+                .collect();
+            let chosen = if !diff.is_empty() {
+                sql_quote(diff[rng.range(diff.len())])
+            } else {
+                sql_quote(&vals[rng.range(vals.len())])
+            };
+            (chosen.clone(), Some(chosen))
         } else {
-            let v = pick_value(rng, imp, tracker, &table, target_col, false);
+            let clean_upd = chosen_unfired != Some(RuleKind::Check) && rng.percent(70);
+            let v = pick_value(
+                rng,
+                imp,
+                tracker,
+                &active_table,
+                target_col,
+                false,
+                clean_upd,
+                false,
+            );
             (v.clone(), Some(v))
         };
         let sql = format!(
-            "UPDATE {table} SET {} = {rhs} WHERE {where_clause};",
+            "UPDATE {active_table} SET {} = {rhs} WHERE {where_clause};",
             target_col.sql_name
         );
         return Some((
             sql,
             PendingEffect::Update {
-                table,
+                table: active_table,
                 row_idx,
                 col: target_col.sql_name.clone(),
                 new_val: tracked_val,
@@ -657,11 +1530,11 @@ fn generate_statement(
     }
 
     // DELETE
-    let sql = format!("DELETE FROM {table} WHERE {where_clause};");
+    let sql = format!("DELETE FROM {active_table} WHERE {where_clause};");
     Some((
         sql,
         PendingEffect::Delete {
-            table,
+            table: active_table,
             row_idx: Some(row_idx),
         },
     ))
@@ -692,9 +1565,14 @@ fn build_where_clause(
     }
 }
 
-fn apply_effect(tracker: &mut ScriptTracker, effect: PendingEffect) {
+fn apply_effect(
+    tracker: &mut ScriptTracker,
+    imp: &SqlImport,
+    plan: &FuzzPlan,
+    effect: PendingEffect,
+) {
     match effect {
-        PendingEffect::Insert { table, row } => {
+        PendingEffect::Insert { table, row, .. } => {
             tracker.rows.entry(table).or_default().push(row);
         }
         PendingEffect::Update {
@@ -711,11 +1589,70 @@ fn apply_effect(tracker: &mut ScriptTracker, effect: PendingEffect) {
             }
         }
         PendingEffect::Delete { table, row_idx } => {
-            if let Some(idx) = row_idx
+            let deleted_row = if let Some(idx) = row_idx
                 && let Some(rows) = tracker.rows.get_mut(&table)
                 && idx < rows.len()
             {
-                rows.remove(idx);
+                Some(rows.remove(idx))
+            } else {
+                None
+            };
+            // Propagate ON DELETE CASCADE / SET NULL so tracker stays in sync with SQLite.
+            if let Some(del) = deleted_row {
+                let mut queue: Vec<(String, BTreeMap<String, String>)> =
+                    vec![(table.to_ascii_lowercase(), del)];
+                while let Some((parent_low, p_row)) = queue.pop() {
+                    let mut cascades: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+                    for ((child_low, child_col_low), fk) in &imp.fk_targets {
+                        if fk.target_table != parent_low {
+                            continue;
+                        }
+                        let Some(parent_val) = p_row
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&fk.target_col))
+                            .map(|(_, v)| v.clone())
+                        else {
+                            continue;
+                        };
+                        let Some(child_canon) = plan.sql_by_lower.get(child_low) else {
+                            continue;
+                        };
+                        match fk.on_delete {
+                            SqlOnDelete::Cascade => {
+                                if let Some(crows) = tracker.rows.get_mut(child_canon) {
+                                    let mut kept = Vec::with_capacity(crows.len());
+                                    for r in crows.drain(..) {
+                                        let matches = r.iter().any(|(k, v)| {
+                                            k.eq_ignore_ascii_case(child_col_low)
+                                                && v == &parent_val
+                                        });
+                                        if matches {
+                                            cascades.push((child_low.clone(), r));
+                                        } else {
+                                            kept.push(r);
+                                        }
+                                    }
+                                    *crows = kept;
+                                }
+                            }
+                            SqlOnDelete::SetNull => {
+                                if let Some(crows) = tracker.rows.get_mut(child_canon) {
+                                    for r in crows.iter_mut() {
+                                        for (k, v) in r.iter_mut() {
+                                            if k.eq_ignore_ascii_case(child_col_low)
+                                                && v == &parent_val
+                                            {
+                                                *v = "NULL".to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            SqlOnDelete::Restrict | _ => {}
+                        }
+                    }
+                    queue.extend(cascades);
+                }
             }
         }
     }
@@ -956,7 +1893,19 @@ fn extract_refused_rule_names(model_rules: &[String]) -> Vec<String> {
         {
             push_unique(name.to_string());
         } else if let Some(short) = raw.strip_prefix("fact ") {
-            push_unique(short.to_string());
+            if let Some((head, _)) = short.split_once(" (")
+                && !head.is_empty()
+                && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                push_unique(head.to_string());
+            } else {
+                push_unique(short.to_string());
+            }
+        } else if let Some((head, _)) = raw.split_once(" (")
+            && !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            push_unique(head.to_string());
         } else {
             push_unique(raw.clone());
         }
@@ -1079,6 +2028,7 @@ pub fn fuzz(
     let unread_rules = compiled.import.skipped.len();
     let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
     let mut cov = FuzzCoverage::new(&compiled);
+    let plan = FuzzPlan::build(&compiled, &opts.tables);
 
     let timeout_output = |scripts_run: usize,
                           statements_run: usize,
@@ -1141,14 +2091,23 @@ pub fn fuzz(
         }
         let mut accepted_prefix: Vec<String> = Vec::new();
         let mut tracker = ScriptTracker::new();
+        let mut failed_setup: BTreeMap<String, usize> = BTreeMap::new();
+        let (focus_table, _) = plan.choose_script_target(&compiled.import, &cov, script_idx);
 
-        for step_idx in 0..opts.length {
+        for _step_idx in 0..opts.length {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
             }
-            let Some((stmt, effect)) =
-                generate_statement(&mut rng, &compiled.import, &mut tracker, step_idx)
-            else {
+            let unfired_kinds = plan.unfired_kinds_for(&focus_table, &cov);
+            let Some((stmt, effect)) = generate_statement(
+                &mut rng,
+                &compiled.import,
+                &plan,
+                &mut tracker,
+                &focus_table,
+                &unfired_kinds,
+                &failed_setup,
+            ) else {
                 break;
             };
             let (db_ok, db_err) = match runner.step(&accepted_prefix, &stmt) {
@@ -1319,10 +2278,74 @@ pub fn fuzz(
                     *cov.rows_inserted.entry(table.clone()).or_insert(0) += 1;
                 }
                 accepted_prefix.push(stmt);
-                apply_effect(&mut tracker, effect);
+                apply_effect(&mut tracker, &compiled.import, &plan, effect);
+            } else if let PendingEffect::Insert {
+                ref table,
+                is_setup: true,
+                ..
+            } = effect
+            {
+                *failed_setup.entry(table.clone()).or_insert(0) += 1;
             }
         }
         scripts_run = script_idx + 1;
+    }
+
+    if opts.require_coverage {
+        let zero_tables: Vec<String> = cov
+            .rows_inserted
+            .iter()
+            .filter(|(_, c)| **c == 0)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let never_fired = cov.rules_never_fired();
+        if !zero_tables.is_empty() || !never_fired.is_empty() {
+            let mut reasons = Vec::new();
+            if !zero_tables.is_empty() {
+                reasons.push(format!("0 rows inserted in {}", zero_tables.join(", ")));
+            }
+            if !never_fired.is_empty() {
+                reasons.push(format!(
+                    "{} read rule(s) never fired: {}",
+                    never_fired.len(),
+                    never_fired.join(", ")
+                ));
+            }
+            let note = format!("coverage requirement not met: {}", reasons.join("; "));
+            let mut story = format!("fuzz: UNKNOWN ({note})\n");
+            if unread_rules > 0 {
+                story.push_str(&format!(
+                    "  warning: {unread_rules} rule(s) of the schema were not read by Elinvar\n"
+                ));
+            }
+            story.push_str(&cov.format_text());
+            story.push_str(&format_explained(&explained_by_unread));
+            return Output {
+                json: json!({
+                    "elinvar": 1,
+                    "command": "fuzz",
+                    "verdict": "unknown",
+                    "against": opts.against,
+                    "seed": opts.seed,
+                    "scripts_run": scripts_run,
+                    "statements_run": statements_run,
+                    "database_allowed": cov.db_allowed,
+                    "database_refused": cov.db_refused,
+                    "model_allowed": cov.model_allowed,
+                    "model_refused": cov.model_refused,
+                    "rows_inserted": cov.rows_inserted,
+                    "rule_refusals": cov.rule_refusals,
+                    "rules_never_fired": never_fired,
+                    "unread_rules": unread_rules,
+                    "explained_by_unread": explained_by_unread,
+                    "disagreement": null,
+                    "note": note,
+                    "story": story,
+                }),
+                text: story,
+                status: 2,
+            };
+        }
     }
 
     let mut story = format!(

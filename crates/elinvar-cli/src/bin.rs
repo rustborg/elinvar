@@ -136,25 +136,26 @@ statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
 const FUZZ_HELP: &str =
-    "elinvar fuzz FILE [--against CMD] [--seed N] [--scripts N] [--length N] [--with FILE] [--tables A,B [--with-referencing]] [--timeout DUR] [--json]
+    "elinvar fuzz FILE [--against CMD] [--seed N] [--scripts N] [--length N] [--require-coverage] [--with FILE] [--tables A,B [--with-referencing]] [--timeout DUR] [--json]
 
 Generates seeded random SQL DML scripts (`INSERT`, `UPDATE`, `DELETE`) from a
-`.sql` schema, runs every statement against both the real database (`--against`,
-default `sqlite3`) and Elinvar's imported model, and shrinks the first statement
-they judge differently.
+`.sql` schema in foreign-key dependency order, runs every statement against both
+the real database (`--against`, default `sqlite3`) and Elinvar's imported model,
+and shrinks the first statement they judge differently.
 
 flags:
   --against CMD        external database CLI (default `sqlite3`; e.g. `sqlite3` or `psql mydb`)
   --seed N             deterministic random seed (default 1)
   --scripts N          number of random scripts to test (default 100)
   --length N           statements per script (default 8)
+  --require-coverage   exit 2 if any table received 0 rows or any read rule never fired
   --with FILE          append sidecar `.als` or `.sql` views/queries (repeatable)
   --tables A,B         import only these tables and their FK targets
   --with-referencing   with `--tables`, also include tables pointing into the slice
   --timeout DUR        wall-clock time limit for the fuzz run (e.g. `30s`, `2m`)
   --json               print the result as JSON (schema: `elinvar explain schema:fuzz`)
 
-exit status: 0 all scripts agreed; 1 shrunk disagreement found; 2 timeout reached; 3 errors.";
+exit status: 0 all scripts agreed; 1 shrunk disagreement found; 2 timeout or incomplete coverage; 3 errors.";
 
 const DISCOVER_HELP: &str =
     "elinvar discover FILE [--with FILE] [--tables A,B [--with-referencing]] [--show-rejected] [--scope N] [--budget N] [--timeout DUR] [--json]
@@ -359,6 +360,7 @@ struct Args {
     seed: Option<u64>,
     scripts: Option<usize>,
     length: Option<usize>,
+    require_coverage: bool,
     show_rejected: bool,
     junit: bool,
     sarif: bool,
@@ -393,6 +395,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         seed: None,
         scripts: None,
         length: None,
+        require_coverage: false,
         show_rejected: false,
         junit: false,
         sarif: false,
@@ -440,6 +443,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--seed" => a.seed = Some(number("--seed")? as u64),
             "--scripts" => a.scripts = Some(number("--scripts")?),
             "--length" => a.length = Some(number("--length")?),
+            "--require-coverage" => a.require_coverage = true,
             "--show-rejected" => a.show_rejected = true,
             "--junit" => a.junit = true,
             "--sarif" => a.sarif = true,
@@ -614,11 +618,15 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     {
         return Err(format!("`--timeout` is not valid for `{verb}`"));
     }
-    if (a.against.is_some() || a.seed.is_some() || a.scripts.is_some() || a.length.is_some())
+    if (a.against.is_some()
+        || a.seed.is_some()
+        || a.scripts.is_some()
+        || a.length.is_some()
+        || a.require_coverage)
         && verb != "fuzz"
     {
         return Err(format!(
-            "`--against`, `--seed`, `--scripts`, and `--length` are only valid for `fuzz`, not `{verb}`"
+            "`--against`, `--seed`, `--scripts`, `--length`, and `--require-coverage` are only valid for `fuzz`, not `{verb}`"
         ));
     }
     if a.show_rejected && verb != "discover" {
@@ -1204,6 +1212,7 @@ fn main() -> ExitCode {
                 with_referencing: a.with_referencing,
                 extra_als,
                 timeout_ms: a.over.timeout_ms,
+                require_coverage: a.require_coverage,
             };
             let progress = ProgressReporter::start(format!("fuzz {}", display_path(file)));
             let out = fuzz::fuzz(

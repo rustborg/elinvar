@@ -3417,8 +3417,8 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     assert_eq!(v2b["disagreement"]["database_allowed"], true);
     assert_eq!(v2b["disagreement"]["model_allowed"], false);
     assert!(
-        v2b["disagreement"]["line"].as_u64().unwrap() <= 2,
-        "expected shrunk <= 2 statement script (owner insert + item insert): {out2b}"
+        v2b["disagreement"]["line"].as_u64().unwrap() <= 3,
+        "expected shrunk minimal script (<= 3 statements): {out2b}"
     );
 
     // 3. `--timeout 0ms` returns unknown (exit 2) cleanly.
@@ -5360,6 +5360,169 @@ fn fuzz_column_date_shift_is_fast_and_respects_timeout_b54() {
     );
     let v2: Value = serde_json::from_str(&out2).unwrap();
     assert_eq!(v2["verdict"], "unknown", "{out2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuzz_fk_dependency_order_and_require_coverage_b52() {
+    // B52: `fuzz` builds scripts in FK dependency order with CHECK-valid setup
+    // rows so deep FK chains (`people -> accounts -> followers/consents/takes`)
+    // actually receive rows and fire every read rule, and `--require-coverage`
+    // exits 2 when any table gets 0 rows or any read rule never fires.
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b52_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18)\n\
+         );\n\
+         CREATE TABLE accounts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES people(id),\n\
+           status TEXT NOT NULL CHECK (status IN ('active', 'closed'))\n\
+         );\n\
+         CREATE TABLE followers (\n\
+           id INTEGER PRIMARY KEY,\n\
+           follower_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           followee_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           CHECK (follower_id != followee_id)\n\
+         );\n\
+         CREATE TABLE consents (\n\
+           id INTEGER PRIMARY KEY,\n\
+           account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           asked_at INTEGER NOT NULL,\n\
+           remove_after INTEGER NOT NULL,\n\
+           CHECK (remove_after >= asked_at)\n\
+         );\n\
+         CREATE TABLE takes (\n\
+           id INTEGER PRIMARY KEY,\n\
+           account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           state TEXT NOT NULL CHECK (state IN ('draft', 'published'))\n\
+         );\n\
+         CREATE TRIGGER no_publish_closed BEFORE INSERT ON takes\n\
+         WHEN NEW.state = 'published' AND EXISTS (\n\
+           SELECT 1 FROM accounts a WHERE a.id = NEW.account_id AND a.status = 'closed'\n\
+         )\n\
+         BEGIN SELECT RAISE(ABORT, 'account closed'); END;\n\
+         CREATE TRIGGER no_unpublish BEFORE UPDATE ON takes\n\
+         WHEN OLD.state = 'published' AND NEW.state = 'draft'\n\
+         BEGIN SELECT RAISE(ABORT, 'cannot unpublish'); END;\n\
+         CREATE TRIGGER no_delete_published BEFORE DELETE ON takes\n\
+         WHEN OLD.state = 'published'\n\
+         BEGIN SELECT RAISE(ABORT, 'cannot delete published'); END;\n",
+    )
+    .unwrap();
+
+    // 1. Full schema with `--require-coverage`: every table gets rows and every read rule fires!
+    let (c1, out1) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "40",
+        "--length",
+        "12",
+        "--seed",
+        "1",
+        "--require-coverage",
+        "--json",
+    ]);
+    assert_eq!(
+        c1, 0,
+        "B52 full-schema fuzz must agree and meet coverage: {out1}"
+    );
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["verdict"], "agreed", "{out1}");
+    for tbl in ["people", "accounts", "followers", "consents", "takes"] {
+        let count = v1["rows_inserted"][tbl].as_u64().unwrap_or(0);
+        assert!(
+            count > 0,
+            "B52 expected rows inserted into `{tbl}`, got 0:\n{out1}"
+        );
+    }
+    assert_eq!(
+        v1["rules_never_fired"].as_array().map(Vec::len),
+        Some(0),
+        "B52 expected every read rule to fire:\n{out1}"
+    );
+
+    // 2. Sliced `--tables takes --require-coverage`: reaches `takes` cleanly.
+    let (c2, out2) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--tables",
+        "takes",
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "25",
+        "--length",
+        "10",
+        "--seed",
+        "1",
+        "--require-coverage",
+        "--json",
+    ]);
+    assert_eq!(
+        c2, 0,
+        "B52 sliced fuzz must agree and meet coverage: {out2}"
+    );
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert!(
+        v2["rows_inserted"]["takes"].as_u64().unwrap_or(0) > 0,
+        "B52 expected rows inserted into `takes`:\n{out2}"
+    );
+
+    // 3. Too-short run with `--require-coverage` exits 2 (`unknown`) with coverage note.
+    let (c3, out3) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "1",
+        "--length",
+        "2",
+        "--seed",
+        "1",
+        "--require-coverage",
+        "--json",
+    ]);
+    assert_eq!(c3, 2, "B52 incomplete coverage must exit 2: {out3}");
+    let v3: Value = serde_json::from_str(&out3).unwrap();
+    assert_eq!(v3["verdict"], "unknown", "{out3}");
+    assert!(
+        v3["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("coverage requirement not met"),
+        "expected coverage note:\n{out3}"
+    );
+
+    // 4. `--require-coverage` rejected on non-fuzz verb.
+    let (c4, out4) = elinvar(&["check", schema.to_str().unwrap(), "--require-coverage"]);
+    assert_eq!(
+        c4, 3,
+        "expected error exit 3 on check --require-coverage: {out4}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

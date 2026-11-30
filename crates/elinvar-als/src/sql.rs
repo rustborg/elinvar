@@ -344,6 +344,25 @@ pub struct SqlImport {
     /// Minimum `Int` bitwidth needed to represent every integer literal in the
     /// schema without wrapping (at least 4, B53).
     pub bitwidth: u32,
+    /// Inclusive integer bounds `(min, max)` inferred from table `CHECK`
+    /// constraints, keyed by `(lowercase SQL table, lowercase SQL col)` (B52).
+    pub int_bounds: BTreeMap<(String, String), (Option<i64>, Option<i64>)>,
+    /// Allowed integer literal lists inferred from `CHECK (col IN (...))`,
+    /// keyed by `(lowercase SQL table, lowercase SQL col)` (B52).
+    pub int_allowed: BTreeMap<(String, String), Vec<i64>>,
+    /// Same-table column ordering constraints `(lo_col, hi_col, strict)` from
+    /// table `CHECK`s (`lo_col < hi_col` when `strict`, else `<=`), keyed by
+    /// lowercase SQL table name (B52).
+    pub col_order_checks: BTreeMap<String, Vec<(String, String, bool)>>,
+    /// Same-table column distinctness constraints `(col_a, col_b)` from
+    /// `CHECK (col_a != col_b)`, keyed by lowercase SQL table name (B52).
+    pub col_neq_checks: BTreeMap<String, Vec<(String, String)>>,
+    /// Columns (lowercase) referenced by triggers on each table, keyed by
+    /// lowercase SQL table name (B52).
+    pub trigger_cols: BTreeMap<String, Vec<String>>,
+    /// Other tables (lowercase) read inside `BEFORE INSERT` triggers on each
+    /// table, keyed by lowercase SQL table name (B52).
+    pub trigger_read_tables: BTreeMap<String, Vec<String>>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -8897,6 +8916,75 @@ fn import_sql_with_peer(
         })
         .collect();
 
+    // B52: extract CHECK bounds/order/distinctness and trigger column/table hints
+    // so `elinvar fuzz` builds dependency-ordered rows that pass simple checks.
+    let mut int_bounds: BTreeMap<(String, String), (Option<i64>, Option<i64>)> = BTreeMap::new();
+    let mut int_allowed: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    let mut col_order_checks: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    let mut col_neq_checks: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for rt in &raw_tables {
+        let t_low = rt.name.to_ascii_lowercase();
+        if !table_by_lower.contains_key(&t_low) {
+            continue;
+        }
+        for chk in &rt.checks {
+            extract_check_fuzz_hints(
+                &chk.expr,
+                &t_low,
+                &mut int_bounds,
+                &mut int_allowed,
+                &mut col_order_checks,
+                &mut col_neq_checks,
+            );
+        }
+    }
+    let mut trigger_cols_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut trigger_read_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tr in &raw_triggers {
+        let src_low = tr.table.to_ascii_lowercase();
+        if !table_by_lower.contains_key(&src_low) {
+            continue;
+        }
+        if let TriggerEvent::Update { cols } = &tr.event {
+            let entry = trigger_cols_set.entry(src_low.clone()).or_default();
+            for c in cols {
+                entry.insert(c.to_ascii_lowercase());
+            }
+        }
+        if let Some(w) = &tr.when {
+            let mut qcols = BTreeSet::new();
+            w.collect_qualified_new_old(&mut qcols);
+            if !qcols.is_empty() {
+                trigger_cols_set
+                    .entry(src_low.clone())
+                    .or_default()
+                    .extend(qcols);
+            }
+            if matches!(tr.event, TriggerEvent::Insert) && matches!(tr.action, TriggerAction::Raise)
+            {
+                let mut refs = BTreeSet::new();
+                w.collect_referenced_tables(&mut refs);
+                refs.remove(&src_low);
+                for r in refs {
+                    if table_by_lower.contains_key(&r) {
+                        trigger_read_set
+                            .entry(src_low.clone())
+                            .or_default()
+                            .insert(r);
+                    }
+                }
+            }
+        }
+    }
+    let trigger_cols: BTreeMap<String, Vec<String>> = trigger_cols_set
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+    let trigger_read_tables: BTreeMap<String, Vec<String>> = trigger_read_set
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+
     Ok(SqlImport {
         model: out,
         tables: resolved_tables.into_iter().map(|t| t.sql_name).collect(),
@@ -8925,7 +9013,194 @@ fn import_sql_with_peer(
         } else {
             elinvar::logic::DEFAULT_BITWIDTH
         },
+        int_bounds,
+        int_allowed,
+        col_order_checks,
+        col_neq_checks,
+        trigger_cols,
+        trigger_read_tables,
     })
+}
+
+type IntBoundsMap = BTreeMap<(String, String), (Option<i64>, Option<i64>)>;
+type ColOrderMap = BTreeMap<String, Vec<(String, String, bool)>>;
+type ColNeqMap = BTreeMap<String, Vec<(String, String)>>;
+
+/// Extracts simple integer bounds, allowed integer lists, same-table column
+/// orderings, and distinct-column checks from a table `CHECK` expression (B52).
+fn extract_check_fuzz_hints(
+    expr: &SqlExpr,
+    table_lower: &str,
+    int_bounds: &mut IntBoundsMap,
+    int_allowed: &mut BTreeMap<(String, String), Vec<i64>>,
+    col_order_checks: &mut ColOrderMap,
+    col_neq_checks: &mut ColNeqMap,
+) {
+    let update_min = |bounds: &mut IntBoundsMap, col: &str, lo: i64| {
+        let e = bounds
+            .entry((table_lower.to_string(), col.to_ascii_lowercase()))
+            .or_insert((None, None));
+        e.0 = Some(e.0.map_or(lo, |cur| cur.max(lo)));
+    };
+    let update_max = |bounds: &mut IntBoundsMap, col: &str, hi: i64| {
+        let e = bounds
+            .entry((table_lower.to_string(), col.to_ascii_lowercase()))
+            .or_insert((None, None));
+        e.1 = Some(e.1.map_or(hi, |cur| cur.min(hi)));
+    };
+
+    match expr {
+        SqlExpr::And(a, b) => {
+            extract_check_fuzz_hints(
+                a,
+                table_lower,
+                int_bounds,
+                int_allowed,
+                col_order_checks,
+                col_neq_checks,
+            );
+            extract_check_fuzz_hints(
+                b,
+                table_lower,
+                int_bounds,
+                int_allowed,
+                col_order_checks,
+                col_neq_checks,
+            );
+        }
+        // Nullable guard: `col IS NULL OR <constraint>` -> constraint applies when non-NULL.
+        SqlExpr::Or(a, b) => {
+            if matches!(a.as_ref(), SqlExpr::IsNull(_, true)) {
+                extract_check_fuzz_hints(
+                    b,
+                    table_lower,
+                    int_bounds,
+                    int_allowed,
+                    col_order_checks,
+                    col_neq_checks,
+                );
+            } else if matches!(b.as_ref(), SqlExpr::IsNull(_, true)) {
+                extract_check_fuzz_hints(
+                    a,
+                    table_lower,
+                    int_bounds,
+                    int_allowed,
+                    col_order_checks,
+                    col_neq_checks,
+                );
+            }
+        }
+        SqlExpr::Between {
+            expr: inner,
+            lo,
+            hi,
+            negated: false,
+        } => {
+            if let (
+                SqlExpr::Col { name, .. },
+                SqlExpr::Lit(SqlLit::Num(a)),
+                SqlExpr::Lit(SqlLit::Num(b)),
+            ) = (inner.as_ref(), lo.as_ref(), hi.as_ref())
+            {
+                update_min(int_bounds, name, *a);
+                update_max(int_bounds, name, *b);
+            }
+        }
+        SqlExpr::InList {
+            expr: inner,
+            list,
+            negated: false,
+        } => {
+            if let SqlExpr::Col { name, .. } = inner.as_ref() {
+                let mut nums = Vec::new();
+                let mut all_nums = !list.is_empty();
+                for lit in list {
+                    if let SqlLit::Num(n) = lit {
+                        nums.push(*n);
+                    } else {
+                        all_nums = false;
+                        break;
+                    }
+                }
+                if all_nums {
+                    nums.sort_unstable();
+                    nums.dedup();
+                    int_allowed.insert((table_lower.to_string(), name.to_ascii_lowercase()), nums);
+                }
+            }
+        }
+        SqlExpr::Cmp(lhs, op, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
+            (SqlExpr::Col { name, .. }, SqlExpr::Lit(SqlLit::Num(k))) => match op.as_str() {
+                ">=" => update_min(int_bounds, name, *k),
+                ">" => update_min(int_bounds, name, k.saturating_add(1)),
+                "<=" => update_max(int_bounds, name, *k),
+                "<" => update_max(int_bounds, name, k.saturating_sub(1)),
+                "=" => {
+                    update_min(int_bounds, name, *k);
+                    update_max(int_bounds, name, *k);
+                }
+                _ => {}
+            },
+            (SqlExpr::Lit(SqlLit::Num(k)), SqlExpr::Col { name, .. }) => match op.as_str() {
+                "<=" => update_min(int_bounds, name, *k),
+                "<" => update_min(int_bounds, name, k.saturating_add(1)),
+                ">=" => update_max(int_bounds, name, *k),
+                ">" => update_max(int_bounds, name, k.saturating_sub(1)),
+                "=" => {
+                    update_min(int_bounds, name, *k);
+                    update_max(int_bounds, name, *k);
+                }
+                _ => {}
+            },
+            (SqlExpr::Col { name: a, .. }, SqlExpr::Col { name: b, .. }) => {
+                let al = a.to_ascii_lowercase();
+                let bl = b.to_ascii_lowercase();
+                if al != bl {
+                    match op.as_str() {
+                        "<" => col_order_checks
+                            .entry(table_lower.to_string())
+                            .or_default()
+                            .push((al, bl, true)),
+                        "<=" => col_order_checks
+                            .entry(table_lower.to_string())
+                            .or_default()
+                            .push((al, bl, false)),
+                        ">" => col_order_checks
+                            .entry(table_lower.to_string())
+                            .or_default()
+                            .push((bl, al, true)),
+                        ">=" => col_order_checks
+                            .entry(table_lower.to_string())
+                            .or_default()
+                            .push((bl, al, false)),
+                        "!=" | "<>" => col_neq_checks
+                            .entry(table_lower.to_string())
+                            .or_default()
+                            .push((al, bl)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        },
+        SqlExpr::Not(inner) => {
+            if let SqlExpr::Cmp(lhs, op, rhs) = inner.as_ref()
+                && op == "="
+                && let (SqlExpr::Col { name: a, .. }, SqlExpr::Col { name: b, .. }) =
+                    (lhs.as_ref(), rhs.as_ref())
+            {
+                let al = a.to_ascii_lowercase();
+                let bl = b.to_ascii_lowercase();
+                if al != bl {
+                    col_neq_checks
+                        .entry(table_lower.to_string())
+                        .or_default()
+                        .push((al, bl));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn alloy_domain_of_col(
