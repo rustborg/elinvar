@@ -266,6 +266,8 @@ pub struct SqlImport {
     pub enum_values: BTreeMap<(String, String), Vec<String>>,
     /// Refusing `BEFORE UPDATE OF col, ...` triggers (B33).
     pub before_update_of_triggers: Vec<SqlBeforeUpdateOfTrigger>,
+    /// View or named `SELECT` query names imported as Alloy `fun`s (N22).
+    pub views: Vec<String>,
 }
 
 impl std::fmt::Display for SqlImport {
@@ -1077,10 +1079,119 @@ fn collect_select_expr_cols(
     }
 }
 
+#[derive(Clone, Debug)]
+enum SqlViewProj {
+    /// `SELECT *` or `SELECT alias.*`.
+    Star(Option<String>),
+    /// `SELECT e1 [AS a1], e2 [AS a2], ...`.
+    Exprs(Vec<SqlExpr>),
+}
+
+#[derive(Clone, Debug)]
+struct SqlViewSelect {
+    proj: SqlViewProj,
+    from: Vec<SqlFromItem>,
+    filter: Option<Box<SqlExpr>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlSetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Clone, Debug)]
+enum SqlViewQuery {
+    Select(SqlViewSelect),
+    SetOp {
+        op: SqlSetOp,
+        lhs: Box<SqlViewQuery>,
+        rhs: Box<SqlViewQuery>,
+    },
+}
+
+impl SqlViewQuery {
+    fn collect_referenced_tables(&self, out: &mut BTreeSet<String>) {
+        match self {
+            SqlViewQuery::Select(vs) => {
+                let dummy = SqlSelect {
+                    proj: SqlSelectProj::Any,
+                    from: vs.from.clone(),
+                    filter: vs.filter.clone(),
+                    order_by: None,
+                    limit: None,
+                };
+                dummy.collect_referenced_tables(out);
+                if let SqlViewProj::Exprs(es) = &vs.proj {
+                    for e in es {
+                        e.collect_referenced_tables(out);
+                    }
+                }
+            }
+            SqlViewQuery::SetOp { lhs, rhs, .. } => {
+                lhs.collect_referenced_tables(out);
+                rhs.collect_referenced_tables(out);
+            }
+        }
+    }
+
+    fn collect_table_cols(&self, out: &mut BTreeMap<String, BTreeSet<String>>) {
+        match self {
+            SqlViewQuery::Select(vs) => {
+                let dummy = SqlSelect {
+                    proj: SqlSelectProj::Any,
+                    from: vs.from.clone(),
+                    filter: vs.filter.clone(),
+                    order_by: None,
+                    limit: None,
+                };
+                dummy.collect_table_cols(out);
+                if let SqlViewProj::Exprs(es) = &vs.proj {
+                    let mut alias_to_table: BTreeMap<String, String> = BTreeMap::new();
+                    for item in &vs.from {
+                        if let SqlFromSource::Table(table) = &item.source {
+                            let tkey = table.to_ascii_lowercase();
+                            alias_to_table.insert(tkey.clone(), tkey.clone());
+                            if let Some(a) = &item.alias {
+                                alias_to_table.insert(a.to_ascii_lowercase(), tkey);
+                            }
+                        }
+                    }
+                    let default_table = if vs.from.len() == 1 {
+                        match &vs.from[0].source {
+                            SqlFromSource::Table(t) => Some(t.to_ascii_lowercase()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    for e in es {
+                        collect_select_expr_cols(e, default_table.as_deref(), &alias_to_table, out);
+                    }
+                }
+            }
+            SqlViewQuery::SetOp { lhs, rhs, .. } => {
+                lhs.collect_table_cols(out);
+                rhs.collect_table_cols(out);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedView {
+    name: String,
+    query: SqlViewQuery,
+    place: Place,
+    sql: String,
+}
+
 struct ParsedSchema {
     tables: Vec<ParsedTable>,
     unique_indexes: Vec<ParsedUniqueIndex>,
     triggers: Vec<ParsedTrigger>,
+    views: Vec<ParsedView>,
 }
 
 struct Parser<'a> {
@@ -1405,7 +1516,8 @@ impl<'a> Parser<'a> {
         };
         matches!(
             w.to_ascii_uppercase().as_str(),
-            "WHERE"
+            "FROM"
+                | "WHERE"
                 | "JOIN"
                 | "INNER"
                 | "LEFT"
@@ -2502,20 +2614,222 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_view_select(&mut self) -> Option<SqlViewSelect> {
+        let _ = self.eat_kw("DISTINCT") || self.eat_kw("ALL");
+        let proj = if self.eat_sym("*") {
+            SqlViewProj::Star(None)
+        } else if matches!(
+            self.peek(),
+            Some(Spanned {
+                tok: Tok::Word(_),
+                ..
+            })
+        ) && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == ".")
+            && matches!(self.peek_at(2), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "*")
+        {
+            let alias = self.word().ok()?;
+            let _ = self.eat_sym(".");
+            let _ = self.eat_sym("*");
+            SqlViewProj::Star(Some(alias))
+        } else {
+            let mut exprs = Vec::new();
+            loop {
+                let e = self.parse_expr()?;
+                // Optional projection alias (`AS alias` or bare `alias`).
+                let _ = self.parse_alias_opt();
+                exprs.push(e);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            SqlViewProj::Exprs(exprs)
+        };
+
+        if !self.eat_kw("FROM") {
+            return None;
+        }
+        let first_item = self.parse_from_item(None)?;
+        let mut from = vec![first_item];
+        loop {
+            if self.eat_sym(",") {
+                from.push(self.parse_from_item(None)?);
+                continue;
+            }
+            let is_join = self.eat_kw("JOIN")
+                || ((self.eat_kw("INNER") || self.eat_kw("CROSS")) && self.eat_kw("JOIN"));
+            if is_join {
+                let mut item = self.parse_from_item(None)?;
+                if self.eat_kw("ON") {
+                    item.on = Some(self.parse_expr()?);
+                }
+                from.push(item);
+                continue;
+            }
+            break;
+        }
+
+        let filter = if self.eat_kw("WHERE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+
+        // Reject clauses outside set semantics (GROUP BY, HAVING, ORDER BY, LIMIT, LEFT JOIN).
+        if self.is_kw("GROUP")
+            || self.is_kw("HAVING")
+            || self.is_kw("ORDER")
+            || self.is_kw("LIMIT")
+            || self.is_kw("LEFT")
+            || self.is_kw("RIGHT")
+            || self.is_kw("FULL")
+        {
+            return None;
+        }
+
+        Some(SqlViewSelect { proj, from, filter })
+    }
+
+    fn parse_view_query(&mut self) -> Option<SqlViewQuery> {
+        if !self.eat_kw("SELECT") {
+            return None;
+        }
+        let mut lhs = SqlViewQuery::Select(self.parse_view_select()?);
+        loop {
+            let op = if self.eat_kw("UNION") {
+                let _ = self.eat_kw("ALL");
+                SqlSetOp::Union
+            } else if self.eat_kw("INTERSECT") {
+                SqlSetOp::Intersect
+            } else if self.eat_kw("EXCEPT") {
+                SqlSetOp::Except
+            } else {
+                break;
+            };
+            if !self.eat_kw("SELECT") {
+                return None;
+            }
+            let rhs = SqlViewQuery::Select(self.parse_view_select()?);
+            lhs = SqlViewQuery::SetOp {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_view(&mut self, stmt_start: usize) -> Result<ParsedView, SqlSkipped> {
+        let place = self.place_at(stmt_start);
+        if self.eat_kw("IF") {
+            let _ = self.eat_kw("NOT");
+            let _ = self.eat_kw("EXISTS");
+        }
+        let Ok(name) = self.table_name() else {
+            return Err(self.skip_stmt_rest(stmt_start, place, "CREATE VIEW is missing view name"));
+        };
+        if self.is_sym("(") {
+            self.skip_parens();
+        }
+        if !self.eat_kw("AS") {
+            return Err(self.skip_stmt_rest(stmt_start, place, "CREATE VIEW is missing AS SELECT"));
+        }
+        let saved = self.pos;
+        self.reset_furthest();
+        let Some(query) = self.parse_view_query() else {
+            let detail = self.stop_detail(saved);
+            self.pos = saved;
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                &format!("unsupported SELECT query in CREATE VIEW ({detail})"),
+            ));
+        };
+        if self.pos < self.toks.len() && !self.is_sym(";") {
+            let detail = self.stop_detail(saved);
+            self.pos = saved;
+            return Err(self.skip_stmt_rest(
+                stmt_start,
+                place,
+                &format!("unsupported trailing clause in CREATE VIEW ({detail})"),
+            ));
+        }
+        let end_before_semi = self.pos;
+        let _ = self.eat_sym(";");
+        let sql = self.slice_sql(stmt_start, end_before_semi);
+        Ok(ParsedView {
+            name,
+            query,
+            place,
+            sql,
+        })
+    }
+
+    /// Checks whether a `-- name: <ident>` or `-- query: <ident>` comment
+    /// appears immediately before `tok_start` in `self.src` (N22).
+    fn named_query_comment_before(&self, prev_byte_end: usize, tok_start: usize) -> Option<String> {
+        let between = self.src.get(prev_byte_end..tok_start)?;
+        for line in between.lines().rev() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("--") {
+                let rest = rest.trim();
+                let after = rest
+                    .strip_prefix("name:")
+                    .or_else(|| rest.strip_prefix("query:"))
+                    .or_else(|| rest.strip_prefix("NAME:"))
+                    .or_else(|| rest.strip_prefix("QUERY:"));
+                if let Some(a) = after {
+                    let ident: String = a
+                        .trim()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        return Some(ident);
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        None
+    }
+
     fn parse_all(&mut self) -> Result<ParsedSchema, Error> {
         let mut tables = Vec::new();
         let mut unique_indexes = Vec::new();
         let mut triggers = Vec::new();
+        let mut views = Vec::new();
+        let mut prev_byte_end = 0usize;
         while self.pos < self.toks.len() {
             if self.eat_sym(";") {
+                prev_byte_end = self.toks[self.pos - 1].end;
                 continue;
             }
             let stmt_start = self.pos;
             let place = self.place_at(stmt_start);
+            let tok_start = self.toks[stmt_start].start;
             if self.eat_kw("CREATE") {
                 let _ = self.eat_kw("TEMP") || self.eat_kw("TEMPORARY");
                 if self.eat_kw("TABLE") {
                     tables.push(self.parse_table()?);
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+                if self.eat_kw("VIEW") {
+                    match self.parse_view(stmt_start) {
+                        Ok(v) => views.push(v),
+                        Err(s) => self.top_skipped.push(s),
+                    }
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
                     continue;
                 }
                 if self.eat_kw("UNIQUE") && self.eat_kw("INDEX") {
@@ -2523,6 +2837,10 @@ impl<'a> Parser<'a> {
                         Ok(idx) => unique_indexes.push(idx),
                         Err(s) => self.top_skipped.push(s),
                     }
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
                     continue;
                 }
                 if self.eat_kw("INDEX") {
@@ -2533,6 +2851,10 @@ impl<'a> Parser<'a> {
                         sql,
                         reason: "non-unique index holds no constraint".to_string(),
                     });
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
                     continue;
                 }
                 if self.eat_kw("TRIGGER") {
@@ -2551,6 +2873,10 @@ impl<'a> Parser<'a> {
                                 .to_string(),
                         });
                     }
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
                     continue;
                 }
             }
@@ -2560,7 +2886,49 @@ impl<'a> Parser<'a> {
                 }) => w.to_ascii_uppercase(),
                 _ => String::new(),
             };
+            // N22: top-level `-- name: foo` followed by `SELECT ...;` becomes a view `fun`.
+            if first_kw == "SELECT"
+                && let Some(qname) = self.named_query_comment_before(prev_byte_end, tok_start)
+            {
+                let saved = self.pos;
+                self.reset_furthest();
+                if let Some(query) = self.parse_view_query()
+                    && (self.pos >= self.toks.len() || self.is_sym(";"))
+                {
+                    let end_before_semi = self.pos;
+                    let _ = self.eat_sym(";");
+                    let sql = self.slice_sql(stmt_start, end_before_semi);
+                    views.push(ParsedView {
+                        name: qname,
+                        query,
+                        place,
+                        sql,
+                    });
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+                let detail = self.stop_detail(saved);
+                self.pos = saved;
+                let sk = self.skip_stmt_rest(
+                    stmt_start,
+                    place,
+                    &format!("unsupported named SELECT query `{qname}` ({detail})"),
+                );
+                self.top_skipped.push(sk);
+                prev_byte_end = self
+                    .toks
+                    .get(self.pos.saturating_sub(1))
+                    .map_or(prev_byte_end, |t| t.end);
+                continue;
+            }
             self.advance_past_stmt();
+            prev_byte_end = self
+                .toks
+                .get(self.pos.saturating_sub(1))
+                .map_or(prev_byte_end, |t| t.end);
             let sql = self.slice_sql(stmt_start, self.pos);
             if !sql.is_empty() {
                 // B9: non-rule statements (PRAGMA, DROP, transaction wrappers,
@@ -2594,6 +2962,7 @@ impl<'a> Parser<'a> {
             tables,
             unique_indexes,
             triggers,
+            views,
         })
     }
 }
@@ -4859,6 +5228,7 @@ pub fn import_sql_with(
         tables: mut raw_tables,
         unique_indexes: mut raw_indexes,
         triggers: mut raw_triggers,
+        views: mut raw_views,
     } = parser.parse_all().map_err(|e| vec![e])?;
     let mut top_skipped = parser.top_skipped;
     let top_ignored = parser.top_ignored;
@@ -4895,14 +5265,27 @@ pub fn import_sql_with(
                     }
                 }
                 None => {
-                    return Err(vec![
-                        Error::with_fix(
-                            "als.unknown_name",
-                            format!("table `{want}` not found in SQL input"),
-                            "name tables declared by CREATE TABLE in the schema",
-                        )
-                        .at(Place::new(file, 1, 1)),
-                    ]);
+                    // N22: allow naming a view in `--tables` to pull in all its referenced tables.
+                    if let Some(v) = raw_views.iter().find(|v| v.name.eq_ignore_ascii_case(&key)) {
+                        let mut vtables = BTreeSet::new();
+                        v.query.collect_referenced_tables(&mut vtables);
+                        for vt in vtables {
+                            if let Some(&idx) = by_lower.get(&vt)
+                                && keep.insert(idx)
+                            {
+                                queue.push(idx);
+                            }
+                        }
+                    } else {
+                        return Err(vec![
+                            Error::with_fix(
+                                "als.unknown_name",
+                                format!("table `{want}` not found in SQL input"),
+                                "name tables declared by CREATE TABLE (or views declared by CREATE VIEW) in the schema",
+                            )
+                            .at(Place::new(file, 1, 1)),
+                        ]);
+                    }
                 }
             }
         }
@@ -5040,6 +5423,11 @@ pub fn import_sql_with(
             }
         }
         raw_triggers = kept_triggers;
+        raw_views.retain(|v| {
+            let mut vtables = BTreeSet::new();
+            v.query.collect_referenced_tables(&mut vtables);
+            !vtables.is_empty() && vtables.iter().all(|vt| kept_names.contains(vt))
+        });
     }
 
     // W3: when `--only-ruled` is set, drop columns not mentioned in any key,
@@ -5140,6 +5528,9 @@ pub fn import_sql_with(
                     v.collect_cols(src_entry);
                 }
             }
+        }
+        for v in &raw_views {
+            v.query.collect_table_cols(&mut used_cols);
         }
         for t in &mut raw_tables {
             let keep = used_cols
@@ -6026,6 +6417,42 @@ pub fn import_sql_with(
     for p in &temporal_preds {
         let _ = writeln!(out, "{p}\n");
     }
+
+    // N22: emit each parsed `CREATE VIEW` or named `SELECT` query as an Alloy `fun`.
+    let mut imported_views: Vec<String> = Vec::new();
+    for v in &raw_views {
+        match emit_view_query(
+            &v.query,
+            &resolved_tables,
+            &table_by_lower,
+            &table_pks,
+            &ordered_groups,
+            &mut all_int_lits,
+        ) {
+            Ok((col_types, body)) => {
+                let fname = alloc_unique(&v.name, &mut used_top);
+                let ret_ty = if col_types.len() == 1 {
+                    format!("set {}", col_types[0])
+                } else {
+                    format!("set ({})", col_types.join(" -> "))
+                };
+                let _ = writeln!(
+                    out,
+                    "-- SQL view {} (returns {})\nfun {fname}: {ret_ty} {{\n  {body}\n}}\n",
+                    v.name,
+                    col_types.join(" -> ")
+                );
+                imported_views.push(fname);
+            }
+            Err(reason) => {
+                top_skipped.push(SqlSkipped {
+                    place: v.place.clone(),
+                    sql: v.sql.clone(),
+                    reason,
+                });
+            }
+        }
+    }
     for sk in &top_skipped {
         let _ = writeln!(
             out,
@@ -6323,7 +6750,213 @@ pub fn import_sql_with(
         col_defaults,
         enum_values,
         before_update_of_triggers,
+        views: imported_views,
     })
+}
+
+fn alloy_domain_of_col(
+    tables: &[ResolvedTable],
+    ordered: &[OrderedGroup],
+    kind: &ResolvedKind,
+) -> String {
+    match kind {
+        ResolvedKind::Int => "Int".to_string(),
+        ResolvedKind::Bool => "SqlBool".to_string(),
+        ResolvedKind::Ordered(oid) => ordered[*oid].sig_name.clone(),
+        ResolvedKind::Domain { sig_name, .. } | ResolvedKind::Enum { sig_name, .. } => {
+            sig_name.clone()
+        }
+        ResolvedKind::Ref { target_table, .. } => tables[*target_table].row_sig_name.clone(),
+    }
+}
+
+/// Translates a `CREATE VIEW` / named `SELECT` query into `(col_types, alloy_expr)` (N22).
+fn emit_view_query(
+    q: &SqlViewQuery,
+    tables: &[ResolvedTable],
+    table_by_lower: &BTreeMap<String, usize>,
+    table_pks: &[Vec<usize>],
+    ordered: &[OrderedGroup],
+    all_int_lits: &mut Vec<i64>,
+) -> Result<(Vec<String>, String), String> {
+    match q {
+        SqlViewQuery::Select(vs) => {
+            let dummy = SqlSelect {
+                proj: SqlSelectProj::Any,
+                from: vs.from.clone(),
+                filter: vs.filter.clone(),
+                order_by: None,
+                limit: None,
+            };
+            let mut root_ctx = EmitCtx {
+                tables,
+                table_by_lower,
+                ordered,
+                quals: BTreeMap::new(),
+                default: None,
+                derived_cols: BTreeMap::new(),
+                allow_exists: true,
+                sub_counter: 0,
+                int_lits: Vec::new(),
+            };
+            let (decls, mut cond, mut sub_ctx) = root_ctx.build_select_scope(&dummy)?;
+            all_int_lits.extend(root_ctx.int_lits);
+            all_int_lits.append(&mut sub_ctx.int_lits);
+
+            match &vs.proj {
+                SqlViewProj::Star(qual) => {
+                    let binding = match qual {
+                        Some(qname) => sub_ctx
+                            .quals
+                            .get(&qname.to_ascii_lowercase())
+                            .cloned()
+                            .ok_or_else(|| format!("SELECT {qname}.* names unknown table alias"))?,
+                        None => sub_ctx.default.clone().ok_or_else(|| {
+                            "SELECT * in multi-table view must qualify alias.* or list columns"
+                                .to_string()
+                        })?,
+                    };
+                    let t = &tables[binding.table_idx];
+                    let row_var = binding.row_var.as_deref().unwrap_or("q1");
+                    let body = if decls.len() == 1 {
+                        if cond == AlloyF::True {
+                            t.alloy_name.clone()
+                        } else {
+                            format!("{{ {} | {} }}", decls[0], cond.render())
+                        }
+                    } else {
+                        let eq = AlloyF::atom(format!("v0 = {row_var}"), None);
+                        let full = cond.and(eq);
+                        format!(
+                            "{{ v0: {} | some {} | {} }}",
+                            t.row_sig_name,
+                            decls.join(", "),
+                            full.render()
+                        )
+                    };
+                    Ok((vec![t.row_sig_name.clone()], body))
+                }
+                SqlViewProj::Exprs(exprs) => {
+                    let mut col_types = Vec::with_capacity(exprs.len());
+                    let mut proj_vals: Vec<(String, AlloyF)> = Vec::with_capacity(exprs.len());
+                    let mut single_pk_var: Option<String> = None;
+
+                    for e in exprs {
+                        match e {
+                            SqlExpr::Col { qual, name } => {
+                                let cr = sub_ctx.resolve_col(qual, name)?;
+                                let ti = cr.binding.table_idx;
+                                let ci = cr.col_idx;
+                                let t = &tables[ti];
+                                let col = &t.columns[ci];
+                                // Single-column PK projects as the row atom (`T_row`) so it
+                                // matches foreign keys (`Ref -> T_row`) cleanly across UNIONs
+                                // and allows promises to inspect fields directly on view rows.
+                                let is_single_pk =
+                                    table_pks[ti].len() == 1 && table_pks[ti][0] == ci;
+                                if is_single_pk {
+                                    let rv = cr
+                                        .binding
+                                        .row_var
+                                        .clone()
+                                        .unwrap_or_else(|| "q1".to_string());
+                                    if exprs.len() == 1 && decls.len() == 1 {
+                                        single_pk_var = Some(rv.clone());
+                                    }
+                                    col_types.push(t.row_sig_name.clone());
+                                    proj_vals.push((rv, AlloyF::True));
+                                } else {
+                                    let ty = alloy_domain_of_col(tables, ordered, &col.kind);
+                                    let acc = cr.binding.col_access(tables, ci);
+                                    let nn = cr.binding.col_nonnull(tables, ci);
+                                    col_types.push(ty);
+                                    proj_vals.push((acc, nn));
+                                }
+                            }
+                            SqlExpr::Lit(SqlLit::Num(n)) => {
+                                all_int_lits.push(*n);
+                                col_types.push("Int".to_string());
+                                proj_vals.push((format!("Int[{n}]"), AlloyF::True));
+                            }
+                            SqlExpr::Lit(SqlLit::Bool(b)) => {
+                                col_types.push("SqlBool".to_string());
+                                proj_vals.push((
+                                    if *b { "SqlTrue" } else { "SqlFalse" }.to_string(),
+                                    AlloyF::True,
+                                ));
+                            }
+                            _ => {
+                                return Err(
+                                    "view projection supports columns, *, and integer/boolean literals"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(rv) = single_pk_var
+                        && decls.len() == 1
+                        && decls[0].starts_with(&format!("{rv}: "))
+                    {
+                        let tname = decls[0].split(": ").nth(1).unwrap_or("");
+                        let body = if cond == AlloyF::True {
+                            tname.to_string()
+                        } else {
+                            format!("{{ {} | {} }}", decls[0], cond.render())
+                        };
+                        return Ok((col_types, body));
+                    }
+
+                    let mut out_decls = Vec::with_capacity(col_types.len());
+                    for (i, (ty, (val_expr, nn))) in col_types.iter().zip(proj_vals).enumerate() {
+                        let vname = format!("v{i}");
+                        out_decls.push(format!("{vname}: {ty}"));
+                        cond = cond
+                            .and(nn)
+                            .and(AlloyF::atom(format!("{vname} = {val_expr}"), None));
+                    }
+                    let body = format!(
+                        "{{ {} | some {} | {} }}",
+                        out_decls.join(", "),
+                        decls.join(", "),
+                        cond.render()
+                    );
+                    Ok((col_types, body))
+                }
+            }
+        }
+        SqlViewQuery::SetOp { op, lhs, rhs } => {
+            let (ltys, lbody) = emit_view_query(
+                lhs,
+                tables,
+                table_by_lower,
+                table_pks,
+                ordered,
+                all_int_lits,
+            )?;
+            let (rtys, rbody) = emit_view_query(
+                rhs,
+                tables,
+                table_by_lower,
+                table_pks,
+                ordered,
+                all_int_lits,
+            )?;
+            if ltys != rtys {
+                return Err(format!(
+                    "set operation branches return incompatible column types ({} vs {})",
+                    ltys.join(" -> "),
+                    rtys.join(" -> ")
+                ));
+            }
+            let sym = match op {
+                SqlSetOp::Union => "+",
+                SqlSetOp::Intersect => "&",
+                SqlSetOp::Except => "-",
+            };
+            Ok((ltys, format!("({lbody}) {sym} ({rbody})")))
+        }
+    }
 }
 
 fn expr_to_trigger_value(e: &SqlExpr) -> Option<SqlTriggerValue> {
@@ -6611,6 +7244,39 @@ pub fn changed_sql_tables(
             if old_sig.1 != new_sig.1 {
                 needs_referencing = true;
             }
+        }
+    }
+    // N22: if any CREATE VIEW changed, was added, or was removed, include all
+    // tables referenced by that view in the diff slice.
+    let old_views: BTreeMap<String, (&ParsedView, String)> = old_s
+        .views
+        .iter()
+        .map(|v| (v.name.to_ascii_lowercase(), (v, norm(&v.sql))))
+        .collect();
+    let new_views: BTreeMap<String, (&ParsedView, String)> = new_s
+        .views
+        .iter()
+        .map(|v| (v.name.to_ascii_lowercase(), (v, norm(&v.sql))))
+        .collect();
+    let mut view_ref_tables = BTreeSet::new();
+    for (k, (ov, osql)) in &old_views {
+        if new_views.get(k).is_none_or(|(_, nsql)| nsql != osql) {
+            ov.query.collect_referenced_tables(&mut view_ref_tables);
+        }
+    }
+    for (k, (nv, nsql)) in &new_views {
+        if old_views.get(k).is_none_or(|(_, osql)| osql != nsql) {
+            nv.query.collect_referenced_tables(&mut view_ref_tables);
+        }
+    }
+    for vt in view_ref_tables {
+        if let Some(t) = new_s
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&vt))
+            && !changed.iter().any(|c| c.eq_ignore_ascii_case(&t.name))
+        {
+            changed.push(t.name.clone());
         }
     }
     Ok(Some((changed, needs_referencing)))

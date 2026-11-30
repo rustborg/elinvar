@@ -237,6 +237,11 @@ pub const IMPORT_SCHEMA: &str = r##"{
       "properties": {
         "elinvar": { "const": 1 },
         "tables": { "type": "array", "items": { "type": "string" } },
+        "views": {
+          "description": "SQL views and named SELECT queries imported as Alloy functions",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "skipped": {
           "description": "constraint-bearing SQL rules not carried into the model",
           "type": "array",

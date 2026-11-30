@@ -2868,3 +2868,137 @@ fn parser_limits_scope_cap_run_all_dedup_eval_int_and_guide_examples_b34_b35_b37
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_views_and_named_queries_as_functions_and_diff_of_n22() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n22_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Old schema: closed account still heard through an active share!
+    let old_sql = dir.join("old.sql");
+    std::fs::write(
+        &old_sql,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, closed INTEGER NOT NULL CHECK (closed IN (0, 1)));\n\
+         CREATE TABLE shares (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), active INTEGER NOT NULL CHECK (active IN (0, 1)));\n\
+         CREATE VIEW who_can_open AS\n\
+           SELECT id FROM accounts WHERE closed = 0\n\
+           UNION\n\
+           SELECT account_id FROM shares WHERE active = 1;\n\
+         -- name: active_pairs\n\
+         SELECT a.id, s.id FROM accounts a JOIN shares s ON s.account_id = a.id WHERE s.active = 1;\n",
+    )
+    .unwrap();
+
+    // New schema: fixes the bug by filtering out closed accounts in the share branch too!
+    let new_sql = dir.join("new.sql");
+    std::fs::write(
+        &new_sql,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, closed INTEGER NOT NULL CHECK (closed IN (0, 1)));\n\
+         CREATE TABLE shares (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), active INTEGER NOT NULL CHECK (active IN (0, 1)));\n\
+         CREATE VIEW who_can_open AS\n\
+           SELECT id FROM accounts WHERE closed = 0\n\
+           UNION\n\
+           SELECT s.account_id FROM shares s JOIN accounts a ON a.id = s.account_id WHERE s.active = 1 AND a.closed = 0;\n\
+         -- name: active_pairs\n\
+         SELECT a.id, s.id FROM accounts a JOIN shares s ON s.account_id = a.id WHERE s.active = 1;\n",
+    )
+    .unwrap();
+
+    // 1. `import --json` lists both `who_can_open` and `active_pairs` in `views` and generates valid Alloy.
+    let (ic, imp_out) = elinvar(&["import", old_sql.to_str().unwrap(), "--json"]);
+    assert_eq!(ic, 0, "N22 import failed: {imp_out}");
+    let iv: Value = serde_json::from_str(&imp_out).unwrap();
+    let views = iv["views"].as_array().unwrap();
+    assert_eq!(
+        views,
+        &[
+            serde_json::json!("who_can_open"),
+            serde_json::json!("active_pairs")
+        ],
+        "{imp_out}"
+    );
+    let model_text = iv["model"].as_str().unwrap();
+    assert!(model_text.contains("fun who_can_open:"), "{model_text}");
+    assert!(model_text.contains("fun active_pairs:"), "{model_text}");
+
+    // 2. Checking a promise against the imported view finds the closed-account bug on old,
+    //    and holds on new!
+    let old_als = dir.join("old_check.als");
+    std::fs::write(
+        &old_als,
+        format!(
+            "{model_text}\nassert NoClosedCanOpen {{ all a: who_can_open | int[a.closed] = 0 }}\ncheck NoClosedCanOpen for 3\n"
+        ),
+    )
+    .unwrap();
+    let (cc, chk_out) = elinvar(&[
+        "check",
+        old_als.to_str().unwrap(),
+        "NoClosedCanOpen",
+        "--json",
+    ]);
+    assert_eq!(cc, 1, "N22 old view should have counterexample: {chk_out}");
+    let cv: Value = serde_json::from_str(&chk_out).unwrap();
+    assert_eq!(cv["verdict"], "counterexample", "{chk_out}");
+
+    let (ic2, imp_new) = elinvar(&["import", new_sql.to_str().unwrap(), "--json"]);
+    assert_eq!(ic2, 0, "{imp_new}");
+    let iv2: Value = serde_json::from_str(&imp_new).unwrap();
+    let new_als = dir.join("new_check.als");
+    std::fs::write(
+        &new_als,
+        format!(
+            "{}\nassert NoClosedCanOpen {{ all a: who_can_open | int[a.closed] = 0 }}\ncheck NoClosedCanOpen for 3\n",
+            iv2["model"].as_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let (cc2, chk_out2) = elinvar(&[
+        "check",
+        new_als.to_str().unwrap(),
+        "NoClosedCanOpen",
+        "--json",
+    ]);
+    assert_eq!(cc2, 0, "N22 new view should hold: {chk_out2}");
+
+    // 3. `diff --of who_can_open old.sql new.sql` reports `tightened`!
+    let (dc, diff_out) = elinvar(&[
+        "diff",
+        old_sql.to_str().unwrap(),
+        new_sql.to_str().unwrap(),
+        "--of",
+        "who_can_open",
+        "--json",
+    ]);
+    assert_eq!(
+        dc, 1,
+        "N22 diff --of who_can_open should detect tightening: {diff_out}"
+    );
+    let dv: Value = serde_json::from_str(&diff_out).unwrap();
+    assert_eq!(dv["verdict"], "tightened", "{diff_out}");
+
+    // 4. `diff --of active_pairs old.sql new.sql` reports `equivalent`!
+    let (dc2, diff_eq) = elinvar(&[
+        "diff",
+        old_sql.to_str().unwrap(),
+        new_sql.to_str().unwrap(),
+        "--of",
+        "active_pairs",
+        "--json",
+    ]);
+    assert_eq!(
+        dc2, 0,
+        "N22 unchanged named query should be equivalent: {diff_eq}"
+    );
+    let dv2: Value = serde_json::from_str(&diff_eq).unwrap();
+    assert_eq!(dv2["verdict"], "equivalent", "{diff_eq}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3643,7 +3643,8 @@ pub fn diff_with_options(
 }
 
 /// `diff --of FUN`: compares the tuples returned by one function/query between
-/// two models sharing the same signatures and fields (W10).
+/// two models sharing the same signatures and fields (W10, N22). Supports both
+/// `.als` models and `.sql` schemas with `CREATE VIEW` / named `SELECT` queries.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_of_with_modules(
     old_file: &str,
@@ -3655,30 +3656,76 @@ pub fn diff_of_with_modules(
     fun_name: &str,
     over: Overrides,
 ) -> Output {
-    let read_side = |file: &str, text: &str, local: bool| {
-        if local {
-            let loader = |module: &str| {
-                std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok()
-            };
-            elinvar_als::read_with_function_loader(file, text, fun_name, &loader)
-                .map_err(|e| error_output("diff", e))
-        } else {
-            elinvar_als::read_with_function(file, text, fun_name)
-                .map_err(|e| error_output("diff", e))
+    let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
+    let mut sample_values = std::collections::BTreeMap::new();
+    let (old_model, old_expr, new_model, new_expr) = if sql_mode {
+        // N22: import both SQL schemas (with triggers when present) and extract
+        // the view/query function `fun_name` from each side.
+        let temporal = sql_has_triggers(old_text) || sql_has_triggers(new_text);
+        let imp_opts = elinvar_als::SqlImportOptions::new()
+            .temporal(temporal)
+            .from_empty(temporal);
+        let old_imp = match elinvar_als::import_sql_with(old_file, old_text, &imp_opts) {
+            Ok(i) => i,
+            Err(e) => return error_output("diff", e),
+        };
+        let new_imp = match elinvar_als::import_sql_with(new_file, new_text, &imp_opts) {
+            Ok(i) => i,
+            Err(e) => return error_output("diff", e),
+        };
+        sample_values = old_imp.sample_values;
+        for (k, v) in new_imp.sample_values {
+            sample_values.entry(k).or_insert(v);
         }
-    };
-    let (old_model, old_expr) = match read_side(old_file, old_text, old_local) {
-        Ok(pair) => pair,
-        Err(out) => return out,
-    };
-    let (new_model, new_expr) = match read_side(new_file, new_text, new_local) {
-        Ok(pair) => pair,
-        Err(out) => return out,
+        let (om, oe) = match elinvar_als::read_with_function(old_file, &old_imp.model, fun_name) {
+            Ok(pair) => pair,
+            Err(e) => return error_output("diff", e),
+        };
+        let (nm, ne) = match elinvar_als::read_with_function(new_file, &new_imp.model, fun_name) {
+            Ok(pair) => pair,
+            Err(e) => return error_output("diff", e),
+        };
+        (om, oe, nm, ne)
+    } else {
+        let read_side = |file: &str, text: &str, local: bool| {
+            if local {
+                let loader = |module: &str| {
+                    std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok()
+                };
+                elinvar_als::read_with_function_loader(file, text, fun_name, &loader)
+                    .map_err(|e| error_output("diff", e))
+            } else {
+                elinvar_als::read_with_function(file, text, fun_name)
+                    .map_err(|e| error_output("diff", e))
+            }
+        };
+        let (om, oe) = match read_side(old_file, old_text, old_local) {
+            Ok(pair) => pair,
+            Err(out) => return out,
+        };
+        let (nm, ne) = match read_side(new_file, new_text, new_local) {
+            Ok(pair) => pair,
+            Err(out) => return out,
+        };
+        (om, oe, nm, ne)
     };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
     if let Some(n) = over.steps {
         opts = opts.steps(n);
+    } else if sql_mode
+        && (old_model
+            .model
+            .relations()
+            .iter()
+            .any(Relation::is_changing)
+            || new_model
+                .model
+                .relations()
+                .iter()
+                .any(Relation::is_changing))
+    {
+        opts = opts.steps(4);
     }
     if let Some(b) = over.budget {
         opts = opts.budget(Budget::conflicts(b));
@@ -3715,12 +3762,23 @@ pub fn diff_of_with_modules(
             Some(_) | None => 3,
         }
     };
-    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
-    Output {
-        json,
-        text: report.story,
-        status,
+    let mut text = report.story.clone();
+    if sql_mode && report.errors.is_empty() {
+        if let Some(r) = &report.only_in_old
+            && let Ok(sql_out) = render_report_sql_with_values(r, None, &sample_values)
+        {
+            text.push_str("\n-- SQL database where old query returns an extra tuple:\n");
+            text.push_str(&sql_out);
+        }
+        if let Some(r) = &report.only_in_new
+            && let Ok(sql_out) = render_report_sql_with_values(r, None, &sample_values)
+        {
+            text.push_str("\n-- SQL database where new query returns an extra tuple:\n");
+            text.push_str(&sql_out);
+        }
     }
+    let json = serde_json::to_value(&report).unwrap_or(Value::Null);
+    Output { json, text, status }
 }
 
 /// `diff --of FUN` on inline model text (MCP), without reading local modules.
@@ -3822,18 +3880,22 @@ pub fn import_sql_with(
                     note_parts.join("; ")
                 ))
             };
+            let mut json = json!({
+                "elinvar": 1,
+                "tables": imp.tables,
+                "skipped": skipped_json,
+                "ignored": ignored_json,
+                "outside_referencing_tables": imp.outside_referencing_tables,
+                "dropped_triggers": imp.dropped_triggers,
+                "sample_values": imp.sample_values,
+                "model": imp.model,
+            });
+            if !imp.views.is_empty() {
+                json["views"] = json!(imp.views);
+            }
             (
                 Output {
-                    json: json!({
-                        "elinvar": 1,
-                        "tables": imp.tables,
-                        "skipped": skipped_json,
-                        "ignored": ignored_json,
-                        "outside_referencing_tables": imp.outside_referencing_tables,
-                        "dropped_triggers": imp.dropped_triggers,
-                        "sample_values": imp.sample_values,
-                        "model": imp.model,
-                    }),
+                    json,
                     text: imp.model,
                     status: 0,
                 },
