@@ -4668,3 +4668,198 @@ fn accepts_fuzz_and_audit_preserve_ordered_values_and_real_dates_b47_b48() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_strftime_looked_up_shift_and_time_ord_n30_w24() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n30_w24_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact N30 guard-47 pattern: shift looked up from `ages` with `ifnull(..., 18)`.
+    let schema = dir.join("consent.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE ages (country TEXT PRIMARY KEY, age INTEGER NOT NULL);\n\
+         CREATE TABLE person (id INTEGER PRIMARY KEY, country TEXT NOT NULL, born TEXT NOT NULL);\n\
+         CREATE TABLE visit (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES person(id),\n\
+           at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER visit_age BEFORE INSERT ON visit\n\
+         WHEN EXISTS (\n\
+           SELECT 1 FROM person p\n\
+           WHERE p.id = NEW.person_id\n\
+             AND strftime('%Y-%m', NEW.at, 'unixepoch') <= strftime(\n\
+               '%Y-%m',\n\
+               p.born || '-01',\n\
+               '+' || ifnull((SELECT c.age FROM ages c WHERE c.country = p.country), 18) || ' years'\n\
+             )\n\
+         )\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n",
+    )
+    .unwrap();
+
+    // 1. Strict temporal import reads guard 47 with zero skipped rules.
+    let (ic, i_out) = elinvar(&[
+        "import",
+        schema.to_str().unwrap(),
+        "--temporal",
+        "--from-empty",
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(ic, 0, "N30 looked-up shift strict import failed: {i_out}");
+    let iv: Value = serde_json::from_str(&i_out).unwrap();
+    assert_eq!(iv["skipped"].as_array().unwrap().len(), 0, "{i_out}");
+    let model = iv["model"].as_str().unwrap();
+    assert!(
+        model.contains("add_Int") && model.contains("add_pos"),
+        "expected both add_Int (table lookup) and add_pos (fallback 18):\n{model}"
+    );
+
+    // 2. `--tables visit` automatically pulls in `person` AND `ages` from inside `strftime`'s shift.
+    let (sc, s_out) = elinvar(&[
+        "import",
+        schema.to_str().unwrap(),
+        "--temporal",
+        "--tables",
+        "visit",
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(
+        sc, 0,
+        "N30 --tables visit must pull in ages automatically: {s_out}"
+    );
+    let sv: Value = serde_json::from_str(&s_out).unwrap();
+    assert!(
+        sv["model"].as_str().unwrap().contains("var sig ages"),
+        "{s_out}"
+    );
+
+    // 3. Generated model is satisfiable (`run` finds an instance).
+    let (rc, r_out) = elinvar(&[
+        "run",
+        schema.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(rc, 0, "N30 looked-up shift run failed: {r_out}");
+    let rv: Value = serde_json::from_str(&r_out).unwrap();
+    assert_eq!(rv["verdict"], "found", "{r_out}");
+
+    // 4. `accepts` evaluates BOTH the looked-up country age (DE -> 16) and fallback (ZZ -> 18) accurately!
+    // Born 2005-01, visit at 2022-06 (unix 1654041600): age 17.
+    // For DE (age 16): 2022-06 > 2021-01 -> ALLOWED.
+    let de_ok = dir.join("de_ok.sql");
+    std::fs::write(
+        &de_ok,
+        "INSERT INTO ages (country, age) VALUES ('DE', 16);\n\
+         INSERT INTO person (id, country, born) VALUES (1, 'DE', '2005-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1654041600);\n",
+    )
+    .unwrap();
+    let (ac1, a_out1) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        de_ok.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac1, 0, "17yo in DE (limit 16) must be ALLOWED: {a_out1}");
+
+    // For DE (age 16), born 2007-01, visit 2022-06: 2022-06 <= 2023-01 -> REFUSED.
+    let de_bad = dir.join("de_bad.sql");
+    std::fs::write(
+        &de_bad,
+        "INSERT INTO ages (country, age) VALUES ('DE', 16);\n\
+         INSERT INTO person (id, country, born) VALUES (1, 'DE', '2007-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1654041600);\n",
+    )
+    .unwrap();
+    let (ac2, a_out2) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        de_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac2, 1, "15yo in DE (limit 16) must be REFUSED: {a_out2}");
+
+    // For ZZ (not in `ages`, fallback 18), born 2005-01, visit 2022-06: 2022-06 <= 2023-01 -> REFUSED.
+    let zz_bad = dir.join("zz_bad.sql");
+    std::fs::write(
+        &zz_bad,
+        "INSERT INTO ages (country, age) VALUES ('DE', 16);\n\
+         INSERT INTO person (id, country, born) VALUES (1, 'ZZ', '2005-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1654041600);\n",
+    )
+    .unwrap();
+    let (ac3, a_out3) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        zz_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac3, 1, "17yo in ZZ (fallback 18) must be REFUSED: {a_out3}");
+
+    // For ZZ (fallback 18), born 2000-01, visit 2022-06: 2022-06 > 2018-01 -> ALLOWED.
+    let zz_ok = dir.join("zz_ok.sql");
+    std::fs::write(
+        &zz_ok,
+        "INSERT INTO ages (country, age) VALUES ('DE', 16);\n\
+         INSERT INTO person (id, country, born) VALUES (1, 'ZZ', '2000-01');\n\
+         INSERT INTO visit (id, person_id, at) VALUES (1, 1, 1654041600);\n",
+    )
+    .unwrap();
+    let (ac4, a_out4) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        zz_ok.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ac4, 0, "22yo in ZZ (fallback 18) must be ALLOWED: {a_out4}");
+
+    // 5. W24: shared multi-column ordered time group is named `time_ord`, not the first column's name.
+    let shared_sql = dir.join("shared_time.sql");
+    std::fs::write(
+        &shared_sql,
+        "CREATE TABLE follow (id INTEGER PRIMARY KEY, guardian_since INTEGER NOT NULL);\n\
+         CREATE TABLE share (\n\
+           id INTEGER PRIMARY KEY,\n\
+           follow_id INTEGER NOT NULL REFERENCES follow(id),\n\
+           created_at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER share_after BEFORE INSERT ON share\n\
+         WHEN EXISTS (SELECT 1 FROM follow f WHERE f.id = NEW.follow_id AND f.guardian_since > NEW.created_at)\n\
+         BEGIN SELECT RAISE(ABORT, 'too early'); END;\n",
+    )
+    .unwrap();
+    let (wc, w_out) = elinvar(&[
+        "import",
+        shared_sql.to_str().unwrap(),
+        "--temporal",
+        "--json",
+    ]);
+    assert_eq!(wc, 0, "W24 import failed: {w_out}");
+    let wv: Value = serde_json::from_str(&w_out).unwrap();
+    let wmodel = wv["model"].as_str().unwrap();
+    assert!(
+        wmodel.contains("sig time_ord {}") && wmodel.contains("open util/ordering[time_ord]"),
+        "W24 expected plain `time_ord` for shared time order:\n{wmodel}"
+    );
+    assert!(
+        !wmodel.contains("follow_guardian_since_ord"),
+        "W24 should not leak arbitrary first column name:\n{wmodel}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

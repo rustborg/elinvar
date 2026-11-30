@@ -698,6 +698,8 @@ fn evaluate_dump_on_model(
             || rname.ends_with("_val")
             || rname.ends_with("_row")
             || rname.ends_with("_ord")
+            || rname.starts_with("time_ord_")
+            || rname.starts_with("date_ord_")
     };
 
     // Pass 1: record every atom belonging to a parent container sig (`SqlBool`, `*_enum`, `*_val`, `*_row`, `*_ord`).
@@ -867,7 +869,7 @@ fn evaluate_dump_on_model(
     // 3. Distinct ordered values & domain values & integers from the dump.
     let mut ordered_vals: BTreeMap<String, BTreeSet<DumpVal>> = BTreeMap::new();
     let mut domain_vals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut int_vals: BTreeSet<i64> = (-16..=64).collect();
+    let mut int_vals: BTreeSet<i64> = BTreeSet::from([0]);
 
     for rel in &relations {
         if !rel.is_changing() || rel.arity() != 2 {

@@ -1037,6 +1037,12 @@ impl SqlExpr {
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_qualified_new_old(out);
             }
+            SqlExpr::Strftime { base, shift, .. } => {
+                base.collect_qualified_new_old(out);
+                if let Some(sh) = shift {
+                    sh.collect_qualified_new_old(out);
+                }
+            }
             _ => {}
         }
     }
@@ -1078,6 +1084,12 @@ impl SqlExpr {
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_table_cols(out);
+            }
+            SqlExpr::Strftime { base, shift, .. } => {
+                base.collect_exists_table_cols(out);
+                if let Some(sh) = shift {
+                    sh.collect_exists_table_cols(out);
+                }
             }
             _ => {}
         }
@@ -1124,6 +1136,12 @@ impl SqlExpr {
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_referenced_tables(out);
             }
+            SqlExpr::Strftime { base, shift, .. } => {
+                base.collect_referenced_tables(out);
+                if let Some(sh) = shift {
+                    sh.collect_referenced_tables(out);
+                }
+            }
             _ => {}
         }
     }
@@ -1163,6 +1181,15 @@ fn collect_select_expr_cols(
             }
             if let Some(e) = else_expr {
                 collect_select_expr_cols(e, default_table, alias_to_table, out);
+            }
+        }
+        SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+            sel.collect_table_cols(out);
+        }
+        SqlExpr::Strftime { base, shift, .. } => {
+            collect_select_expr_cols(base, default_table, alias_to_table, out);
+            if let Some(sh) = shift {
+                collect_select_expr_cols(sh, default_table, alias_to_table, out);
             }
         }
         SqlExpr::Col { qual: None, name } => {
@@ -4621,6 +4648,20 @@ impl<'a> EmitCtx<'a> {
         Ok(ResolvedColRef { binding, col_idx })
     }
 
+    fn merge_sub_ctx(&mut self, sub: &EmitCtx<'_>) {
+        self.sub_counter = self.sub_counter.max(sub.sub_counter);
+        self.int_lits.extend(sub.int_lits.iter().copied());
+        if self.date_format.is_none() {
+            self.date_format = sub.date_format.clone();
+        }
+        self.date_maps.extend(sub.date_maps.iter().cloned());
+        for (k, v) in &sub.date_shifts {
+            self.date_shifts
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
+
     fn note_int(&mut self, n: i64) -> Result<(), String> {
         // LOGIC.md 16.1 / MODEL_CODES: max bitwidth is 16 (-32768..32767).
         if !(-32768..=32767).contains(&n) {
@@ -4680,6 +4721,15 @@ impl<'a> EmitCtx<'a> {
                     }
                     SqlExpr::Lit(SqlLit::Null) => AlloyF::True,
                     SqlExpr::Lit(_) | SqlExpr::Param(_) => AlloyF::False,
+                    SqlExpr::Strftime { base, shift, .. } => {
+                        let base_null = self.emit_tv(&SqlExpr::IsNull(base.clone(), true))?.t;
+                        if let Some(sh) = shift {
+                            let sh_null = self.emit_tv(&SqlExpr::IsNull(sh.clone(), true))?.t;
+                            base_null.or(sh_null)
+                        } else {
+                            base_null
+                        }
+                    }
                     other if other.is_boolean_expr() => {
                         let tv = self.emit_tv(other)?;
                         tv.t.not().and(tv.f.not())
@@ -4905,8 +4955,7 @@ impl<'a> EmitCtx<'a> {
                 let proj_null = sub_ctx
                     .emit_tv(&SqlExpr::IsNull(proj_expr.clone(), true))?
                     .t;
-                self.sub_counter = sub_ctx.sub_counter;
-                self.int_lits.extend(sub_ctx.int_lits);
+                self.merge_sub_ctx(&sub_ctx);
                 let decl_str = decls.join(", ");
                 let empty_sub = AlloyF::atom(
                     format!("(no {decl_str} | {})", match_cond.render()),
@@ -5001,6 +5050,126 @@ impl<'a> EmitCtx<'a> {
                         ))
                     });
                 }
+                // N30: evaluate looked-up / conditional shift or base expressions
+                // inside `strftime(...)` via CPS (`ifnull`, scalar subquery, `CASE`).
+                if let SqlExpr::Strftime {
+                    format,
+                    base,
+                    unixepoch,
+                    shift,
+                    shift_unit,
+                } = a.as_ref()
+                {
+                    if self.is_complex_value(base) {
+                        let fmt_c = format.clone();
+                        let unix = *unixepoch;
+                        let sh_c = shift.clone();
+                        let unit_c = shift_unit.clone();
+                        let op_c = op.clone();
+                        let b_c = b.clone();
+                        return self.emit_with_value(base, &mut |ctx, base_val| {
+                            if matches!(base_val, SqlExpr::Lit(SqlLit::Null)) {
+                                return Ok(Tv {
+                                    t: AlloyF::False,
+                                    f: AlloyF::False,
+                                });
+                            }
+                            let new_a = SqlExpr::Strftime {
+                                format: fmt_c.clone(),
+                                base: Box::new(base_val.clone()),
+                                unixepoch: unix,
+                                shift: sh_c.clone(),
+                                shift_unit: unit_c.clone(),
+                            };
+                            ctx.emit_tv(&SqlExpr::Cmp(Box::new(new_a), op_c.clone(), b_c.clone()))
+                        });
+                    }
+                    if let Some(sh) = shift
+                        && self.is_complex_value(sh)
+                    {
+                        let fmt_c = format.clone();
+                        let base_c = base.clone();
+                        let unix = *unixepoch;
+                        let unit_c = shift_unit.clone();
+                        let op_c = op.clone();
+                        let b_c = b.clone();
+                        return self.emit_with_value(sh, &mut |ctx, sh_val| {
+                            if matches!(sh_val, SqlExpr::Lit(SqlLit::Null)) {
+                                return Ok(Tv {
+                                    t: AlloyF::False,
+                                    f: AlloyF::False,
+                                });
+                            }
+                            let new_a = SqlExpr::Strftime {
+                                format: fmt_c.clone(),
+                                base: base_c.clone(),
+                                unixepoch: unix,
+                                shift: Some(Box::new(sh_val.clone())),
+                                shift_unit: unit_c.clone(),
+                            };
+                            ctx.emit_tv(&SqlExpr::Cmp(Box::new(new_a), op_c.clone(), b_c.clone()))
+                        });
+                    }
+                }
+                if let SqlExpr::Strftime {
+                    format,
+                    base,
+                    unixepoch,
+                    shift,
+                    shift_unit,
+                } = b.as_ref()
+                {
+                    if self.is_complex_value(base) {
+                        let fmt_c = format.clone();
+                        let unix = *unixepoch;
+                        let sh_c = shift.clone();
+                        let unit_c = shift_unit.clone();
+                        let a_c = a.clone();
+                        let op_c = op.clone();
+                        return self.emit_with_value(base, &mut |ctx, base_val| {
+                            if matches!(base_val, SqlExpr::Lit(SqlLit::Null)) {
+                                return Ok(Tv {
+                                    t: AlloyF::False,
+                                    f: AlloyF::False,
+                                });
+                            }
+                            let new_b = SqlExpr::Strftime {
+                                format: fmt_c.clone(),
+                                base: Box::new(base_val.clone()),
+                                unixepoch: unix,
+                                shift: sh_c.clone(),
+                                shift_unit: unit_c.clone(),
+                            };
+                            ctx.emit_tv(&SqlExpr::Cmp(a_c.clone(), op_c.clone(), Box::new(new_b)))
+                        });
+                    }
+                    if let Some(sh) = shift
+                        && self.is_complex_value(sh)
+                    {
+                        let fmt_c = format.clone();
+                        let base_c = base.clone();
+                        let unix = *unixepoch;
+                        let unit_c = shift_unit.clone();
+                        let a_c = a.clone();
+                        let op_c = op.clone();
+                        return self.emit_with_value(sh, &mut |ctx, sh_val| {
+                            if matches!(sh_val, SqlExpr::Lit(SqlLit::Null)) {
+                                return Ok(Tv {
+                                    t: AlloyF::False,
+                                    f: AlloyF::False,
+                                });
+                            }
+                            let new_b = SqlExpr::Strftime {
+                                format: fmt_c.clone(),
+                                base: base_c.clone(),
+                                unixepoch: unix,
+                                shift: Some(Box::new(sh_val.clone())),
+                                shift_unit: unit_c.clone(),
+                            };
+                            ctx.emit_tv(&SqlExpr::Cmp(a_c.clone(), op_c.clone(), Box::new(new_b)))
+                        });
+                    }
+                }
                 if matches!(a.as_ref(), SqlExpr::Lit(SqlLit::Null))
                     || matches!(b.as_ref(), SqlExpr::Lit(SqlLit::Null))
                 {
@@ -5037,8 +5206,7 @@ impl<'a> EmitCtx<'a> {
                     return Err("EXISTS subqueries are only supported in triggers".to_string());
                 }
                 let (decls, body, sub_ctx) = self.build_select_scope(sel)?;
-                self.sub_counter = sub_ctx.sub_counter;
-                self.int_lits.extend(sub_ctx.int_lits);
+                self.merge_sub_ctx(&sub_ctx);
                 let decl_str = decls.join(", ");
                 let (pos, neg) = if decls.len() == 1 && body == AlloyF::True {
                     let tname = decls[0].split(": ").nth(1).unwrap_or("");
@@ -5370,8 +5538,7 @@ impl<'a> EmitCtx<'a> {
                     let (eff2, kind2) = sub2.effective_col_expr(&cr2, &acc2);
                     let cmp_op = if desc { ">" } else { "<" };
                     let (better_t, _) = sub2.compare_typed(&eff2, &kind2, cmp_op, &eff1, &kind1)?;
-                    sub1.sub_counter = sub2.sub_counter;
-                    sub1.int_lits.extend(sub2.int_lits);
+                    sub1.merge_sub_ctx(&sub2);
 
                     let better_body = match2.and(nn2).and(better_t);
                     let decl2_str = decls2.join(", ");
@@ -5383,8 +5550,7 @@ impl<'a> EmitCtx<'a> {
                 }
 
                 let inner_tv = cont(&mut sub1, &proj_expr)?;
-                self.sub_counter = sub1.sub_counter;
-                self.int_lits.extend(sub1.int_lits);
+                self.merge_sub_ctx(&sub1);
 
                 let null_tv = cont(self, &SqlExpr::Lit(SqlLit::Null))?;
                 let decl1_str = decls1.join(", ");
@@ -5849,9 +6015,29 @@ impl<'a> EmitCtx<'a> {
                             nn = nn.and(sh_nn);
                             cur = format!("({sh_expr}).(({cur}).(SqlDateFn.add_{sh_sig}))");
                         }
+                        SqlExpr::Param(pname) => {
+                            let (pvar, pkind) = self
+                                .params
+                                .get(&pname.to_ascii_lowercase())
+                                .cloned()
+                                .ok_or_else(|| format!("untyped query parameter `:{pname}`"))?;
+                            let sh_sig = match pkind {
+                                ParamKind::Int => "Int".to_string(),
+                                ParamKind::Ordered(gid) => self.ordered[gid].sig_name.clone(),
+                                _ => {
+                                    return Err(format!(
+                                        "strftime date shift parameter `:{pname}` must be an integer or ordered type"
+                                    ));
+                                }
+                            };
+                            self.date_shifts
+                                .entry(sh_sig.clone())
+                                .or_insert((None, unit.clone()));
+                            cur = format!("({pvar}).(({cur}).(SqlDateFn.add_{sh_sig}))");
+                        }
                         _ => {
                             return Err(
-                                "strftime date shift must be a constant or column".to_string()
+                                "strftime date shift must be a constant, column, parameter, or lookup expression".to_string()
                             );
                         }
                     }
@@ -7491,14 +7677,22 @@ pub fn import_sql_with(
         let any_int_lit = members.iter().any(|k| has_int_lit.contains(k));
         if all_ord_eligible && any_ord_cmp && !any_int_lit {
             let (rti, rci) = *root;
-            let sig_name = alloc_unique(
-                &format!(
+            // W24: name shared multi-column ordered groups plainly (`time_ord` / `date_ord`)
+            // instead of whichever arbitrary column happened to be the union-find root.
+            let base_name = if members.len() > 1 {
+                if members.iter().any(|m| date_cols.contains(m)) {
+                    "date_ord".to_string()
+                } else {
+                    "time_ord".to_string()
+                }
+            } else {
+                format!(
                     "{}_{}_ord",
                     table_alloy_names[rti],
                     sanitize_ident(&raw_tables[rti].columns[rci].name)
-                ),
-                &mut used_top,
-            );
+                )
+            };
+            let sig_name = alloc_unique(&base_name, &mut used_top);
             let alias = alloc_unique(&format!("ord_{sig_name}"), &mut used_top);
             let gid = ordered_groups.len();
             ordered_groups.push(OrderedGroup { sig_name, alias });

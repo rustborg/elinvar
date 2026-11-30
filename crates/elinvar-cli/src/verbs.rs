@@ -1764,19 +1764,6 @@ enum DmlSetExpr {
 }
 
 impl DmlSetExpr {
-    fn collect_int_deltas(&self, max_delta: &mut i64) {
-        match self {
-            DmlSetExpr::Lit(DmlVal::Int(n)) => {
-                *max_delta = (*max_delta).saturating_add(n.saturating_abs());
-            }
-            DmlSetExpr::Add(a, b) | DmlSetExpr::Sub(a, b) | DmlSetExpr::Mul(a, b) => {
-                a.collect_int_deltas(max_delta);
-                b.collect_int_deltas(max_delta);
-            }
-            _ => {}
-        }
-    }
-
     fn eval(
         &self,
         row: &std::collections::BTreeMap<String, DmlVal>,
@@ -2974,72 +2961,29 @@ fn evaluate_sql_script(
 
     let mut parsed_stmts: Vec<ParsedDml> = Vec::with_capacity(stmts.len());
     let mut inserts_per_table: BTreeMap<String, usize> = BTreeMap::new();
-    let mut max_int_seen: i64 = 0;
-    let mut min_int_seen: i64 = 0;
-    let mut arith_delta: i64 = 0;
-    let mut note_val = |v: &DmlVal| {
-        if let DmlVal::Int(n) = v {
-            max_int_seen = max_int_seen.max(*n);
-            min_int_seen = min_int_seen.min(*n);
-        }
-    };
-    for def in meta.col_defaults.values() {
-        if let elinvar_als::SqlDefault::Int(n) = def {
-            note_val(&DmlVal::Int(*n));
-        }
-    }
     for dstmt in &stmts {
         let p = parse_dml_stmt(dstmt).map_err(SqlScriptEvalError::Parse)?;
         let (src_table, ev) = match &p {
-            ParsedDml::Insert { table, vals, .. } => {
+            ParsedDml::Insert { table, .. } => {
                 *inserts_per_table.entry(table.clone()).or_insert(0) += 1;
-                for v in vals {
-                    note_val(v);
-                }
                 (table.as_str(), elinvar_als::SqlTriggerEvent::Insert)
             }
-            ParsedDml::Update {
-                table,
-                assigns,
-                filters,
-                ..
-            } => {
-                for (_, expr) in assigns {
-                    match expr {
-                        DmlSetExpr::Lit(v) => note_val(v),
-                        other => other.collect_int_deltas(&mut arith_delta),
-                    }
-                }
-                for (_, v) in filters {
-                    note_val(v);
-                }
+            ParsedDml::Update { table, .. } => {
                 (table.as_str(), elinvar_als::SqlTriggerEvent::Update)
             }
-            ParsedDml::Delete { table, filters } => {
-                for (_, v) in filters {
-                    note_val(v);
-                }
+            ParsedDml::Delete { table, .. } => {
                 (table.as_str(), elinvar_als::SqlTriggerEvent::Delete)
             }
         };
         for tr in &meta.after_triggers {
             if tr.source_table == src_table && tr.event == ev {
-                let c = inserts_per_table
+                *inserts_per_table
                     .entry(tr.target_table.clone())
-                    .or_insert(0);
-                *c += 1;
-                note_val(&DmlVal::Int(*c as i64));
-                for (_, v) in &tr.assignments {
-                    if let elinvar_als::SqlTriggerValue::Int(n) = v {
-                        note_val(&DmlVal::Int(*n));
-                    }
-                }
+                    .or_insert(0) += 1;
             }
         }
         parsed_stmts.push(p);
     }
-    max_int_seen = max_int_seen.saturating_add(arith_delta);
-    min_int_seen = min_int_seen.saturating_sub(arith_delta);
 
     // Inspect schema relation metadata with a tiny scope-2 probe (<1ms), then
     // construct a tight direct Universe with sorted ordered atoms (B47), real
@@ -3071,6 +3015,8 @@ fn evaluate_sql_script(
             || rname.ends_with("_val")
             || rname.ends_with("_row")
             || rname.ends_with("_ord")
+            || rname.starts_with("time_ord_")
+            || rname.starts_with("date_ord_")
     };
 
     let mut atom_sig_name: BTreeMap<String, String> = BTreeMap::new();
@@ -3309,14 +3255,11 @@ fn evaluate_sql_script(
     }
 
     // Partition collected values into `Int`, sorted ordered sigs (B47), and domain sigs.
+    // Keep `int_vals` tight (0 plus values actually appearing in Int columns) so
+    // 4-ary `SqlDateFn.add_Int` stays tiny and fast.
     let mut ordered_vals: BTreeMap<String, BTreeSet<DmlVal>> = BTreeMap::new();
     let mut domain_vals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut int_vals: BTreeSet<i64> = (-16..=64).collect();
-    if min_int_seen >= -256 && max_int_seen <= 256 {
-        for n in min_int_seen..=max_int_seen {
-            int_vals.insert(n);
-        }
-    }
+    let mut int_vals: BTreeSet<i64> = BTreeSet::from([0]);
     for rel in &relations {
         if !rel.is_changing() || rel.arity() != 2 {
             continue;
