@@ -39,6 +39,9 @@ pub struct Overrides {
     pub summary: bool,
     /// Shrink `run` instances to the fewest atoms and tuples (W13).
     pub shrink: bool,
+    /// On SQL `diff`, compare read rules and list differing unread rules under
+    /// `not_compared` with exit 2 instead of failing with `sql.skipped` (B46).
+    pub ignore_unread: bool,
 }
 
 /// Parses a human-friendly duration string (`500ms`, `30s`, `2m`, `1h`, or
@@ -3599,10 +3602,12 @@ fn import_sql_pair_for_diff(
     tables: &[String],
     with_referencing: bool,
     extra_als: Option<&str>,
+    ignore_unread: bool,
 ) -> Result<
     (
         AlsModel,
         AlsModel,
+        Vec<String>,
         Vec<String>,
         std::collections::BTreeMap<String, Vec<String>>,
         Vec<String>,
@@ -3717,7 +3722,7 @@ fn import_sql_pair_for_diff(
                 Error::with_fix(
                     "sql.skipped",
                     format!("unread rule in old differs from new: {} ({})", s.sql, s.reason),
-                    "rewrite or remove the changed unsupported SQL rule before diffing schemas so an unread change is not missed",
+                    "rewrite or remove the changed unsupported SQL rule before diffing schemas, or pass `--ignore-unread` to compare what is read",
                 )
                 .at(s.place.clone()),
             );
@@ -3735,15 +3740,20 @@ fn import_sql_pair_for_diff(
                 Error::with_fix(
                     "sql.skipped",
                     format!("unread rule in new differs from old: {} ({})", s.sql, s.reason),
-                    "rewrite or remove the changed unsupported SQL rule before diffing schemas so an unread change is not missed",
+                    "rewrite or remove the changed unsupported SQL rule before diffing schemas, or pass `--ignore-unread` to compare what is read",
                 )
                 .at(s.place.clone()),
             );
         }
     }
-    if !differing_errors.is_empty() {
-        return Err(error_output("diff", differing_errors));
-    }
+    let not_compared: Vec<String> = if !differing_errors.is_empty() {
+        if !ignore_unread {
+            return Err(error_output("diff", differing_errors));
+        }
+        differing_errors.into_iter().map(|e| e.message).collect()
+    } else {
+        Vec::new()
+    };
 
     let old_als = match extra_als {
         Some(ex) if !ex.trim().is_empty() => format!("{}\n{ex}\n", old_imp.model),
@@ -3768,6 +3778,7 @@ fn import_sql_pair_for_diff(
         old_model,
         new_model,
         unchanged_skipped,
+        not_compared,
         sample_values,
         sliced_tables,
     ))
@@ -3843,44 +3854,47 @@ pub fn diff_with_options_and_extra(
     over: Overrides,
 ) -> Output {
     let sql_mode = is_sql_path(old_file) && is_sql_path(new_file);
-    let (old_model, new_model, unchanged_skipped, sample_values, sliced_tables) = if sql_mode {
-        match import_sql_pair_for_diff(
-            old_file,
-            old_text,
-            new_file,
-            new_text,
-            tables,
-            with_referencing,
-            extra_als,
-        ) {
-            Ok(res) => res,
-            Err(out) => return out,
-        }
-    } else {
-        let o_src = match extra_als {
-            Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
-            _ => old_text.to_string(),
+    let (old_model, new_model, unchanged_skipped, not_compared, sample_values, sliced_tables) =
+        if sql_mode {
+            match import_sql_pair_for_diff(
+                old_file,
+                old_text,
+                new_file,
+                new_text,
+                tables,
+                with_referencing,
+                extra_als,
+                over.ignore_unread,
+            ) {
+                Ok(res) => res,
+                Err(out) => return out,
+            }
+        } else {
+            let o_src = match extra_als {
+                Some(ex) if !ex.trim().is_empty() => format!("{old_text}\n{ex}\n"),
+                _ => old_text.to_string(),
+            };
+            let n_src = match extra_als {
+                Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
+                _ => new_text.to_string(),
+            };
+            let om = match read_model("diff", old_file, &o_src, old_local) {
+                Ok(m) => m,
+                Err(out) => return out,
+            };
+            let nm = match read_model("diff", new_file, &n_src, new_local) {
+                Ok(m) => m,
+                Err(out) => return out,
+            };
+            (
+                om,
+                nm,
+                Vec::new(),
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                Vec::new(),
+            )
         };
-        let n_src = match extra_als {
-            Some(ex) if !ex.trim().is_empty() => format!("{new_text}\n{ex}\n"),
-            _ => new_text.to_string(),
-        };
-        let om = match read_model("diff", old_file, &o_src, old_local) {
-            Ok(m) => m,
-            Err(out) => return out,
-        };
-        let nm = match read_model("diff", new_file, &n_src, new_local) {
-            Ok(m) => m,
-            Err(out) => return out,
-        };
-        (
-            om,
-            nm,
-            Vec::new(),
-            std::collections::BTreeMap::new(),
-            Vec::new(),
-        )
-    };
     let scope = over.scope.unwrap_or(3);
     let mut opts = Options::default();
     if let Some(n) = over.steps {
@@ -3916,7 +3930,7 @@ pub fn diff_with_options_and_extra(
         .unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
     let bw = old_bw.max(new_bw);
     let report = diff_models_with_bitwidth(&old_model.model, &new_model.model, scope, bw, &opts);
-    let status = if !report.errors.is_empty() {
+    let mut status = if !report.errors.is_empty() {
         3
     } else {
         match report.verdict {
@@ -3926,12 +3940,23 @@ pub fn diff_with_options_and_extra(
             Some(_) | None => 3,
         }
     };
+    // B46: when `--ignore-unread` skipped differing unread rules, never exit 0
+    // or claim a complete answer; exit 2 and list every skipped rule.
+    if !not_compared.is_empty() && status != 3 {
+        status = 2;
+    }
     let mut text = report.story.clone();
     if !sliced_tables.is_empty() {
         text.push_str(&format!(
             "\nsliced to changed table(s) and dependencies: {}\n",
             sliced_tables.join(", ")
         ));
+    }
+    if !not_compared.is_empty() {
+        text.push_str("\nnot compared (unread rule changes):\n");
+        for nc in &not_compared {
+            text.push_str(&format!("  {nc}\n"));
+        }
     }
     if !unchanged_skipped.is_empty() {
         text.push_str("\nunchanged unread rules (identical in both schemas):\n");
@@ -3958,9 +3983,13 @@ pub fn diff_with_options_and_extra(
         if !sliced_tables.is_empty() {
             obj.insert("sliced_tables".to_string(), json!(sliced_tables));
         }
+        if !not_compared.is_empty() {
+            obj.insert("not_compared".to_string(), json!(not_compared));
+        }
         if !unchanged_skipped.is_empty() {
             obj.insert("unchanged_skipped".to_string(), json!(unchanged_skipped));
         }
+        obj.insert("story".to_string(), json!(text));
     }
     Output { json, text, status }
 }

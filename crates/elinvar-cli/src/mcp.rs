@@ -104,6 +104,7 @@ fn tools() -> Value {
                     "sql": { "type": "boolean", "description": "treat both inputs as SQL DDL schemas (compares triggers too; unchanged unread rules are listed once)" },
                     "tables": { "type": "array", "items": { "type": "string" }, "description": "for SQL schemas, compare only these tables and their FK targets" },
                     "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" },
+                    "ignore_unread": { "type": "boolean", "description": "for SQL schemas, compare read rules and list differing unread rules under not_compared instead of aborting" },
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
@@ -290,6 +291,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         climb: opt_bool(args, "climb")?,
         summary: opt_bool(args, "summary")?,
         shrink: opt_bool(args, "shrink")?,
+        ignore_unread: opt_bool(args, "ignore_unread")?,
     };
     match name {
         "check" | "run" => {

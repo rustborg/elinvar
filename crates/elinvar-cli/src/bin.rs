@@ -173,14 +173,14 @@ flags:
 exit status: 0 all candidates finished; 2 some candidates did not finish within budget/timeout; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar diff OLD NEW [--with FILE] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
 `.sql` schemas (including triggers and views when present; unread rules identical
 on both sides are listed once under `unchanged_skipped`, while changed unread
-rules stop with `sql.skipped`). Finds a minimal shrunk instance or trace allowed
-by OLD and forbidden by NEW (tightened), and one allowed by NEW and forbidden by
-OLD (loosened).
+rules stop with `sql.skipped` unless `--ignore-unread` is passed). Finds a
+minimal shrunk instance or trace allowed by OLD and forbidden by NEW (tightened),
+and one allowed by NEW and forbidden by OLD (loosened).
 
 With `--of FUN`, compares the tuples returned by function or query FUN across
 cases allowed by both models, showing tuples lost or gained by NEW.
@@ -198,13 +198,15 @@ flags:
   --tables A,B         for `.sql` schemas, compare only these tables plus their FK
                        and trigger targets
   --with-referencing   with `--tables`, also include tables pointing into the slice
+  --ignore-unread      for `.sql` schemas, compare what is read and list differing unread
+                       rules under `not_compared` (exits 2 so unread changes are never silent)
   --json               print the diff report as JSON
   --scope N            the scope of every top-level signature (default 3)
   --steps N            at most N states in a trace
   --budget N           at most N solver conflicts per solve
   --timeout DUR        wall-clock time limit per solve (e.g. `500ms`, `30s`, `2m`)
 
-exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
+exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown or not_compared; 3 errors.";
 
 const IMPORT_HELP: &str =
     "elinvar import FILE [--with FILE] [--json] [--strict] [--temporal [--from-empty]] [--tables A,B [--with-referencing]] [--only-ruled]
@@ -364,6 +366,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--scripts" => a.scripts = Some(number("--scripts")?),
             "--length" => a.length = Some(number("--length")?),
             "--show-rejected" => a.show_rejected = true,
+            "--ignore-unread" => a.over.ignore_unread = true,
             "--help" | "-h" => a.help = true,
             "--mcp" => a.mcp = true,
             "--strict" => a.strict = true,
@@ -482,6 +485,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.diff_of.is_some() && verb != "diff" {
         return Err(format!("`--of` is only valid for `diff`, not `{verb}`"));
+    }
+    if a.over.ignore_unread && verb != "diff" {
+        return Err(format!(
+            "`--ignore-unread` is only valid for `diff`, not `{verb}`"
+        ));
     }
     if a.over.brief && !matches!(verb, "check" | "run") {
         return Err(format!(

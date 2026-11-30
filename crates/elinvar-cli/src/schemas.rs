@@ -47,6 +47,11 @@ pub const DIFF_SCHEMA: &str = r##"{
           "type": "array",
           "items": { "type": "string" }
         },
+        "not_compared": {
+          "description": "for SQL schema diff with --ignore-unread, differing unread rules that were not compared",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "sliced_tables": {
           "description": "for SQL schema diff, tables included when auto-sliced to changed tables and their dependencies",
           "type": "array",

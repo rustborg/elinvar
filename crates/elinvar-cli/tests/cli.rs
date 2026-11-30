@@ -3740,3 +3740,73 @@ fn sql_query_parameters_and_cross_table_time_comparisons_b44_b45() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_ignore_unread_compares_read_rules_and_exits_2_b46() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b46_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (_, schema_out) = elinvar(&["explain", "schema:diff"]);
+    let diff_schema: Value = serde_json::from_str(&schema_out).unwrap();
+
+    let old_sql = dir.join("old.sql");
+    let new_sql = dir.join("new.sql");
+    std::fs::write(
+        &old_sql,
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           age INTEGER NOT NULL,\n\
+           country TEXT NOT NULL\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &new_sql,
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           age INTEGER NOT NULL CHECK (age >= 18),\n\
+           country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]')\n\
+         );\n",
+    )
+    .unwrap();
+
+    // 1. Without `--ignore-unread`: refuses with `sql.skipped` (exit 3).
+    let (c1, out1) = elinvar(&[
+        "diff",
+        old_sql.to_str().unwrap(),
+        new_sql.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c1, 3, "expected exit 3 without --ignore-unread: {out1}");
+    assert!(out1.contains("sql.skipped"), "{out1}");
+
+    // 2. With `--ignore-unread`: compares the read `age >= 18` tightening, lists the
+    //    unread `GLOB` change under `not_compared`, and exits 2!
+    let (c2, out2) = elinvar(&[
+        "diff",
+        old_sql.to_str().unwrap(),
+        new_sql.to_str().unwrap(),
+        "--ignore-unread",
+        "--json",
+    ]);
+    assert_eq!(c2, 2, "B46: expected exit 2 with --ignore-unread: {out2}");
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    validate_json_schema(&diff_schema, &diff_schema, &v2, "$").unwrap();
+    assert_eq!(v2["verdict"], "tightened", "{out2}");
+    let nc = v2["not_compared"].as_array().unwrap();
+    assert_eq!(nc.len(), 1, "{out2}");
+    assert!(nc[0].as_str().unwrap().contains("GLOB"), "{out2}");
+    assert!(
+        v2["story"].as_str().unwrap().contains("not compared"),
+        "{out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
