@@ -69,9 +69,10 @@ Ask questions about a counterexample without solving again:
 | `unknown` | the budget ran out; `note` says what is known | 2 |
 | errors | the model has errors; each has `code`, `place`, and `fix` | 3 |
 
-`elinvar explain CODE` explains any error code; `elinvar explain schema:result` prints
-the JSON Schema of a result; `elinvar explain skill` prints this guide directly from
-the binary.
+`elinvar explain CODE` explains any error code; `elinvar explain schema` lists the
+versioned JSON Schemas for every verb (`schema:result`, `schema:diff`, `schema:import`,
+`schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`); `elinvar explain skill`
+prints this guide directly from the binary.
 
 ## Writing a model
 

@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/tests-v1.json",
+  "title": "Elinvar tests response, version 1",
+  "description": "The JSON output of `elinvar tests` (step reachability and per-guard refusal tests).",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "elinvar",
+        "command",
+        "scope",
+        "steps",
+        "cases",
+        "dead_steps",
+        "expected_dead_steps",
+        "unreachable_guards",
+        "not_reached",
+        "unfinished"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "tests" },
+        "scope": { "type": "integer", "minimum": 0 },
+        "steps": { "type": "integer", "minimum": 1 },
+        "cases": { "type": "array", "items": { "$ref": "#/$defs/test_case" } },
+        "dead_steps": { "type": "array", "items": { "type": "string" } },
+        "expected_dead_steps": { "type": "array", "items": { "type": "string" } },
+        "unreachable_guards": { "type": "array", "items": { "type": "string" } },
+        "not_reached": { "type": "array", "items": { "type": "string" } },
+        "unfinished": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "errors", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "tests" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/error" }, "minItems": 1 },
+        "story": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "tuples": {
+      "type": "array",
+      "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+    },
+    "instance": {
+      "type": "object",
+      "required": ["atoms", "relations"],
+      "additionalProperties": false,
+      "properties": {
+        "atoms": { "type": "array", "items": { "type": "string" } },
+        "bitwidth": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "ints": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "relations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "arity", "tuples"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "arity": { "type": "integer", "minimum": 1 },
+              "tuples": { "$ref": "#/$defs/tuples" }
+            }
+          }
+        }
+      }
+    },
+    "trace": {
+      "type": "object",
+      "required": ["fixed", "states", "loop_to", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "fixed": { "$ref": "#/$defs/instance" },
+        "states": { "type": "array", "items": { "$ref": "#/$defs/instance" }, "minItems": 1 },
+        "loop_to": { "type": "integer", "minimum": 0 },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["step", "to", "action", "args", "changes"],
+            "additionalProperties": false,
+            "properties": {
+              "step": { "type": "integer", "minimum": 0 },
+              "to": { "type": "integer", "minimum": 0 },
+              "action": { "type": ["string", "null"] },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "changes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["relation", "gained", "lost"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "relation": { "type": "string" },
+                    "gained": { "$ref": "#/$defs/tuples" },
+                    "lost": { "$ref": "#/$defs/tuples" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "test_case": {
+      "type": "object",
+      "required": ["kind", "step"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": ["allowed", "refused", "dead_step", "unreachable_guard", "not_reached", "unknown"]
+        },
+        "step": { "type": "string" },
+        "rule": { "type": "string" },
+        "trace": { "$ref": "#/$defs/trace" },
+        "sql": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "place": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": { "oneOf": [{ "$ref": "#/$defs/place" }, { "type": "null" }] }
+      }
+    }
+  }
+}

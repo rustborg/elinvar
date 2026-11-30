@@ -14,9 +14,6 @@ completed and cleared.
 
 ## 1. Release blockers (before `0.1.0`)
 
-- [ ] Decide whether to add versioned JSON Schemas for `diff`, `import`,
-  `render`, `eval`, `tests`, and `accepts` responses
-  ([AGENTS.md](../AGENTS.md) law 19).
 - [ ] Push local commits on `main` to `origin/main`.
 - [ ] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
   Windows (including golden first instances on all three platforms).

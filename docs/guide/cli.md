@@ -13,7 +13,7 @@ machine-readable JSON output, or `--help` for full flag details.
 | `elinvar import FILE` | Convert a SQL DDL schema (`CREATE TABLE`) into an Alloy 6 model |
 | `elinvar render RESULT` | Render a JSON result's instance or trace as Graphviz `dot` or Mermaid |
 | `elinvar eval FILE RESULT EXPR` | Evaluate an expression or formula on a saved result without re-solving |
-| `elinvar explain [SUBJECT]` | Explain an error code, print `schema:result`, print `skill`, or list all codes |
+| `elinvar explain [SUBJECT]` | Explain an error code, print a JSON Schema (`schema[:NAME]`), print `skill`, or list all codes |
 | `elinvar serve --mcp` | Run the Model Context Protocol (MCP) server over stdio |
 | `elinvar --version` | Print the binary version (also `-V`) |
 
@@ -62,6 +62,8 @@ You never need to look up error codes or JSON formats in the source code:
 ```sh
 elinvar explain                   # list every error code
 elinvar explain arity.mismatch    # when a code triggers and how to fix it
-elinvar explain schema:result     # print the JSON Schema (v1) for results
+elinvar explain schema            # list every verb's JSON Schema
+elinvar explain schema:result     # print the JSON Schema (v1) for check/run results
+elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts
 elinvar explain skill             # print the embedded agent skill guide
 ```

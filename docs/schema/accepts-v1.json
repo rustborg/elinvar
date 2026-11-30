@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/accepts-v1.json",
+  "title": "Elinvar accepts response, version 1",
+  "description": "The JSON output of `elinvar accepts` on a trace JSON or SQL DML script.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "allowed", "failed_rules", "checks", "all_checks_hold"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "accepts" },
+        "allowed": { "type": "boolean" },
+        "failed_rules": { "type": "array", "items": { "type": "string" } },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "holds"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "holds": { "type": "boolean" }
+            }
+          }
+        },
+        "all_checks_hold": { "type": "boolean" },
+        "refused_statements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["line", "statement", "rules"],
+            "additionalProperties": false,
+            "properties": {
+              "line": { "type": "integer", "minimum": 1 },
+              "statement": { "type": "string" },
+              "rules": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "errors"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "accepts" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/error" }, "minItems": 1 },
+        "story": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "place": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": { "oneOf": [{ "$ref": "#/$defs/place" }, { "type": "null" }] }
+      }
+    }
+  }
+}

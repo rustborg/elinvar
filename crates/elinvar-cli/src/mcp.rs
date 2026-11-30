@@ -9,7 +9,6 @@ use std::io::{BufRead, Write};
 const PROTOCOL: &str = "2025-06-18";
 
 const SKILL_URI: &str = "skill://elinvar/SKILL.md";
-const SCHEMA_URI: &str = "elinvar://schema/result-v1.json";
 
 const INSTRUCTIONS: &str = "Elinvar checks designs written in its Alloy 6 subset by searching \
 every case up to a finite scope. Read the `skill://elinvar/SKILL.md` resource (or call \
@@ -20,42 +19,45 @@ unbounded proof); `vacuous` means the rules contradict each other and allow no c
 In temporal models, every step predicate must state what stays unchanged.";
 
 fn resources() -> Value {
-    json!([
-        {
-            "uri": SKILL_URI,
-            "name": "elinvar-skill",
-            "title": "Elinvar Agent Skill Guide",
-            "description": "How to model designs in Elinvar's Alloy 6 subset, read verdicts, and iterate.",
-            "mimeType": "text/markdown"
-        },
-        {
-            "uri": SCHEMA_URI,
-            "name": "result-v1-schema",
-            "title": "Elinvar Result JSON Schema (v1)",
-            "description": "JSON Schema (draft 2020-12) for check and run results.",
+    let mut out = vec![json!({
+        "uri": SKILL_URI,
+        "name": "elinvar-skill",
+        "title": "Elinvar Agent Skill Guide",
+        "description": "How to model designs in Elinvar's Alloy 6 subset, read verdicts, and iterate.",
+        "mimeType": "text/markdown"
+    })];
+    for spec in crate::schemas::SCHEMAS {
+        out.push(json!({
+            "uri": spec.uri,
+            "name": format!("{}-v1-schema", spec.name),
+            "title": spec.title,
+            "description": spec.description,
             "mimeType": "application/schema+json"
-        }
-    ])
+        }));
+    }
+    Value::Array(out)
 }
 
 fn read_resource(uri: &str) -> Result<Value, (i64, String)> {
-    match uri {
-        SKILL_URI => Ok(json!({
+    if uri == SKILL_URI {
+        return Ok(json!({
             "contents": [{
                 "uri": SKILL_URI,
                 "mimeType": "text/markdown",
                 "text": verbs::SKILL
             }]
-        })),
-        SCHEMA_URI => Ok(json!({
-            "contents": [{
-                "uri": SCHEMA_URI,
-                "mimeType": "application/schema+json",
-                "text": elinvar::RESULT_SCHEMA
-            }]
-        })),
-        other => Err((-32002, format!("no resource `{other}`"))),
+        }));
     }
+    if let Some(spec) = crate::schemas::by_uri(uri) {
+        return Ok(json!({
+            "contents": [{
+                "uri": spec.uri,
+                "mimeType": "application/schema+json",
+                "text": spec.text
+            }]
+        }));
+    }
+    Err((-32002, format!("no resource `{uri}`")))
 }
 
 fn model_props() -> Value {
@@ -185,7 +187,7 @@ fn tools() -> Value {
         },
         {
             "name": "explain",
-            "description": "Explain an error code, give the result's JSON Schema (schema:result), print the embedded agent guide (skill), or list every code.",
+            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }

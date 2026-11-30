@@ -24,9 +24,9 @@ verbs:
   render RESULT            render a result JSON's instance or trace as DOT, Mermaid, or SQL
   eval FILE RESULT EXPR    evaluate an expression or formula on a result's instance or
                            trace, without solving again
-  explain [CODE|schema:result|skill]
-                           explain an error code, print the result's JSON Schema, print
-                           the embedded agent guide, or list every code
+  explain [CODE|schema:<verb>|skill]
+                           explain an error code, print a verb's JSON Schema (or `schema`
+                           to list them), print the embedded agent guide, or list every code
   serve --mcp              offer all verbs as MCP tools over stdio
 
 Pass `-` for any single input file argument to read from stdin.
@@ -201,18 +201,20 @@ or `false`.
 
 exit status: 0 evaluated; 3 errors.";
 
-const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema:result | skill] [--json]
+const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema[:NAME] | skill] [--json]
 
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
-With `schema:result`, prints the JSON Schema of a result. With `skill`, prints
-the embedded agent guide (SKILL.md). With nothing, lists every code.";
+With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:render`,
+`schema:eval`, `schema:tests`, `schema:accepts`), prints that verb's JSON Schema;
+with `schema`, lists all schemas. With `skill`, prints the embedded agent guide
+(SKILL.md). With nothing, lists every code.";
 
 const SERVE_HELP: &str = "elinvar serve --mcp
 
 Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
-line. Exposes tools (check, run, diff, import_sql, render, eval, explain), server
-instructions on initialize, and resources (`skill://elinvar/SKILL.md` and
-`elinvar://schema/result-v1.json`). The server keeps no state between calls.";
+line. Exposes tools (check, run, tests, accepts, diff, import_sql, render, eval,
+explain), server instructions on initialize, and resources (`skill://elinvar/SKILL.md`
+and `elinvar://schema/<verb>-v1.json`). The server keeps no state between calls.";
 
 struct Args {
     positional: Vec<String>,

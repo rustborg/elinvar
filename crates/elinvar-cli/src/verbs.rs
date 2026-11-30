@@ -2720,11 +2720,49 @@ pub fn explain(subject: Option<&str>) -> Output {
                 status: 0,
             }
         }
-        Some("schema:result") => Output {
-            json: serde_json::from_str(elinvar::RESULT_SCHEMA).unwrap_or(Value::Null),
-            text: elinvar::RESULT_SCHEMA.to_string(),
-            status: 0,
-        },
+        Some("schema") => {
+            let list: Vec<Value> = crate::schemas::SCHEMAS
+                .iter()
+                .map(|s| {
+                    json!({
+                        "subject": s.subject,
+                        "uri": s.uri,
+                        "file": s.file,
+                        "description": s.description,
+                    })
+                })
+                .collect();
+            let text = crate::schemas::SCHEMAS
+                .iter()
+                .map(|s| format!("{:<20} {}\n", s.subject, s.description))
+                .collect::<String>();
+            Output {
+                json: json!({ "elinvar": 1, "schemas": list }),
+                text,
+                status: 0,
+            }
+        }
+        Some(subject) if subject.starts_with("schema:") => {
+            match crate::schemas::by_subject(subject) {
+                Some(spec) => Output {
+                    json: serde_json::from_str(spec.text).unwrap_or(Value::Null),
+                    text: spec.text.to_string(),
+                    status: 0,
+                },
+                None => {
+                    let names: Vec<&str> =
+                        crate::schemas::SCHEMAS.iter().map(|s| s.subject).collect();
+                    Output {
+                        json: json!({ "elinvar": 1, "error": format!("no schema `{subject}`") }),
+                        text: format!(
+                            "no schema `{subject}`; available schemas: {}\n",
+                            names.join(", ")
+                        ),
+                        status: 3,
+                    }
+                }
+            }
+        }
         Some("skill") => Output {
             json: json!({
                 "elinvar": 1,
@@ -2744,7 +2782,9 @@ pub fn explain(subject: Option<&str>) -> Output {
                 json: json!({ "elinvar": 1, "error": format!("no code or subject `{code}`") }),
                 text: format!(
                     "no code or subject `{code}`; `elinvar explain` lists every code, \
-                     `elinvar explain schema:result` prints the result's schema, and \
+                     `elinvar explain schema` lists every JSON Schema (`schema:result`, \
+                     `schema:diff`, `schema:import`, `schema:render`, `schema:eval`, \
+                     `schema:tests`, `schema:accepts`), and \
                      `elinvar explain skill` prints the agent guide\n"
                 ),
                 status: 3,

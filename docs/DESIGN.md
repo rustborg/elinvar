@@ -668,7 +668,7 @@ elinvar import schema.sql --strict --temporal
 elinvar render result.json --sql             render an instance or trace as DOT, Mermaid, or SQL
 elinvar render sharing.als --mermaid         render a model's signatures, fields, and steps
 elinvar explain arity.mismatch               an error code, in full
-elinvar explain schema:result                a schema
+elinvar explain schema:result                a verb's JSON Schema (also diff, import, render, eval, tests, accepts)
 elinvar serve --mcp                          the same verbs as MCP tools
 ```
 

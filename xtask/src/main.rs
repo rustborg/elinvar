@@ -428,11 +428,11 @@ fn generated(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
         .map_err(|e| format!("generate: LICENSE-MIT: {e}"))?;
     let license_apache = std::fs::read_to_string(root.join("LICENSE-APACHE"))
         .map_err(|e| format!("generate: LICENSE-APACHE: {e}"))?;
-    Ok(vec![
-        (
-            "docs/schema/result-v1.json",
-            elinvar::RESULT_SCHEMA.to_string(),
-        ),
+    let mut files: Vec<(&'static str, String)> = elinvar_cli::schemas::SCHEMAS
+        .iter()
+        .map(|s| (s.file, s.text.to_string()))
+        .collect();
+    files.extend([
         ("docs/CODES.md", codes),
         ("crates/elinvar-cli/src/SKILL.md", skill),
         ("crates/elinvar-logic/LICENSE-MIT", license_mit.clone()),
@@ -446,7 +446,8 @@ fn generated(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
         ("crates/elinvar-als/LICENSE-APACHE", license_apache.clone()),
         ("crates/elinvar-cli/LICENSE-MIT", license_mit),
         ("crates/elinvar-cli/LICENSE-APACHE", license_apache),
-    ])
+    ]);
+    Ok(files)
 }
 
 fn generate(root: &Path, check: bool) -> Outcome {

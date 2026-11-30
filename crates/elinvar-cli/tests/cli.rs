@@ -320,7 +320,13 @@ fn mcp_session() {
         uris,
         [
             "skill://elinvar/SKILL.md",
-            "elinvar://schema/result-v1.json"
+            "elinvar://schema/result-v1.json",
+            "elinvar://schema/diff-v1.json",
+            "elinvar://schema/import-v1.json",
+            "elinvar://schema/render-v1.json",
+            "elinvar://schema/eval-v1.json",
+            "elinvar://schema/tests-v1.json",
+            "elinvar://schema/accepts-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -1938,6 +1944,329 @@ fn diff_sql_coi_and_tables_trigger_closure_b23() {
     assert_eq!(c_full, 1, "{out_full}");
     let v_full: Value = serde_json::from_str(&out_full).unwrap();
     assert_eq!(v_full["verdict"], "tightened", "{v_full}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Validates `v` against the JSON Schema (draft 2020-12) subset used by
+/// `docs/schema/*-v1.json`.
+fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> Result<(), String> {
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        let name = r.trim_start_matches("#/$defs/");
+        return validate_json_schema(&root["$defs"][name], root, v, path);
+    }
+    if let Some(options) = schema.get("oneOf").and_then(Value::as_array) {
+        let ok = options
+            .iter()
+            .filter(|s| validate_json_schema(s, root, v, path).is_ok())
+            .count();
+        return if ok == 1 {
+            Ok(())
+        } else {
+            Err(format!("{path}: matches {ok} of oneOf on {v}"))
+        };
+    }
+    if let Some(c) = schema.get("const")
+        && c != v
+    {
+        return Err(format!("{path}: {v} is not {c}"));
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.contains(v)
+    {
+        return Err(format!("{path}: {v} not in enum"));
+    }
+    if let Some(t) = schema.get("type") {
+        let types: Vec<&str> = match t {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let actual = match v {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_u64() || n.is_i64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        if !types.contains(&actual) {
+            return Err(format!("{path}: {actual} is not {types:?}"));
+        }
+    }
+    if let (Some(min), Some(n)) = (schema.get("minimum").and_then(Value::as_u64), v.as_u64())
+        && n < min
+    {
+        return Err(format!("{path}: {n} below minimum {min}"));
+    }
+    if let (Some(max), Some(n)) = (schema.get("maximum").and_then(Value::as_u64), v.as_u64())
+        && n > max
+    {
+        return Err(format!("{path}: {n} above maximum {max}"));
+    }
+    if let Value::Object(map) = v {
+        for k in schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !map.contains_key(k) {
+                return Err(format!("{path}: missing required key `{k}`"));
+            }
+        }
+        let props = schema.get("properties").and_then(Value::as_object);
+        for (k, x) in map {
+            match props.and_then(|p| p.get(k)) {
+                Some(s) => validate_json_schema(s, root, x, &format!("{path}.{k}"))?,
+                None => match schema.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        return Err(format!("{path}: unexpected property `{k}`"));
+                    }
+                    Some(s @ Value::Object(_)) => {
+                        validate_json_schema(s, root, x, &format!("{path}.{k}"))?;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    if let Value::Array(items) = v {
+        if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+            && (items.len() as u64) < min
+        {
+            return Err(format!("{path}: fewer than {min} items"));
+        }
+        if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+            && (items.len() as u64) > max
+        {
+            return Err(format!("{path}: more than {max} items"));
+        }
+        if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+            for (i, (s, x)) in prefix.iter().zip(items.iter()).enumerate() {
+                validate_json_schema(s, root, x, &format!("{path}[{i}]"))?;
+            }
+        } else if let Some(s) = schema.get("items") {
+            for (i, x) in items.iter().enumerate() {
+                validate_json_schema(s, root, x, &format!("{path}[{i}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// AGENTS.md laws 18 and 19: every verb exposes a versioned JSON Schema via
+/// `elinvar explain schema:<verb>` and MCP `resources/list`, and real `--json`
+/// responses (success and error) validate against their schemas.
+#[test]
+fn all_verb_schemas_validate_real_outputs() {
+    // 1. `explain schema` lists all 7 schemas, each `schema:<name>` is valid JSON,
+    //    and unknown `schema:nope` returns exit 3.
+    let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
+    assert_eq!(c_list, 0, "{out_list}");
+    let v_list: Value = serde_json::from_str(&out_list).unwrap();
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 7);
+
+    let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
+    assert_eq!(c_bad, 3);
+
+    let load_schema = |subject: &str| -> Value {
+        let (c, out) = elinvar(&["explain", subject]);
+        assert_eq!(c, 0, "{subject}: {out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let s_diff = load_schema("schema:diff");
+    let s_import = load_schema("schema:import");
+    let s_render = load_schema("schema:render");
+    let s_eval = load_schema("schema:eval");
+    let s_tests = load_schema("schema:tests");
+    let s_accepts = load_schema("schema:accepts");
+    let _ = load_schema("schema:result");
+
+    let check = |name: &str, schema: &Value, raw: &str| {
+        let v: Value = serde_json::from_str(raw)
+            .unwrap_or_else(|e| panic!("{name}: invalid json ({e}):\n{raw}"));
+        validate_json_schema(schema, schema, &v, "$")
+            .unwrap_or_else(|e| panic!("{name}: schema validation failed: {e}\n{v}"));
+    };
+
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-schemas-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 2. `diff` (model diff tightened + SQL diff with unchanged_skipped + mismatch error + parse error).
+    let old_als = dir.join("old.als");
+    let new_als = dir.join("new.als");
+    let bad_als = dir.join("bad.als");
+    std::fs::write(&old_als, "sig A { r: lone A }\n").unwrap();
+    std::fs::write(
+        &new_als,
+        "sig A { r: lone A }\nfact { no a: A | a in a.r }\n",
+    )
+    .unwrap();
+    std::fs::write(&bad_als, "sig B {}\n").unwrap();
+    let (_, d_ok) = elinvar(&[
+        "diff",
+        old_als.to_str().unwrap(),
+        new_als.to_str().unwrap(),
+        "--json",
+    ]);
+    check("diff ok", &s_diff, &d_ok);
+    let (_, d_mis) = elinvar(&[
+        "diff",
+        old_als.to_str().unwrap(),
+        bad_als.to_str().unwrap(),
+        "--json",
+    ]);
+    check("diff mismatch", &s_diff, &d_mis);
+
+    let sql_a = dir.join("a.sql");
+    let sql_b = dir.join("b.sql");
+    std::fs::write(
+        &sql_a,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT CHECK (length(code) = 4));\n\
+         CREATE INDEX idx_items ON items(code);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &sql_b,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL CHECK (length(code) = 4));\n\
+         CREATE INDEX idx_items ON items(code);\n",
+    )
+    .unwrap();
+    let (_, d_sql) = elinvar(&[
+        "diff",
+        sql_a.to_str().unwrap(),
+        sql_b.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    check("diff sql", &s_diff, &d_sql);
+
+    // 3. `import` (success with skipped + ignored + sample_values, and `--strict` error).
+    let (_, imp_ok) = elinvar(&["import", sql_a.to_str().unwrap(), "--json"]);
+    check("import ok", &s_import, &imp_ok);
+    let (_, imp_err) = elinvar(&["import", sql_a.to_str().unwrap(), "--strict", "--json"]);
+    check("import strict err", &s_import, &imp_err);
+
+    // 4. `render` (result -> mermaid/sql, model -> mermaid, error).
+    let model_als = dir.join("m.als");
+    std::fs::write(
+        &model_als,
+        "sig Node { next: lone Node }\nrun Show { some next } for 2\n",
+    )
+    .unwrap();
+    let (_, run_json) = elinvar(&["run", model_als.to_str().unwrap(), "--json"]);
+    let res_path = dir.join("res.json");
+    std::fs::write(&res_path, &run_json).unwrap();
+    let (_, r_mmd) = elinvar(&["render", res_path.to_str().unwrap(), "--mermaid", "--json"]);
+    check("render mermaid", &s_render, &r_mmd);
+    let (_, r_model) = elinvar(&["render", model_als.to_str().unwrap(), "--mermaid", "--json"]);
+    check("render model", &s_render, &r_model);
+    let (_, r_err) = elinvar(&["render", model_als.to_str().unwrap(), "--sql", "--json"]);
+    check("render err", &s_render, &r_err);
+
+    // 5. `eval` (tuples, bool, int, error).
+    let (_, e_tup) = elinvar(&[
+        "eval",
+        model_als.to_str().unwrap(),
+        res_path.to_str().unwrap(),
+        "Node",
+        "--json",
+    ]);
+    check("eval tuples", &s_eval, &e_tup);
+    let (_, e_bool) = elinvar(&[
+        "eval",
+        model_als.to_str().unwrap(),
+        res_path.to_str().unwrap(),
+        "some next",
+        "--json",
+    ]);
+    check("eval bool", &s_eval, &e_bool);
+    let (_, e_int) = elinvar(&[
+        "eval",
+        model_als.to_str().unwrap(),
+        res_path.to_str().unwrap(),
+        "#Node",
+        "--json",
+    ]);
+    check("eval int", &s_eval, &e_int);
+    let (_, e_err) = elinvar(&[
+        "eval",
+        model_als.to_str().unwrap(),
+        res_path.to_str().unwrap(),
+        "NoSuch",
+        "--json",
+    ]);
+    check("eval err", &s_eval, &e_err);
+
+    // 6. `tests` (SQL success + error).
+    let (_, t_ok) = elinvar(&[
+        "tests",
+        sql_a.to_str().unwrap(),
+        "--sql",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    check("tests ok", &s_tests, &t_ok);
+    let empty_sql = dir.join("empty.sql");
+    std::fs::write(&empty_sql, "-- nothing here\n").unwrap();
+    let (_, t_err) = elinvar(&["tests", empty_sql.to_str().unwrap(), "--json"]);
+    check("tests err", &s_tests, &t_err);
+
+    // 7. `accepts` (allowed, refused with refused_statements, error).
+    let sql_chk = dir.join("chk.sql");
+    let flow_ok = dir.join("ok.sql");
+    let flow_bad = dir.join("bad.sql");
+    std::fs::write(
+        &sql_chk,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 18));\n",
+    )
+    .unwrap();
+    std::fs::write(&flow_ok, "INSERT INTO people (id, age) VALUES (1, 20);\n").unwrap();
+    std::fs::write(&flow_bad, "INSERT INTO people (id, age) VALUES (1, 5);\n").unwrap();
+    let (_, a_ok) = elinvar(&[
+        "accepts",
+        sql_chk.to_str().unwrap(),
+        flow_ok.to_str().unwrap(),
+        "--json",
+    ]);
+    check("accepts ok", &s_accepts, &a_ok);
+    let (_, a_ref) = elinvar(&[
+        "accepts",
+        sql_chk.to_str().unwrap(),
+        flow_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    check("accepts refused", &s_accepts, &a_ref);
+    let (_, a_err) = elinvar(&[
+        "accepts",
+        sql_chk.to_str().unwrap(),
+        empty_sql.to_str().unwrap(),
+        "--json",
+    ]);
+    check("accepts err", &s_accepts, &a_err);
+
+    // 8. MCP `resources/list` exposes skill + all 7 schemas, and `resources/read` serves them.
+    let mcp_req = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
+    );
+    let (mc, mcp_out) = elinvar_stdin(&["serve", "--mcp"], mcp_req);
+    assert_eq!(mc, 0, "{mcp_out}");
+    let mcp_resps: Vec<Value> = mcp_out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
+    assert_eq!(res_arr.len(), 8, "expected skill + 7 schemas: {res_arr:?}");
+    let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(diff_text.contains("diff-v1.json"), "{diff_text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

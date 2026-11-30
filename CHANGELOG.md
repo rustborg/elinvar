@@ -49,6 +49,8 @@ All notable changes to Elinvar are documented in this file.
   DML script verification with rollback on refusal and line/guard pinpointing),
   `diff` (`--of FUN`, SQL schema diff with triggers, `--tables`, and unchanged
   skipped rule listing), `import`, `render` (`--dot`, `--mermaid`, `--sql`,
-  model diagrams), `eval`, `explain` (error codes, `schema:result`, and
+  model diagrams), `eval`, `explain` (error codes, versioned JSON Schemas
+  `schema:result` / `schema:diff` / `schema:import` / `schema:render` /
+  `schema:eval` / `schema:tests` / `schema:accepts` under `docs/schema/`, and
   embedded `skill`), stdin (`-`) support, `--json`, and stateless MCP server
-  (`elinvar serve --mcp`).
+  (`elinvar serve --mcp`, exposing all schemas as MCP resources).

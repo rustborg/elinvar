@@ -8,4 +8,6 @@
 #[doc(hidden)]
 pub mod mcp;
 #[doc(hidden)]
+pub mod schemas;
+#[doc(hidden)]
 pub mod verbs;

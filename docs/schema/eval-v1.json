@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/eval-v1.json",
+  "title": "Elinvar eval response, version 1",
+  "description": "The JSON output of `elinvar eval` for an expression, formula, or integer term.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "expression", "state", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "expression": { "type": "string" },
+        "state": { "type": "integer", "minimum": 0 },
+        "value": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "integer" },
+            { "$ref": "#/$defs/tuples" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "errors"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "eval" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/error" }, "minItems": 1 },
+        "story": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "tuples": {
+      "type": "array",
+      "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+    },
+    "place": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "fix", "place"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z]+\\.[a-z_]+$" },
+        "message": { "type": "string" },
+        "fix": { "type": "string" },
+        "place": { "oneOf": [{ "$ref": "#/$defs/place" }, { "type": "null" }] }
+      }
+    }
+  }
+}

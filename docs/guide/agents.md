@@ -34,7 +34,7 @@ When an MCP client connects to `elinvar serve --mcp`, it automatically receives:
   conditions.
 - **Embedded MCP resources** (`resources/list` and `resources/read`):
   - `skill://elinvar/SKILL.md`: the full agent guide and supported Alloy 6 subset.
-  - `elinvar://schema/result-v1.json`: the JSON Schema for results.
+  - `elinvar://schema/<verb>-v1.json`: versioned JSON Schemas for `result`, `diff`, `import`, `render`, `eval`, `tests`, and `accepts`.
 - **Seven stateless tools** (`tools/list` and `tools/call`):
   - `check`: check assertions (supports `explain: true` for minimal unsat cores).
   - `run`: find an example instance of a predicate.
@@ -42,7 +42,7 @@ When an MCP client connects to `elinvar serve --mcp`, it automatically receives:
   - `import_sql`: turn SQL DDL into a starter Alloy 6 model.
   - `render`: render a result's instance or trace as `dot` or `mermaid`.
   - `eval`: evaluate an expression on a result at any state without re-solving.
-  - `explain`: explain an error code, `schema:result`, or `skill`.
+  - `explain`: explain an error code, `schema` / `schema:<verb>`, or `skill`.
 
 ## Option B: Use the CLI directly (shell-capable agents)
 
