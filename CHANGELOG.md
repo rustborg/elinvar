@@ -13,18 +13,42 @@ All notable changes to Elinvar are documented in this file.
 - **Engine (`elinvar`):** skolemization, boolean circuit with structural
   sharing, symmetry breaking, in-tree deterministic pure-Rust CDCL solver
   behind a pluggable `Solver` trait, bounded lasso-trace unrolling for future
-  and past temporal formulas, `run` and `check` with `holds` vs `vacuous` vs
-  `unknown`, minimal unsatisfiable core extraction (`explain_holds`),
-  deterministic counterexample shrinking, plain-text stories, design diff
-  (`diff_models`), Graphviz DOT and Mermaid rendering (`render_instance`,
-  `render_trace`, `render_states`, `render_report`), structured versioned JSON
-  results (`docs/schema/result-v1.json`), and `assert_holds` for `cargo test`.
+  and past temporal formulas, k-induction proofs (`by induction [k] [using Q]`,
+  `Verdict::Proved`), sound cone-of-influence reduction (including constant-
+  relation isolation and diff-aware frame stripping), `run` and `check` with
+  `holds` vs `vacuous` vs `unknown`, globally minimal budgeted unsatisfiable
+  core extraction (`explain_holds`, down to individual step guards),
+  deterministic counterexample shrinking with witness reporting
+  (`broken_witness`), plain-text and compact (`--brief`) stories, model-based
+  test generation (`generate_tests` / `generate_tests_with` with `not_reached`
+  distinguished from proved `dead_step` / `unreachable_guard`), design and
+  function diff (`diff_models`, `diff_functions`), Graphviz DOT, Mermaid,
+  model-structure, and executable SQL replay rendering (`render_instance`,
+  `render_trace`, `render_states`, `render_report`, `render_model`), structured
+  versioned JSON results (`docs/schema/result-v1.json`), and `assert_holds` for
+  `cargo test`.
 - **Alloy 6 text reader and SQL importer (`elinvar-als`):** parser and type
   checker for the documented subset of Alloy 6 (agreeing with Alloy 6.2.0 on
   all 212 bounded corpus commands), Alloy sequences (`seq T`, `seq/Int`,
-  `util/sequniv`), `util/ordering`, `util/relation`, `util/graph`,
-  `util/boolean`, `util/integer`, and SQL DDL schema import (`import_sql`).
+  `for N seq`, `util/sequniv`), `util/ordering`, `util/relation`, `util/graph`,
+  `util/boolean`, `util/integer`, `util/history`, diagnostic warnings
+  (`als.int_wrap`, `als.unframed_var`, `als.empty_by_type`,
+  `model.trivial_holds`, `model.vacuous_premise`), and SQL DDL schema import
+  (`import_sql`, `import_sql_with`) supporting 3-valued `CHECK` constraints,
+  composite foreign keys, partial unique indexes, `--temporal` / `--from-empty`
+  stateful tables and `CREATE TRIGGER` translation (including `JOIN`,
+  subqueries, derived `FROM (SELECT ...)` tables, `ORDER BY ... LIMIT 1`,
+  `min`/`max`, `coalesce`/`ifnull`, `CASE WHEN`, and `OR`-split guards),
+  `--tables` / `--with-referencing` / `--only-ruled` slicing with dropped-rule
+  reporting, string-shape sample synthesis, and `--strict` mode.
 - **Command line and MCP server (`elinvar-cli`):** single binary `elinvar` with
-  `check`, `run`, `diff`, `import`, `render`, `eval`, `explain` (error codes,
-  `schema:result`, and embedded `skill`), stdin (`-`) support, `--json`, and
-  stateless MCP server (`elinvar serve --mcp`).
+  `check` (`--explain`, `--induction`, `--climb`, `--summary`, `--brief`,
+  `expect`-aware exit codes), `run` (`--all`, `--shrink`, `--brief`), `tests`
+  (`--sql`, `--tables`, `--with-referencing`, `--values`, `--allow-dead`,
+  streaming output, FK-depth default `--steps`), `accepts` (trace JSON and SQL
+  DML script verification with rollback on refusal and line/guard pinpointing),
+  `diff` (`--of FUN`, SQL schema diff with triggers, `--tables`, and unchanged
+  skipped rule listing), `import`, `render` (`--dot`, `--mermaid`, `--sql`,
+  model diagrams), `eval`, `explain` (error codes, `schema:result`, and
+  embedded `skill`), stdin (`-`) support, `--json`, and stateless MCP server
+  (`elinvar serve --mcp`).

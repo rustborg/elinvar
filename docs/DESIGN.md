@@ -1,6 +1,6 @@
 # Elinvar: design
 
-Status: draft 1, 2026-11-28. Phases 1 to 5 are built.
+Status: current, 2026-11-29. Phases 1 to 5 and bounded integers are built.
 Companions: [REQUIREMENTS.md](../REQUIREMENTS.md) (what Elinvar must do; `R` numbers refer to it),
 [LOGIC.md](LOGIC.md) (the relational logic and its meaning),
 [CORPUS.md](CORPUS.md) (the models checked against Alloy),
@@ -190,7 +190,8 @@ A universe is a finite, ordered list of named atoms (R1). An atom is its
 position in that list. A tuple of arity `k` is `k` atoms, and it has an index:
 its atoms read as the digits of a number in base `n`, the size of the
 universe. A set of tuples is a sorted set of indices. This is Kodkod's
-scheme, from memory, unchecked; the reason to share it is that tuple order
+scheme (`kodkod/instance/TupleFactory.java`, `IntTuple`, and
+`kodkod/instance/TupleSet.java`); the reason to share it is that tuple order
 then fixes variable order ([section 7.8](#78-determinism)).
 
 ### 6.2 Relations, bounds and instances
@@ -255,10 +256,9 @@ relations on four ([LOGIC.md section 8](LOGIC.md#8-counting-by-brute-force)).
 
 ## 7. Finding
 
-Phase 2, R8 to R18. Each step below is specified in LOGIC.md before it is
-coded ([LOGIC.md section 11](LOGIC.md#11-not-yet-specified)); this section fixes the design.
-Statements about how Kodkod does a step are from memory, unchecked, unless a
-file is cited.
+Phase 2, R8 to R18. Each step below is specified in [LOGIC.md section 12](LOGIC.md#12-finding);
+this section fixes the design. Upstream citations refer to the pinned commits
+(`cargo x fetch`).
 
 ```
  formula + bounds

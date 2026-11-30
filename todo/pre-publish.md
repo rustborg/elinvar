@@ -1,34 +1,23 @@
 # Pre-publish TODOs
 
-Updated: 2026-11-29 (at `8663a0b`).
+Updated: 2026-11-29.
 
 Remaining items before publishing Elinvar `0.1.0` to crates.io and GitHub
 Releases. All previously checked items (crate license bundling, `bitslice` and
 workspace-path test guards, install docs, docs.rs metadata, CLI/MCP flag and
 error-envelope fixes, Mermaid/DOT/explainer/sandbox bug fixes, `.gitattributes`,
-Windows path/agent portability, CI/release/docs workflows, `cargo x coverage`,
-`cargo x crap`, `cargo x mutants`, `cargo x verus`, and `cargo x bench`
-harnesses) have been completed and cleared.
+Windows path/agent portability, CI/release/docs workflows, `CHANGELOG.md`,
+upstream Kodkod citations and doc headers, `cargo x package`, `cargo x msrv` on
+Rust `1.94.0`, `cargo x corpus` across all 212 Alloy 6.2.0 commands, and the
+`coverage` / `crap` / `mutants` / `verus` / `bench` harnesses) have been
+completed and cleared.
 
 ## 1. Release blockers (before `0.1.0`)
 
-- [ ] Re-run `cargo x msrv` (Rust `1.94.0`) and `cargo x corpus` (release mode,
-  all 212 bounded commands) after the post-`bb4a4f5` engine, COI, and SQL
-  changes (`cargo x package` passed at `8663a0b`).
-- [ ] Update [CHANGELOG.md](../CHANGELOG.md) to cover the features added since
-  `bb4a4f5` (`import --temporal` and SQL triggers, `tests`, `accepts`,
-  k-induction `by induction` / `--induction`, `diff --of` and SQL schema diff
-  COI, `check --climb` / `--summary`, `run --all` / `--shrink`, `render --sql`
-  and model diagrams, `util/history`, and new warnings).
-- [ ] Verify the remaining `"from memory, unchecked"` upstream claims in
-  [docs/LOGIC.md](../docs/LOGIC.md#10-compatibility-with-alloy-and-kodkod) and
-  [docs/DESIGN.md](../docs/DESIGN.md), and update stale `"draft"` /
-  `"not published yet"` headers in [docs/DESIGN.md](../docs/DESIGN.md),
-  [docs/LOGIC.md](../docs/LOGIC.md), and [AGENTS.md](../AGENTS.md).
 - [ ] Decide whether to add versioned JSON Schemas for `diff`, `import`,
   `render`, `eval`, `tests`, and `accepts` responses
   ([AGENTS.md](../AGENTS.md) law 19).
-- [ ] Push local commits on `main` to `origin/main` (26 commits ahead).
+- [ ] Push local commits on `main` to `origin/main`.
 - [ ] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
   Windows (including golden first instances on all three platforms).
 - [ ] Verify and reserve the four crate names on crates.io (`elinvar-logic`,

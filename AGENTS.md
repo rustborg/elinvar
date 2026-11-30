@@ -4,8 +4,7 @@ Rules for everyone who changes Elinvar, people and coding agents alike. The
 documents in `docs/` say what to build. This file says how to build it so that
 its answers can be trusted, repeat exactly, and stay usable by an agent.
 
-Status: draft, 2026-11-28. Laws that name tools or commands take effect once
-the verb that runs them exists; the table under law 31 gives its phase.
+Status: active, 2026-11-29. All verbs in the table under law 31 are implemented.
 
 ## Read first
 

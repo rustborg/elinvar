@@ -1,9 +1,8 @@
 # Elinvar: the logic
 
-Status: draft 1, 2026-11-28. Specifies phase 1 (R1 to R7 of
-[REQUIREMENTS.md](../REQUIREMENTS.md)): what a model is made of and what every operator
-means. What later phases must add here before they are coded is listed in
-[section 11](#11-not-yet-specified).
+Status: current, 2026-11-29. Specifies phases 1 to 5 and bounded integers
+(R1 to R26 of [REQUIREMENTS.md](../REQUIREMENTS.md)): what a model is made of,
+what every operator means, finding, time, answers, model text, and integers.
 
 This is the definition the evaluator computes and everything else is judged
 by ([DESIGN.md section 6.5](DESIGN.md#65-the-evaluator), [AGENTS.md](../AGENTS.md) law 12). Where it follows Alloy
@@ -13,7 +12,7 @@ Contents: 1 Universe, atoms, tuples · 2 Relations, bounds, instances ·
 3 Expressions · 4 Formulas · 5 Declarations and variables · 6 Errors ·
 7 The evaluator · 8 Counting by brute force · 9 Worked examples ·
 10 Compatibility with Alloy and Kodkod · 11 Not yet specified ·
-12 Finding · 13 Time · 14 Answers · 15 Model text
+12 Finding · 13 Time · 14 Answers · 15 Model text · 16 Integers
 
 ## 1. Universe, atoms, tuples
 
@@ -399,7 +398,7 @@ Where Elinvar's logic differs from upstream, or depends on a fact about it
 | integer atoms | Alloy gives every command an integer bitwidth of 4 unless told otherwise, and so 16 integer atoms in the universe, whether or not the model uses integers (`ScopeComputer.java`: `shouldUseInts = true`, then `bitwidth = 4` and `1 << bitwidth` atoms) | integers as [section 16](#16-integers) has them, with integer atoms only where a model asks for them. `univ`, `iden`, and `*` therefore range over fewer atoms than Alloy's in a model without integers. A corpus model whose answer depends on that is read with Alloy's integer atoms ([CORPUS.md section 4](CORPUS.md#4-expected-answers)) |
 | integer arithmetic | wraps around at the bitwidth unless the `noOverflow` option is on, which is off by default (`A4Options.noOverflow`); Kodkod's integers are two's complement circuits (`kodkod/engine/bool/TwosComplementInt.java`) | wraps around always ([section 16](#16-integers)); there is no option that rules out overflow |
 | empty universe | Kodkod rejects one (`kodkod/instance/Universe.java`, both constructors) | rejected (`universe.empty`) |
-| the same variable in two quantifiers | from memory, unchecked: Kodkod allows one `Variable` in quantifiers that do not enclose each other | allowed; rebinding where it is already bound is an error ([section 5](#5-declarations-and-variables)) |
+| the same variable in two quantifiers | Kodkod allows one `Variable` in both non-enclosing and nested quantifiers, with the innermost binding shadowing the outer (`kodkod/engine/fol2sat/Environment.java`, `extend` and `lookup`; `kodkod/ast/QuantifiedFormula.java` and `Decls.java` do not forbid reuse) | allowed in non-enclosing quantifiers; rebinding where it is already bound is an error ([section 5](#5-declarations-and-variables)) |
 | instances told apart | enumeration rules out the last instance with a clause over every primary variable, and skolem relations have primary variables (`ExtendedSolver.java`, `nextNonTrivialSolution`; `Skolemizer.java` adds each skolem relation to the bounds) | the same ([DESIGN.md section 7.7](DESIGN.md#77-more-instances)), so two instances that differ only in a witness count as two on both sides |
 
 ## 11. Not yet specified
