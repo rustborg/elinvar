@@ -104,7 +104,7 @@ flags:
   --budget N           at most N solver conflicts per test
   --json               print all results as one JSON document
 
-exit status: 0 all steps reachable (or expected dead) and all guards decide; 1 unexpected dead step or unreachable guard; 2 unknown; 3 errors.";
+exit status: 0 all steps reachable (or expected dead) and all guards decide; 1 unexpected dead step or unreachable guard; 2 not reached within steps or unknown; 3 errors.";
 
 const ACCEPTS_HELP: &str = "elinvar accepts FILE TRACE [--json]
 
@@ -115,12 +115,13 @@ statements) is allowed by FILE (an Alloy 6 model or a `.sql` schema) and whether
 exit status: 0 trace is allowed and every check holds; 1 refused or a check breaks; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--of FUN] [--json] [--scope N] [--steps N] [--budget N]
+    "elinvar diff OLD NEW [--of FUN] [--tables A,B [--with-referencing]] [--json] [--scope N] [--steps N] [--budget N]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
-`.sql` schemas (strictly imported so no skipped rule is mistaken for a
-migration change). Finds a minimal shrunk instance or trace allowed by OLD
-and forbidden by NEW (tightened), and one allowed by NEW and forbidden by OLD
+`.sql` schemas (including triggers when present; unread rules identical on both
+sides are listed once under `unchanged_skipped`, while changed unread rules stop
+with `sql.skipped`). Finds a minimal shrunk instance or trace allowed by OLD and
+forbidden by NEW (tightened), and one allowed by NEW and forbidden by OLD
 (loosened).
 
 With `--of FUN`, compares the tuples returned by function or query FUN across
@@ -134,11 +135,14 @@ Verdicts:
   unknown     the budget ran out first
 
 flags:
-  --of FUN      compare one function, parameterized predicate, or expression
-  --json        print the diff report as JSON
-  --scope N     the scope of every top-level signature (default 3)
-  --steps N     at most N states in a trace
-  --budget N    at most N solver conflicts per solve
+  --of FUN             compare one function, parameterized predicate, or expression
+  --tables A,B         for `.sql` schemas, compare only these tables plus their FK
+                       and trigger targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --json               print the diff report as JSON
+  --scope N            the scope of every top-level signature (default 3)
+  --steps N            at most N states in a trace
+  --budget N           at most N solver conflicts per solve
 
 exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown; 3 errors.";
 

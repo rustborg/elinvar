@@ -593,6 +593,37 @@ impl SqlSelect {
             visit(ord);
         }
     }
+
+    fn collect_referenced_tables(&self, out: &mut BTreeSet<String>) {
+        for item in &self.from {
+            match &item.source {
+                SqlFromSource::Table(table) => {
+                    out.insert(table.to_ascii_lowercase());
+                }
+                SqlFromSource::Subquery { select, cols } => {
+                    select.collect_referenced_tables(out);
+                    for (e, _) in cols {
+                        e.collect_referenced_tables(out);
+                    }
+                }
+            }
+            if let Some(on) = &item.on {
+                on.collect_referenced_tables(out);
+            }
+        }
+        if let Some(f) = &self.filter {
+            f.collect_referenced_tables(out);
+        }
+        match &self.proj {
+            SqlSelectProj::Any => {}
+            SqlSelectProj::Expr(e) | SqlSelectProj::Agg { expr: e, .. } => {
+                e.collect_referenced_tables(out);
+            }
+        }
+        if let Some((ord, _)) = &self.order_by {
+            ord.collect_referenced_tables(out);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -788,6 +819,51 @@ impl SqlExpr {
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 sel.collect_table_cols(out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Collects every SQL table name (lowercase) referenced in any subquery
+    /// (`EXISTS`, `IN (SELECT ...)`, scalar subquery, derived table, or `JOIN`)
+    /// inside this expression (B23).
+    fn collect_referenced_tables(&self, out: &mut BTreeSet<String>) {
+        match self {
+            SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::Is(a, b, _)
+            | SqlExpr::Cmp(a, _, b) => {
+                a.collect_referenced_tables(out);
+                b.collect_referenced_tables(out);
+            }
+            SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
+                a.collect_referenced_tables(out);
+            }
+            SqlExpr::InSubquery { expr, select, .. } => {
+                expr.collect_referenced_tables(out);
+                select.collect_referenced_tables(out);
+            }
+            SqlExpr::Between { expr, lo, hi, .. } => {
+                expr.collect_referenced_tables(out);
+                lo.collect_referenced_tables(out);
+                hi.collect_referenced_tables(out);
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    a.collect_referenced_tables(out);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    w.collect_referenced_tables(out);
+                    t.collect_referenced_tables(out);
+                }
+                if let Some(e) = else_expr {
+                    e.collect_referenced_tables(out);
+                }
+            }
+            SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
+                sel.collect_referenced_tables(out);
             }
             _ => {}
         }
@@ -4637,6 +4713,39 @@ pub fn import_sql_with(
                         && keep.insert(target)
                     {
                         queue.push(target);
+                    }
+                }
+                // B23: in temporal mode, also pull in tables queried or written
+                // by triggers attached to kept tables so those triggers are
+                // read cleanly rather than skipped as unknown tables.
+                if opts.temporal {
+                    let t_low = t.name.to_ascii_lowercase();
+                    let mut trig_tables = BTreeSet::new();
+                    for tr in &raw_triggers {
+                        if !tr.table.eq_ignore_ascii_case(&t_low) {
+                            continue;
+                        }
+                        if let Some(w) = &tr.when {
+                            w.collect_referenced_tables(&mut trig_tables);
+                        }
+                        if let TriggerAction::Insert {
+                            target_table,
+                            values,
+                            ..
+                        } = &tr.action
+                        {
+                            trig_tables.insert(target_table.to_ascii_lowercase());
+                            for v in values {
+                                v.collect_referenced_tables(&mut trig_tables);
+                            }
+                        }
+                    }
+                    for dep in trig_tables {
+                        if let Some(&target) = by_lower.get(&dep)
+                            && keep.insert(target)
+                        {
+                            queue.push(target);
+                        }
                     }
                 }
             }

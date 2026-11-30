@@ -129,30 +129,57 @@ where
     }
 
     // Fixed-point closure of the cone of influence.
-    let mut coi_rels = assertion_rels;
-    let mut coi_uses_int = assertion_uses_int;
+    // Exact static relations (`lower == upper`, such as `Int`, `SqlTrue`,
+    // `SqlFalse`, `SqlBool`) have zero solver variables and can never couple
+    // otherwise independent tables (B23), so propagate only through variable
+    // relations while keeping constant relations available on both sides.
+    let fixed_const_rels: BTreeSet<usize> = all_rels
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !r.is_changing()
+                && full_bounds.lower(r).is_some()
+                && full_bounds.lower(r) == full_bounds.upper(r)
+        })
+        .map(|(i, _)| i)
+        .collect();
     let int_rel_idx = all_rels.iter().position(|r| r.name() == "Int");
 
+    let mut coi_var_rels: BTreeSet<usize> = assertion_rels
+        .iter()
+        .copied()
+        .filter(|r| !fixed_const_rels.contains(r))
+        .collect();
+    let mut coi_all_rels: BTreeSet<usize> = assertion_rels;
+    let mut coi_uses_int = assertion_uses_int;
+
     loop {
-        let prev_len = coi_rels.len();
+        let prev_len = coi_var_rels.len();
+        let prev_all = coi_all_rels.len();
         let prev_int = coi_uses_int;
-        if coi_uses_int && let Some(ir) = int_rel_idx {
-            coi_rels.insert(ir);
-        }
         let mut t_idx = 0usize;
         for item in &items {
             match item {
                 FactItem::Other { rels, uses_int, .. } => {
-                    if rels.iter().any(|r| coi_rels.contains(r)) {
-                        coi_rels.extend(rels.iter().copied());
+                    if rels.iter().any(|r| coi_var_rels.contains(r)) {
+                        for &r in rels {
+                            coi_all_rels.insert(r);
+                            if !fixed_const_rels.contains(&r) {
+                                coi_var_rels.insert(r);
+                            }
+                        }
                         coi_uses_int |= *uses_int;
                     }
                 }
                 FactItem::Transition(_) => {
                     for info in &trans_info[t_idx] {
-                        if info.written.iter().any(|r| coi_rels.contains(r)) {
-                            coi_rels.extend(info.written.iter().copied());
-                            coi_rels.extend(info.read.iter().copied());
+                        if info.written.iter().any(|r| coi_var_rels.contains(r)) {
+                            for &r in info.written.iter().chain(info.read.iter()) {
+                                coi_all_rels.insert(r);
+                                if !fixed_const_rels.contains(&r) {
+                                    coi_var_rels.insert(r);
+                                }
+                            }
                             coi_uses_int |= info.uses_int;
                         }
                     }
@@ -160,27 +187,44 @@ where
                 }
             }
         }
-        if coi_rels.len() == prev_len && coi_uses_int == prev_int {
+        if coi_var_rels.len() == prev_len
+            && coi_all_rels.len() == prev_all
+            && coi_uses_int == prev_int
+        {
             break;
         }
     }
 
-    let dropped_rels: BTreeSet<usize> = (0..all_rels.len())
-        .filter(|i| !coi_rels.contains(i))
+    let dropped_var_rels: BTreeSet<usize> = (0..all_rels.len())
+        .filter(|i| !coi_var_rels.contains(i) && !fixed_const_rels.contains(i))
         .collect();
-    if dropped_rels.is_empty() {
+    if dropped_var_rels.is_empty() {
         return Ok(None);
     }
 
-    // Verify that kept and dropped relations do not share any non-Int atoms in
-    // their upper bounds (e.g. an abstract parent or sub-sig not pulled in).
-    let int_atoms: BTreeSet<u64> = full_bounds
+    // Verify that kept and dropped variable relations do not share any
+    // non-constant atoms in their upper bounds (e.g. an abstract parent or
+    // sub-sig not pulled in).
+    let mut const_atoms: BTreeSet<u64> = full_bounds
         .universe()
         .int_atoms()
         .map(|(idx, _)| idx as u64)
         .collect();
-    let coi_atoms = upper_atoms_for(full_bounds, &all_rels, &coi_rels, &int_atoms);
-    let dropped_atoms = upper_atoms_for(full_bounds, &all_rels, &dropped_rels, &int_atoms);
+    let full_n = full_bounds.universe().size() as u64;
+    for &ri in &fixed_const_rels {
+        let rel = &all_rels[ri];
+        if let Some(up) = full_bounds.upper(rel) {
+            let arity = rel.arity();
+            for mut idx in up.indices() {
+                for _ in 0..arity {
+                    const_atoms.insert(idx % full_n);
+                    idx /= full_n;
+                }
+            }
+        }
+    }
+    let coi_atoms = upper_atoms_for(full_bounds, &all_rels, &coi_var_rels, &const_atoms);
+    let dropped_atoms = upper_atoms_for(full_bounds, &all_rels, &dropped_var_rels, &const_atoms);
     if !coi_atoms.is_disjoint(&dropped_atoms) {
         return Ok(None);
     }
@@ -188,6 +232,7 @@ where
     // Partition facts into `coi_facts` and `dropped_facts`.
     let mut coi_conjuncts = Vec::new();
     let mut dropped_conjuncts = Vec::new();
+    let mut dropped_all_rels: BTreeSet<usize> = dropped_var_rels.clone();
     let mut dropped_uses_int = false;
     let mut t_idx = 0usize;
     for item in &items {
@@ -197,10 +242,14 @@ where
                 rels,
                 uses_int,
             } => {
-                if rels.is_empty() || rels.iter().any(|r| coi_rels.contains(r)) {
+                let is_const_only = rels.iter().all(|r| fixed_const_rels.contains(r));
+                if is_const_only || rels.iter().any(|r| coi_var_rels.contains(r)) {
                     coi_conjuncts.push(formula.clone());
+                    coi_all_rels.extend(rels.iter().copied());
+                    coi_uses_int |= *uses_int;
                 } else {
                     dropped_conjuncts.push(formula.clone());
+                    dropped_all_rels.extend(rels.iter().copied());
                     dropped_uses_int |= *uses_int;
                 }
             }
@@ -209,10 +258,36 @@ where
                 let mut drop_stutter = Vec::new();
                 for (arm, info) in arms.iter().zip(&trans_info[t_idx]) {
                     if info.is_stutter {
-                        coi_arms.push(strip_frames_outside(arm, &all_rels, &coi_rels));
-                        drop_stutter.push(strip_frames_outside(arm, &all_rels, &dropped_rels));
-                    } else if info.written.iter().any(|r| coi_rels.contains(r)) {
-                        coi_arms.push(strip_frames_outside(arm, &all_rels, &coi_rels));
+                        let c_arm = strip_frames_outside(arm, &all_rels, &coi_var_rels);
+                        let d_arm = strip_frames_outside(arm, &all_rels, &dropped_var_rels);
+                        let mut dummy = false;
+                        collect_formula_rels(
+                            &c_arm,
+                            &all_rels,
+                            &mut coi_all_rels,
+                            &mut dummy,
+                            &mut coi_uses_int,
+                        );
+                        collect_formula_rels(
+                            &d_arm,
+                            &all_rels,
+                            &mut dropped_all_rels,
+                            &mut dummy,
+                            &mut dropped_uses_int,
+                        );
+                        coi_arms.push(c_arm);
+                        drop_stutter.push(d_arm);
+                    } else if info.written.iter().any(|r| coi_var_rels.contains(r)) {
+                        let c_arm = strip_frames_outside(arm, &all_rels, &coi_var_rels);
+                        let mut dummy = false;
+                        collect_formula_rels(
+                            &c_arm,
+                            &all_rels,
+                            &mut coi_all_rels,
+                            &mut dummy,
+                            &mut coi_uses_int,
+                        );
+                        coi_arms.push(c_arm);
                     }
                 }
                 if !coi_arms.is_empty() {
@@ -226,20 +301,20 @@ where
         }
     }
 
-    let mut dropped_rels_with_int = dropped_rels.clone();
+    if coi_uses_int && let Some(ir) = int_rel_idx {
+        coi_all_rels.insert(ir);
+    }
     if dropped_uses_int && let Some(ir) = int_rel_idx {
-        dropped_rels_with_int.insert(ir);
+        dropped_all_rels.insert(ir);
     }
 
-    let Some(coi_bounds) = project_bounds(full_bounds, &all_rels, &coi_rels, coi_uses_int) else {
+    let Some(coi_bounds) = project_bounds(full_bounds, &all_rels, &coi_all_rels, coi_uses_int)
+    else {
         return Ok(None);
     };
-    let Some(dropped_bounds) = project_bounds(
-        full_bounds,
-        &all_rels,
-        &dropped_rels_with_int,
-        dropped_uses_int,
-    ) else {
+    let Some(dropped_bounds) =
+        project_bounds(full_bounds, &all_rels, &dropped_all_rels, dropped_uses_int)
+    else {
         return Ok(None);
     };
 

@@ -30,6 +30,18 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-29: closed every fourth-pass item in `ISSUES.md` (`B18`-`B23`): mapped SQL
+  import-renamed tables and columns (`marks` -> `marks_sql`) in `accepts`, and rolled
+  back refused SQL statements before judging later lines so one refusal does not
+  cascade; truncated `tests --sql` scripts right after the statement under test (no
+  trailing lasso loop-back), targeted the exact witness row on `delete_T` RESTRICT FK
+  refusals, checked only the step under test when synthesizing frozen `UPDATE`
+  refusals, scaled default SQL `--steps` with foreign-key depth, and distinguished
+  proved `dead_step` / `unreachable_guard` from bounded `not_reached` (exit 2);
+  documented `--tables` / `--with-referencing` on `diff`, pulled trigger-referenced
+  tables into `--tables` slices, and added diff-aware frame stripping plus constant-
+  relation isolation (`Int`, `SqlBool`) in cone-of-influence reduction so diffing large
+  schemas with localized changes slices away untouched tables.
 - 2026-11-29: closed every third-pass item in `ISSUES.md` (`B12`-`B17`, `N17`-`N21`):
   fixed step naming (unprimed predicates ignored, per-command step labels, no-change
   steps always `nothing changes`) and per-check warning isolation; made `--explain`

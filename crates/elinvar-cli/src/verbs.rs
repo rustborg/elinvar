@@ -2101,15 +2101,38 @@ fn import_sql_pair_for_diff(
     Output,
 > {
     let temporal = sql_has_triggers(old_sql) || sql_has_triggers(new_sql);
-    let imp_opts = elinvar_als::SqlImportOptions::new()
-        .temporal(temporal)
-        .from_empty(temporal)
-        .tables(tables.to_vec())
-        .with_referencing(with_referencing);
-    let old_imp = elinvar_als::import_sql_with(old_file, old_sql, &imp_opts)
+    let make_opts = |tlist: Vec<String>| {
+        elinvar_als::SqlImportOptions::new()
+            .temporal(temporal)
+            .from_empty(temporal)
+            .tables(tlist)
+            .with_referencing(with_referencing)
+    };
+    let imp_opts = make_opts(tables.to_vec());
+    let mut old_imp = elinvar_als::import_sql_with(old_file, old_sql, &imp_opts)
         .map_err(|e| error_output("diff", e))?;
-    let new_imp = elinvar_als::import_sql_with(new_file, new_sql, &imp_opts)
+    let mut new_imp = elinvar_als::import_sql_with(new_file, new_sql, &imp_opts)
         .map_err(|e| error_output("diff", e))?;
+
+    // B23: when `--tables` is given and one schema's trigger or FK pulled in
+    // extra tables (for example a newly added trigger querying another table),
+    // re-import both sides with the union of kept tables so their signatures match.
+    if !tables.is_empty() && old_imp.tables != new_imp.tables {
+        let mut union_tables: Vec<String> = old_imp.tables.clone();
+        for t in &new_imp.tables {
+            if !union_tables.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                union_tables.push(t.clone());
+            }
+        }
+        let u_opts = make_opts(union_tables);
+        if let (Ok(o2), Ok(n2)) = (
+            elinvar_als::import_sql_with(old_file, old_sql, &u_opts),
+            elinvar_als::import_sql_with(new_file, new_sql, &u_opts),
+        ) {
+            old_imp = o2;
+            new_imp = n2;
+        }
+    }
 
     // Match skipped rules by normalized text (multiset difference).
     let mut old_counts: std::collections::BTreeMap<String, usize> =

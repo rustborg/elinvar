@@ -1862,3 +1862,82 @@ fn tests_fk_depth_default_steps_and_not_reached_b22() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// DESIGN.md section 9.3 / B23: `diff --help` documents `--tables`, `--tables`
+/// pulls in tables referenced by kept tables' trigger subqueries, and diff COI
+/// slices away untouched tables so diffing large schemas with a localized
+/// trigger change finishes quickly.
+#[test]
+fn diff_sql_coi_and_tables_trigger_closure_b23() {
+    // 1. `--tables` and `--with-referencing` are documented in `diff --help`.
+    let (ch, help_out) = elinvar(&["diff", "--help"]);
+    assert_eq!(ch, 0, "{help_out}");
+    assert!(help_out.contains("--tables"), "{help_out}");
+    assert!(help_out.contains("--with-referencing"), "{help_out}");
+
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-b23-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 2. `--tables orders` pulls in `blacklists` referenced in `orders`'s trigger
+    //    subquery even though `orders` has no FK to `blacklists`.
+    let mut base = String::from(
+        "CREATE TABLE blacklists (id INTEGER PRIMARY KEY, acct INTEGER NOT NULL);\n\
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, acct INTEGER NOT NULL, status TEXT NOT NULL CHECK (status IN ('open', 'closed')));\n",
+    );
+    // Add 14 untouched background tables to exercise diff COI on a multi-table schema.
+    for i in 0..14 {
+        base.push_str(&format!(
+            "CREATE TABLE bg_{i} (id INTEGER PRIMARY KEY, val INTEGER NOT NULL CHECK (val >= 0));\n"
+        ));
+    }
+    let old_sql = format!(
+        "{base}\
+         CREATE TRIGGER block_closed BEFORE UPDATE ON orders\n\
+           WHEN OLD.status = 'closed'\n\
+         BEGIN SELECT RAISE(ABORT, 'closed'); END;\n"
+    );
+    let new_sql = format!(
+        "{old_sql}\
+         CREATE TRIGGER block_blacklisted BEFORE INSERT ON orders\n\
+           WHEN EXISTS (SELECT 1 FROM blacklists b WHERE b.acct = NEW.acct)\n\
+         BEGIN SELECT RAISE(ABORT, 'blacklisted'); END;\n"
+    );
+    let old_p = dir.join("old.sql");
+    let new_p = dir.join("new.sql");
+    std::fs::write(&old_p, &old_sql).unwrap();
+    std::fs::write(&new_p, &new_sql).unwrap();
+
+    // Sliced with `--tables orders`: trigger referencing `blacklists` is read (no sql.skipped!).
+    let (c_slice, out_slice) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        new_p.to_str().unwrap(),
+        "--tables",
+        "orders",
+        "--scope",
+        "2",
+        "--steps",
+        "4",
+        "--json",
+    ]);
+    assert_eq!(c_slice, 1, "{out_slice}");
+    let v_slice: Value = serde_json::from_str(&out_slice).unwrap();
+    assert_eq!(v_slice["verdict"], "tightened", "{v_slice}");
+
+    // Full 16-table schema diff (NO `--tables`!): diff COI slices away all 14 untouched tables!
+    let (c_full, out_full) = elinvar(&[
+        "diff",
+        old_p.to_str().unwrap(),
+        new_p.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "4",
+        "--json",
+    ]);
+    assert_eq!(c_full, 1, "{out_full}");
+    let v_full: Value = serde_json::from_str(&out_full).unwrap();
+    assert_eq!(v_full["verdict"], "tightened", "{v_full}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

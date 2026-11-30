@@ -661,6 +661,7 @@ elinvar tests sharing.als --sql              generate step reachability and per-
 elinvar accepts sharing.als trace.sql        check whether a trace JSON or SQL script is allowed
 elinvar eval sharing.als result.json 'Item.shared' --state 2
 elinvar diff old.als new.als --json          compare two design revisions (or two `.sql` schemas)
+elinvar diff old.sql new.sql --tables orders compare a table slice (plus FK and trigger targets)
 elinvar diff old.als new.als --of visible    compare one function or query between two models
 elinvar import schema.sql --strict --temporal
                                              turn SQL DDL (and triggers) into an Alloy 6 model

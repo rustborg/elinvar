@@ -39,15 +39,19 @@ reading them one at a time does not find.
    `elinvar render result.json --sql` (with optional `--values table.col=v1,v2`), or
    draw a model's signatures and steps with `elinvar render model.als --mermaid`.
 4. Generate step-reachability and per-guard refusal tests with
-   `elinvar tests model.als --sql` (on `.sql` schemas, starts from empty tables, streams
-   tests as found, supports `--tables`, `--with-referencing`, `--values`, `--allow-dead`,
-   and `-- expect-dead:` comments), verify real traces or SQL scripts against the model
-   with `elinvar accepts model.als trace.sql` (pinpointing the exact refused SQL line
-   and rule), enumerate all non-isomorphic instances with `elinvar run model.als --all`
-   (or shrink one with `elinvar run model.als --shrink`), and compare revisions with
-   `elinvar diff old.als new.als` (or `--of FUN` to compare one function/query, or
-   `elinvar diff old.sql new.sql`, which compares triggers too and lists unchanged
-   unread rules instead of stopping).
+   `elinvar tests model.als --sql` (on `.sql` schemas, starts from empty tables, scales
+   default `--steps` with foreign-key depth, stops each SQL script at the statement
+   under test, distinguishes proved `dead_step` / `unreachable_guard` from bounded
+   `not_reached`, streams tests as found, and supports `--tables`, `--with-referencing`,
+   `--values`, `--allow-dead`, and `-- expect-dead:` comments), verify real traces or
+   SQL scripts against the model with `elinvar accepts model.als trace.sql` (handling
+   renamed SQL columns, rolling back refused statements like a database, and pinpointing
+   the exact refused SQL line and rule), enumerate all non-isomorphic instances with
+   `elinvar run model.als --all` (or shrink one with `elinvar run model.als --shrink`),
+   and compare revisions with `elinvar diff old.als new.als` (or `--of FUN` to compare
+   one function/query, or `elinvar diff old.sql new.sql [--tables A,B]`, which compares
+   triggers, slices untouched tables via cone of influence, and lists unchanged unread
+   rules instead of stopping).
 
 Ask questions about a counterexample without solving again:
 `elinvar eval model.als result.json 'Item.shared' --state 2`.
