@@ -5275,3 +5275,91 @@ fn sql_check_run_and_diff_use_schema_bitwidth_b53() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fuzz_column_date_shift_is_fast_and_respects_timeout_b54() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_b54_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact B54 repro: column shift `'+' || p.age || ' years'` in a date guard.
+    let schema = dir.join("n30a.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE person (\n\
+           id INTEGER PRIMARY KEY,\n\
+           born TEXT NOT NULL,\n\
+           age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18)\n\
+         );\n\
+         CREATE TABLE visit (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES person(id),\n\
+           at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER visit_age BEFORE INSERT ON visit\n\
+         WHEN EXISTS (\n\
+           SELECT 1 FROM person p\n\
+           WHERE p.id = NEW.person_id\n\
+             AND strftime('%Y-%m', NEW.at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+' || p.age || ' years')\n\
+         )\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n",
+    )
+    .unwrap();
+
+    // 1. 25 scripts x 8 statements (200 statements) must agree and finish in seconds, not minutes!
+    let t0 = std::time::Instant::now();
+    let (c1, out1) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "25",
+        "--length",
+        "8",
+        "--seed",
+        "1",
+        "--json",
+    ]);
+    let elapsed = t0.elapsed();
+    assert_eq!(c1, 0, "B54 fuzz must agree: {out1}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "B54 column-shift fuzz was too slow: {elapsed:?}\n{out1}"
+    );
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["verdict"], "agreed", "{out1}");
+    assert_eq!(v1["scripts_run"], 25, "{out1}");
+
+    // 2. Tight `--timeout 300ms` on 500 scripts stops promptly with exit 2 (`unknown`).
+    let t1 = std::time::Instant::now();
+    let (c2, out2) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--scripts",
+        "500",
+        "--length",
+        "8",
+        "--timeout",
+        "300ms",
+        "--json",
+    ]);
+    let elapsed2 = t1.elapsed();
+    assert_eq!(c2, 2, "B54 timeout must return exit 2 (unknown): {out2}");
+    assert!(
+        elapsed2 < std::time::Duration::from_secs(5),
+        "B54 overran --timeout 300ms: {elapsed2:?}"
+    );
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["verdict"], "unknown", "{out2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

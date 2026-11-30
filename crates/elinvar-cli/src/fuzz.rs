@@ -737,12 +737,19 @@ fn shrink_disagreement(
     compiled: &CompiledSqlModel,
     runner: &DbRunner,
     mut dis: Disagreement,
+    deadline: Option<Instant>,
 ) -> Result<Disagreement, String> {
     let mut changed = true;
     while changed && !dis.prefix.is_empty() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         changed = false;
         let mut i = 0;
         while i < dis.prefix.len() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(dis);
+            }
             let mut candidate = dis.prefix.clone();
             candidate.remove(i);
             let Some((db_ok, db_err)) =
@@ -1073,40 +1080,47 @@ pub fn fuzz(
     let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
     let mut cov = FuzzCoverage::new(&compiled);
 
+    let timeout_output = |scripts_run: usize,
+                          statements_run: usize,
+                          cov: &FuzzCoverage,
+                          explained_by_unread: &BTreeMap<String, usize>| {
+        let note = format!(
+            "time limit ran out after {scripts_run} of {} script(s) ({statements_run} statement(s)); no disagreement seen so far",
+            opts.scripts
+        );
+        let mut story = format!("fuzz: UNKNOWN ({note})\n");
+        story.push_str(&cov.format_text());
+        story.push_str(&format_explained(explained_by_unread));
+        Output {
+            json: json!({
+                "elinvar": 1,
+                "command": "fuzz",
+                "verdict": "unknown",
+                "against": opts.against,
+                "seed": opts.seed,
+                "scripts_run": scripts_run,
+                "statements_run": statements_run,
+                "database_allowed": cov.db_allowed,
+                "database_refused": cov.db_refused,
+                "model_allowed": cov.model_allowed,
+                "model_refused": cov.model_refused,
+                "rows_inserted": cov.rows_inserted,
+                "rule_refusals": cov.rule_refusals,
+                "rules_never_fired": cov.rules_never_fired(),
+                "unread_rules": unread_rules,
+                "explained_by_unread": explained_by_unread,
+                "disagreement": null,
+                "note": note,
+                "story": story,
+            }),
+            text: story,
+            status: 2,
+        }
+    };
+
     for script_idx in 0..opts.scripts {
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            let note = format!(
-                "time limit ran out after {scripts_run} of {} script(s) ({statements_run} statement(s)); no disagreement seen so far",
-                opts.scripts
-            );
-            let mut story = format!("fuzz: UNKNOWN ({note})\n");
-            story.push_str(&cov.format_text());
-            story.push_str(&format_explained(&explained_by_unread));
-            return Output {
-                json: json!({
-                    "elinvar": 1,
-                    "command": "fuzz",
-                    "verdict": "unknown",
-                    "against": opts.against,
-                    "seed": opts.seed,
-                    "scripts_run": scripts_run,
-                    "statements_run": statements_run,
-                    "database_allowed": cov.db_allowed,
-                    "database_refused": cov.db_refused,
-                    "model_allowed": cov.model_allowed,
-                    "model_refused": cov.model_refused,
-                    "rows_inserted": cov.rows_inserted,
-                    "rule_refusals": cov.rule_refusals,
-                    "rules_never_fired": cov.rules_never_fired(),
-                    "unread_rules": unread_rules,
-                    "explained_by_unread": explained_by_unread,
-                    "disagreement": null,
-                    "note": note,
-                    "story": story,
-                }),
-                text: story,
-                status: 2,
-            };
+            return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
         }
         if let Some(cb) = on_progress {
             cb(&format!(
@@ -1130,7 +1144,7 @@ pub fn fuzz(
 
         for step_idx in 0..opts.length {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                break;
+                return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
             }
             let Some((stmt, effect)) =
                 generate_statement(&mut rng, &compiled.import, &mut tracker, step_idx)
@@ -1150,6 +1164,9 @@ pub fn fuzz(
                     );
                 }
             };
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
+            }
             let mut full = accepted_prefix.clone();
             full.push(stmt.clone());
             let (model_ok, model_rules) =
@@ -1203,16 +1220,14 @@ pub fn fuzz(
                     model_allowed: model_ok,
                     model_rules,
                 };
-                let shrunk =
-                    shrink_disagreement(&compiled, &runner, initial).unwrap_or_else(|_| {
-                        Disagreement {
-                            prefix: Vec::new(),
-                            statement: String::new(),
-                            db_allowed: db_ok,
-                            db_error: String::new(),
-                            model_allowed: model_ok,
-                            model_rules: Vec::new(),
-                        }
+                let shrunk = shrink_disagreement(&compiled, &runner, initial, deadline)
+                    .unwrap_or_else(|_| Disagreement {
+                        prefix: Vec::new(),
+                        statement: String::new(),
+                        db_allowed: db_ok,
+                        db_error: String::new(),
+                        model_allowed: model_ok,
+                        model_rules: Vec::new(),
                     });
                 let mut script = shrunk.prefix.clone();
                 script.push(shrunk.statement.clone());

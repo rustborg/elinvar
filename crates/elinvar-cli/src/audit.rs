@@ -1333,7 +1333,7 @@ fn evaluate_dump_on_model(
         if fname == "fact trace"
             || fname == "fact StartEmpty"
             || fname.ends_with("_no_row_reuse")
-            || fname == "fact SqlDateFn_monotone"
+            || crate::dates::is_synthetic_date_fn_rule(&fname)
         {
             continue;
         }

@@ -218,9 +218,22 @@ pub(crate) fn detect_date_sig_from_relations(
     None
 }
 
+/// Returns true for synthetic `SqlDateFn` solver axioms/multiplicity facts
+/// that [`populate_sql_date_fn`] satisfies by construction (B54).
+pub(crate) fn is_synthetic_date_fn_rule(rule_name: &str) -> bool {
+    if rule_name == "fact SqlDateFn_monotone" {
+        return true;
+    }
+    if let Some(rest) = rule_name.strip_prefix("field ") {
+        let short = rest.rsplit('.').next().unwrap_or(rest);
+        return short.starts_with("to_date_") || short.starts_with("add_");
+    }
+    false
+}
+
 /// Collects all concrete dates needed in the date order for `SqlDateFn`:
 /// - Unix timestamps converted to date strings for every `to_date_<src>` field,
-/// - Shifted date strings for every concrete date and every `SqlDateShift`,
+/// - Shifted date strings for every concrete row date and every `SqlDateShift`,
 /// - Bottom/top sentinels (`0000-01` / `9999-12`) so monotonicity axioms hold everywhere.
 pub(crate) fn expand_date_domain(
     fmt: &str,
@@ -230,23 +243,31 @@ pub(crate) fn expand_date_domain(
     ord_shift_values: &BTreeMap<String, Vec<i64>>,
     base_dates: &mut BTreeSet<String>,
 ) {
+    // B54: only shift actual date-string column values (`row_dates`), not the
+    // converted Unix-epoch timestamps, so `add_Int` stays tiny and fast.
+    let row_dates: Vec<String> = base_dates.iter().cloned().collect();
+
     // 1. Convert all source Unix timestamps to date strings.
     for &ts in src_unix_values {
         base_dates.insert(unix_to_date_str(ts, fmt));
     }
 
-    // 2. Apply every configured shift to every known real date so comparisons
+    // 2. Apply every configured shift to every known row date so comparisons
     //    between actual rows and shifted dates hit exact values in the order.
-    let initial: Vec<String> = base_dates.iter().cloned().collect();
+    let shift_sources: Vec<String> = if row_dates.is_empty() {
+        base_dates.iter().cloned().collect()
+    } else {
+        row_dates
+    };
     for sh in date_shifts {
         if let Some(amt) = sh.amount {
-            for d in &initial {
+            for d in &shift_sources {
                 if let Some(shifted) = shift_date_str(d, amt, &sh.unit, fmt) {
                     base_dates.insert(shifted);
                 }
             }
         } else if sh.field == "add_Int" {
-            for d in &initial {
+            for d in &shift_sources {
                 for &n in int_values {
                     if n != 0
                         && n.abs() <= 200
@@ -259,7 +280,7 @@ pub(crate) fn expand_date_domain(
         } else if let Some(ord_sig) = sh.field.strip_prefix("add_")
             && let Some(nums) = ord_shift_values.get(ord_sig)
         {
-            for d in &initial {
+            for d in &shift_sources {
                 for &n in nums {
                     if n != 0
                         && n.abs() <= 200

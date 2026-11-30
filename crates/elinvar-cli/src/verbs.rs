@@ -3670,6 +3670,7 @@ fn evaluate_sql_script(
         .map_err(SqlScriptEvalError::Parse)?;
     }
 
+    let populated_date_fn = date_sig_opt.is_some() && singleton_atoms.contains_key("SqlDateFn");
     let maps = SqlScriptUniverseMaps {
         field_range_sig,
         ordered_aliases,
@@ -3822,7 +3823,12 @@ fn evaluate_sql_script(
         .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
 
     // Check any non-`always` facts (and full-trace semantics when every statement was accepted).
+    // B54: skip synthetic `SqlDateFn` monotonicity/multiplicity axioms already
+    // guaranteed by `populate_sql_date_fn` so 4-ary `add_Int` stays millisecond-fast.
     for (rname, rformula) in &all_facts {
+        if populated_date_fn && crate::dates::is_synthetic_date_fn_rule(rname) {
+            continue;
+        }
         let is_always = matches!(
             rformula.kind(),
             elinvar::logic::FormulaKind::Temporal(elinvar::logic::TemporalOp::Always, _)
