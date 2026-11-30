@@ -6,7 +6,7 @@
   "oneOf": [
     {
       "type": "object",
-      "required": ["elinvar", "command", "verdict", "against", "seed", "scripts_run", "statements_run", "unread_rules", "disagreement", "note", "story"],
+      "required": ["elinvar", "command", "verdict", "against", "seed", "scripts_run", "statements_run", "database_allowed", "database_refused", "model_allowed", "model_refused", "rows_inserted", "rule_refusals", "rules_never_fired", "unread_rules", "disagreement", "note", "story"],
       "additionalProperties": false,
       "properties": {
         "elinvar": { "const": 1 },
@@ -16,6 +16,25 @@
         "seed": { "type": "integer", "minimum": 0 },
         "scripts_run": { "type": "integer", "minimum": 0 },
         "statements_run": { "type": "integer", "minimum": 0 },
+        "database_allowed": { "type": "integer", "minimum": 0 },
+        "database_refused": { "type": "integer", "minimum": 0 },
+        "model_allowed": { "type": "integer", "minimum": 0 },
+        "model_refused": { "type": "integer", "minimum": 0 },
+        "rows_inserted": {
+          "description": "accepted INSERT count per table across all scripts",
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "rule_refusals": {
+          "description": "model refusal count per trigger, check, or constraint rule",
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "rules_never_fired": {
+          "description": "declared schema rules (triggers, checks, unique constraints) that never refused a statement",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "unread_rules": { "type": "integer", "minimum": 0 },
         "explained_by_unread": {
           "description": "database refusals matched to unread SQL rules, counted per rule",

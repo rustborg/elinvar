@@ -3303,7 +3303,27 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     validate_json_schema(&fuzz_schema, &fuzz_schema, &v1, "$").unwrap();
     assert_eq!(v1["verdict"], "agreed");
     assert_eq!(v1["scripts_run"], 12);
-    assert!(v1["statements_run"].as_u64().unwrap() >= 12);
+    let stmts = v1["statements_run"].as_u64().unwrap();
+    assert!(stmts >= 12);
+    // W22: fuzz reports per-side allowed/refused counts, per-table inserts,
+    // per-rule refusal counts, and any rules that never fired.
+    assert_eq!(
+        v1["database_allowed"].as_u64().unwrap() + v1["database_refused"].as_u64().unwrap(),
+        stmts
+    );
+    assert_eq!(
+        v1["model_allowed"].as_u64().unwrap() + v1["model_refused"].as_u64().unwrap(),
+        stmts
+    );
+    assert!(v1["rows_inserted"]["owners"].as_u64().unwrap() > 0, "{v1}");
+    assert!(v1["rows_inserted"]["items"].as_u64().unwrap() > 0, "{v1}");
+    assert!(v1["rule_refusals"].is_object(), "{v1}");
+    assert!(v1["rules_never_fired"].is_array(), "{v1}");
+    let story1 = v1["story"].as_str().unwrap();
+    assert!(
+        story1.contains("statements: database allowed") && story1.contains("rows inserted:"),
+        "W22 text output missing coverage summary:\n{story1}"
+    );
 
     // Determinism: same seed gives identical JSON output.
     let (c1b, out1b) = elinvar(&[

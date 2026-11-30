@@ -889,6 +889,139 @@ fn format_explained(explained: &BTreeMap<String, usize>) -> String {
     out
 }
 
+/// Collects all declared SQL check, unique, and trigger rule names in the
+/// compiled model so `fuzz` can report which rules refused statements and
+/// which never fired (W22).
+fn collect_known_rules(compiled: &CompiledSqlModel) -> Vec<String> {
+    let mut rules = std::collections::BTreeSet::new();
+    for (name, _) in compiled.model.model.all_facts_named() {
+        let short = name.strip_prefix("fact ").unwrap_or(name.as_str());
+        if short.ends_with("_checks") || short.contains("_unique_") {
+            rules.insert(short.to_string());
+        }
+    }
+    for spec in compiled.model.model.step_specs() {
+        for g in &spec.guards {
+            let lbl = g.label.trim();
+            if !lbl.is_empty() && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                rules.insert(lbl.to_string());
+            }
+        }
+    }
+    for tr in &compiled.import.before_update_of_triggers {
+        rules.insert(tr.name.clone());
+    }
+    rules.into_iter().collect()
+}
+
+/// Extracts concise rule names (trigger names, `<table_checks>`, `<table_unique_*>`,
+/// etc.) from `eval_sql_script_on_compiled`'s refusal descriptions (W22).
+fn extract_refused_rule_names(model_rules: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for raw in model_rules {
+        if let Some(inner) = raw
+            .strip_prefix("fact trace (")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            for part in inner.split(", ") {
+                if let Some((_, guard)) = part.split_once(": ") {
+                    let trimmed = guard.trim().trim_matches('`');
+                    if trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        push_unique(trimmed.to_string());
+                    } else {
+                        push_unique(part.trim().to_string());
+                    }
+                } else {
+                    push_unique(part.trim().to_string());
+                }
+            }
+        } else if let Some((_, guard)) = raw.split_once(": `")
+            && let Some(name) = guard.strip_suffix('`')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            push_unique(name.to_string());
+        } else if let Some(short) = raw.strip_prefix("fact ") {
+            push_unique(short.to_string());
+        } else {
+            push_unique(raw.clone());
+        }
+    }
+    out
+}
+
+/// Coverage counters accumulated during `elinvar fuzz` (W22).
+struct FuzzCoverage {
+    db_allowed: usize,
+    db_refused: usize,
+    model_allowed: usize,
+    model_refused: usize,
+    rows_inserted: BTreeMap<String, usize>,
+    rule_refusals: BTreeMap<String, usize>,
+    known_rules: Vec<String>,
+}
+
+impl FuzzCoverage {
+    fn new(compiled: &CompiledSqlModel) -> Self {
+        let mut rows_inserted = BTreeMap::new();
+        for t in &compiled.import.tables {
+            rows_inserted.insert(t.clone(), 0);
+        }
+        Self {
+            db_allowed: 0,
+            db_refused: 0,
+            model_allowed: 0,
+            model_refused: 0,
+            rows_inserted,
+            rule_refusals: BTreeMap::new(),
+            known_rules: collect_known_rules(compiled),
+        }
+    }
+
+    fn rules_never_fired(&self) -> Vec<String> {
+        self.known_rules
+            .iter()
+            .filter(|r| self.rule_refusals.get(*r).copied().unwrap_or(0) == 0)
+            .cloned()
+            .collect()
+    }
+
+    fn format_text(&self) -> String {
+        let mut out = format!(
+            "  statements: database allowed {}, refused {}; model allowed {}, refused {}\n",
+            self.db_allowed, self.db_refused, self.model_allowed, self.model_refused
+        );
+        if !self.rows_inserted.is_empty() {
+            let parts: Vec<String> = self
+                .rows_inserted
+                .iter()
+                .map(|(t, c)| format!("{t} {c}"))
+                .collect();
+            out.push_str(&format!("  rows inserted: {}\n", parts.join(", ")));
+        }
+        if !self.rule_refusals.is_empty() {
+            let parts: Vec<String> = self
+                .rule_refusals
+                .iter()
+                .map(|(r, c)| format!("{r} ({c})"))
+                .collect();
+            out.push_str(&format!("  rule refusals: {}\n", parts.join(", ")));
+        }
+        let never = self.rules_never_fired();
+        if !never.is_empty() {
+            out.push_str(&format!("  rules never fired: {}\n", never.join(", ")));
+        }
+        out
+    }
+}
+
 /// Runs `elinvar fuzz` on a SQL schema against an external database (N25).
 pub fn fuzz(
     file: &str,
@@ -938,6 +1071,7 @@ pub fn fuzz(
     let mut statements_run = 0usize;
     let unread_rules = compiled.import.skipped.len();
     let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cov = FuzzCoverage::new(&compiled);
 
     for script_idx in 0..opts.scripts {
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -946,6 +1080,7 @@ pub fn fuzz(
                 opts.scripts
             );
             let mut story = format!("fuzz: UNKNOWN ({note})\n");
+            story.push_str(&cov.format_text());
             story.push_str(&format_explained(&explained_by_unread));
             return Output {
                 json: json!({
@@ -956,6 +1091,13 @@ pub fn fuzz(
                     "seed": opts.seed,
                     "scripts_run": scripts_run,
                     "statements_run": statements_run,
+                    "database_allowed": cov.db_allowed,
+                    "database_refused": cov.db_refused,
+                    "model_allowed": cov.model_allowed,
+                    "model_refused": cov.model_refused,
+                    "rows_inserted": cov.rows_inserted,
+                    "rule_refusals": cov.rule_refusals,
+                    "rules_never_fired": cov.rules_never_fired(),
                     "unread_rules": unread_rules,
                     "explained_by_unread": explained_by_unread,
                     "disagreement": null,
@@ -1027,6 +1169,19 @@ pub fn fuzz(
                     }
                 };
             statements_run += 1;
+            if db_ok {
+                cov.db_allowed += 1;
+            } else {
+                cov.db_refused += 1;
+            }
+            if model_ok {
+                cov.model_allowed += 1;
+            } else {
+                cov.model_refused += 1;
+                for rname in extract_refused_rule_names(&model_rules) {
+                    *cov.rule_refusals.entry(rname).or_insert(0) += 1;
+                }
+            }
 
             if db_ok != model_ok {
                 // B41: if the database refused because of an unread rule that
@@ -1071,6 +1226,7 @@ pub fn fuzz(
                         "  note: {unread_rules} rule(s) of the schema were not read by Elinvar\n"
                     ));
                 }
+                story.push_str(&cov.format_text());
                 story.push_str(&format_explained(&explained_by_unread));
                 story.push_str(&format!("  minimal script ({line} statement(s)):\n"));
                 for (idx, s) in script.iter().enumerate() {
@@ -1117,6 +1273,13 @@ pub fn fuzz(
                         "seed": opts.seed,
                         "scripts_run": scripts_run,
                         "statements_run": statements_run,
+                        "database_allowed": cov.db_allowed,
+                        "database_refused": cov.db_refused,
+                        "model_allowed": cov.model_allowed,
+                        "model_refused": cov.model_refused,
+                        "rows_inserted": cov.rows_inserted,
+                        "rule_refusals": cov.rule_refusals,
+                        "rules_never_fired": cov.rules_never_fired(),
                         "unread_rules": unread_rules,
                         "explained_by_unread": explained_by_unread,
                         "disagreement": {
@@ -1137,6 +1300,9 @@ pub fn fuzz(
             }
 
             if db_ok && model_ok {
+                if let PendingEffect::Insert { ref table, .. } = effect {
+                    *cov.rows_inserted.entry(table.clone()).or_insert(0) += 1;
+                }
                 accepted_prefix.push(stmt);
                 apply_effect(&mut tracker, effect);
             }
@@ -1153,6 +1319,7 @@ pub fn fuzz(
             "  warning: {unread_rules} rule(s) of the schema were not read by Elinvar\n"
         ));
     }
+    story.push_str(&cov.format_text());
     story.push_str(&format_explained(&explained_by_unread));
     Output {
         json: json!({
@@ -1163,6 +1330,13 @@ pub fn fuzz(
             "seed": opts.seed,
             "scripts_run": scripts_run,
             "statements_run": statements_run,
+            "database_allowed": cov.db_allowed,
+            "database_refused": cov.db_refused,
+            "model_allowed": cov.model_allowed,
+            "model_refused": cov.model_refused,
+            "rows_inserted": cov.rows_inserted,
+            "rule_refusals": cov.rule_refusals,
+            "rules_never_fired": cov.rules_never_fired(),
             "unread_rules": unread_rules,
             "explained_by_unread": explained_by_unread,
             "disagreement": null,
