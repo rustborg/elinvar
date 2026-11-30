@@ -939,6 +939,96 @@ pub const CI_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for `elinvar audit --json` (version 1).
+pub const AUDIT_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/audit-v1.json",
+  "title": "Elinvar audit response, version 1",
+  "description": "The JSON output of `elinvar audit` (direct single-state database dump auditing without the SAT solver).",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "verdict", "rows_audited", "tables", "rule_violations", "promises", "skipped_promises", "unread_rules", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "audit" },
+        "verdict": { "enum": ["clean", "violations"] },
+        "rows_audited": { "type": "integer", "minimum": 0 },
+        "tables": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "rule_violations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["rule", "detail"],
+            "additionalProperties": false,
+            "properties": {
+              "rule": { "type": "string" },
+              "table": { "type": "string" },
+              "detail": { "type": "string" },
+              "line": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "promises": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "holds"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "holds": { "type": "boolean" }
+            }
+          }
+        },
+        "skipped_promises": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "reason"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "unread_rules": { "type": "integer", "minimum": 0 },
+        "story": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["elinvar", "command", "errors", "story"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "audit" },
+        "errors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["code", "message"],
+            "additionalProperties": true,
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "fix": { "type": "string" }
+            }
+          }
+        },
+        "story": { "type": "string" }
+      }
+    }
+  ]
+}
+"##;
+
 /// All versioned JSON Schemas exposed by `elinvar explain schema:<name>`,
 /// MCP `resources/list`, and `cargo x generate`.
 pub const SCHEMAS: &[SchemaSpec] = &[
@@ -1031,6 +1121,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar CI JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for repository CI manifest runner responses.",
         text: CI_SCHEMA,
+    },
+    SchemaSpec {
+        name: "audit",
+        subject: "schema:audit",
+        file: "docs/schema/audit-v1.json",
+        uri: "elinvar://schema/audit-v1.json",
+        title: "Elinvar Audit JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for direct SQL dump audit responses.",
+        text: AUDIT_SCHEMA,
     },
 ];
 

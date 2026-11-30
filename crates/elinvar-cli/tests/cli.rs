@@ -304,6 +304,7 @@ fn mcp_session() {
             "tests",
             "accepts",
             "discover",
+            "audit",
             "explain"
         ]
     );
@@ -330,7 +331,8 @@ fn mcp_session() {
             "elinvar://schema/accepts-v1.json",
             "elinvar://schema/fuzz-v1.json",
             "elinvar://schema/discover-v1.json",
-            "elinvar://schema/ci-v1.json"
+            "elinvar://schema/ci-v1.json",
+            "elinvar://schema/audit-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2066,12 +2068,12 @@ fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> 
 /// responses (success and error) validate against their schemas.
 #[test]
 fn all_verb_schemas_validate_real_outputs() {
-    // 1. `explain schema` lists all 10 schemas, each `schema:<name>` is valid JSON,
+    // 1. `explain schema` lists all 11 schemas, each `schema:<name>` is valid JSON,
     //    and unknown `schema:nope` returns exit 3.
     let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
     assert_eq!(c_list, 0, "{out_list}");
     let v_list: Value = serde_json::from_str(&out_list).unwrap();
-    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 10);
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 11);
 
     let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
     assert_eq!(c_bad, 3);
@@ -2090,6 +2092,7 @@ fn all_verb_schemas_validate_real_outputs() {
     let s_fuzz = load_schema("schema:fuzz");
     let s_discover = load_schema("schema:discover");
     let s_ci = load_schema("schema:ci");
+    let s_audit = load_schema("schema:audit");
     let _ = load_schema("schema:result");
 
     let check = |name: &str, schema: &Value, raw: &str| {
@@ -2270,8 +2273,16 @@ fn all_verb_schemas_validate_real_outputs() {
     check("discover err", &s_discover, &d_err);
     let (_, ci_err) = elinvar(&["ci", empty_sql.to_str().unwrap(), "--json"]);
     check("ci err", &s_ci, &ci_err);
+    let (_, audit_err) = elinvar(&[
+        "audit",
+        empty_sql.to_str().unwrap(),
+        "--data",
+        empty_sql.to_str().unwrap(),
+        "--json",
+    ]);
+    check("audit err", &s_audit, &audit_err);
 
-    // 8. MCP `resources/list` exposes skill + all 10 schemas, and `resources/read` serves them.
+    // 8. MCP `resources/list` exposes skill + all 11 schemas, and `resources/read` serves them.
     let mcp_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
@@ -2285,8 +2296,8 @@ fn all_verb_schemas_validate_real_outputs() {
     let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
     assert_eq!(
         res_arr.len(),
-        11,
-        "expected skill + 10 schemas: {res_arr:?}"
+        12,
+        "expected skill + 11 schemas: {res_arr:?}"
     );
     let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
         .as_str()
@@ -4288,6 +4299,135 @@ fn ci_manifest_runner_markdown_junit_sarif_and_json_n31() {
     assert_eq!(sv["version"], "2.1.0");
     assert_eq!(sv["runs"][0]["results"].as_array().unwrap().len(), 1);
     assert_eq!(sv["runs"][0]["results"][0]["level"], "error");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_checks_dump_rows_and_promises_without_solver_n32() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_n32_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE accounts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           active BOOLEAN NOT NULL DEFAULT TRUE\n\
+         );\n\
+         CREATE TABLE orders (\n\
+           id INTEGER PRIMARY KEY,\n\
+           account_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           status TEXT NOT NULL CHECK (status IN ('pending', 'closed')),\n\
+           amount INTEGER NOT NULL CHECK (amount >= 0),\n\
+           closed_at INTEGER\n\
+         );\n\
+         CREATE UNIQUE INDEX one_open_per_account ON orders (account_id) WHERE closed_at IS NULL;\n",
+    )
+    .unwrap();
+
+    // Promises: one single-state promise (which database guards cannot hold by themselves)
+    // and one multi-step temporal promise (should be skipped cleanly).
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert OpenOrderNeedsActiveAccount {\n\
+           always (all o: orders | o.status = orders_status_pending implies o.account_id.active = SqlTrue)\n\
+         }\n\
+         assert TemporalOnly {\n\
+           always (all o: orders | some o.closed_at implies after (o in orders implies some o.closed_at))\n\
+         }\n\
+         check OpenOrderNeedsActiveAccount for 2 but 2 steps\n\
+         check TemporalOnly for 2 but 2 steps\n",
+    )
+    .unwrap();
+
+    let (_, audit_schema_raw) = elinvar(&["explain", "schema:audit"]);
+    let audit_schema: Value = serde_json::from_str(&audit_schema_raw).unwrap();
+
+    // 1. Clean dump with positional + multi-row inserts + BEGIN/COMMIT wrapper -> exit 0!
+    let clean_dump = dir.join("clean.sql");
+    std::fs::write(
+        &clean_dump,
+        "BEGIN TRANSACTION;\n\
+         INSERT INTO accounts VALUES (100001, true), (100002, false);\n\
+         INSERT INTO orders (id, account_id, status, amount, closed_at) VALUES\n\
+           (1, 100001, 'pending', 250, NULL),\n\
+           (2, 100002, 'closed', 50, 1700000000);\n\
+         COMMIT;\n",
+    )
+    .unwrap();
+    let (cc, c_out) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        clean_dump.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "N32 clean dump should pass: {c_out}");
+    let cv: Value = serde_json::from_str(&c_out).unwrap();
+    validate_json_schema(&audit_schema, &audit_schema, &cv, "$").unwrap();
+    assert_eq!(cv["verdict"], "clean");
+    assert_eq!(cv["rows_audited"], 4);
+    assert_eq!(cv["promises"][0]["name"], "OpenOrderNeedsActiveAccount");
+    assert_eq!(cv["promises"][0]["holds"], true);
+    assert_eq!(cv["skipped_promises"][0]["name"], "TemporalOnly");
+
+    // 2. Dump that breaks BOTH a promise (pending order for inactive account) AND a
+    //    table rule (negative amount + duplicate partial unique open order + orphan FK) -> exit 1!
+    let bad_dump = dir.join("bad.sql");
+    std::fs::write(
+        &bad_dump,
+        "INSERT INTO accounts (id, active) VALUES (1, false);\n\
+         INSERT INTO orders (id, account_id, status, amount, closed_at) VALUES\n\
+           (1, 1, 'pending', -5, NULL),\n\
+           (2, 1, 'pending', 10, NULL),\n\
+           (3, 999, 'closed', 10, 100);\n",
+    )
+    .unwrap();
+    let (bc, b_out) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        bad_dump.to_str().unwrap(),
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(bc, 1, "N32 broken dump should exit 1: {b_out}");
+    let bv: Value = serde_json::from_str(&b_out).unwrap();
+    validate_json_schema(&audit_schema, &audit_schema, &bv, "$").unwrap();
+    assert_eq!(bv["verdict"], "violations");
+    let viols = bv["rule_violations"].as_array().unwrap();
+    assert!(
+        viols
+            .iter()
+            .any(|v| v["rule"].as_str().unwrap().contains("one_open_per_account")),
+        "expected partial unique violation: {b_out}"
+    );
+    assert!(
+        viols
+            .iter()
+            .any(|v| v["rule"].as_str().unwrap().contains("FOREIGN KEY")),
+        "expected FK violation: {b_out}"
+    );
+    assert!(
+        viols
+            .iter()
+            .any(|v| v["rule"].as_str().unwrap().contains("orders_checks")),
+        "expected CHECK violation from direct Alloy evaluator: {b_out}"
+    );
+    assert_eq!(bv["promises"][0]["name"], "OpenOrderNeedsActiveAccount");
+    assert_eq!(bv["promises"][0]["holds"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

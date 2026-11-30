@@ -2,7 +2,7 @@
 //! is a verb, modes are flags, subjects are arguments (AGENTS.md law 32).
 //! This is the one crate that reads files and stdin (AGENTS.md law 8).
 
-use elinvar_cli::{ci, discover, fuzz, mcp, verbs};
+use elinvar_cli::{audit, ci, discover, fuzz, mcp, verbs};
 
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
@@ -21,6 +21,7 @@ verbs:
   accepts FILE TRACE       check whether a model allows a trace JSON or SQL DML script
   fuzz FILE --against CMD  run seeded random SQL scripts on both a real database and the model
   discover FILE            discover and prove common invariants of a `.sql` schema by induction
+  audit FILE --data DUMP   check table rules and single-state promises directly on a SQL dump (no solver)
   ci [MANIFEST]            run a repository manifest under one timeout (Markdown, JUnit, SARIF, JSON)
   diff OLD NEW             compare two Alloy models (or two `.sql` schemas) and show differences
   import FILE              import SQL DDL (CREATE TABLE, UNIQUE INDEX, TRIGGER) into Alloy 6
@@ -267,6 +268,27 @@ or `false`.
 
 exit status: 0 evaluated; 3 errors.";
 
+const AUDIT_HELP: &str =
+    "elinvar audit SCHEMA --data DUMP.sql [--with FILE] [--tables A,B [--with-referencing]] [--json]
+
+Audits the rows of a real database dump (INSERT statements from `sqlite3 .dump`
+or `pg_dump --inserts`) as one state against SCHEMA (a `.sql` file or migrations
+directory) and any sidecar `--with promises.als` / `.sql` views.
+
+Evaluates every table rule (NOT NULL, PRIMARY KEY, UNIQUE, partial UNIQUE,
+FOREIGN KEY, CHECK, enum) and every single-state promise directly without
+invoking the SAT solver (R7). Multi-step temporal promises are listed under
+`skipped_promises`.
+
+flags:
+  --data FILE          SQL dump file containing INSERT statements (required; `-` for stdin)
+  --with FILE          append sidecar `.als` promises or `.sql` views/queries (repeatable)
+  --tables A,B         audit only these tables and their FK targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --json               print the audit report as JSON (schema: `elinvar explain schema:audit`)
+
+exit status: 0 all rules and promises hold; 1 at least one rule or promise was broken; 3 errors.";
+
 const CI_HELP: &str =
     "elinvar ci [MANIFEST] [--timeout DUR] [--junit | --sarif | --json]
 
@@ -290,7 +312,7 @@ const EXPLAIN_HELP: &str = "elinvar explain [CODE | schema[:NAME] | skill] [--js
 With a code, such as `arity.mismatch`, says when it is raised and how to fix it.
 With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:render`,
 `schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`, `schema:discover`,
-`schema:ci`), prints that verb's JSON Schema; with `schema`, lists all schemas. With
+`schema:ci`, `schema:audit`), prints that verb's JSON Schema; with `schema`, lists all schemas. With
 `skill`, prints the embedded agent guide (SKILL.md). With nothing, lists every code.";
 
 const SERVE_HELP: &str = "elinvar serve --mcp
@@ -318,6 +340,7 @@ struct Args {
     limit: Option<usize>,
     diff_of: Option<String>,
     migration: Option<String>,
+    data_file: Option<String>,
     against: Option<String>,
     seed: Option<u64>,
     scripts: Option<usize>,
@@ -350,6 +373,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         limit: None,
         diff_of: None,
         migration: None,
+        data_file: None,
         against: None,
         seed: None,
         scripts: None,
@@ -387,6 +411,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--migration" => {
                 let path = it.next().ok_or("--migration needs a SQL file path")?;
                 a.migration = Some(path.clone());
+            }
+            "--data" => {
+                let path = it.next().ok_or("--data needs a SQL dump file path")?;
+                a.data_file = Some(path.clone());
             }
             "--against" => {
                 let cmd = it
@@ -525,6 +553,9 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--migration` is only valid for `diff`, not `{verb}`"
         ));
     }
+    if a.data_file.is_some() && verb != "audit" {
+        return Err(format!("`--data` is only valid for `audit`, not `{verb}`"));
+    }
     if a.over.ignore_unread && verb != "diff" {
         return Err(format!(
             "`--ignore-unread` is only valid for `diff`, not `{verb}`"
@@ -603,7 +634,15 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if (!a.tables.is_empty() || a.with_referencing)
         && !matches!(
             verb,
-            "import" | "tests" | "diff" | "check" | "run" | "accepts" | "fuzz" | "discover"
+            "import"
+                | "tests"
+                | "diff"
+                | "check"
+                | "run"
+                | "accepts"
+                | "fuzz"
+                | "discover"
+                | "audit"
         )
     {
         return Err(format!(
@@ -613,7 +652,15 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if !a.with_files.is_empty()
         && !matches!(
             verb,
-            "check" | "run" | "tests" | "diff" | "accepts" | "import" | "fuzz" | "discover"
+            "check"
+                | "run"
+                | "tests"
+                | "diff"
+                | "accepts"
+                | "import"
+                | "fuzz"
+                | "discover"
+                | "audit"
         )
     {
         return Err(format!("`--with` is not valid for `{verb}`"));
@@ -744,6 +791,7 @@ fn verb_help(verb: &str) -> Option<&'static str> {
         "accepts" => ACCEPTS_HELP,
         "fuzz" => FUZZ_HELP,
         "discover" => DISCOVER_HELP,
+        "audit" => AUDIT_HELP,
         "ci" => CI_HELP,
         "diff" => DIFF_HELP,
         "import" => IMPORT_HELP,
@@ -1162,6 +1210,44 @@ fn main() -> ExitCode {
                 Some(&|m| progress.set(m)),
             );
             drop(progress);
+            print(&out, a.json)
+        }
+        "audit" => {
+            let [schema_file] = p[..] else {
+                return usage(
+                    "expected SCHEMA (a `.sql` file or migrations directory)",
+                    help,
+                    a.json,
+                );
+            };
+            let Some(data_file) = a.data_file.as_deref() else {
+                return usage("`audit` requires `--data DUMP.sql`", help, a.json);
+            };
+            let (raw_schema, data_sql) = match read_pair(schema_file, data_file) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let full_schema = if extra_sql.is_empty() {
+                raw_schema
+            } else {
+                format!("{raw_schema}\n{extra_sql}")
+            };
+            let opts = audit::AuditOptions {
+                tables: a.tables,
+                with_referencing: a.with_referencing,
+                extra_als,
+            };
+            let out = audit::audit(
+                &sql_display_path(schema_file),
+                &full_schema,
+                display_path(data_file),
+                &data_sql,
+                &opts,
+            );
             print(&out, a.json)
         }
         "ci" => {

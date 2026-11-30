@@ -207,8 +207,23 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "audit",
+            "description": "Audit a SQL dump of INSERT rows against a SQL schema and optional Alloy promises directly without invoking the SAT solver.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "SQL DDL schema text" },
+                    "data": { "type": "string", "description": "SQL dump text containing INSERT statements" },
+                    "promises": { "type": "string", "description": "optional sidecar Alloy promises text" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "audit only these tables (plus their FK targets)" },
+                    "with_referencing": { "type": "boolean", "description": "with tables, also include tables pointing into the slice" }
+                },
+                "required": ["sql", "data"]
+            }
+        },
+        {
             "name": "explain",
-            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
+            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }
@@ -361,6 +376,26 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 show_rejected: opt_bool(args, "show_rejected")?,
             };
             Ok(crate::discover::discover("schema.sql", sql, &opts, None))
+        }
+        "audit" => {
+            let sql = args["sql"]
+                .as_str()
+                .ok_or("`sql` must be the SQL DDL text")?;
+            let data = args["data"]
+                .as_str()
+                .ok_or("`data` must be SQL dump text containing INSERT statements")?;
+            let opts = crate::audit::AuditOptions {
+                tables: opt_str_list(args, "tables")?,
+                with_referencing: opt_bool(args, "with_referencing")?,
+                extra_als: opt_str(args, "promises")?.map(str::to_string),
+            };
+            Ok(crate::audit::audit(
+                "schema.sql",
+                sql,
+                "dump.sql",
+                data,
+                &opts,
+            ))
         }
         "diff" => {
             let old = args["old_model"]

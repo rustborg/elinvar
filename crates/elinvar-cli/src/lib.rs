@@ -6,6 +6,8 @@
 //! tests) and are not part of the stable public Rust API.
 
 #[doc(hidden)]
+pub mod audit;
+#[doc(hidden)]
 pub mod ci;
 #[doc(hidden)]
 pub mod discover;
