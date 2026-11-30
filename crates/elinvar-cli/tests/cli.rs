@@ -5961,3 +5961,237 @@ fn sql_text_checks_glob_length_lower_upper_trim_w26() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sql_views_in_triggers_queries_and_views_b55() {
+    let dir = std::env::temp_dir().join(format!("elinvar_b55_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exact B55 repro plus view-over-view, parameterized named query over a
+    // view, and a UNION view referenced by both a trigger and a named query.
+    let schema_sql = "\
+        CREATE TABLE item (id INTEGER PRIMARY KEY);\n\
+        CREATE TABLE person (id INTEGER PRIMARY KEY);\n\
+        CREATE TABLE sent (\n\
+          id INTEGER PRIMARY KEY,\n\
+          item_id INTEGER NOT NULL REFERENCES item(id),\n\
+          who INTEGER NOT NULL REFERENCES person(id),\n\
+          ended TEXT\n\
+        );\n\
+        CREATE TABLE direct_grant (\n\
+          id INTEGER PRIMARY KEY,\n\
+          item_id INTEGER NOT NULL REFERENCES item(id),\n\
+          who INTEGER NOT NULL REFERENCES person(id)\n\
+        );\n\
+        CREATE TABLE note (\n\
+          id INTEGER PRIMARY KEY,\n\
+          item_id INTEGER NOT NULL REFERENCES item(id),\n\
+          who INTEGER NOT NULL REFERENCES person(id)\n\
+        );\n\
+        CREATE VIEW open_sent AS\n\
+          SELECT s.item_id AS item_id, s.who AS who FROM sent s WHERE s.ended IS NULL;\n\
+        CREATE VIEW open_sent_copy AS\n\
+          SELECT * FROM open_sent;\n\
+        CREATE VIEW can_hear AS\n\
+          SELECT o.item_id AS item_id, o.who AS who FROM open_sent o\n\
+          UNION\n\
+          SELECT g.item_id AS item_id, g.who AS who FROM direct_grant g;\n\
+        -- name: who_sees\n\
+        SELECT c.item_id FROM can_hear c WHERE c.who = :who;\n\
+        CREATE TRIGGER note_fit BEFORE INSERT ON note\n\
+        WHEN NOT EXISTS (SELECT 1 FROM open_sent o WHERE o.item_id = NEW.item_id AND o.who = NEW.who)\n\
+        BEGIN SELECT RAISE(ABORT, 'not sent to them'); END;\n";
+
+    let schema = dir.join("schema.sql");
+    std::fs::write(&schema, schema_sql).unwrap();
+
+    // 1. `import --temporal --strict` reads every trigger, view, and named query cleanly (0 skipped).
+    let (ci, oi) = elinvar(&["import", schema.to_str().unwrap(), "--temporal", "--strict"]);
+    assert_eq!(ci, 0, "B55 import --temporal --strict must succeed: {oi}");
+    assert!(oi.contains("fun open_sent"), "{oi}");
+    assert!(oi.contains("fun open_sent_copy"), "{oi}");
+    assert!(oi.contains("fun can_hear"), "{oi}");
+    assert!(oi.contains("fun who_sees"), "{oi}");
+
+    // 2. `--tables note` auto-pulls `sent` through `open_sent` in `note_fit`.
+    let (ct, ot) = elinvar(&[
+        "import",
+        schema.to_str().unwrap(),
+        "--temporal",
+        "--tables",
+        "note",
+        "--strict",
+    ]);
+    assert_eq!(
+        ct, 0,
+        "B55 --tables note must pull sent via open_sent: {ot}"
+    );
+    assert!(ot.contains("sig sent_row"), "{ot}");
+
+    // 3. `check` verifies promises over the view, view-over-view, and UNION query.
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert CopyMatches { always (open_sent = open_sent_copy) }\n\
+         check CopyMatches for 2\n\
+         assert NoteHasOpenSent { always (all n: note | (n.item_id -> n.who) in open_sent) }\n\
+         check NoteHasOpenSent for 2\n\
+         assert WhoSeesMatchesCanHear {\n\
+           always (all i: item_row, p: person_row | (i in who_sees[p]) iff (i -> p in can_hear))\n\
+         }\n\
+         check WhoSeesMatchesCanHear for 2\n",
+    )
+    .unwrap();
+    let (cc1, oc1) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "CopyMatches",
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(cc1, 0, "B55 CopyMatches must hold: {oc1}");
+    let (cc2, oc2) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "WhoSeesMatchesCanHear",
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--scope",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(cc2, 0, "B55 WhoSeesMatchesCanHear must hold: {oc2}");
+    // NoteHasOpenSent fails when `sent` is later updated to ended != NULL, proving the trigger runs!
+    // (0: empty -> 1: item -> 2: person -> 3: sent -> 4: note -> 5: update sent.ended = 6 states)
+    let (cc3, oc3) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "NoteHasOpenSent",
+        "--with",
+        promises.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "6",
+        "--json",
+    ]);
+    assert_eq!(
+        cc3, 1,
+        "B55 NoteHasOpenSent should find counterexample after sent.ended update: {oc3}"
+    );
+
+    // 4. `accepts` allows a note matching `open_sent` and refuses one without.
+    let ok_script = dir.join("ok.sql");
+    std::fs::write(
+        &ok_script,
+        "INSERT INTO item (id) VALUES (1);\n\
+         INSERT INTO person (id) VALUES (1);\n\
+         INSERT INTO sent (id, item_id, who, ended) VALUES (1, 1, 1, NULL);\n\
+         INSERT INTO note (id, item_id, who) VALUES (1, 1, 1);\n",
+    )
+    .unwrap();
+    let (ca1, oa1) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        ok_script.to_str().unwrap(),
+    ]);
+    assert_eq!(ca1, 0, "B55 valid note must be accepted: {oa1}");
+
+    let bad_script = dir.join("bad.sql");
+    std::fs::write(
+        &bad_script,
+        "INSERT INTO item (id) VALUES (1);\n\
+         INSERT INTO person (id) VALUES (1);\n\
+         INSERT INTO sent (id, item_id, who, ended) VALUES (1, 1, 1, '2026-01-01');\n\
+         INSERT INTO note (id, item_id, who) VALUES (1, 1, 1);\n",
+    )
+    .unwrap();
+    let (ca2, oa2) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        bad_script.to_str().unwrap(),
+    ]);
+    assert_eq!(ca2, 1, "B55 note for ended sent must be refused: {oa2}");
+
+    // 5. `fuzz` against real SQLite agrees 100% and exercises `note_fit`.
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let (cf, of) = elinvar(&[
+            "fuzz",
+            schema.to_str().unwrap(),
+            "--against",
+            "sqlite3",
+            "--scripts",
+            "12",
+            "--length",
+            "8",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        assert_eq!(cf, 0, "B55 fuzz against sqlite3 must agree: {of}");
+        let vf: Value = serde_json::from_str(&of).unwrap();
+        assert_eq!(vf["verdict"], "agreed", "{of}");
+        assert_eq!(vf["unread_rules"], 0, "{of}");
+    }
+
+    // 6. `diff` detects when changing `CREATE VIEW open_sent` tightens `note_fit`.
+    let tighter_sql = "\
+        CREATE TABLE item (id INTEGER PRIMARY KEY);\n\
+        CREATE TABLE person (id INTEGER PRIMARY KEY);\n\
+        CREATE TABLE sent (\n\
+          id INTEGER PRIMARY KEY,\n\
+          item_id INTEGER NOT NULL REFERENCES item(id),\n\
+          who INTEGER NOT NULL REFERENCES person(id),\n\
+          ended TEXT,\n\
+          active INTEGER NOT NULL\n\
+        );\n\
+        CREATE TABLE note (\n\
+          id INTEGER PRIMARY KEY,\n\
+          item_id INTEGER NOT NULL REFERENCES item(id),\n\
+          who INTEGER NOT NULL REFERENCES person(id)\n\
+        );\n\
+        CREATE VIEW open_sent AS\n\
+          SELECT s.item_id AS item_id, s.who AS who FROM sent s WHERE s.ended IS NULL AND s.active = 1;\n\
+        CREATE TRIGGER note_fit BEFORE INSERT ON note\n\
+        WHEN NOT EXISTS (SELECT 1 FROM open_sent o WHERE o.item_id = NEW.item_id AND o.who = NEW.who)\n\
+        BEGIN SELECT RAISE(ABORT, 'not sent to them'); END;\n";
+    let looser_sql = tighter_sql.replace(
+        "WHERE s.ended IS NULL AND s.active = 1",
+        "WHERE s.ended IS NULL",
+    );
+    let old_f = dir.join("old.sql");
+    let new_f = dir.join("new.sql");
+    std::fs::write(&old_f, looser_sql).unwrap();
+    std::fs::write(&new_f, tighter_sql).unwrap();
+    let (cd, od) = elinvar(&[
+        "diff",
+        old_f.to_str().unwrap(),
+        new_f.to_str().unwrap(),
+        "--scope",
+        "2",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        cd, 1,
+        "B55 diff across view change must exit 1 (changed): {od}"
+    );
+    let vd: Value = serde_json::from_str(&od).unwrap();
+    assert_eq!(
+        vd["verdict"], "tightened",
+        "B55 editing view must tighten note_fit: {od}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

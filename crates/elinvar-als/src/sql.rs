@@ -1477,7 +1477,7 @@ enum SqlViewProj {
     /// `SELECT *` or `SELECT alias.*`.
     Star(Option<String>),
     /// `SELECT e1 [AS a1], e2 [AS a2], ...`.
-    Exprs(Vec<SqlExpr>),
+    Exprs(Vec<(SqlExpr, Option<String>)>),
 }
 
 #[derive(Clone, Debug)]
@@ -1517,7 +1517,7 @@ impl SqlViewQuery {
                 };
                 dummy.collect_referenced_tables(out);
                 if let SqlViewProj::Exprs(es) = &vs.proj {
-                    for e in es {
+                    for (e, _) in es {
                         e.collect_referenced_tables(out);
                     }
                 }
@@ -1559,7 +1559,7 @@ impl SqlViewQuery {
                     } else {
                         None
                     };
-                    for e in es {
+                    for (e, _) in es {
                         collect_select_expr_cols(e, default_table.as_deref(), &alias_to_table, out);
                     }
                 }
@@ -1619,6 +1619,7 @@ fn rename_col_in_expr(expr: &mut SqlExpr, old_col: &str, new_col: &str) {
 #[derive(Clone, Debug)]
 struct ParsedView {
     name: String,
+    col_names: Vec<String>,
     query: SqlViewQuery,
     place: Place,
     sql: String,
@@ -3454,8 +3455,8 @@ impl<'a> Parser<'a> {
             loop {
                 let e = self.parse_expr()?;
                 // Optional projection alias (`AS alias` or bare `alias`).
-                let _ = self.parse_alias_opt();
-                exprs.push(e);
+                let alias = self.parse_alias_opt();
+                exprs.push((e, alias));
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -3555,9 +3556,11 @@ impl<'a> Parser<'a> {
         let Ok(name) = self.table_name() else {
             return Err(self.skip_stmt_rest(stmt_start, place, "CREATE VIEW is missing view name"));
         };
-        if self.is_sym("(") {
-            self.skip_parens();
-        }
+        let col_names = if self.is_sym("(") {
+            self.col_list().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if !self.eat_kw("AS") {
             return Err(self.skip_stmt_rest(stmt_start, place, "CREATE VIEW is missing AS SELECT"));
         }
@@ -3586,6 +3589,7 @@ impl<'a> Parser<'a> {
         let sql = self.slice_sql(stmt_start, end_before_semi);
         Ok(ParsedView {
             name,
+            col_names,
             query,
             place,
             sql,
@@ -4391,6 +4395,7 @@ impl<'a> Parser<'a> {
                     let sql = self.slice_sql(stmt_start, end_before_semi);
                     views.push(ParsedView {
                         name: qname,
+                        col_names: Vec::new(),
                         query,
                         place,
                         sql,
@@ -4887,6 +4892,8 @@ struct EmitCtx<'a> {
     date_shifts: BTreeMap<String, (Option<i64>, String)>,
     /// Default row binding for unqualified column names (e.g. `this` or subquery row).
     default: Option<RowBinding>,
+    /// Default derived-table alias for unqualified column names when the sole `FROM` item is a subquery/view (B55).
+    default_derived_alias: Option<String>,
     /// Named qualifier bindings (lowercased), such as `"new"`, `"old"`, table name, or alias.
     quals: BTreeMap<String, RowBinding>,
     /// Derived-table column definitions `(alias_lower, col_lower) -> rewritten SqlExpr` (N18).
@@ -4931,6 +4938,7 @@ impl<'a> EmitCtx<'a> {
             date_maps: BTreeSet::new(),
             date_shifts: BTreeMap::new(),
             default: Some(binding),
+            default_derived_alias: None,
             quals,
             derived_cols: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -4941,40 +4949,60 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    fn lookup_derived(&self, qual: &Option<String>, name: &str) -> Option<SqlExpr> {
+        match qual {
+            Some(q) => self
+                .derived_cols
+                .get(&(q.to_ascii_lowercase(), name.to_ascii_lowercase()))
+                .cloned(),
+            None => {
+                let da = self.default_derived_alias.as_ref()?;
+                self.derived_cols
+                    .get(&(da.clone(), name.to_ascii_lowercase()))
+                    .cloned()
+            }
+        }
+    }
+
     fn is_complex_value(&self, expr: &SqlExpr) -> bool {
         if is_complex_value(expr) {
             return true;
         }
-        if let SqlExpr::Col {
-            qual: Some(q),
-            name,
-        } = expr
-        {
-            return self
-                .derived_cols
-                .contains_key(&(q.to_ascii_lowercase(), name.to_ascii_lowercase()));
+        if let SqlExpr::Col { qual, name } = expr {
+            return self.lookup_derived(qual, name).is_some();
         }
         false
     }
 
     fn resolve_col(&self, qual: &Option<String>, name: &str) -> Result<ResolvedColRef, String> {
-        let binding = match qual {
+        // B55: unwrap derived-table / expanded-view column aliases transparently.
+        let mut cur_q = qual.clone();
+        let mut cur_n = name.to_string();
+        for _ in 0..16 {
+            if let Some(SqlExpr::Col { qual: dq, name: dn }) = self.lookup_derived(&cur_q, &cur_n) {
+                cur_q = dq;
+                cur_n = dn;
+            } else {
+                break;
+            }
+        }
+        let binding = match &cur_q {
             Some(q) => self
                 .quals
                 .get(&q.to_ascii_lowercase())
                 .cloned()
-                .ok_or_else(|| format!("unknown qualifier `{q}` in `{q}.{name}`"))?,
+                .ok_or_else(|| format!("unknown qualifier `{q}` in `{q}.{cur_n}`"))?,
             None => self
                 .default
                 .clone()
-                .ok_or_else(|| format!("unqualified column `{name}` requires NEW. or OLD."))?,
+                .ok_or_else(|| format!("unqualified column `{cur_n}` requires NEW. or OLD."))?,
         };
         let t = &self.tables[binding.table_idx];
         let col_idx = t
             .col_by_lower
-            .get(&name.to_ascii_lowercase())
+            .get(&cur_n.to_ascii_lowercase())
             .copied()
-            .ok_or_else(|| format!("unknown column `{name}` on table `{}`", t.sql_name))?;
+            .ok_or_else(|| format!("unknown column `{cur_n}` on table `{}`", t.sql_name))?;
         Ok(ResolvedColRef { binding, col_idx })
     }
 
@@ -5703,6 +5731,7 @@ impl<'a> EmitCtx<'a> {
         let mut decls = Vec::new();
         let mut cond = AlloyF::True;
         let mut first_bind: Option<RowBinding> = None;
+        let mut first_derived_alias: Option<String> = None;
         let mut seen_tables: BTreeSet<String> = BTreeSet::new();
 
         for item in &sel.from {
@@ -5733,7 +5762,7 @@ impl<'a> EmitCtx<'a> {
                 }
                 SqlFromSource::Subquery { select, cols } => {
                     let (inner_decls, inner_cond, inner_ctx) = self.build_select_scope(select)?;
-                    self.sub_counter = inner_ctx.sub_counter;
+                    self.sub_counter = inner_ctx.sub_counter + 1;
                     self.int_lits.extend(inner_ctx.int_lits);
                     decls.extend(inner_decls);
                     cond = cond.and(inner_cond);
@@ -5744,24 +5773,45 @@ impl<'a> EmitCtx<'a> {
                         sub_quals.insert(new_k.clone(), v.clone());
                         remap.insert(k.clone(), new_k);
                     }
-                    let default_qual = inner_ctx.default.as_ref().map(|b| {
-                        let dk = format!("__sub{tag}_default");
-                        sub_quals.insert(dk.clone(), b.clone());
-                        dk
-                    });
+                    // Register all derived alias remaps first so nested view chains
+                    // rewrite cleanly regardless of BTreeMap key order (B55).
+                    for (dk, _) in inner_ctx.derived_cols.keys() {
+                        remap
+                            .entry(dk.clone())
+                            .or_insert_with(|| format!("__sub{tag}_{dk}"));
+                    }
+                    let default_qual = inner_ctx
+                        .default
+                        .as_ref()
+                        .map(|b| {
+                            let dk = format!("__sub{tag}_default");
+                            sub_quals.insert(dk.clone(), b.clone());
+                            dk
+                        })
+                        .or_else(|| {
+                            inner_ctx
+                                .default_derived_alias
+                                .as_ref()
+                                .and_then(|da| remap.get(da).cloned())
+                        });
                     for ((dk, dc), dexpr) in &inner_ctx.derived_cols {
-                        let new_dk = format!("__sub{tag}_{dk}");
+                        let new_dk = remap
+                            .get(dk)
+                            .cloned()
+                            .unwrap_or_else(|| format!("__sub{tag}_{dk}"));
                         sub_derived.insert(
-                            (new_dk.clone(), dc.clone()),
+                            (new_dk, dc.clone()),
                             rewrite_sql_expr_quals(dexpr, &remap, default_qual.as_deref()),
                         );
-                        remap.insert(dk.clone(), new_dk);
                     }
                     let outer_alias = item
                         .alias
                         .as_deref()
                         .unwrap_or("__derived")
                         .to_ascii_lowercase();
+                    if first_derived_alias.is_none() {
+                        first_derived_alias = Some(outer_alias.clone());
+                    }
                     for (proj_expr, proj_alias) in cols {
                         let rewritten =
                             rewrite_sql_expr_quals(proj_expr, &remap, default_qual.as_deref());
@@ -5779,6 +5829,11 @@ impl<'a> EmitCtx<'a> {
         } else {
             None
         };
+        let default_derived_alias = if sel.from.len() == 1 && default.is_none() {
+            first_derived_alias
+        } else {
+            None
+        };
         let mut sub_ctx = EmitCtx {
             tables: self.tables,
             table_by_lower: self.table_by_lower,
@@ -5788,6 +5843,7 @@ impl<'a> EmitCtx<'a> {
             date_maps: BTreeSet::new(),
             date_shifts: BTreeMap::new(),
             default,
+            default_derived_alias,
             quals: sub_quals,
             derived_cols: sub_derived,
             params: self.params.clone(),
@@ -5826,14 +5882,8 @@ impl<'a> EmitCtx<'a> {
         expr: &SqlExpr,
         cont: &mut dyn FnMut(&mut EmitCtx<'a>, &SqlExpr) -> Result<Tv, String>,
     ) -> Result<Tv, String> {
-        if let SqlExpr::Col {
-            qual: Some(q),
-            name,
-        } = expr
-            && let Some(derived) = self
-                .derived_cols
-                .get(&(q.to_ascii_lowercase(), name.to_ascii_lowercase()))
-                .cloned()
+        if let SqlExpr::Col { qual, name } = expr
+            && let Some(derived) = self.lookup_derived(qual, name)
         {
             return self.emit_with_value(&derived, cont);
         }
@@ -7002,6 +7052,14 @@ struct ScanCtx<'a> {
     text_checks_on_col: &'a mut BTreeMap<(usize, usize), BTreeSet<SqlTextCheckKind>>,
 }
 
+#[derive(Clone, Default)]
+struct ScanScope {
+    quals: BTreeMap<String, usize>,
+    derived: BTreeMap<(String, String), Vec<(usize, usize)>>,
+    default_ti: Option<usize>,
+    default_derived: Option<String>,
+}
+
 impl ScanCtx<'_> {
     fn resolve_col(
         &self,
@@ -7018,37 +7076,63 @@ impl ScanCtx<'_> {
         Some((ti, ci))
     }
 
+    fn resolve_col_scope(
+        &self,
+        qual: &Option<String>,
+        name: &str,
+        scope: &ScanScope,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        let low = name.to_ascii_lowercase();
+        match qual {
+            Some(q) => {
+                if let Some(cols) = scope.derived.get(&(q.to_ascii_lowercase(), low)) {
+                    out.extend(cols.iter().copied());
+                    return;
+                }
+            }
+            None => {
+                if let Some(da) = &scope.default_derived
+                    && let Some(cols) = scope.derived.get(&(da.clone(), low))
+                {
+                    out.extend(cols.iter().copied());
+                    return;
+                }
+            }
+        }
+        if let Some(tc) = self.resolve_col(qual, name, scope.default_ti, &scope.quals) {
+            out.push(tc);
+        }
+    }
+
     /// Collects all `(table_idx, col_idx)` values that a value expression can
-    /// produce (traversing `Coalesce`, `Case`, and `ScalarSubquery`).
-    fn collect_value_cols(
+    /// produce (traversing `Coalesce`, `Case`, `ScalarSubquery`, and derived columns).
+    fn collect_value_cols_scope(
         &mut self,
         expr: &SqlExpr,
-        default_ti: Option<usize>,
-        quals: &BTreeMap<String, usize>,
+        scope: &ScanScope,
         out: &mut Vec<(usize, usize)>,
     ) {
         match expr {
             SqlExpr::Col { qual, name } => {
-                if let Some(tc) = self.resolve_col(qual, name, default_ti, quals) {
-                    out.push(tc);
-                }
+                self.resolve_col_scope(qual, name, scope, out);
             }
             SqlExpr::Coalesce(args) => {
                 for a in args {
-                    self.collect_value_cols(a, default_ti, quals, out);
+                    self.collect_value_cols_scope(a, scope, out);
                 }
             }
             SqlExpr::Case { whens, else_expr } => {
                 for (w, t) in whens {
-                    self.scan_expr(w, default_ti, quals);
-                    self.collect_value_cols(t, default_ti, quals, out);
+                    self.scan_expr_scope(w, scope);
+                    self.collect_value_cols_scope(t, scope, out);
                 }
                 if let Some(e) = else_expr {
-                    self.collect_value_cols(e, default_ti, quals, out);
+                    self.collect_value_cols_scope(e, scope, out);
                 }
             }
             SqlExpr::ScalarSubquery(sel) => {
-                if let Some(tc) = self.scan_select(sel, quals) {
+                if let Some(tc) = self.scan_select_scope(sel, scope).0 {
                     out.push(tc);
                 }
             }
@@ -7056,14 +7140,12 @@ impl ScanCtx<'_> {
         }
     }
 
-    fn scan_select(
-        &mut self,
-        sel: &SqlSelect,
-        outer_quals: &BTreeMap<String, usize>,
-    ) -> Option<(usize, usize)> {
-        let mut sub_quals = outer_quals.clone();
+    fn build_from_scope(&mut self, from: &[SqlFromItem], outer: &ScanScope) -> ScanScope {
+        let mut sub_quals = outer.quals.clone();
+        let mut sub_derived = outer.derived.clone();
         let mut first_ti = None;
-        for item in &sel.from {
+        let mut first_derived = None;
+        for item in from {
             match &item.source {
                 SqlFromSource::Table(table) => {
                     let tkey = table.to_ascii_lowercase();
@@ -7078,67 +7160,83 @@ impl ScanCtx<'_> {
                     }
                 }
                 SqlFromSource::Subquery { select, cols } => {
-                    self.scan_select(select, &sub_quals);
-                    // Also scan projected expressions inside the derived table.
-                    let mut inner_quals = sub_quals.clone();
-                    let mut inner_first = None;
-                    for fi in &select.from {
-                        if let SqlFromSource::Table(t) = &fi.source
-                            && let Some(&ti) = self.table_by_lower.get(&t.to_ascii_lowercase())
-                        {
-                            if inner_first.is_none() {
-                                inner_first = Some(ti);
-                            }
-                            inner_quals.entry(t.to_ascii_lowercase()).or_insert(ti);
-                            if let Some(a) = &fi.alias {
-                                inner_quals.insert(a.to_ascii_lowercase(), ti);
-                            }
-                        }
-                    }
-                    let inner_def = if select.from.len() == 1 {
-                        inner_first
-                    } else {
-                        None
+                    let outer_so_far = ScanScope {
+                        quals: sub_quals.clone(),
+                        derived: sub_derived.clone(),
+                        default_ti: None,
+                        default_derived: None,
                     };
-                    for (e, _) in cols {
-                        let mut dummy = Vec::new();
-                        self.collect_value_cols(e, inner_def, &inner_quals, &mut dummy);
+                    let (_, inner_scope) = self.scan_select_scope(select, &outer_so_far);
+                    let outer_alias = item
+                        .alias
+                        .as_deref()
+                        .unwrap_or("__derived")
+                        .to_ascii_lowercase();
+                    if first_derived.is_none() {
+                        first_derived = Some(outer_alias.clone());
+                    }
+                    for (e, alias) in cols {
+                        let mut proj_cols = Vec::new();
+                        self.collect_value_cols_scope(e, &inner_scope, &mut proj_cols);
+                        sub_derived
+                            .insert((outer_alias.clone(), alias.to_ascii_lowercase()), proj_cols);
                     }
                 }
             }
         }
-        let sub_default = if sel.from.len() == 1 { first_ti } else { None };
-        for item in &sel.from {
+        let default_ti = if from.len() == 1 { first_ti } else { None };
+        let default_derived = if from.len() == 1 && default_ti.is_none() {
+            first_derived
+        } else {
+            None
+        };
+        let scope = ScanScope {
+            quals: sub_quals,
+            derived: sub_derived,
+            default_ti,
+            default_derived,
+        };
+        for item in from {
             if let Some(on) = &item.on {
-                self.scan_expr(on, sub_default, &sub_quals);
+                self.scan_expr_scope(on, &scope);
             }
         }
+        scope
+    }
+
+    fn scan_select_scope(
+        &mut self,
+        sel: &SqlSelect,
+        outer: &ScanScope,
+    ) -> (Option<(usize, usize)>, ScanScope) {
+        let scope = self.build_from_scope(&sel.from, outer);
         if let Some(f) = &sel.filter {
-            self.scan_expr(f, sub_default, &sub_quals);
+            self.scan_expr_scope(f, &scope);
         }
         if let Some((ord, _)) = &sel.order_by {
             let mut cols = Vec::new();
-            self.collect_value_cols(ord, sub_default, &sub_quals, &mut cols);
+            self.collect_value_cols_scope(ord, &scope, &mut cols);
             for tc in cols {
                 self.ord_compared.insert(tc);
             }
         }
-        match &sel.proj {
+        let proj_col = match &sel.proj {
             SqlSelectProj::Any => None,
             SqlSelectProj::Expr(e) => {
                 let mut cols = Vec::new();
-                self.collect_value_cols(e, sub_default, &sub_quals, &mut cols);
+                self.collect_value_cols_scope(e, &scope, &mut cols);
                 cols.into_iter().next()
             }
             SqlSelectProj::Agg { expr: e, .. } => {
                 let mut cols = Vec::new();
-                self.collect_value_cols(e, sub_default, &sub_quals, &mut cols);
+                self.collect_value_cols_scope(e, &scope, &mut cols);
                 for &tc in &cols {
                     self.ord_compared.insert(tc);
                 }
                 cols.into_iter().next()
             }
-        }
+        };
+        (proj_col, scope)
     }
 
     fn scan_expr(
@@ -7147,17 +7245,27 @@ impl ScanCtx<'_> {
         default_ti: Option<usize>,
         quals: &BTreeMap<String, usize>,
     ) {
+        let scope = ScanScope {
+            quals: quals.clone(),
+            derived: BTreeMap::new(),
+            default_ti,
+            default_derived: None,
+        };
+        self.scan_expr_scope(expr, &scope);
+    }
+
+    fn scan_expr_scope(&mut self, expr: &SqlExpr, scope: &ScanScope) {
         match expr {
             SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-                self.scan_expr(a, default_ti, quals);
-                self.scan_expr(b, default_ti, quals);
+                self.scan_expr_scope(a, scope);
+                self.scan_expr_scope(b, scope);
             }
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) => {
-                self.scan_expr(a, default_ti, quals);
+                self.scan_expr_scope(a, scope);
             }
             SqlExpr::TextCheck { col, kind, .. } => {
                 let mut cols = Vec::new();
-                self.collect_value_cols(col, default_ti, quals, &mut cols);
+                self.collect_value_cols_scope(col, scope, &mut cols);
                 for tc in cols {
                     self.text_checks_on_col
                         .entry(tc)
@@ -7166,17 +7274,17 @@ impl ScanCtx<'_> {
                 }
             }
             SqlExpr::TextFn { arg, .. } => {
-                self.scan_expr(arg, default_ti, quals);
+                self.scan_expr_scope(arg, scope);
             }
             SqlExpr::Between {
                 expr: e, lo, hi, ..
             } => {
-                self.scan_pair(e, ">=", lo, default_ti, quals);
-                self.scan_pair(e, "<=", hi, default_ti, quals);
+                self.scan_pair_scope(e, ">=", lo, scope);
+                self.scan_pair_scope(e, "<=", hi, scope);
             }
             SqlExpr::InList { expr: e, list, .. } => {
                 let mut cols = Vec::new();
-                self.collect_value_cols(e, default_ti, quals, &mut cols);
+                self.collect_value_cols_scope(e, scope, &mut cols);
                 for tc in cols {
                     for lit in list {
                         match lit {
@@ -7195,15 +7303,15 @@ impl ScanCtx<'_> {
                 expr: e, select, ..
             } => {
                 let mut lhs_cols = Vec::new();
-                self.collect_value_cols(e, default_ti, quals, &mut lhs_cols);
-                if let Some(rhs_tc) = self.scan_select(select, quals) {
+                self.collect_value_cols_scope(e, scope, &mut lhs_cols);
+                if let Some(rhs_tc) = self.scan_select_scope(select, scope).0 {
                     for ltc in lhs_cols {
                         self.uf.union(ltc, rhs_tc);
                     }
                 }
             }
             SqlExpr::Is(a, b, _) => {
-                self.scan_pair(a, "=", b, default_ti, quals);
+                self.scan_pair_scope(a, "=", b, scope);
             }
             SqlExpr::Cmp(a, op, b) => {
                 if matches!(a.as_ref(), SqlExpr::Strftime { .. })
@@ -7213,11 +7321,11 @@ impl ScanCtx<'_> {
                     for side in [a.as_ref(), b.as_ref()] {
                         match side {
                             SqlExpr::Strftime { .. } => {
-                                self.scan_expr(side, default_ti, quals);
+                                self.scan_expr_scope(side, scope);
                             }
                             other => {
                                 let mut cols = Vec::new();
-                                self.collect_value_cols(other, default_ti, quals, &mut cols);
+                                self.collect_value_cols_scope(other, scope, &mut cols);
                                 for tc in cols {
                                     self.date_cols.insert(tc);
                                     self.ord_compared.insert(tc);
@@ -7226,7 +7334,7 @@ impl ScanCtx<'_> {
                         }
                     }
                 } else {
-                    self.scan_pair(a, op, b, default_ti, quals);
+                    self.scan_pair_scope(a, op, b, scope);
                 }
             }
             SqlExpr::Strftime {
@@ -7237,7 +7345,7 @@ impl ScanCtx<'_> {
             } => {
                 *self.uses_strftime = true;
                 let mut base_cols = Vec::new();
-                self.collect_value_cols(base, default_ti, quals, &mut base_cols);
+                self.collect_value_cols_scope(base, scope, &mut base_cols);
                 for tc in base_cols {
                     self.ord_compared.insert(tc);
                     if !*unixepoch {
@@ -7245,53 +7353,46 @@ impl ScanCtx<'_> {
                     }
                 }
                 if let Some(sh) = shift {
-                    self.scan_expr(sh, default_ti, quals);
+                    self.scan_expr_scope(sh, scope);
                 }
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
-                let _ = self.scan_select(sel, quals);
+                let _ = self.scan_select_scope(sel, scope);
             }
             SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
                 for a in args {
-                    self.scan_expr(a, default_ti, quals);
+                    self.scan_expr_scope(a, scope);
                 }
             }
             SqlExpr::Case { whens, else_expr } => {
                 for (w, t) in whens {
-                    self.scan_expr(w, default_ti, quals);
-                    self.scan_expr(t, default_ti, quals);
+                    self.scan_expr_scope(w, scope);
+                    self.scan_expr_scope(t, scope);
                 }
                 if let Some(e) = else_expr {
-                    self.scan_expr(e, default_ti, quals);
+                    self.scan_expr_scope(e, scope);
                 }
             }
             SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
     }
 
-    fn scan_pair(
-        &mut self,
-        a: &SqlExpr,
-        op: &str,
-        b: &SqlExpr,
-        default_ti: Option<usize>,
-        quals: &BTreeMap<String, usize>,
-    ) {
+    fn scan_pair_scope(&mut self, a: &SqlExpr, op: &str, b: &SqlExpr, scope: &ScanScope) {
         if matches!(a, SqlExpr::Add(_)) || matches!(b, SqlExpr::Add(_)) {
-            self.scan_expr(a, default_ti, quals);
-            self.scan_expr(b, default_ti, quals);
+            self.scan_expr_scope(a, scope);
+            self.scan_expr_scope(b, scope);
             return;
         }
         if a.is_boolean_expr() || b.is_boolean_expr() {
-            self.scan_expr(a, default_ti, quals);
-            self.scan_expr(b, default_ti, quals);
+            self.scan_expr_scope(a, scope);
+            self.scan_expr_scope(b, scope);
             return;
         }
         let is_ord = matches!(op, "<" | "<=" | ">" | ">=");
         let mut a_cols = Vec::new();
         let mut b_cols = Vec::new();
-        self.collect_value_cols(a, default_ti, quals, &mut a_cols);
-        self.collect_value_cols(b, default_ti, quals, &mut b_cols);
+        self.collect_value_cols_scope(a, scope, &mut a_cols);
+        self.collect_value_cols_scope(b, scope, &mut b_cols);
 
         if !a_cols.is_empty() && !b_cols.is_empty() {
             for &ca in &a_cols {
@@ -7366,44 +7467,19 @@ impl ScanCtx<'_> {
     fn scan_view_query(&mut self, q: &SqlViewQuery) -> Vec<Option<(usize, usize)>> {
         match q {
             SqlViewQuery::Select(vs) => {
-                let mut quals: BTreeMap<String, usize> = BTreeMap::new();
-                let mut first_ti: Option<usize> = None;
-                for item in &vs.from {
-                    match &item.source {
-                        SqlFromSource::Table(tname) => {
-                            let low = tname.to_ascii_lowercase();
-                            if let Some(&ti) = self.table_by_lower.get(&low) {
-                                if first_ti.is_none() {
-                                    first_ti = Some(ti);
-                                }
-                                quals.entry(low).or_insert(ti);
-                                if let Some(a) = &item.alias {
-                                    quals.insert(a.to_ascii_lowercase(), ti);
-                                }
-                            }
-                        }
-                        SqlFromSource::Subquery { select, .. } => {
-                            let _ = self.scan_select(select, &quals);
-                        }
-                    }
-                }
-                let default_ti = if vs.from.len() == 1 { first_ti } else { None };
-                for item in &vs.from {
-                    if let Some(on) = &item.on {
-                        self.scan_expr(on, default_ti, &quals);
-                    }
-                }
+                let empty = ScanScope::default();
+                let scope = self.build_from_scope(&vs.from, &empty);
                 if let Some(f) = &vs.filter {
-                    self.scan_expr(f, default_ti, &quals);
+                    self.scan_expr_scope(f, &scope);
                 }
                 match &vs.proj {
                     SqlViewProj::Star(_) => Vec::new(),
                     SqlViewProj::Exprs(exprs) => exprs
                         .iter()
-                        .map(|e| {
-                            self.scan_expr(e, default_ti, &quals);
+                        .map(|(e, _)| {
+                            self.scan_expr_scope(e, &scope);
                             let mut cols = Vec::new();
-                            self.collect_value_cols(e, default_ti, &quals, &mut cols);
+                            self.collect_value_cols_scope(e, &scope, &mut cols);
                             if cols.len() == 1 { Some(cols[0]) } else { None }
                         })
                         .collect(),
@@ -7553,6 +7629,584 @@ fn scan_schema_into(
     }
 }
 
+/// B55: expands references to `CREATE VIEW` / named `SELECT` views in `FROM`
+/// and `JOIN` clauses across triggers, named queries, and other views as
+/// derived subqueries (`SqlFromSource::Subquery`), distributing `UNION` views
+/// over `EXISTS`, `IN`, and outer `SELECT` queries.
+fn expand_views_in_schema(
+    tables: &[ParsedTable],
+    triggers: &mut [ParsedTrigger],
+    views: &mut [ParsedView],
+) {
+    if views.is_empty() {
+        return;
+    }
+    let real_tables: BTreeSet<String> =
+        tables.iter().map(|t| t.name.to_ascii_lowercase()).collect();
+    let table_cols: BTreeMap<String, Vec<String>> = tables
+        .iter()
+        .map(|t| {
+            (
+                t.name.to_ascii_lowercase(),
+                t.columns.iter().map(|c| c.name.clone()).collect(),
+            )
+        })
+        .collect();
+    let orig_views: BTreeMap<String, ParsedView> = views
+        .iter()
+        .filter(|v| !real_tables.contains(&v.name.to_ascii_lowercase()))
+        .map(|v| (v.name.to_ascii_lowercase(), v.clone()))
+        .collect();
+    if orig_views.is_empty() {
+        return;
+    }
+
+    const MAX_UNION_BRANCHES: usize = 32;
+
+    fn flatten_union<'a>(q: &'a SqlViewQuery, out: &mut Vec<&'a SqlViewSelect>) -> bool {
+        match q {
+            SqlViewQuery::Select(vs) => {
+                out.push(vs);
+                true
+            }
+            SqlViewQuery::SetOp {
+                op: SqlSetOp::Union,
+                lhs,
+                rhs,
+            } => flatten_union(lhs, out) && flatten_union(rhs, out),
+            SqlViewQuery::SetOp { .. } => false,
+        }
+    }
+
+    fn star_cols_for_from(
+        from: &[SqlFromItem],
+        qual: &Option<String>,
+        explicit_names: &[String],
+        table_cols: &BTreeMap<String, Vec<String>>,
+    ) -> Option<Vec<(SqlExpr, String)>> {
+        let target = match qual {
+            Some(q) => from.iter().find(|it| {
+                it.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(q))
+                    || matches!(&it.source, SqlFromSource::Table(t) if t.eq_ignore_ascii_case(q))
+            })?,
+            None if from.len() == 1 => &from[0],
+            None => return None,
+        };
+        let src_qual = target
+            .alias
+            .clone()
+            .or_else(|| match &target.source {
+                SqlFromSource::Table(t) => Some(t.clone()),
+                SqlFromSource::Subquery { .. } => None,
+            })
+            .unwrap_or_else(|| "__derived".to_string());
+        let raw_cols: Vec<String> = match &target.source {
+            SqlFromSource::Table(t) => table_cols.get(&t.to_ascii_lowercase())?.clone(),
+            SqlFromSource::Subquery { cols, .. } => cols.iter().map(|(_, a)| a.clone()).collect(),
+        };
+        Some(
+            raw_cols
+                .into_iter()
+                .enumerate()
+                .map(|(idx, cname)| {
+                    let out_name = explicit_names
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| cname.clone());
+                    (
+                        SqlExpr::Col {
+                            qual: Some(src_qual.clone()),
+                            name: cname,
+                        },
+                        out_name,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    type ViewBranch = (SqlSelect, Vec<(SqlExpr, String)>);
+
+    fn view_branches(
+        q: &SqlViewQuery,
+        col_names: &[String],
+        table_cols: &BTreeMap<String, Vec<String>>,
+    ) -> Option<Vec<ViewBranch>> {
+        let mut raw_branches = Vec::new();
+        if !flatten_union(q, &mut raw_branches) || raw_branches.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw_branches.len());
+        for vs in raw_branches {
+            let cols = match &vs.proj {
+                SqlViewProj::Exprs(items) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (e, alias))| {
+                        let out_name = col_names
+                            .get(idx)
+                            .cloned()
+                            .or_else(|| alias.clone())
+                            .or_else(|| match e {
+                                SqlExpr::Col { name, .. } => Some(name.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| format!("col{idx}"));
+                        (e.clone(), out_name)
+                    })
+                    .collect(),
+                SqlViewProj::Star(qual) => {
+                    star_cols_for_from(&vs.from, qual, col_names, table_cols)?
+                }
+            };
+            let sel = SqlSelect {
+                proj: SqlSelectProj::Any,
+                from: vs.from.clone(),
+                filter: vs.filter.clone(),
+                order_by: None,
+                limit: None,
+            };
+            out.push((sel, cols));
+        }
+        Some(out)
+    }
+
+    fn expand_view_by_name(
+        key: &str,
+        orig_views: &BTreeMap<String, ParsedView>,
+        real_tables: &BTreeSet<String>,
+        table_cols: &BTreeMap<String, Vec<String>>,
+        cache: &mut BTreeMap<String, SqlViewQuery>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Option<SqlViewQuery> {
+        if let Some(q) = cache.get(key) {
+            return Some(q.clone());
+        }
+        let orig = orig_views.get(key)?;
+        if !visiting.insert(key.to_string()) {
+            return None;
+        }
+        let expanded = expand_view_query(
+            &orig.query,
+            orig_views,
+            real_tables,
+            table_cols,
+            cache,
+            visiting,
+        );
+        visiting.remove(key);
+        cache.insert(key.to_string(), expanded.clone());
+        Some(expanded)
+    }
+
+    fn expand_from_branches(
+        from: &[SqlFromItem],
+        orig_views: &BTreeMap<String, ParsedView>,
+        real_tables: &BTreeSet<String>,
+        table_cols: &BTreeMap<String, Vec<String>>,
+        cache: &mut BTreeMap<String, SqlViewQuery>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Vec<Vec<SqlFromItem>> {
+        let mut variants: Vec<Vec<SqlFromItem>> = vec![Vec::with_capacity(from.len())];
+        for item in from {
+            let mut on = item.on.clone();
+            if let Some(on_e) = &mut on {
+                expand_expr(on_e, orig_views, real_tables, table_cols, cache, visiting);
+            }
+            let choices: Vec<SqlFromItem> = match &item.source {
+                SqlFromSource::Table(name) => {
+                    let key = name.to_ascii_lowercase();
+                    if !real_tables.contains(&key)
+                        && let Some(expanded_q) = expand_view_by_name(
+                            &key,
+                            orig_views,
+                            real_tables,
+                            table_cols,
+                            cache,
+                            visiting,
+                        )
+                        && let Some(branches) =
+                            view_branches(&expanded_q, &orig_views[&key].col_names, table_cols)
+                        && variants.len().saturating_mul(branches.len()) <= MAX_UNION_BRANCHES
+                    {
+                        branches
+                            .into_iter()
+                            .map(|(b_sel, b_cols)| SqlFromItem {
+                                source: SqlFromSource::Subquery {
+                                    select: Box::new(b_sel),
+                                    cols: b_cols,
+                                },
+                                alias: item.alias.clone().or_else(|| Some(name.clone())),
+                                on: on.clone(),
+                            })
+                            .collect()
+                    } else {
+                        vec![SqlFromItem {
+                            source: item.source.clone(),
+                            alias: item.alias.clone(),
+                            on,
+                        }]
+                    }
+                }
+                SqlFromSource::Subquery { select, cols } => {
+                    let mut exp_cols = cols.clone();
+                    for (ce, _) in &mut exp_cols {
+                        expand_expr(ce, orig_views, real_tables, table_cols, cache, visiting);
+                    }
+                    let sub_branches = expand_select_branches(
+                        select,
+                        orig_views,
+                        real_tables,
+                        table_cols,
+                        cache,
+                        visiting,
+                    );
+                    if variants.len().saturating_mul(sub_branches.len()) <= MAX_UNION_BRANCHES {
+                        sub_branches
+                            .into_iter()
+                            .map(|b_sel| SqlFromItem {
+                                source: SqlFromSource::Subquery {
+                                    select: Box::new(b_sel),
+                                    cols: exp_cols.clone(),
+                                },
+                                alias: item.alias.clone(),
+                                on: on.clone(),
+                            })
+                            .collect()
+                    } else {
+                        vec![SqlFromItem {
+                            source: SqlFromSource::Subquery {
+                                select: select.clone(),
+                                cols: exp_cols,
+                            },
+                            alias: item.alias.clone(),
+                            on,
+                        }]
+                    }
+                }
+            };
+            if choices.len() == 1 {
+                let c = choices.into_iter().next().expect("checked len == 1");
+                for v in &mut variants {
+                    v.push(c.clone());
+                }
+            } else {
+                let mut next = Vec::with_capacity(variants.len() * choices.len());
+                for v in &variants {
+                    for c in &choices {
+                        let mut nv = v.clone();
+                        nv.push(c.clone());
+                        next.push(nv);
+                    }
+                }
+                variants = next;
+            }
+        }
+        variants
+    }
+
+    fn expand_select_branches(
+        sel: &SqlSelect,
+        orig_views: &BTreeMap<String, ParsedView>,
+        real_tables: &BTreeSet<String>,
+        table_cols: &BTreeMap<String, Vec<String>>,
+        cache: &mut BTreeMap<String, SqlViewQuery>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Vec<SqlSelect> {
+        let mut proj = sel.proj.clone();
+        match &mut proj {
+            SqlSelectProj::Any => {}
+            SqlSelectProj::Expr(e) | SqlSelectProj::Agg { expr: e, .. } => {
+                expand_expr(e, orig_views, real_tables, table_cols, cache, visiting);
+            }
+        }
+        let mut filter = sel.filter.clone();
+        if let Some(f) = &mut filter {
+            expand_expr(f, orig_views, real_tables, table_cols, cache, visiting);
+        }
+        let mut order_by = sel.order_by.clone();
+        if let Some((ord, _)) = &mut order_by {
+            expand_expr(ord, orig_views, real_tables, table_cols, cache, visiting);
+        }
+        let from_variants = expand_from_branches(
+            &sel.from,
+            orig_views,
+            real_tables,
+            table_cols,
+            cache,
+            visiting,
+        );
+        from_variants
+            .into_iter()
+            .map(|from| SqlSelect {
+                proj: proj.clone(),
+                from,
+                filter: filter.clone(),
+                order_by: order_by.clone(),
+                limit: sel.limit,
+            })
+            .collect()
+    }
+
+    fn expand_expr(
+        expr: &mut SqlExpr,
+        orig_views: &BTreeMap<String, ParsedView>,
+        real_tables: &BTreeSet<String>,
+        table_cols: &BTreeMap<String, Vec<String>>,
+        cache: &mut BTreeMap<String, SqlViewQuery>,
+        visiting: &mut BTreeSet<String>,
+    ) {
+        match expr {
+            SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::Is(a, b, _)
+            | SqlExpr::Cmp(a, _, b) => {
+                expand_expr(a, orig_views, real_tables, table_cols, cache, visiting);
+                expand_expr(b, orig_views, real_tables, table_cols, cache, visiting);
+            }
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a, _)
+            | SqlExpr::InList { expr: a, .. }
+            | SqlExpr::TextCheck { col: a, .. }
+            | SqlExpr::TextFn { arg: a, .. } => {
+                expand_expr(a, orig_views, real_tables, table_cols, cache, visiting);
+            }
+            SqlExpr::Between {
+                expr: e, lo, hi, ..
+            } => {
+                expand_expr(e, orig_views, real_tables, table_cols, cache, visiting);
+                expand_expr(lo, orig_views, real_tables, table_cols, cache, visiting);
+                expand_expr(hi, orig_views, real_tables, table_cols, cache, visiting);
+            }
+            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+                for a in args {
+                    expand_expr(a, orig_views, real_tables, table_cols, cache, visiting);
+                }
+            }
+            SqlExpr::Case { whens, else_expr } => {
+                for (w, t) in whens {
+                    expand_expr(w, orig_views, real_tables, table_cols, cache, visiting);
+                    expand_expr(t, orig_views, real_tables, table_cols, cache, visiting);
+                }
+                if let Some(el) = else_expr {
+                    expand_expr(el, orig_views, real_tables, table_cols, cache, visiting);
+                }
+            }
+            SqlExpr::Strftime { base, shift, .. } => {
+                expand_expr(base, orig_views, real_tables, table_cols, cache, visiting);
+                if let Some(sh) = shift {
+                    expand_expr(sh, orig_views, real_tables, table_cols, cache, visiting);
+                }
+            }
+            SqlExpr::Exists(sel) => {
+                let mut branches = expand_select_branches(
+                    sel,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                );
+                if branches.len() == 1 {
+                    **sel = branches.pop().expect("checked len == 1");
+                } else if !branches.is_empty() {
+                    let mut iter = branches.into_iter().map(|b| SqlExpr::Exists(Box::new(b)));
+                    let mut acc = iter.next().expect("non-empty branches");
+                    for next in iter {
+                        acc = SqlExpr::Or(Box::new(acc), Box::new(next));
+                    }
+                    *expr = acc;
+                }
+            }
+            SqlExpr::InSubquery {
+                expr: lhs,
+                select,
+                negated,
+            } => {
+                expand_expr(lhs, orig_views, real_tables, table_cols, cache, visiting);
+                let mut branches = expand_select_branches(
+                    select,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                );
+                if branches.len() == 1 {
+                    **select = branches.pop().expect("checked len == 1");
+                } else if !branches.is_empty() {
+                    let lhs_clone = lhs.clone();
+                    let neg = *negated;
+                    let mut iter = branches.into_iter().map(|b| SqlExpr::InSubquery {
+                        expr: lhs_clone.clone(),
+                        select: Box::new(b),
+                        negated: neg,
+                    });
+                    let mut acc = iter.next().expect("non-empty branches");
+                    for next in iter {
+                        acc = if neg {
+                            SqlExpr::And(Box::new(acc), Box::new(next))
+                        } else {
+                            SqlExpr::Or(Box::new(acc), Box::new(next))
+                        };
+                    }
+                    *expr = acc;
+                }
+            }
+            SqlExpr::ScalarSubquery(sel) => {
+                let mut branches = expand_select_branches(
+                    sel,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                );
+                if branches.len() == 1 {
+                    **sel = branches.pop().expect("checked len == 1");
+                }
+            }
+            SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
+        }
+    }
+
+    fn expand_view_query(
+        q: &SqlViewQuery,
+        orig_views: &BTreeMap<String, ParsedView>,
+        real_tables: &BTreeSet<String>,
+        table_cols: &BTreeMap<String, Vec<String>>,
+        cache: &mut BTreeMap<String, SqlViewQuery>,
+        visiting: &mut BTreeSet<String>,
+    ) -> SqlViewQuery {
+        match q {
+            SqlViewQuery::SetOp { op, lhs, rhs } => SqlViewQuery::SetOp {
+                op: *op,
+                lhs: Box::new(expand_view_query(
+                    lhs,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                )),
+                rhs: Box::new(expand_view_query(
+                    rhs,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                )),
+            },
+            SqlViewQuery::Select(vs) => {
+                let mut proj = vs.proj.clone();
+                if let SqlViewProj::Exprs(es) = &mut proj {
+                    for (e, _) in es {
+                        expand_expr(e, orig_views, real_tables, table_cols, cache, visiting);
+                    }
+                }
+                let mut filter = vs.filter.clone();
+                if let Some(f) = &mut filter {
+                    expand_expr(f, orig_views, real_tables, table_cols, cache, visiting);
+                }
+                let from_variants = expand_from_branches(
+                    &vs.from,
+                    orig_views,
+                    real_tables,
+                    table_cols,
+                    cache,
+                    visiting,
+                );
+                let mut branch_queries = from_variants.into_iter().map(|from| {
+                    // If `SELECT *` / `SELECT alias.*` targets an expanded view subquery,
+                    // expand the star into explicit projections of its derived columns.
+                    let branch_proj = match &proj {
+                        SqlViewProj::Star(qual) => {
+                            let is_subquery = match qual {
+                                Some(qn) => from.iter().any(|it| {
+                                    matches!(it.source, SqlFromSource::Subquery { .. })
+                                        && it
+                                            .alias
+                                            .as_ref()
+                                            .is_some_and(|a| a.eq_ignore_ascii_case(qn))
+                                }),
+                                None => {
+                                    from.len() == 1
+                                        && matches!(from[0].source, SqlFromSource::Subquery { .. })
+                                }
+                            };
+                            if is_subquery
+                                && let Some(cols) = star_cols_for_from(&from, qual, &[], table_cols)
+                            {
+                                SqlViewProj::Exprs(
+                                    cols.into_iter().map(|(e, a)| (e, Some(a))).collect(),
+                                )
+                            } else {
+                                proj.clone()
+                            }
+                        }
+                        SqlViewProj::Exprs(_) => proj.clone(),
+                    };
+                    SqlViewQuery::Select(SqlViewSelect {
+                        proj: branch_proj,
+                        from,
+                        filter: filter.clone(),
+                    })
+                });
+                let mut acc = branch_queries.next().expect("at least one FROM variant");
+                for next in branch_queries {
+                    acc = SqlViewQuery::SetOp {
+                        op: SqlSetOp::Union,
+                        lhs: Box::new(acc),
+                        rhs: Box::new(next),
+                    };
+                }
+                acc
+            }
+        }
+    }
+
+    let mut cache: BTreeMap<String, SqlViewQuery> = BTreeMap::new();
+    let mut visiting: BTreeSet<String> = BTreeSet::new();
+    for v in views.iter_mut() {
+        let key = v.name.to_ascii_lowercase();
+        if let Some(exp) = expand_view_by_name(
+            &key,
+            &orig_views,
+            &real_tables,
+            &table_cols,
+            &mut cache,
+            &mut visiting,
+        ) {
+            v.query = exp;
+        }
+    }
+    for tr in triggers.iter_mut() {
+        if let Some(w) = &mut tr.when {
+            expand_expr(
+                w,
+                &orig_views,
+                &real_tables,
+                &table_cols,
+                &mut cache,
+                &mut visiting,
+            );
+        }
+        if let TriggerAction::Insert { values, .. } = &mut tr.action {
+            for val in values {
+                expand_expr(
+                    val,
+                    &orig_views,
+                    &real_tables,
+                    &table_cols,
+                    &mut cache,
+                    &mut visiting,
+                );
+            }
+        }
+    }
+}
+
 fn import_sql_with_peer(
     file: &str,
     sql: &str,
@@ -7590,6 +8244,9 @@ fn import_sql_with_peer(
             .at(Place::new(file, 1, 1)),
         ]);
     }
+    // B55: expand `CREATE VIEW` references in `FROM`/`JOIN` across triggers,
+    // queries, and other views before `--tables` slicing and type scanning.
+    expand_views_in_schema(&raw_tables, &mut raw_triggers, &mut raw_views);
 
     // W3 & N19: filter to requested tables + transitive FK targets (and
     // optionally referencing tables) when `--tables` is given, and record any
@@ -8147,7 +8804,12 @@ fn import_sql_with_peer(
                 top_skipped: Vec::new(),
                 top_ignored: Vec::new(),
             };
-            if let Ok(peer_schema) = peer_parser.parse_all() {
+            if let Ok(mut peer_schema) = peer_parser.parse_all() {
+                expand_views_in_schema(
+                    &peer_schema.tables,
+                    &mut peer_schema.triggers,
+                    &mut peer_schema.views,
+                );
                 scan_schema_into(
                     &mut scanner,
                     &peer_schema.tables,
@@ -8817,6 +9479,9 @@ fn import_sql_with_peer(
             for t in &resolved_tables {
                 used_params.insert(t.alloy_name.clone());
                 used_params.insert(t.row_sig_name.clone());
+                for c in &t.columns {
+                    used_params.insert(c.alloy_name.clone());
+                }
             }
             let mut decls = Vec::with_capacity(param_order.len());
             let mut map = BTreeMap::new();
@@ -9749,16 +10414,38 @@ fn infer_view_params(
         }
     }
 
+    #[derive(Clone, Default)]
+    struct ParamScope {
+        quals: BTreeMap<String, usize>,
+        derived: BTreeMap<(String, String), (usize, usize)>,
+        default_ti: Option<usize>,
+        default_derived: Option<String>,
+    }
+
     fn resolve_col_ti_ci(
         tables: &[ResolvedTable],
-        quals: &BTreeMap<String, usize>,
-        default_ti: Option<usize>,
+        scope: &ParamScope,
         qual: &Option<String>,
         name: &str,
     ) -> Option<(usize, usize)> {
+        let low = name.to_ascii_lowercase();
+        match qual {
+            Some(q) => {
+                if let Some(&tc) = scope.derived.get(&(q.to_ascii_lowercase(), low)) {
+                    return Some(tc);
+                }
+            }
+            None => {
+                if let Some(da) = &scope.default_derived
+                    && let Some(&tc) = scope.derived.get(&(da.clone(), low))
+                {
+                    return Some(tc);
+                }
+            }
+        }
         let ti = match qual {
-            Some(q) => *quals.get(&q.to_ascii_lowercase())?,
-            None => default_ti?,
+            Some(q) => *scope.quals.get(&q.to_ascii_lowercase())?,
+            None => scope.default_ti?,
         };
         let ci = *tables[ti].col_by_lower.get(&name.to_ascii_lowercase())?;
         Some((ti, ci))
@@ -9787,123 +10474,58 @@ fn infer_view_params(
         tables: &[ResolvedTable],
         table_by_lower: &BTreeMap<String, usize>,
         table_pks: &[Vec<usize>],
-        quals: &BTreeMap<String, usize>,
-        default_ti: Option<usize>,
+        scope: &ParamScope,
         out: &mut Vec<(String, ParamKind)>,
     ) -> Result<(), String> {
         match expr {
             SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
-                walk_expr(b, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                walk_expr(a, tables, table_by_lower, table_pks, scope, out)?;
+                walk_expr(b, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Not(a) | SqlExpr::IsNull(a, _) | SqlExpr::InList { expr: a, .. } => {
-                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                walk_expr(a, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Between { expr, lo, hi, .. } => {
-                walk_pair(expr, lo, tables, table_pks, quals, default_ti, out)?;
-                walk_pair(expr, hi, tables, table_pks, quals, default_ti, out)?;
-                walk_expr(
-                    expr,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
-                walk_expr(
-                    lo,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
-                walk_expr(
-                    hi,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
+                walk_pair(expr, lo, tables, table_pks, scope, out)?;
+                walk_pair(expr, hi, tables, table_pks, scope, out)?;
+                walk_expr(expr, tables, table_by_lower, table_pks, scope, out)?;
+                walk_expr(lo, tables, table_by_lower, table_pks, scope, out)?;
+                walk_expr(hi, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Cmp(a, _, b) | SqlExpr::Is(a, b, _) => {
-                walk_pair(a, b, tables, table_pks, quals, default_ti, out)?;
-                walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
-                walk_expr(b, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                walk_pair(a, b, tables, table_pks, scope, out)?;
+                walk_expr(a, tables, table_by_lower, table_pks, scope, out)?;
+                walk_expr(b, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
-                walk_select(sel, tables, table_by_lower, table_pks, quals, out)?;
+                let _ = walk_select(sel, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::InSubquery { expr, select, .. } => {
-                walk_expr(
-                    expr,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
-                walk_select(select, tables, table_by_lower, table_pks, quals, out)?;
+                walk_expr(expr, tables, table_by_lower, table_pks, scope, out)?;
+                let _ = walk_select(select, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
                 for a in args {
-                    walk_expr(a, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                    walk_expr(a, tables, table_by_lower, table_pks, scope, out)?;
                 }
             }
             SqlExpr::Case { whens, else_expr } => {
                 for (w, t) in whens {
-                    walk_expr(w, tables, table_by_lower, table_pks, quals, default_ti, out)?;
-                    walk_expr(t, tables, table_by_lower, table_pks, quals, default_ti, out)?;
+                    walk_expr(w, tables, table_by_lower, table_pks, scope, out)?;
+                    walk_expr(t, tables, table_by_lower, table_pks, scope, out)?;
                 }
                 if let Some(el) = else_expr {
-                    walk_expr(
-                        el,
-                        tables,
-                        table_by_lower,
-                        table_pks,
-                        quals,
-                        default_ti,
-                        out,
-                    )?;
+                    walk_expr(el, tables, table_by_lower, table_pks, scope, out)?;
                 }
             }
             SqlExpr::Strftime { base, shift, .. } => {
-                walk_expr(
-                    base,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
+                walk_expr(base, tables, table_by_lower, table_pks, scope, out)?;
                 if let Some(sh) = shift {
-                    walk_expr(
-                        sh,
-                        tables,
-                        table_by_lower,
-                        table_pks,
-                        quals,
-                        default_ti,
-                        out,
-                    )?;
+                    walk_expr(sh, tables, table_by_lower, table_pks, scope, out)?;
                 }
             }
             SqlExpr::TextCheck { col, .. } | SqlExpr::TextFn { arg: col, .. } => {
-                walk_expr(
-                    col,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    quals,
-                    default_ti,
-                    out,
-                )?;
+                walk_expr(col, tables, table_by_lower, table_pks, scope, out)?;
             }
             SqlExpr::Col { .. } | SqlExpr::Param(_) | SqlExpr::Lit(_) => {}
         }
@@ -9915,16 +10537,15 @@ fn infer_view_params(
         b: &SqlExpr,
         tables: &[ResolvedTable],
         table_pks: &[Vec<usize>],
-        quals: &BTreeMap<String, usize>,
-        default_ti: Option<usize>,
+        scope: &ParamScope,
         out: &mut Vec<(String, ParamKind)>,
     ) -> Result<(), String> {
         if let (SqlExpr::Col { qual, name }, SqlExpr::Param(pname)) = (a, b)
-            && let Some((ti, ci)) = resolve_col_ti_ci(tables, quals, default_ti, qual, name)
+            && let Some((ti, ci)) = resolve_col_ti_ci(tables, scope, qual, name)
         {
             record_param(out, pname, col_param_kind(tables, table_pks, ti, ci))?;
         } else if let (SqlExpr::Param(pname), SqlExpr::Col { qual, name }) = (a, b)
-            && let Some((ti, ci)) = resolve_col_ti_ci(tables, quals, default_ti, qual, name)
+            && let Some((ti, ci)) = resolve_col_ti_ci(tables, scope, qual, name)
         {
             record_param(out, pname, col_param_kind(tables, table_pks, ti, ci))?;
         }
@@ -9936,11 +10557,13 @@ fn infer_view_params(
         tables: &[ResolvedTable],
         table_by_lower: &BTreeMap<String, usize>,
         table_pks: &[Vec<usize>],
-        outer_quals: &BTreeMap<String, usize>,
+        outer: &ParamScope,
         out: &mut Vec<(String, ParamKind)>,
-    ) -> Result<(BTreeMap<String, usize>, Option<usize>), String> {
-        let mut quals = outer_quals.clone();
+    ) -> Result<ParamScope, String> {
+        let mut quals = outer.quals.clone();
+        let mut derived = outer.derived.clone();
         let mut first_ti: Option<usize> = None;
+        let mut first_derived: Option<String> = None;
         for item in from {
             match &item.source {
                 SqlFromSource::Table(tname) => {
@@ -9955,26 +10578,57 @@ fn infer_view_params(
                         }
                     }
                 }
-                SqlFromSource::Subquery { select, .. } => {
-                    walk_select(select, tables, table_by_lower, table_pks, &quals, out)?;
+                SqlFromSource::Subquery { select, cols } => {
+                    let outer_so_far = ParamScope {
+                        quals: quals.clone(),
+                        derived: derived.clone(),
+                        default_ti: None,
+                        default_derived: None,
+                    };
+                    let inner_scope = walk_select(
+                        select,
+                        tables,
+                        table_by_lower,
+                        table_pks,
+                        &outer_so_far,
+                        out,
+                    )?;
+                    let outer_alias = item
+                        .alias
+                        .as_deref()
+                        .unwrap_or("__derived")
+                        .to_ascii_lowercase();
+                    if first_derived.is_none() {
+                        first_derived = Some(outer_alias.clone());
+                    }
+                    for (e, alias) in cols {
+                        if let SqlExpr::Col { qual, name } = e
+                            && let Some(tc) = resolve_col_ti_ci(tables, &inner_scope, qual, name)
+                        {
+                            derived.insert((outer_alias.clone(), alias.to_ascii_lowercase()), tc);
+                        }
+                    }
                 }
             }
         }
         let default_ti = if from.len() == 1 { first_ti } else { None };
+        let default_derived = if from.len() == 1 && default_ti.is_none() {
+            first_derived
+        } else {
+            None
+        };
+        let scope = ParamScope {
+            quals,
+            derived,
+            default_ti,
+            default_derived,
+        };
         for item in from {
             if let Some(on) = &item.on {
-                walk_expr(
-                    on,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    &quals,
-                    default_ti,
-                    out,
-                )?;
+                walk_expr(on, tables, table_by_lower, table_pks, &scope, out)?;
             }
         }
-        Ok((quals, default_ti))
+        Ok(scope)
     }
 
     fn walk_select(
@@ -9982,58 +10636,26 @@ fn infer_view_params(
         tables: &[ResolvedTable],
         table_by_lower: &BTreeMap<String, usize>,
         table_pks: &[Vec<usize>],
-        outer_quals: &BTreeMap<String, usize>,
+        outer: &ParamScope,
         out: &mut Vec<(String, ParamKind)>,
-    ) -> Result<(), String> {
-        let (quals, default_ti) = walk_from(
-            &sel.from,
-            tables,
-            table_by_lower,
-            table_pks,
-            outer_quals,
-            out,
-        )?;
+    ) -> Result<ParamScope, String> {
+        let scope = walk_from(&sel.from, tables, table_by_lower, table_pks, outer, out)?;
         if let Some(f) = &sel.filter {
-            walk_expr(
-                f,
-                tables,
-                table_by_lower,
-                table_pks,
-                &quals,
-                default_ti,
-                out,
-            )?;
+            walk_expr(f, tables, table_by_lower, table_pks, &scope, out)?;
         }
-        Ok(())
+        Ok(scope)
     }
 
     match q {
         SqlViewQuery::Select(vs) => {
-            let empty = BTreeMap::new();
-            let (quals, default_ti) =
-                walk_from(&vs.from, tables, table_by_lower, table_pks, &empty, out)?;
+            let empty = ParamScope::default();
+            let scope = walk_from(&vs.from, tables, table_by_lower, table_pks, &empty, out)?;
             if let Some(f) = &vs.filter {
-                walk_expr(
-                    f,
-                    tables,
-                    table_by_lower,
-                    table_pks,
-                    &quals,
-                    default_ti,
-                    out,
-                )?;
+                walk_expr(f, tables, table_by_lower, table_pks, &scope, out)?;
             }
             if let SqlViewProj::Exprs(exprs) = &vs.proj {
-                for e in exprs {
-                    walk_expr(
-                        e,
-                        tables,
-                        table_by_lower,
-                        table_pks,
-                        &quals,
-                        default_ti,
-                        out,
-                    )?;
+                for (e, _) in exprs {
+                    walk_expr(e, tables, table_by_lower, table_pks, &scope, out)?;
                 }
             }
             Ok(())
@@ -10201,6 +10823,7 @@ fn emit_view_query(
                 date_shifts: BTreeMap::new(),
                 quals: BTreeMap::new(),
                 default: None,
+                default_derived_alias: None,
                 derived_cols: BTreeMap::new(),
                 params: params.clone(),
                 allow_exists: true,
@@ -10252,8 +10875,19 @@ fn emit_view_query(
                     let mut proj_vals: Vec<(String, AlloyF)> = Vec::with_capacity(exprs.len());
                     let mut single_pk_var: Option<String> = None;
 
-                    for e in exprs {
-                        match e {
+                    for (raw_e, _) in exprs {
+                        // B55: unwrap derived-table / expanded-view column aliases before projecting.
+                        let mut resolved_e = raw_e.clone();
+                        for _ in 0..16 {
+                            if let SqlExpr::Col { qual, name } = &resolved_e
+                                && let Some(d) = sub_ctx.lookup_derived(qual, name)
+                            {
+                                resolved_e = d;
+                            } else {
+                                break;
+                            }
+                        }
+                        match &resolved_e {
                             SqlExpr::Col { qual, name } => {
                                 let cr = sub_ctx.resolve_col(qual, name)?;
                                 let ti = cr.binding.table_idx;
@@ -10646,8 +11280,57 @@ pub fn diff_sql_plan(
         (s, del)
     }
 
-    let (old_s, old_top_skipped) = parse_schema(old_file, old_sql)?;
-    let (new_s, new_top_skipped) = parse_schema(new_file, new_sql)?;
+    let (mut old_s, old_top_skipped) = parse_schema(old_file, old_sql)?;
+    let (mut new_s, new_top_skipped) = parse_schema(new_file, new_sql)?;
+    // B55: record unexpanded trigger references before view expansion so
+    // editing a view also flags every trigger that selects from that view.
+    let trigger_raw_refs = |tr: &ParsedTrigger| {
+        let mut refs = BTreeSet::new();
+        if let Some(w) = &tr.when {
+            w.collect_referenced_tables(&mut refs);
+        }
+        refs
+    };
+    let old_tr_raw_refs: BTreeMap<(String, String), BTreeSet<String>> = old_s
+        .triggers
+        .iter()
+        .map(|tr| {
+            (
+                (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase()),
+                trigger_raw_refs(tr),
+            )
+        })
+        .collect();
+    let new_tr_raw_refs: BTreeMap<(String, String), BTreeSet<String>> = new_s
+        .triggers
+        .iter()
+        .map(|tr| {
+            (
+                (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase()),
+                trigger_raw_refs(tr),
+            )
+        })
+        .collect();
+    let old_view_raw_refs: BTreeMap<String, BTreeSet<String>> = old_s
+        .views
+        .iter()
+        .map(|v| {
+            let mut refs = BTreeSet::new();
+            v.query.collect_referenced_tables(&mut refs);
+            (v.name.to_ascii_lowercase(), refs)
+        })
+        .collect();
+    let new_view_raw_refs: BTreeMap<String, BTreeSet<String>> = new_s
+        .views
+        .iter()
+        .map(|v| {
+            let mut refs = BTreeSet::new();
+            v.query.collect_referenced_tables(&mut refs);
+            (v.name.to_ascii_lowercase(), refs)
+        })
+        .collect();
+    expand_views_in_schema(&old_s.tables, &mut old_s.triggers, &mut old_s.views);
+    expand_views_in_schema(&new_s.tables, &mut new_s.triggers, &mut new_s.views);
     let old_names: BTreeSet<String> = old_s
         .tables
         .iter()
@@ -10705,14 +11388,44 @@ pub fn diff_sql_plan(
         .map(|v| (v.name.to_ascii_lowercase(), (v, norm(&v.sql))))
         .collect();
     let mut view_ref_tables = BTreeSet::new();
+    let mut changed_view_names = BTreeSet::new();
     for (k, (ov, osql)) in &old_views {
         if new_views.get(k).is_none_or(|(_, nsql)| nsql != osql) {
+            changed_view_names.insert(k.clone());
             ov.query.collect_referenced_tables(&mut view_ref_tables);
         }
     }
     for (k, (nv, nsql)) in &new_views {
         if old_views.get(k).is_none_or(|(_, osql)| osql != nsql) {
+            changed_view_names.insert(k.clone());
             nv.query.collect_referenced_tables(&mut view_ref_tables);
+        }
+    }
+    // B55: close `changed_view_names` transitively over view-over-view chains,
+    // then include every trigger's table if that trigger selects from a changed view.
+    if !changed_view_names.is_empty() {
+        loop {
+            let before = changed_view_names.len();
+            for (vname, refs) in old_view_raw_refs.iter().chain(new_view_raw_refs.iter()) {
+                if refs.iter().any(|x| changed_view_names.contains(x)) {
+                    changed_view_names.insert(vname.clone());
+                }
+            }
+            if changed_view_names.len() == before {
+                break;
+            }
+        }
+        for tr in old_s.triggers.iter().chain(new_s.triggers.iter()) {
+            let key = (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase());
+            let refs_changed = old_tr_raw_refs
+                .get(&key)
+                .is_some_and(|r| r.iter().any(|x| changed_view_names.contains(x)))
+                || new_tr_raw_refs
+                    .get(&key)
+                    .is_some_and(|r| r.iter().any(|x| changed_view_names.contains(x)));
+            if refs_changed {
+                view_ref_tables.insert(tr.table.to_ascii_lowercase());
+            }
         }
     }
     for vt in view_ref_tables {
@@ -10759,7 +11472,11 @@ pub fn diff_sql_plan(
     let mut changed_trigger_steps: Vec<(String, String)> = Vec::new();
     for tr in &new_s.triggers {
         let key = (tr.name.to_ascii_lowercase(), tr.table.to_ascii_lowercase());
-        if old_tr_map.get(&key).is_none_or(|os| *os != norm(&tr.sql)) {
+        let via_view = !changed_view_names.is_empty()
+            && new_tr_raw_refs
+                .get(&key)
+                .is_some_and(|r| r.iter().any(|x| changed_view_names.contains(x)));
+        if via_view || old_tr_map.get(&key).is_none_or(|os| *os != norm(&tr.sql)) {
             let entry = (tr.name.clone(), step_for_trigger(tr));
             if !changed_trigger_steps.contains(&entry) {
                 changed_trigger_steps.push(entry);
@@ -11069,6 +11786,7 @@ fn trigger_ctx<'a>(
         date_maps: BTreeSet::new(),
         date_shifts: BTreeMap::new(),
         default: None,
+        default_derived_alias: None,
         quals,
         derived_cols: BTreeMap::new(),
         params: BTreeMap::new(),
