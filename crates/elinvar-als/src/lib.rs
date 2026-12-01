@@ -23,7 +23,7 @@ pub use read::{
 };
 pub use sql::{
     SqlAfterTrigger, SqlBeforeUpdateOfTrigger, SqlColInfo, SqlColKind, SqlDateShift, SqlDefault,
-    SqlDiffPlan, SqlFkTarget, SqlImport, SqlImportOptions, SqlOnDelete, SqlOrdShift,
+    SqlDiffPlan, SqlFkTarget, SqlImport, SqlImportOptions, SqlIntRegion, SqlOnDelete, SqlOrdShift,
     SqlPartialUnique, SqlSkipped, SqlTextCheck, SqlTextCheckKind, SqlTriggerEvent, SqlTriggerValue,
     SqlTriggerWhen, changed_sql_tables, diff_sql_plan, eval_sql_text_check, import_sql,
     import_sql_pair, import_sql_with,

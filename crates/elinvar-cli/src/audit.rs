@@ -927,6 +927,7 @@ fn evaluate_dump_on_model(
                         .or_default()
                         .insert(val.clone());
                 } else if range_sig != "SqlBool"
+                    && !imp.int_regions.iter().any(|r| r.sig_name == *range_sig)
                     && !range_sig.ends_with("_row")
                     && !imp
                         .alloy_to_sql_table
@@ -1370,6 +1371,20 @@ fn evaluate_dump_on_model(
                         pk_row_lookup
                             .get(&(fk.target_table.clone(), fk.target_col.clone(), val.clone()))
                             .cloned()
+                    } else if let Some(region) =
+                        imp.int_regions.iter().find(|r| r.sig_name == range_sig)
+                    {
+                        match val {
+                            DumpVal::Int(n) => region
+                                .intervals
+                                .iter()
+                                .find(|(lo, hi, _)| {
+                                    lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h)
+                                })
+                                .and_then(|(_, _, atom_sig)| singleton_atoms.get(atom_sig))
+                                .cloned(),
+                            _ => None,
+                        }
                     } else if range_sig == "Int" {
                         match val {
                             DumpVal::Int(n) => u

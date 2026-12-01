@@ -1426,6 +1426,7 @@ struct SqlAcceptsMeta {
     date_format: Option<String>,
     date_shifts: Vec<elinvar_als::SqlDateShift>,
     ord_shifts: Vec<elinvar_als::SqlOrdShift>,
+    int_regions: std::collections::BTreeMap<String, elinvar_als::SqlIntRegion>,
     text_checks: Vec<elinvar_als::SqlTextCheck>,
     /// Ordered lowercased SQL column names per lowercased table name (B59).
     table_columns: std::collections::BTreeMap<String, Vec<String>>,
@@ -1485,6 +1486,11 @@ pub(crate) fn compile_sql_for_fuzz(
         date_format: imp.date_format.clone(),
         date_shifts: imp.date_shifts.clone(),
         ord_shifts: imp.ord_shifts.clone(),
+        int_regions: imp
+            .int_regions
+            .iter()
+            .map(|r| (r.sig_name.clone(), r.clone()))
+            .collect(),
         text_checks: imp.text_checks.clone(),
         table_columns,
         unread_rules: imp.skipped.len(),
@@ -1572,6 +1578,11 @@ fn accepts_with_modules(
             date_format: imp.date_format,
             date_shifts: imp.date_shifts,
             ord_shifts: imp.ord_shifts,
+            int_regions: imp
+                .int_regions
+                .into_iter()
+                .map(|r| (r.sig_name.clone(), r))
+                .collect(),
             text_checks: imp.text_checks,
             table_columns,
             unread_rules: imp.skipped.len(),
@@ -2850,6 +2861,28 @@ fn build_sql_instance(
                                     "enum value `{text}` for `{t_sql}.{col_sql}` has no atom in `{range_sig}`"
                                 ))
                             })?
+                    } else if let Some(region) = meta.int_regions.get(range_sig) {
+                        // B63: map concrete integer into its exact ordered interval atom.
+                        match val {
+                            DmlVal::Int(n) => region
+                                .intervals
+                                .iter()
+                                .find(|(lo, hi, _)| {
+                                    lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h)
+                                })
+                                .and_then(|(_, _, atom_sig)| maps.singleton_atoms.get(atom_sig))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    BuildSqlError::Parse(format!(
+                                        "integer `{n}` for `{t_sql}.{col_sql}` has no interval in `{range_sig}`"
+                                    ))
+                                })?,
+                            _ => {
+                                return Err(BuildSqlError::Parse(format!(
+                                    "expected integer for `{t_sql}.{col_sql}`"
+                                )));
+                            }
+                        }
                     } else if range_sig == "Int" {
                         match val {
                             DmlVal::Int(n) => u
@@ -3391,6 +3424,7 @@ fn evaluate_sql_script(
                         .or_default()
                         .insert(v.clone());
                 } else if range_sig != "SqlBool"
+                    && !meta.int_regions.contains_key(range_sig)
                     && !range_sig.ends_with("_row")
                     && !meta
                         .alloy_to_sql_table

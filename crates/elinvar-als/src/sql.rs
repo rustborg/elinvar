@@ -281,6 +281,17 @@ pub struct SqlDateShift {
     pub unit: String,
 }
 
+/// Metadata for a large-constant integer column abstracted into ordered
+/// intervals cut by its compared constants (B63).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SqlIntRegion {
+    /// Alloy `enum` signature name (ending in `_enum`).
+    pub sig_name: String,
+    /// Ordered disjoint intervals `(lo_inclusive, hi_inclusive, alloy_atom_sig_name)`.
+    pub intervals: Vec<(Option<i64>, Option<i64>, String)>,
+}
+
 /// Metadata for one constant-offset shift field on `SqlOrdFn` (B61).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -675,6 +686,8 @@ pub struct SqlImport {
     pub date_shifts: Vec<SqlDateShift>,
     /// Constant-offset shift fields emitted on `SqlOrdFn` for ordered columns (B61).
     pub ord_shifts: Vec<SqlOrdShift>,
+    /// Large-constant integer columns abstracted into finite ordered intervals (B63).
+    pub int_regions: Vec<SqlIntRegion>,
     /// Minimum `Int` bitwidth needed to represent every integer literal in the
     /// schema without wrapping (at least 4, B53).
     pub bitwidth: u32,
@@ -4949,6 +4962,12 @@ enum ResolvedKind {
         /// Named string literals referenced in rules on this domain column.
         literals: BTreeMap<String, String>,
     },
+    /// Large-constant integer column abstracted into finite ordered intervals (B63).
+    IntRegion {
+        sig_name: String,
+        /// Ordered disjoint intervals `(lo_inclusive, hi_inclusive, alloy_const_name)`.
+        intervals: Vec<(Option<i64>, Option<i64>, String)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -5487,6 +5506,38 @@ impl<'a> EmitCtx<'a> {
                             disj = disj.or(eq);
                         }
                         disj
+                    }
+                    ResolvedKind::IntRegion { intervals, .. } => {
+                        let mut names = Vec::new();
+                        for lit in list {
+                            let SqlLit::Num(n) = lit else {
+                                return Err(format!(
+                                    "non-integer literal in IN list for integer column `{}`",
+                                    col.sql_name
+                                ));
+                            };
+                            if let Some((_, _, atom)) = intervals
+                                .iter()
+                                .find(|(lo, hi, _)| *lo == Some(*n) && *hi == Some(*n))
+                            {
+                                names.push(atom.clone());
+                            } else if let Some((_, _, atom)) =
+                                intervals.iter().find(|(lo, hi, _)| {
+                                    lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h)
+                                })
+                            {
+                                names.push(atom.clone());
+                            }
+                        }
+                        if names.is_empty() {
+                            AlloyF::False
+                        } else {
+                            let set = names.join(" + ");
+                            AlloyF::atom(
+                                format!("{acc} in ({set})"),
+                                Some(format!("{acc} not in ({set})")),
+                            )
+                        }
                     }
                     ResolvedKind::Bool => {
                         let mut disj = AlloyF::False;
@@ -6868,7 +6919,9 @@ impl<'a> EmitCtx<'a> {
                 Ok((nn, AlloyF::True, ct, cf))
             }
             (
-                ResolvedKind::Enum { sig_name, .. } | ResolvedKind::Domain { sig_name, .. },
+                ResolvedKind::Enum { sig_name, .. }
+                | ResolvedKind::Domain { sig_name, .. }
+                | ResolvedKind::IntRegion { sig_name, .. },
                 ParamKind::Atom(psig),
             ) if sig_name == psig && is_eq_op => {
                 let (ct, cf) = eq_atoms(&eff_expr, &pvar, eff_op);
@@ -6902,6 +6955,51 @@ impl<'a> EmitCtx<'a> {
             (ResolvedKind::Int, SqlLit::Num(n)) => {
                 self.note_int(*n)?;
                 let (ct, cf) = int_cmp_atoms(&format!("int[{eff_expr}]"), eff_op, &n.to_string())?;
+                Ok((nn, AlloyF::True, ct, cf))
+            }
+            (ResolvedKind::IntRegion { intervals, .. }, SqlLit::Num(n)) => {
+                let matched: Vec<&str> = intervals
+                    .iter()
+                    .filter(|(lo, hi, _)| match eff_op {
+                        "=" => *lo == Some(*n) && *hi == Some(*n),
+                        "!=" => !(*lo == Some(*n) && *hi == Some(*n)),
+                        "<" => hi.is_some_and(|h| h < *n),
+                        "<=" => hi.is_some_and(|h| h <= *n),
+                        ">" => lo.is_some_and(|l| l > *n),
+                        ">=" => lo.is_some_and(|l| l >= *n),
+                        _ => false,
+                    })
+                    .map(|(_, _, name)| name.as_str())
+                    .collect();
+                let (ct, cf) = if matched.is_empty() {
+                    (AlloyF::False, AlloyF::True)
+                } else if matched.len() == intervals.len() {
+                    (AlloyF::True, AlloyF::False)
+                } else if matched.len() == 1 {
+                    let atom = matched[0];
+                    (
+                        AlloyF::atom(
+                            format!("{eff_expr} = {atom}"),
+                            Some(format!("{eff_expr} != {atom}")),
+                        ),
+                        AlloyF::atom(
+                            format!("{eff_expr} != {atom}"),
+                            Some(format!("{eff_expr} = {atom}")),
+                        ),
+                    )
+                } else {
+                    let set = matched.join(" + ");
+                    (
+                        AlloyF::atom(
+                            format!("{eff_expr} in ({set})"),
+                            Some(format!("{eff_expr} not in ({set})")),
+                        ),
+                        AlloyF::atom(
+                            format!("{eff_expr} not in ({set})"),
+                            Some(format!("{eff_expr} in ({set})")),
+                        ),
+                    )
+                };
                 Ok((nn, AlloyF::True, ct, cf))
             }
             (ResolvedKind::Enum { values, .. }, SqlLit::Str(s)) => {
@@ -6969,6 +7067,16 @@ impl<'a> EmitCtx<'a> {
         match (ka, kb) {
             (ResolvedKind::Int, ResolvedKind::Int) => {
                 int_cmp_atoms(&format!("int[{a}]"), op, &format!("int[{b}]"))
+            }
+            (
+                ResolvedKind::IntRegion { sig_name: sa, .. },
+                ResolvedKind::IntRegion { sig_name: sb, .. },
+            ) if sa == sb => {
+                if matches!(op, "=" | "!=") {
+                    Ok(eq_atoms(a, b, op))
+                } else {
+                    ordered_cmp_atoms(sa, a, op, b)
+                }
             }
             (ResolvedKind::Ordered(ga), ResolvedKind::Ordered(gb)) if ga == gb => {
                 let alias = &self.ordered[*ga].alias;
@@ -7347,6 +7455,10 @@ struct ScanCtx<'a> {
     uf: &'a mut UnionFind,
     ord_compared: &'a mut BTreeSet<(usize, usize)>,
     has_int_lit: &'a mut BTreeSet<(usize, usize)>,
+    /// Integer literals compared against each column (B63).
+    int_lits_on_col: &'a mut BTreeMap<(usize, usize), BTreeSet<i64>>,
+    /// Integer columns used in arithmetic or `strftime` shifts (cannot be region-abstracted, B63).
+    int_arith_cols: &'a mut BTreeSet<(usize, usize)>,
     str_lits: &'a mut BTreeMap<(usize, usize), BTreeSet<String>>,
     /// Columns in the shared `strftime` date/month order (N30).
     date_cols: &'a mut BTreeSet<(usize, usize)>,
@@ -7592,8 +7704,9 @@ impl ScanCtx<'_> {
                 for tc in cols {
                     for lit in list {
                         match lit {
-                            SqlLit::Num(_) => {
+                            SqlLit::Num(n) => {
                                 self.has_int_lit.insert(tc);
+                                self.int_lits_on_col.entry(tc).or_default().insert(*n);
                             }
                             SqlLit::Str(s) => {
                                 self.str_lits.entry(tc).or_default().insert(s.clone());
@@ -7657,14 +7770,29 @@ impl ScanCtx<'_> {
                     }
                 }
                 if let Some(sh) = shift {
+                    let mut sh_cols = Vec::new();
+                    self.collect_value_cols_scope(sh, scope, &mut sh_cols);
+                    for tc in sh_cols {
+                        self.int_arith_cols.insert(tc);
+                    }
                     self.scan_expr_scope(sh, scope);
                 }
             }
             SqlExpr::Exists(sel) | SqlExpr::ScalarSubquery(sel) => {
                 let _ = self.scan_select_scope(sel, scope);
             }
-            SqlExpr::Coalesce(args) | SqlExpr::Add(args) => {
+            SqlExpr::Coalesce(args) => {
                 for a in args {
+                    self.scan_expr_scope(a, scope);
+                }
+            }
+            SqlExpr::Add(args) => {
+                for a in args {
+                    let mut cols = Vec::new();
+                    self.collect_value_cols_scope(a, scope, &mut cols);
+                    for tc in cols {
+                        self.int_arith_cols.insert(tc);
+                    }
                     self.scan_expr_scope(a, scope);
                 }
             }
@@ -7745,8 +7873,9 @@ impl ScanCtx<'_> {
         for &tc in &a_cols {
             for lit in &b_lits {
                 match lit {
-                    SqlLit::Num(_) => {
+                    SqlLit::Num(n) => {
                         self.has_int_lit.insert(tc);
+                        self.int_lits_on_col.entry(tc).or_default().insert(*n);
                     }
                     SqlLit::Str(s) => {
                         self.str_lits.entry(tc).or_default().insert(s.clone());
@@ -7758,8 +7887,9 @@ impl ScanCtx<'_> {
         for &tc in &b_cols {
             for lit in &a_lits {
                 match lit {
-                    SqlLit::Num(_) => {
+                    SqlLit::Num(n) => {
                         self.has_int_lit.insert(tc);
+                        self.int_lits_on_col.entry(tc).or_default().insert(*n);
                     }
                     SqlLit::Str(s) => {
                         self.str_lits.entry(tc).or_default().insert(s.clone());
@@ -9030,6 +9160,8 @@ fn import_sql_with_peer(
     let mut uf = UnionFind::new();
     let mut ord_compared: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut has_int_lit: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut int_lits_on_col: BTreeMap<(usize, usize), BTreeSet<i64>> = BTreeMap::new();
+    let mut int_arith_cols: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut str_lits: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
     let mut date_cols: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut uses_strftime = false;
@@ -9043,6 +9175,8 @@ fn import_sql_with_peer(
             uf: &mut uf,
             ord_compared: &mut ord_compared,
             has_int_lit: &mut has_int_lit,
+            int_lits_on_col: &mut int_lits_on_col,
+            int_arith_cols: &mut int_arith_cols,
             str_lits: &mut str_lits,
             date_cols: &mut date_cols,
             uses_strftime: &mut uses_strftime,
@@ -9235,6 +9369,7 @@ fn import_sql_with_peer(
     let mut shared_enum_root: BTreeMap<(usize, usize), (String, Vec<String>)> = BTreeMap::new();
     let mut shared_domain_root: BTreeMap<(usize, usize), (String, BTreeSet<String>)> =
         BTreeMap::new();
+    let mut int_region_root: BTreeMap<(usize, usize), (String, Vec<i64>)> = BTreeMap::new();
 
     for (root, members) in &comps {
         let all_ord_eligible = members.iter().all(|&(ti, ci)| {
@@ -9272,6 +9407,38 @@ fn import_sql_with_peer(
                 col_ordered.insert(m, gid);
             }
             continue;
+        }
+        // B63: abstract integer columns compared against large constants
+        // (outside 6-bit Int `-32..=31`, e.g. `keep_idle_days BETWEEN 90 AND 3650`)
+        // into a small ordered `enum` of the intervals cut by those constants so
+        // one large literal never forces 13-bit Int (8,192 atoms) across the model.
+        let all_int_region_eligible = members.iter().all(|&(ti, ci)| {
+            matches!(raw_tables[ti].columns[ci].base, BaseColKind::Int)
+                && !single_fks.contains_key(&(ti, ci))
+                && !table_pks[ti].contains(&ci)
+                && !int_arith_cols.contains(&(ti, ci))
+        });
+        if all_int_region_eligible {
+            let mut cuts_set: BTreeSet<i64> = BTreeSet::new();
+            for m in members {
+                if let Some(ls) = int_lits_on_col.get(m) {
+                    cuts_set.extend(ls.iter().copied());
+                }
+            }
+            let has_large = cuts_set.iter().any(|&n| !(-32..=31).contains(&n));
+            if has_large && !cuts_set.is_empty() && cuts_set.len() <= 32 {
+                let (rti, rci) = *root;
+                let sig_name = alloc_unique(
+                    &format!(
+                        "{}_{}_int_enum",
+                        table_alloy_names[rti],
+                        sanitize_ident(&raw_tables[rti].columns[rci].name)
+                    ),
+                    &mut used_top,
+                );
+                int_region_root.insert(*root, (sig_name, cuts_set.into_iter().collect()));
+                continue;
+            }
         }
         let all_text_or_ts = members.iter().all(|&(ti, ci)| {
             matches!(
@@ -9367,6 +9534,58 @@ fn import_sql_with_peer(
         BTreeMap::new();
     let mut shared_domain_lit_names: BTreeMap<(usize, usize), BTreeMap<String, String>> =
         BTreeMap::new();
+    let mut int_region_map: BTreeMap<(usize, usize), SqlIntRegion> = BTreeMap::new();
+    let mut int_regions: Vec<SqlIntRegion> = Vec::new();
+
+    for (root, (sig_name, cuts)) in &int_region_root {
+        let fmt_cut = |n: i64| -> String {
+            if n < 0 {
+                format!("m{}", n.unsigned_abs())
+            } else {
+                n.to_string()
+            }
+        };
+        let mut intervals: Vec<(Option<i64>, Option<i64>, String)> = Vec::new();
+        let mut evs: Vec<String> = Vec::new();
+        let first_cut = cuts[0];
+        let lt_name = alloc_unique(
+            &format!("{sig_name}_lt_{}", fmt_cut(first_cut)),
+            &mut used_top,
+        );
+        intervals.push((None, first_cut.checked_sub(1), lt_name.clone()));
+        evs.push(lt_name);
+        for (i, &c) in cuts.iter().enumerate() {
+            let eq_name = alloc_unique(&format!("{sig_name}_eq_{}", fmt_cut(c)), &mut used_top);
+            intervals.push((Some(c), Some(c), eq_name.clone()));
+            evs.push(eq_name);
+            if let Some(&next_c) = cuts.get(i + 1)
+                && let Some(lo) = c.checked_add(1)
+                && let Some(hi) = next_c.checked_sub(1)
+                && lo <= hi
+            {
+                let btw_name = alloc_unique(
+                    &format!("{sig_name}_btw_{}_{}", fmt_cut(c), fmt_cut(next_c)),
+                    &mut used_top,
+                );
+                intervals.push((Some(lo), Some(hi), btw_name.clone()));
+                evs.push(btw_name);
+            }
+        }
+        let last_cut = *cuts.last().expect("non-empty cuts");
+        let gt_name = alloc_unique(
+            &format!("{sig_name}_gt_{}", fmt_cut(last_cut)),
+            &mut used_top,
+        );
+        intervals.push((last_cut.checked_add(1), None, gt_name.clone()));
+        evs.push(gt_name);
+        enums_to_emit.push((sig_name.clone(), evs));
+        let reg = SqlIntRegion {
+            sig_name: sig_name.clone(),
+            intervals,
+        };
+        int_regions.push(reg.clone());
+        int_region_map.insert(*root, reg);
+    }
 
     for (root, (sig_name, vals)) in &shared_enum_root {
         let mut map = BTreeMap::new();
@@ -9416,6 +9635,11 @@ fn import_sql_with_peer(
                 }
             } else if let Some(&gid) = col_ordered.get(&(ti, ci)) {
                 ResolvedKind::Ordered(gid)
+            } else if let Some(reg) = int_region_map.get(&uf.find((ti, ci))) {
+                ResolvedKind::IntRegion {
+                    sig_name: reg.sig_name.clone(),
+                    intervals: reg.intervals.clone(),
+                }
             } else if let Some((sig_name, map)) = shared_enum_map.get(&uf.find((ti, ci))) {
                 ResolvedKind::Enum {
                     sig_name: sig_name.clone(),
@@ -10048,24 +10272,25 @@ fn import_sql_with_peer(
         if opts.temporal {
             let _ = writeln!(out, "sig {} {{}}", t.row_sig_name);
         }
-        let fields: Vec<String> =
-            t.columns
-                .iter()
-                .map(|c| {
-                    let mult = if c.not_null { "one" } else { "lone" };
-                    let target = match &c.kind {
-                        ResolvedKind::Int => "Int".to_string(),
-                        ResolvedKind::Bool => "SqlBool".to_string(),
-                        ResolvedKind::Ordered(g) => ordered_groups[*g].sig_name.clone(),
-                        ResolvedKind::Ref { target_table, .. } => {
-                            resolved_tables[*target_table].alloy_name.clone()
-                        }
-                        ResolvedKind::Enum { sig_name, .. }
-                        | ResolvedKind::Domain { sig_name, .. } => sig_name.clone(),
-                    };
-                    format!("  {var_kw}{}: {mult} {target}", c.alloy_name)
-                })
-                .collect();
+        let fields: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| {
+                let mult = if c.not_null { "one" } else { "lone" };
+                let target = match &c.kind {
+                    ResolvedKind::Int => "Int".to_string(),
+                    ResolvedKind::Bool => "SqlBool".to_string(),
+                    ResolvedKind::Ordered(g) => ordered_groups[*g].sig_name.clone(),
+                    ResolvedKind::Ref { target_table, .. } => {
+                        resolved_tables[*target_table].alloy_name.clone()
+                    }
+                    ResolvedKind::Enum { sig_name, .. }
+                    | ResolvedKind::Domain { sig_name, .. }
+                    | ResolvedKind::IntRegion { sig_name, .. } => sig_name.clone(),
+                };
+                format!("  {var_kw}{}: {mult} {target}", c.alloy_name)
+            })
+            .collect();
         let header = if opts.temporal {
             format!("var sig {} in {}", t.alloy_name, t.row_sig_name)
         } else {
@@ -10448,7 +10673,7 @@ fn import_sql_with_peer(
                     .get(&(t_low.clone(), c_low))
                     .copied()
                     .unwrap_or(match &c.kind {
-                        ResolvedKind::Int => SqlColKind::Int,
+                        ResolvedKind::Int | ResolvedKind::IntRegion { .. } => SqlColKind::Int,
                         ResolvedKind::Bool => SqlColKind::Bool,
                         _ => SqlColKind::Text,
                     });
@@ -10617,6 +10842,7 @@ fn import_sql_with_peer(
         date_format: date_fn.format,
         date_shifts,
         ord_shifts,
+        int_regions,
         bitwidth: if uses_int {
             bw
         } else {
@@ -10822,9 +11048,9 @@ fn alloy_domain_of_col(
         ResolvedKind::Int => "Int".to_string(),
         ResolvedKind::Bool => "SqlBool".to_string(),
         ResolvedKind::Ordered(oid) => ordered[*oid].sig_name.clone(),
-        ResolvedKind::Domain { sig_name, .. } | ResolvedKind::Enum { sig_name, .. } => {
-            sig_name.clone()
-        }
+        ResolvedKind::Domain { sig_name, .. }
+        | ResolvedKind::Enum { sig_name, .. }
+        | ResolvedKind::IntRegion { sig_name, .. } => sig_name.clone(),
         ResolvedKind::Ref { target_table, .. } => tables[*target_table].row_sig_name.clone(),
     }
 }
@@ -10851,9 +11077,9 @@ fn infer_view_params(
             ResolvedKind::Int => ParamKind::Int,
             ResolvedKind::Bool => ParamKind::Bool,
             ResolvedKind::Ordered(gid) => ParamKind::Ordered(*gid),
-            ResolvedKind::Enum { sig_name, .. } | ResolvedKind::Domain { sig_name, .. } => {
-                ParamKind::Atom(sig_name.clone())
-            }
+            ResolvedKind::Enum { sig_name, .. }
+            | ResolvedKind::Domain { sig_name, .. }
+            | ResolvedKind::IntRegion { sig_name, .. } => ParamKind::Atom(sig_name.clone()),
         }
     }
 
@@ -12415,6 +12641,17 @@ fn emit_trigger_insert_assignment(
             if matches!(target_col.kind, ResolvedKind::Int) {
                 ctx.note_int(*n)?;
                 Ok(format!("int[{lhs}] = {n}"))
+            } else if let ResolvedKind::IntRegion { intervals, .. } = &target_col.kind {
+                intervals
+                    .iter()
+                    .find(|(lo, hi, _)| lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h))
+                    .map(|(_, _, atom)| format!("{lhs} = {atom}"))
+                    .ok_or_else(|| {
+                        format!(
+                            "integer literal `{n}` has no region in target column `{}`",
+                            target_col.sql_name
+                        )
+                    })
             } else if matches!(target_col.kind, ResolvedKind::Bool) && (*n == 0 || *n == 1) {
                 let b = if *n == 1 { "SqlTrue" } else { "SqlFalse" };
                 Ok(format!("{lhs} = {b}"))
@@ -13009,6 +13246,10 @@ fn same_alloy_domain(a: &ResolvedKind, b: &ResolvedKind) -> bool {
             x == y
         }
         (ResolvedKind::Enum { sig_name: x, .. }, ResolvedKind::Enum { sig_name: y, .. }) => x == y,
+        (
+            ResolvedKind::IntRegion { sig_name: x, .. },
+            ResolvedKind::IntRegion { sig_name: y, .. },
+        ) => x == y,
         (
             ResolvedKind::Ref {
                 target_table: ta,

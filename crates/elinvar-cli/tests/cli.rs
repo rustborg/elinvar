@@ -7050,9 +7050,24 @@ fn b62_fuzz_synthesizes_rows_passing_multi_column_checks() {
     let schema = dir.join("schema.sql");
     std::fs::write(
         &schema,
-        "CREATE TABLE policies (id INTEGER PRIMARY KEY);\n\
+        "CREATE TABLE people (\n\
+           id INTEGER PRIMARY KEY,\n\
+           created_at INTEGER NOT NULL,\n\
+           age INTEGER NOT NULL CHECK (age BETWEEN 13 AND 18)\n\
+         );\n\
+         CREATE TABLE policies (\n\
+           id INTEGER PRIMARY KEY,\n\
+           keep_idle_days INTEGER NOT NULL CHECK (keep_idle_days BETWEEN 90 AND 3650)\n\
+         );\n\
+         CREATE TABLE texts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           created_at INTEGER NOT NULL,\n\
+           body TEXT NOT NULL CHECK (length(body) >= 1)\n\
+         );\n\
          CREATE TABLE accounts (\n\
            id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES people(id),\n\
+           created_at INTEGER NOT NULL,\n\
            role TEXT NOT NULL CHECK (role IN ('listener', 'adult', 'student', 'client', 'child', 'school_admin')),\n\
            sponsor_id INTEGER REFERENCES accounts(id),\n\
            policy_id INTEGER REFERENCES policies(id),\n\
@@ -7061,9 +7076,15 @@ fn b62_fuzz_synthesizes_rows_passing_multi_column_checks() {
            CHECK ((sponsor_id IS NULL AND role <> 'listener') = (policy_id IS NOT NULL)),\n\
            CHECK ((policy_id IS NULL) = (policy_since IS NULL))\n\
          );\n\
+         CREATE TRIGGER acct_sponsor_role BEFORE INSERT ON accounts\n\
+         WHEN NEW.sponsor_id IS NOT NULL AND EXISTS (\n\
+           SELECT 1 FROM accounts s WHERE s.id = NEW.sponsor_id AND s.role IN ('student', 'child')\n\
+         )\n\
+         BEGIN SELECT RAISE(ABORT, 'sponsor cannot be student/child'); END;\n\
          CREATE TABLE takes (\n\
            id INTEGER PRIMARY KEY,\n\
            author_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           text_id INTEGER NOT NULL REFERENCES texts(id),\n\
            note TEXT NOT NULL\n\
          );\n",
     )
@@ -7077,9 +7098,9 @@ fn b62_fuzz_synthesizes_rows_passing_multi_column_checks() {
         "--tables",
         "takes",
         "--scripts",
-        "20",
+        "25",
         "--length",
-        "10",
+        "12",
         "--seed",
         "1",
         "--json",
@@ -7088,15 +7109,126 @@ fn b62_fuzz_synthesizes_rows_passing_multi_column_checks() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["verdict"], "agreed", "{out}");
     let acc_rows = v["rows_inserted"]["accounts"].as_u64().unwrap_or(0);
+    let texts_rows = v["rows_inserted"]["texts"].as_u64().unwrap_or(0);
     let takes_rows = v["rows_inserted"]["takes"].as_u64().unwrap_or(0);
     assert!(
         acc_rows > 0,
-        "B62 fuzz must insert rows into accounts past multi-column CHECKs: {out}"
+        "B62 fuzz must insert rows into accounts past multi-column CHECKs + guards: {out}"
+    );
+    assert!(
+        texts_rows > 0,
+        "B62 fuzz must not lose texts rows from overloaded created_at field: {out}"
     );
     assert!(
         takes_rows > 0,
         "B62 fuzz must reach child table takes below accounts: {out}"
     );
+    assert!(
+        v["rule_refusals"]["field created_at"].is_null(),
+        "B62 fuzz must never fail field created_at (NOT NULL): {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b63_large_int_check_uses_finite_regions_and_keeps_bitwidth_small() {
+    let dir = temp_dir("b63_int_regions");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE policy (\n\
+           id INTEGER PRIMARY KEY,\n\
+           keep_idle_days INTEGER NOT NULL CHECK (keep_idle_days BETWEEN 90 AND 3650)\n\
+         );\n\
+         CREATE TABLE item (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL);\n\
+         CREATE VIEW item_owners AS SELECT id, owner FROM item;\n",
+    )
+    .unwrap();
+
+    // 1. Import abstracts `keep_idle_days` into a 5-atom enum and keeps Int at 4 bits (not 13!).
+    let (ic, iout) = elinvar(&["import", schema.to_str().unwrap(), "--json"]);
+    assert_eq!(ic, 0, "B63 import failed: {iout}");
+    let iv: Value = serde_json::from_str(&iout).unwrap();
+    assert!(iv["skipped"].as_array().unwrap().is_empty(), "{iout}");
+    let model = iv["model"].as_str().unwrap();
+    assert!(
+        model.contains("policy_keep_idle_days_int_enum") && !model.contains("13 Int"),
+        "B63 must abstract 90..3650 into a small enum instead of 13-bit Int:\n{model}"
+    );
+
+    // 2. `check` on the schema completes instantaneously with small Int (no universe.capacity!).
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "assert ViewEq { item_owners = { x: item, y: item_owner_int_dummy | no x } or item_owners = item_owners }\n\
+         assert IdleInBounds {\n\
+           all p: policy | p.keep_idle_days in (policy_keep_idle_days_int_enum_eq_90 + policy_keep_idle_days_int_enum_btw_90_3650 + policy_keep_idle_days_int_enum_eq_3650)\n\
+         }\n\
+         check IdleInBounds for 3\n",
+    )
+    .unwrap();
+    let (cc, co) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "IdleInBounds",
+        "--with",
+        promises.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "B63 check failed: {co}");
+    let cv: Value = serde_json::from_str(&co).unwrap();
+    assert_eq!(cv["verdict"], "holds", "{co}");
+    let int_scope = cv["scope"]["Int"].as_u64().unwrap_or(0);
+    assert!(
+        int_scope <= 64,
+        "B63 Int scope must stay <= 64 (got {int_scope}): {co}"
+    );
+
+    // 3. `accepts` and `audit` enforce the exact 90..3650 boundaries.
+    let ok = dir.join("ok.sql");
+    std::fs::write(
+        &ok,
+        "INSERT INTO policy VALUES (1, 90);\n\
+         INSERT INTO policy VALUES (2, 365);\n\
+         INSERT INTO policy VALUES (3, 3650);\n",
+    )
+    .unwrap();
+    let (c_ok, o_ok) = elinvar(&["accepts", schema.to_str().unwrap(), ok.to_str().unwrap()]);
+    assert_eq!(c_ok, 0, "B63 valid 90/365/3650 must be accepted: {o_ok}");
+
+    let too_low = dir.join("low.sql");
+    std::fs::write(&too_low, "INSERT INTO policy VALUES (1, 89);\n").unwrap();
+    let (c_lo, o_lo) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        too_low.to_str().unwrap(),
+    ]);
+    assert_eq!(c_lo, 1, "B63 89 must be refused: {o_lo}");
+
+    let too_high = dir.join("high.sql");
+    std::fs::write(&too_high, "INSERT INTO policy VALUES (1, 3651);\n").unwrap();
+    let (c_hi, o_hi) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        too_high.to_str().unwrap(),
+    ]);
+    assert_eq!(c_hi, 1, "B63 3651 must be refused: {o_hi}");
+
+    let (c_aok, o_aok) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        ok.to_str().unwrap(),
+    ]);
+    assert_eq!(c_aok, 0, "B63 audit on valid rows must pass: {o_aok}");
+    let (c_abad, o_abad) = elinvar(&[
+        "audit",
+        schema.to_str().unwrap(),
+        "--data",
+        too_high.to_str().unwrap(),
+    ]);
+    assert_eq!(c_abad, 1, "B63 audit on 3651 must fail: {o_abad}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

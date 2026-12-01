@@ -455,9 +455,10 @@ fn sanitize_enum_ident(s: &str) -> String {
     out
 }
 
-/// Uses Elinvar's solver on a tiny static 1-table slice for each table that has
-/// `CHECK` constraints to synthesize up to 6 diverse CHECK-valid row templates
-/// (including a bootstrap template with NULL self-FKs when applicable, B62).
+/// Uses Elinvar's solver on a tiny 1-table slice for each table that has
+/// `CHECK` constraints or `BEFORE INSERT` triggers to synthesize up to 6
+/// diverse valid row templates (including a bootstrap template with NULL
+/// self-FKs when applicable, B62).
 fn solve_row_templates(
     file: &str,
     sql_text: &str,
@@ -475,224 +476,315 @@ fn solve_row_templates(
             .get(table)
             .cloned()
             .unwrap_or_else(|| table.clone());
-        // Only spend solver time on tables that actually have CHECK constraints.
-        if !imp.model.contains(&format!("fact {t_alloy}_checks")) {
+        let has_checks = imp.model.contains(&format!("fact {t_alloy}_checks"));
+        let has_insert_triggers =
+            imp.trigger_cols.contains_key(&t_low) || imp.trigger_read_tables.contains_key(&t_low);
+        if !has_checks && !has_insert_triggers {
             continue;
         }
-        let Ok(imp_t) = elinvar_als::import_sql_with(
-            file,
-            sql_text,
-            &elinvar_als::SqlImportOptions::new()
-                .temporal(false)
-                .tables(vec![table.clone()]),
-        ) else {
-            continue;
-        };
-        let Some(cols) = imp_t.table_columns.get(table) else {
-            continue;
-        };
-        let t_alloy_s = imp_t
-            .sql_to_alloy_table
-            .get(table)
-            .cloned()
-            .unwrap_or_else(|| t_alloy.clone());
-        let t_alloy_low = t_alloy_s.to_ascii_lowercase();
 
-        // Map lowercased SQL column name -> Alloy field name in `imp_t`.
-        let mut sql_to_alloy_col: BTreeMap<String, String> = BTreeMap::new();
-        for ((ta, ca), csql) in &imp_t.alloy_to_sql_col {
-            if ta == &t_alloy_low {
-                sql_to_alloy_col.insert(csql.clone(), ca.clone());
-            }
-        }
-        for c in cols {
-            let cl = c.sql_name.to_ascii_lowercase();
-            sql_to_alloy_col
-                .entry(cl)
-                .or_insert_with(|| c.sql_name.clone());
-        }
-
-        // Nullable self-FK columns (must be NULL on the first bootstrap row).
-        let self_fks: Vec<String> = cols
-            .iter()
-            .filter(|c| {
-                let cl = c.sql_name.to_ascii_lowercase();
-                !c.not_null
-                    && imp_t
-                        .fk_targets
-                        .get(&(t_low.clone(), cl))
-                        .is_some_and(|fk| fk.target_table == t_low)
-            })
-            .filter_map(|c| {
-                sql_to_alloy_col
-                    .get(&c.sql_name.to_ascii_lowercase())
-                    .cloned()
-            })
-            .collect();
-
-        // Strip default `run Show` from static import so we can append our `run`.
-        let base_model: String = imp_t
-            .model
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("run Show {"))
-            .collect::<Vec<_>>()
-            .join("\n");
-
+        // Prefer a temporal slice when the table has `BEFORE INSERT` triggers so
+        // synthesized rows also satisfy insert guards; fall back to static slice.
         let mut found_templates: Vec<RowTemplate> = Vec::new();
-        let mut block_clauses: Vec<String> = Vec::new();
-        let max_templates = 6usize;
+        let modes: &[bool] = if has_insert_triggers {
+            &[true, false]
+        } else {
+            &[false]
+        };
 
-        for round in 0..max_templates {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+        for &use_temporal in modes {
+            if !found_templates.is_empty() || deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
-            let mut conds: Vec<String> = Vec::new();
-            if round == 0 && !self_fks.is_empty() {
-                for sfk in &self_fks {
-                    conds.push(format!("no r.{sfk}"));
-                }
-            }
-            for bc in &block_clauses {
-                conds.push(format!("not ({bc})"));
-            }
-            let body = if conds.is_empty() {
-                format!("some r: {t_alloy_s} | some r")
+            let Ok(imp_t) = elinvar_als::import_sql_with(
+                file,
+                sql_text,
+                &elinvar_als::SqlImportOptions::new()
+                    .temporal(use_temporal)
+                    .from_empty(false)
+                    .tables(vec![table.clone()]),
+            ) else {
+                continue;
+            };
+            let Some(cols) = imp_t.table_columns.get(table) else {
+                continue;
+            };
+            let t_alloy_s = imp_t
+                .sql_to_alloy_table
+                .get(table)
+                .cloned()
+                .unwrap_or_else(|| t_alloy.clone());
+            let t_alloy_low = t_alloy_s.to_ascii_lowercase();
+            let owner_sig = if use_temporal {
+                format!("{t_alloy_s}_row")
             } else {
-                format!("some r: {t_alloy_s} | {}", conds.join(" and "))
+                t_alloy_s.clone()
             };
 
-            let mut inst_opt = None;
-            for scope in [1usize, 2usize] {
-                let src = format!("{base_model}\nrun RowTpl {{ {body} }} for {scope}\n");
-                let Ok(als) = elinvar_als::read_with(
-                    file,
-                    &src,
-                    elinvar_als::ReadOptions::default().default_bitwidth(imp_t.bitwidth),
-                ) else {
-                    break;
-                };
-                let Some(spec) = als.commands.iter().find(|c| c.name == "RowTpl") else {
-                    break;
-                };
-                let mut cmd = als.command(spec);
-                let mut budget = elinvar::sat::Budget::conflicts(10_000);
-                budget.time = Some(Duration::from_millis(250));
-                cmd = cmd.options(elinvar::Options::default().budget(budget));
-                let Ok(outcome) = cmd.solve() else {
-                    break;
-                };
-                if outcome.verdict == elinvar::Verdict::Found
-                    && let Some(inst) = outcome.instance
-                {
-                    inst_opt = Some((als, inst));
-                    break;
-                }
-                if outcome.verdict == elinvar::Verdict::Unknown {
-                    break;
+            // Map lowercased SQL column name -> Alloy field name in `imp_t`.
+            let mut sql_to_alloy_col: BTreeMap<String, String> = BTreeMap::new();
+            for ((ta, ca), csql) in &imp_t.alloy_to_sql_col {
+                if ta == &t_alloy_low {
+                    sql_to_alloy_col.insert(csql.clone(), ca.clone());
                 }
             }
-            let Some((als, inst)) = inst_opt else {
-                if round == 0 && !self_fks.is_empty() {
-                    // Retry without the bootstrap self-FK restriction.
-                    continue;
-                }
-                break;
-            };
-
-            let u = inst.universe();
-            let n = u.size() as u64;
-            let rels = als.model.relations();
-            let Some(t_rel) = rels
-                .iter()
-                .find(|r| r.arity() == 1 && r.name() == t_alloy_s)
-            else {
-                break;
-            };
-            let Some(t_ts) = inst.get(t_rel) else {
-                break;
-            };
-            let Some(row_idx) = t_ts.indices().next() else {
-                break;
-            };
-
-            let mut cells = BTreeMap::new();
-            let mut block_parts = Vec::new();
             for c in cols {
                 let cl = c.sql_name.to_ascii_lowercase();
-                let ca = sql_to_alloy_col
-                    .get(&cl)
-                    .map(String::as_str)
-                    .unwrap_or(c.sql_name.as_str());
-                let field_rel = rels.iter().find(|r| {
-                    r.arity() == 2
-                        && (r.name() == ca
-                            || r.name() == format!("{t_alloy_s}.{ca}")
-                            || r.name().ends_with(&format!(".{ca}")))
-                });
-                let mut val_atom_idx: Option<u64> = None;
-                if let Some(frel) = field_rel
-                    && let Some(fts) = inst.get(frel)
-                {
-                    for flat in fts.indices() {
-                        if flat / n == row_idx {
-                            val_atom_idx = Some(flat % n);
-                            break;
+                sql_to_alloy_col
+                    .entry(cl)
+                    .or_insert_with(|| c.sql_name.clone());
+            }
+
+            // Nullable self-FK columns (must be NULL on the first bootstrap row).
+            let self_fks: Vec<String> = cols
+                .iter()
+                .filter(|c| {
+                    let cl = c.sql_name.to_ascii_lowercase();
+                    !c.not_null
+                        && imp_t
+                            .fk_targets
+                            .get(&(t_low.clone(), cl))
+                            .is_some_and(|fk| fk.target_table == t_low)
+                })
+                .filter_map(|c| {
+                    sql_to_alloy_col
+                        .get(&c.sql_name.to_ascii_lowercase())
+                        .cloned()
+                })
+                .collect();
+
+            // Strip default `run Show` from import so we can append our `run`.
+            let base_model: String = imp_t
+                .model
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("run Show {"))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let mut block_clauses: Vec<String> = Vec::new();
+            let max_templates = 6usize;
+
+            for round in 0..max_templates {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                let mut conds: Vec<String> = Vec::new();
+                if round == 0 && !self_fks.is_empty() {
+                    for sfk in &self_fks {
+                        if use_temporal {
+                            conds.push(format!("no (r.{sfk})'"));
+                        } else {
+                            conds.push(format!("no r.{sfk}"));
                         }
                     }
                 }
-                let cell = match val_atom_idx {
-                    None => {
-                        block_parts.push(format!("no r.{ca}"));
-                        TemplateCell::Null
+                for bc in &block_clauses {
+                    conds.push(format!("not ({bc})"));
+                }
+
+                let body = if use_temporal {
+                    if conds.is_empty() {
+                        format!("some r: {owner_sig} | insert_{t_alloy_s}[r]")
+                    } else {
+                        format!(
+                            "some r: {owner_sig} | insert_{t_alloy_s}[r] and {}",
+                            conds.join(" and ")
+                        )
                     }
-                    Some(vidx) => {
-                        if let Some(iv) = u.int_of(vidx as usize) {
-                            TemplateCell::Int(iv)
-                        } else {
-                            let aname = u.atom(vidx as usize).unwrap_or("");
-                            if aname == "SqlTrue0" {
-                                block_parts.push(format!("r.{ca} = SqlTrue"));
-                                TemplateCell::Bool(true)
-                            } else if aname == "SqlFalse0" {
-                                block_parts.push(format!("r.{ca} = SqlFalse"));
-                                TemplateCell::Bool(false)
-                            } else if let Some(evals) =
-                                imp_t.enum_values.get(&(t_low.clone(), cl.clone()))
+                } else if conds.is_empty() {
+                    format!("some r: {owner_sig} | some r")
+                } else {
+                    format!("some r: {owner_sig} | {}", conds.join(" and "))
+                };
+
+                let mut solved: Option<(elinvar_als::AlsModel, elinvar::logic::Instance, u64)> =
+                    None;
+                let scopes: &[usize] = if use_temporal { &[2] } else { &[1, 2] };
+                for &scope in scopes {
+                    let scope_clause = if use_temporal {
+                        format!("for {scope} but 2 steps")
+                    } else {
+                        format!("for {scope}")
+                    };
+                    let src = format!("{base_model}\nrun RowTpl {{ {body} }} {scope_clause}\n");
+                    let Ok(als) = elinvar_als::read_with(
+                        file,
+                        &src,
+                        elinvar_als::ReadOptions::default().default_bitwidth(imp_t.bitwidth),
+                    ) else {
+                        break;
+                    };
+                    let Some(spec) = als.commands.iter().find(|c| c.name == "RowTpl") else {
+                        break;
+                    };
+                    let mut cmd = als.command(spec);
+                    let mut budget =
+                        elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 10_000 });
+                    budget.time = Some(Duration::from_millis(if use_temporal { 400 } else { 250 }));
+                    cmd = cmd.options(elinvar::Options::default().budget(budget));
+                    let Ok(outcome) = cmd.solve() else {
+                        break;
+                    };
+                    if outcome.verdict == elinvar::Verdict::Found {
+                        if use_temporal
+                            && let Some(tr) = outcome.trace
+                            && tr.states().len() >= 2
+                        {
+                            // Extract the newly inserted row atom (`T_state1 - T_state0`)
+                            // and build a combined state-1 instance.
+                            let rels = als.model.relations();
+                            if let Some(t_rel) = rels
+                                .iter()
+                                .find(|r| r.arity() == 1 && r.name() == t_alloy_s)
                             {
-                                let bare = aname.strip_suffix('0').unwrap_or(aname);
-                                let matched = evals
-                                    .iter()
-                                    .filter(|ev| {
-                                        let san = sanitize_enum_ident(ev);
-                                        bare.ends_with(&format!("_{san}"))
-                                    })
-                                    .max_by_key(|ev| ev.len())
-                                    .cloned();
-                                if let Some(ev) = matched {
-                                    block_parts.push(format!("r.{ca} = {bare}"));
-                                    TemplateCell::Enum(ev)
-                                } else {
-                                    block_parts.push(format!("some r.{ca}"));
-                                    TemplateCell::NonNull
+                                let s0_atoms: BTreeSet<u64> = tr.states()[0]
+                                    .get(t_rel)
+                                    .map(|ts| ts.indices().collect())
+                                    .unwrap_or_default();
+                                let new_atom = tr.states()[1].get(t_rel).and_then(|ts| {
+                                    ts.indices().find(|idx| !s0_atoms.contains(idx))
+                                });
+                                if let Some(row_idx) = new_atom {
+                                    let mut inst = tr.fixed().clone();
+                                    for r in &rels {
+                                        if r.is_changing()
+                                            && let Some(ts) = tr.states()[1].get(r)
+                                        {
+                                            let _ = inst.set(r, ts.clone());
+                                        }
+                                    }
+                                    solved = Some((als, inst, row_idx));
+                                    break;
                                 }
-                            } else {
-                                block_parts.push(format!("some r.{ca}"));
-                                TemplateCell::NonNull
+                            }
+                        } else if let Some(inst) = outcome.instance {
+                            let rels = als.model.relations();
+                            if let Some(t_rel) = rels
+                                .iter()
+                                .find(|r| r.arity() == 1 && r.name() == t_alloy_s)
+                                && let Some(row_idx) =
+                                    inst.get(t_rel).and_then(|ts| ts.indices().next())
+                            {
+                                solved = Some((als, inst, row_idx));
+                                break;
                             }
                         }
                     }
+                    if outcome.verdict == elinvar::Verdict::Unknown {
+                        break;
+                    }
+                }
+                let Some((als, inst, row_idx)) = solved else {
+                    if round == 0 && !self_fks.is_empty() {
+                        continue;
+                    }
+                    break;
                 };
-                cells.insert(cl, cell);
-            }
 
-            let tpl = RowTemplate { cells };
-            if !found_templates.contains(&tpl) {
-                found_templates.push(tpl);
+                let u = inst.universe();
+                let n = u.size() as u64;
+                let rels = als.model.relations();
+                let qualified_prefix = format!("{owner_sig}.");
+
+                let mut cells = BTreeMap::new();
+                let mut block_parts = Vec::new();
+                for c in cols {
+                    let cl = c.sql_name.to_ascii_lowercase();
+                    let ca = sql_to_alloy_col
+                        .get(&cl)
+                        .map(String::as_str)
+                        .unwrap_or(c.sql_name.as_str());
+                    // B62: match ONLY this table's own field relation (`owner_sig.ca`
+                    // or unqualified `ca`); never match another table's overloaded column!
+                    let qual_name = format!("{qualified_prefix}{ca}");
+                    let field_rel = rels
+                        .iter()
+                        .find(|r| r.arity() == 2 && r.name() == qual_name)
+                        .or_else(|| rels.iter().find(|r| r.arity() == 2 && r.name() == ca));
+                    let mut val_atom_idx: Option<u64> = None;
+                    if let Some(frel) = field_rel
+                        && let Some(fts) = inst.get(frel)
+                    {
+                        for flat in fts.indices() {
+                            if flat / n == row_idx {
+                                val_atom_idx = Some(flat % n);
+                                break;
+                            }
+                        }
+                    }
+                    let acc = if use_temporal {
+                        format!("(r.{ca})'")
+                    } else {
+                        format!("r.{ca}")
+                    };
+                    let cell = match val_atom_idx {
+                        None => {
+                            if c.not_null {
+                                TemplateCell::NonNull
+                            } else {
+                                block_parts.push(format!("no {acc}"));
+                                TemplateCell::Null
+                            }
+                        }
+                        Some(vidx) => {
+                            if let Some(iv) = u.int_of(vidx as usize) {
+                                TemplateCell::Int(iv)
+                            } else {
+                                let aname = u.atom(vidx as usize).unwrap_or("");
+                                let bare = aname.strip_suffix('0').unwrap_or(aname);
+                                if aname == "SqlTrue0" {
+                                    block_parts.push(format!("{acc} = SqlTrue"));
+                                    TemplateCell::Bool(true)
+                                } else if aname == "SqlFalse0" {
+                                    block_parts.push(format!("{acc} = SqlFalse"));
+                                    TemplateCell::Bool(false)
+                                } else if let Some(region_val) =
+                                    imp_t.int_regions.iter().find_map(|reg| {
+                                        reg.intervals
+                                            .iter()
+                                            .find(|(_, _, a)| a == bare)
+                                            .map(|(lo, hi, _)| lo.or(*hi).unwrap_or(0))
+                                    })
+                                {
+                                    block_parts.push(format!("{acc} = {bare}"));
+                                    TemplateCell::Int(region_val)
+                                } else if let Some(evals) =
+                                    imp_t.enum_values.get(&(t_low.clone(), cl.clone()))
+                                {
+                                    let matched = evals
+                                        .iter()
+                                        .filter(|ev| {
+                                            let san = sanitize_enum_ident(ev);
+                                            bare.ends_with(&format!("_{san}"))
+                                        })
+                                        .max_by_key(|ev| ev.len())
+                                        .cloned();
+                                    if let Some(ev) = matched {
+                                        block_parts.push(format!("{acc} = {bare}"));
+                                        TemplateCell::Enum(ev)
+                                    } else {
+                                        block_parts.push(format!("some {acc}"));
+                                        TemplateCell::NonNull
+                                    }
+                                } else {
+                                    block_parts.push(format!("some {acc}"));
+                                    TemplateCell::NonNull
+                                }
+                            }
+                        }
+                    };
+                    cells.insert(cl, cell);
+                }
+
+                let tpl = RowTemplate { cells };
+                if !found_templates.contains(&tpl) {
+                    found_templates.push(tpl);
+                }
+                if block_parts.is_empty() {
+                    break;
+                }
+                block_clauses.push(block_parts.join(" and "));
             }
-            if block_parts.is_empty() {
-                break;
-            }
-            block_clauses.push(block_parts.join(" and "));
         }
 
         if !found_templates.is_empty() {
@@ -1611,7 +1703,7 @@ fn build_insert_statement(
         for c in cols {
             let c_low = c.sql_name.to_ascii_lowercase();
             let val = match tpl.cells.get(&c_low) {
-                Some(TemplateCell::Null) if !c.primary_key => "NULL".to_string(),
+                Some(TemplateCell::Null) if !c.primary_key && !c.not_null => "NULL".to_string(),
                 Some(TemplateCell::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
                 Some(TemplateCell::Enum(s)) => sql_quote(s),
                 Some(TemplateCell::Int(n)) if !c.primary_key && !c.unique => n.to_string(),

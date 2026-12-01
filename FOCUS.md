@@ -30,6 +30,21 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every thirteenth-pass item in `ISSUES.md` (`B63`, `B62`):
+  - `B63`: abstracted non-arithmetic integer columns compared against large constants
+    (outside 6-bit `Int`, e.g. `keep_idle_days BETWEEN 90 AND 3650`) into finite
+    ordered interval `enum`s (`SqlIntRegion`, exported on `SqlImport::int_regions`)
+    so one large literal never forces 13-bit `Int` (8,192 atoms) or `universe.capacity`
+    errors, while `accepts`, `fuzz`, and `audit` map concrete 64-bit integers to their
+    exact interval atoms.
+  - `B62`: fixed overloaded field matching in `solve_row_templates` (matching only
+    the table's own `owner_sig.col` / `col` instead of `.ends_with(".col")`, which
+    had turned `created_at` into `NULL` and caused 200 `field created_at` refusals),
+    handled `SqlIntRegion` atoms in templates, never forced `NULL` on `NOT NULL`
+    columns, and solved temporal 2-step `insert_T[r]` templates when a table has
+    `BEFORE INSERT` triggers so synthesized rows satisfy both multi-column checks
+    and insert guards.
+
 - 2026-11-30: closed `B62` and `W27` (twelfth pass) in `ISSUES.md`:
   - `B62`: added solver-guided row template synthesis (`solve_row_templates`) in
     `elinvar fuzz`, using a tiny static 1-table slice per checked table (up to 6
