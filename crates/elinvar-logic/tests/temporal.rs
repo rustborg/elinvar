@@ -111,3 +111,42 @@ fn declarations_over_sets() {
     let errors = elinvar_logic::evaluate_expr(&i, &bad).unwrap_err();
     assert_eq!(errors[0].code, "logic.higher_order");
 }
+
+/// LOGIC.md 13.3: an expression or integer evaluated at a position past the
+/// loop is unrolled by its own past depth, as a formula is. The trace is
+/// `{A}, {}` looping to state 1; at position 2, `before some s` looks at
+/// position 1, where `s` is empty.
+#[test]
+fn past_operators_inside_expressions_use_their_past_depth() {
+    use elinvar_logic::{
+        IntExpr, evaluate_trace_at, evaluate_trace_expr_at, evaluate_trace_int_at,
+    };
+    let u = Universe::new(["A"]).unwrap();
+    let s = Relation::changing("s", 1);
+    let state = |names: &[&[&str]]| {
+        let mut i = Instance::new(&u);
+        i.set(&s, u.tuple_set(1, names).unwrap()).unwrap();
+        i
+    };
+    let t = Trace::new(Instance::new(&u), vec![state(&[&["A"]]), state(&[])], 1).unwrap();
+    let cond = Expr::relation(&s).some().before();
+    let as_set = Expr::if_then_else(&cond, &Expr::univ(), &Expr::none());
+    let as_int = IntExpr::if_then_else(&cond, &IntExpr::constant(1), &IntExpr::constant(0));
+    for (p, want) in [(1, true), (2, false), (3, false)] {
+        assert_eq!(
+            evaluate_trace_at(&t, &cond, p, &[]),
+            Ok(want),
+            "formula at {p}"
+        );
+        assert_eq!(
+            evaluate_trace_expr_at(&t, &as_set, p).unwrap().len(),
+            usize::from(want),
+            "expression at {p}"
+        );
+        assert_eq!(
+            evaluate_trace_int_at(&t, &as_int, p),
+            Ok(i64::from(want)),
+            "integer at {p}"
+        );
+    }
+}

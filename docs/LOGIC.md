@@ -691,7 +691,8 @@ position 0.
 
 ### 13.3 Evaluating on a lasso
 
-The past depth of a formula is the greatest number of past operators
+The past depth of a formula, or of an expression or integer expression
+evaluated on a trace, is the greatest number of past operators
 (`before`, `historically`, `once`, `since`, `triggered`) nested in one
 another in it. With past depth `d` and period `P = L - j`, whether a
 formula holds at a position `p >= j + d * P` depends only on

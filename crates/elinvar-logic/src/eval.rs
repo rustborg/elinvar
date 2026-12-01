@@ -79,7 +79,7 @@ pub fn evaluate_trace_int_at(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut ev = Evaluator::on_trace(trace, 0, position);
+    let mut ev = Evaluator::on_trace(trace, crate::ast::past_depth_int(n), position);
     let v = ev.int(n);
     ev.done(v).map_err(|e| vec![e])
 }
@@ -126,7 +126,7 @@ pub fn evaluate_trace_expr_at(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut ev = Evaluator::on_trace(trace, 0, position);
+    let mut ev = Evaluator::on_trace(trace, crate::ast::past_depth_expr(expr), position);
     let set = ev.expr(expr);
     ev.done(TupleSet::from_indices(
         trace.universe(),

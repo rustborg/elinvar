@@ -1377,7 +1377,7 @@ impl Formula {
     }
 }
 
-fn past_depth_expr(e: &Expr) -> usize {
+pub(crate) fn past_depth_expr(e: &Expr) -> usize {
     match e.kind() {
         ExprKind::Binary(_, a, b) => past_depth_expr(a).max(past_depth_expr(b)),
         ExprKind::Unary(_, a) | ExprKind::Prime(a) => past_depth_expr(a),
@@ -1423,7 +1423,7 @@ fn past_depth_formula(f: &Formula) -> usize {
     }
 }
 
-fn past_depth_int(n: &IntExpr) -> usize {
+pub(crate) fn past_depth_int(n: &IntExpr) -> usize {
     match n.kind() {
         IntExprKind::Constant(_) => 0,
         IntExprKind::Count(e) | IntExprKind::Sum(e) => past_depth_expr(e),
