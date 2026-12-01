@@ -30,6 +30,26 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every fifteenth-pass item in `ISSUES.md` (`B62`, `B64`-`B72`):
+  - `B64`: exported unconditional `BEFORE UPDATE` triggers alongside `BEFORE UPDATE OF`
+    so `accepts` refuses no-op `UPDATE` statements just as SQLite does.
+  - `B65`: normalized absent (`None`) and explicit `DmlVal::Null` cells when evaluating
+    `NewNeqOld` in `trigger_when_holds` so `NEW.col IS NOT OLD.col` is false on `NULL -> NULL`.
+  - `B66`: parsed SQLite hex `BLOB` literals (`x'...'` / `X'...'`) in both `accepts` and `audit`.
+  - `B67`: bound empty tuple sets for `SqlOrdFn` shift relations in `populate_sql_ord_fn`
+    when the table using the ordered domain has 0 rows in the dump.
+  - `B68`: merged peer `CHECK (col IN (...))` enum values (sorted) in `import_sql_with_peer`
+    so `diff` compares schemas cleanly when an enum `CHECK` gains or loses values.
+  - `B69`: shared a single wall-clock deadline across every solver call inside `tests`
+    (`generate_tests_for_tables`), `try_inductive`, `explain_core_budgeted`, and `discover`.
+  - `B70`: decoded `_int_enum` atoms into concrete SQL integers and hex-encoded W26 shape
+    samples on `_chk_` subset sigs so `render --format sql` emits replayable SQL.
+  - `B71`: enabled `.sql` schemas, `--tables`, `--with-referencing`, and `--with` on `eval`.
+  - `B72`: stepped multi-row `UPDATE` and `DELETE` row-by-row inside an atomic statement
+    transaction in `accepts`.
+  - `B62`: preserved ordered time/date column ranks (`TemplateCell::OrdRank`) in
+    `solve_row_templates`, solved static `CHECK`-valid role templates first with a larger
+    per-role budget, and fixed ordered-timestamp `NULL` fallbacks in `fuzz`.
 - 2026-11-30: closed every fourteenth-pass item in `ISSUES.md` (`B62`, `W29`):
   - `W29`: added layered per-obligation relaxation in `try_check_single_state_relaxed`
     (Tier 1 bounds-only, Tier 2 structural typing/FK/PK facts only, Tier 3 per-obligation

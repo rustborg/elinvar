@@ -430,6 +430,10 @@ enum TemplateCell {
     Bool(bool),
     Int(i64),
     Enum(String),
+    /// Relative rank in an ordered time/date domain (`0, 1, 2, ...`) so
+    /// multi-column ordering `CHECK`s (e.g. `policy_since >= created_at`) stay
+    /// satisfied when rendering concrete values (B62).
+    OrdRank(usize),
     NonNull,
 }
 
@@ -542,11 +546,11 @@ fn solve_row_templates(
         // so temporal + static fallback covers every role without duplicate work.
         let mut covered_enum_vals: BTreeSet<String> = BTreeSet::new();
 
-        // Prefer a temporal slice when the table has `BEFORE INSERT` triggers so
-        // synthesized rows also satisfy insert guards; fall back to static slice
-        // for any enum value (or whole table) that temporal couldn't synthesize.
+        // Solve static `CHECK`-valid templates first (fast across every enum role
+        // even on 30-table schemas), then also try temporal `insert_T[r]` when
+        // the table has `BEFORE INSERT` triggers so insert guards are satisfied too.
         let modes: &[bool] = if has_insert_triggers {
-            &[true, false]
+            &[false, true]
         } else {
             &[false]
         };
@@ -639,7 +643,7 @@ fn solve_row_templates(
             let all_enum_covered = primary_enum.as_ref().is_some_and(|(_, atoms)| {
                 atoms.iter().take(16).all(|a| covered_enum_vals.contains(a))
             });
-            if !use_temporal
+            if use_temporal
                 && !found_templates.is_empty()
                 && (primary_enum.is_none() || all_enum_covered)
             {
@@ -684,8 +688,15 @@ fn solve_row_templates(
                     };
                     let mut cmd = als.command(spec);
                     let mut budget =
-                        elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 10_000 });
-                    budget.time = Some(Duration::from_millis(if use_temporal { 400 } else { 250 }));
+                        elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 15_000 });
+                    if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        budget.time = Some(rem.min(Duration::from_millis(if use_temporal {
+                            400
+                        } else {
+                            500
+                        })));
+                    }
                     cmd = cmd.options(elinvar::Options::default().budget(budget));
                     let Ok(outcome) = cmd.solve() else {
                         break;
@@ -823,6 +834,13 @@ fn solve_row_templates(
                                         block_parts.push(format!("some {acc}"));
                                         TemplateCell::NonNull
                                     }
+                                } else if aname.contains("_ord")
+                                    && let Some(rank_str) =
+                                        aname.rsplit(|ch: char| !ch.is_ascii_digit()).next()
+                                    && let Ok(rank) = rank_str.parse::<usize>()
+                                {
+                                    block_parts.push(format!("some {acc}"));
+                                    TemplateCell::OrdRank(rank)
                                 } else {
                                     block_parts.push(format!("some {acc}"));
                                     TemplateCell::NonNull
@@ -1837,6 +1855,25 @@ fn build_insert_statement(
                 Some(TemplateCell::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
                 Some(TemplateCell::Enum(s)) => sql_quote(s),
                 Some(TemplateCell::Int(n)) if !c.primary_key && !c.unique => n.to_string(),
+                Some(TemplateCell::OrdRank(rank)) if !c.primary_key && !c.unique => {
+                    if c.kind == SqlColKind::Int {
+                        if imp.date_format.is_some() && !c.is_alloy_int {
+                            (1_700_000_000i64 + (*rank as i64) * 86_400).to_string()
+                        } else {
+                            (100i64 + (*rank as i64) * 10).to_string()
+                        }
+                    } else {
+                        let fmt = imp.date_format.as_deref().unwrap_or("%Y-%m");
+                        let year = 1995usize.saturating_add(*rank * 5).min(2020);
+                        if fmt.contains("%d") {
+                            format!("'{year}-01-01'")
+                        } else if fmt.contains("%m") {
+                            format!("'{year}-01'")
+                        } else {
+                            format!("'{year}'")
+                        }
+                    }
+                }
                 _ => {
                     // NonNull (or PK/unique): pick a clean value and never substitute NULL.
                     let mut v = pick_value(
@@ -1867,7 +1904,16 @@ fn build_insert_statement(
                             v = sql_quote(&samples[rng.range(samples.len())]);
                         } else {
                             v = match c.kind {
-                                SqlColKind::Int => tracker.alloc_id().to_string(),
+                                SqlColKind::Int => {
+                                    if !c.primary_key
+                                        && imp.date_format.is_some()
+                                        && !c.is_alloy_int
+                                    {
+                                        "1700000000".to_string()
+                                    } else {
+                                        tracker.alloc_id().to_string()
+                                    }
+                                }
                                 SqlColKind::Bool => "1".to_string(),
                                 SqlColKind::Text | _ => "'a'".to_string(),
                             };
@@ -2690,18 +2736,20 @@ fn synthesize_aimed_scripts(
     {
         return Vec::new();
     }
-    let now = Instant::now();
-    let synth_budget_dur = match deadline {
+    // Law 16/17: only enforce a wall-clock synthesis deadline when `--timeout`
+    // was explicitly requested; otherwise rely strictly on deterministic
+    // conflict budgets so the same `--seed` produces identical scripts.
+    let synth_deadline = match deadline {
         Some(d) => {
+            let now = Instant::now();
             let rem = d.saturating_duration_since(now);
             if rem < Duration::from_millis(500) {
                 return Vec::new();
             }
-            (rem / 4).min(Duration::from_secs(8))
+            Some(now + (rem / 4).min(Duration::from_secs(8)))
         }
-        None => Duration::from_secs(6),
+        None => None,
     };
-    let synth_deadline = now + synth_budget_dur;
 
     let mut sql_to_alloy: BTreeMap<String, String> = BTreeMap::new();
     for (a, s) in &compiled.import.alloy_to_sql_table {
@@ -2752,13 +2800,15 @@ fn synthesize_aimed_scripts(
 
     let steps = (compiled.import.max_fk_depth + 2).clamp(4, 7);
     let mut per_case_budget = elinvar::sat::Budget::conflicts(15_000);
-    per_case_budget.time = Some(Duration::from_millis(300));
+    if synth_deadline.is_some() {
+        per_case_budget.time = Some(Duration::from_millis(300));
+    }
 
     let mut scripts: Vec<Vec<String>> = Vec::new();
     let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
 
     for table in target_tables {
-        if scripts.len() >= aimed_limit || Instant::now() >= synth_deadline {
+        if scripts.len() >= aimed_limit || synth_deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
         let _ = compiled.model.model.generate_tests_for_tables(
@@ -2770,7 +2820,9 @@ fn synthesize_aimed_scripts(
             &[table],
             &trigger_targets,
             |tc| {
-                if scripts.len() >= aimed_limit || Instant::now() >= synth_deadline {
+                if scripts.len() >= aimed_limit
+                    || synth_deadline.is_some_and(|d| Instant::now() >= d)
+                {
                     return;
                 }
                 if !matches!(

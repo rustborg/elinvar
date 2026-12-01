@@ -497,10 +497,15 @@ pub(crate) fn populate_sql_ord_fn(
         }) else {
             continue;
         };
-        let Some(pairs) = ord_int_values.get(&sh.ordered_sig) else {
-            continue;
-        };
+        let pairs = ord_int_values
+            .get(&sh.ordered_sig)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if pairs.is_empty() {
+            // B67: still bind an empty tuple set when the table using this
+            // ordered domain has 0 rows so the evaluator never sees an unbound relation.
+            let empty = u.tuple_set(3, &[]).map_err(|e| e.message)?;
+            fixed.set(rel, empty).map_err(|e| e.message)?;
             continue;
         }
         let mut triples: Vec<(String, String, String)> = Vec::with_capacity(pairs.len());

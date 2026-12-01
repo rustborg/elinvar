@@ -535,15 +535,20 @@ pub fn discover(
                 // and uniqueness invariants while running much faster than scope 3).
                 let mut explain_budget =
                     Budget::conflicts(per_cand_conflicts.min(EXPLAIN_CAP_CONFLICTS));
+                let mut explain_expired = false;
                 if let Some(d) = deadline {
-                    if let Some(rem) = d.checked_duration_since(Instant::now()) {
-                        explain_budget = explain_budget.with_time(rem);
+                    if let Some(rem) = d.checked_duration_since(Instant::now())
+                        && !rem.is_zero()
+                    {
+                        explain_budget = explain_budget.with_time(rem.min(Duration::from_secs(3)));
                     } else {
-                        explain_budget = explain_budget.with_time(Duration::ZERO);
+                        explain_expired = true;
                     }
                 }
                 let explain_scope = opts.scope.clamp(1, 2);
-                let rules = if cand.kind != "never_populated"
+                let rules = if explain_expired {
+                    Vec::new()
+                } else if cand.kind != "never_populated"
                     && let Some(&exp_spec) = explain_spec_by_name.get(cand.name.as_str())
                     && let Ok(Some(core)) = explain_model
                         .command(exp_spec)
@@ -553,6 +558,8 @@ pub fn discover(
                         .explain_holds()
                 {
                     core.used
+                } else if deadline.is_some_and(|d| Instant::now() >= d) {
+                    Vec::new()
                 } else {
                     model
                         .command(spec)

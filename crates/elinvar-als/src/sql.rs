@@ -9277,6 +9277,40 @@ fn import_sql_with_peer(
                     &mut peer_schema.triggers,
                     &mut peer_schema.views,
                 );
+                // B68: merge peer `CHECK (col IN (...))` enum values into `enum_vals`
+                // (sorted deterministically) so `diff` gives both schemas the same
+                // enum signature while each side's own `CHECK` fact restricts its set.
+                for pt in &peer_schema.tables {
+                    let Some(&ti) = table_by_lower.get(&pt.name.to_ascii_lowercase()) else {
+                        continue;
+                    };
+                    for chk in &pt.checks {
+                        if let SqlExpr::InList {
+                            expr,
+                            list,
+                            negated: false,
+                        } = &chk.expr
+                            && let SqlExpr::Col { qual: None, name } = expr.as_ref()
+                            && let Some(&ci) = col_maps[ti].get(&name.to_ascii_lowercase())
+                            && matches!(raw_tables[ti].columns[ci].base, BaseColKind::Domain)
+                            && !single_fks.contains_key(&(ti, ci))
+                            && list.iter().all(|l| matches!(l, SqlLit::Str(_)))
+                        {
+                            let entry = enum_vals.entry((ti, ci)).or_default();
+                            for l in list {
+                                if let SqlLit::Str(s) = l
+                                    && !entry.contains(s)
+                                {
+                                    entry.push(s.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for vals in enum_vals.values_mut() {
+                    vals.sort();
+                    vals.dedup();
+                }
                 scan_schema_into(
                     &mut scanner,
                     &peer_schema.tables,
@@ -9751,6 +9785,21 @@ fn import_sql_with_peer(
     let mut text_checks: Vec<SqlTextCheck> = Vec::new();
     let mut text_check_lit_facts: Vec<(String, Vec<(String, bool)>)> = Vec::new();
     let mut per_parent_chk_count: BTreeMap<String, usize> = BTreeMap::new();
+    // B70: precompute shape samples from parsed CHECKs so `_chk_` subset sigs can
+    // carry replayable sample hints for `render --format sql` (single-schema imports;
+    // `diff` pairs already share `sample_values` and must keep matching sig names).
+    let mut pre_shape_samples: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if peer.is_none() {
+        for (ti, t) in resolved_tables.iter().enumerate() {
+            let col_names: Vec<&str> = t.columns.iter().map(|c| c.sql_name.as_str()).collect();
+            let snippets: Vec<&str> = raw_tables[ti]
+                .checks
+                .iter()
+                .map(|c| c.sql.as_str())
+                .collect();
+            extract_table_shape_samples(&t.sql_name, &col_names, &snippets, &mut pre_shape_samples);
+        }
+    }
     for (&(ti, ci), kinds) in &text_checks_on_col {
         if !matches!(raw_tables[ti].columns[ci].base, BaseColKind::Domain) {
             continue;
@@ -9761,13 +9810,41 @@ fn import_sql_with_peer(
             ResolvedKind::Ordered(gid) => (ordered_groups[*gid].sig_name.clone(), None),
             _ => continue,
         };
+        let col_sample_key =
+            format!("{}.{}", resolved_tables[ti].sql_name, col.sql_name).to_ascii_lowercase();
+        let col_samples = pre_shape_samples.get(&col_sample_key);
         for kind in kinds {
             let key = (parent_sig.clone(), kind.clone());
             if text_check_sigs.contains_key(&key) {
                 continue;
             }
             let idx = per_parent_chk_count.entry(parent_sig.clone()).or_insert(0);
-            let chk_sig = alloc_unique(&format!("{parent_sig}_chk_{idx}"), &mut used_top);
+            let sample_suffix = col_samples
+                .map(|vs| {
+                    let good: Vec<String> = vs
+                        .iter()
+                        .filter(|s| s.len() <= 32 && eval_sql_text_check(s, kind))
+                        .take(3)
+                        .map(|s| {
+                            let mut h = String::with_capacity(s.len() * 2);
+                            for b in s.as_bytes() {
+                                use std::fmt::Write;
+                                let _ = write!(h, "{b:02x}");
+                            }
+                            h
+                        })
+                        .collect();
+                    if good.is_empty() {
+                        String::new()
+                    } else {
+                        format!("_s_{}", good.join("_"))
+                    }
+                })
+                .unwrap_or_default();
+            let chk_sig = alloc_unique(
+                &format!("{parent_sig}_chk_{idx}{sample_suffix}"),
+                &mut used_top,
+            );
             *idx += 1;
             text_check_sigs.insert(key, chk_sig.clone());
             let mut lit_matches = Vec::new();
@@ -10621,13 +10698,13 @@ fn import_sql_with_peer(
         }
     }
 
-    // B33: expose refusing `BEFORE UPDATE OF col, ...` triggers so `accepts`
-    // fires them even when `SET col = same_val` does not change the value.
+    // B33/B64: expose refusing `BEFORE UPDATE` and `BEFORE UPDATE OF col, ...`
+    // triggers so `accepts` fires them even when `SET col = same_val` does not
+    // change the row (SQLite fires `BEFORE UPDATE` on no-op updates too).
     let mut before_update_of_triggers: Vec<SqlBeforeUpdateOfTrigger> = Vec::new();
     for tr in &raw_triggers {
         if matches!(tr.action, TriggerAction::Raise)
             && let TriggerEvent::Update { cols } = &tr.event
-            && !cols.is_empty()
         {
             let src_low = tr.table.to_ascii_lowercase();
             if table_by_lower.contains_key(&src_low) {

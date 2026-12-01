@@ -301,6 +301,9 @@ struct SqlMeta {
     atom_table: BTreeMap<String, String>,
     /// Atom -> SQL literal for booleans, enum/domain singletons, and ordered values.
     special_lits: BTreeMap<String, String>,
+    /// Atom -> SQL literal hint decoded from W26 `_chk_*_s_*` subset sigs
+    /// (lower priority than explicit `--values` / `sample_values`, B70).
+    chk_sample_lits: BTreeMap<String, String>,
     /// Table -> ordered column names (Alloy relation names, plus clean SQL column names).
     table_cols: BTreeMap<String, Vec<(String, String)>>,
     /// Foreign-key edges: `child_table -> BTreeSet<parent_table>`.
@@ -363,10 +366,47 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         }
     }
 
-    // Enum and domain literal singletons (`{prefix}_enum` / `{prefix}_val`).
+    // B70: decode region-abstracted integer enum atoms (`*_int_enum_{lt,eq,btw,gt}_*`)
+    // into concrete SQL integers so replayed SQL satisfies `CHECK` bounds.
+    let parse_region_num = |s: &str| -> Option<i64> {
+        if let Some(rest) = s.strip_prefix("neg_") {
+            rest.parse::<i64>().ok().map(|n| -n)
+        } else {
+            s.parse::<i64>().ok()
+        }
+    };
+    let decode_int_region = |tag: &str| -> Option<i64> {
+        if let Some(rest) = tag.strip_prefix("eq_") {
+            parse_region_num(rest)
+        } else if let Some(rest) = tag.strip_prefix("lt_") {
+            parse_region_num(rest).map(|n| n.saturating_sub(1))
+        } else if let Some(rest) = tag.strip_prefix("gt_") {
+            parse_region_num(rest).map(|n| n.saturating_add(1))
+        } else if let Some(rest) = tag.strip_prefix("btw_") {
+            // Split `lo_hi` where either side may start with `neg_`.
+            let (lo, rem) = if let Some(after_neg) = rest.strip_prefix("neg_") {
+                let (d, r) = after_neg.split_once('_')?;
+                (-d.parse::<i64>().ok()?, r)
+            } else {
+                let (d, r) = rest.split_once('_')?;
+                (d.parse::<i64>().ok()?, r)
+            };
+            let hi = parse_region_num(rem)?;
+            Some(lo.saturating_add(1).min(hi))
+        } else {
+            None
+        }
+    };
+
+    // Enum and domain literal singletons (`{prefix}_int_enum`, `{prefix}_enum`, `{prefix}_val`).
+    let int_region_parents: Vec<(String, BTreeSet<String>)> = unary_sets
+        .iter()
+        .filter(|(k, _)| k.ends_with("_int_enum"))
+        .map(|(k, v)| (format!("{k}_"), v.iter().cloned().collect()))
+        .collect();
     let value_parents: Vec<(String, BTreeSet<String>)> = unary_sets
         .iter()
-        .filter(|(k, _)| k.ends_with("_enum") || k.ends_with("_val"))
+        .filter(|(k, _)| (k.ends_with("_enum") && !k.ends_with("_int_enum")) || k.ends_with("_val"))
         .map(|(k, v)| {
             let prefix = k
                 .strip_suffix("_enum")
@@ -379,6 +419,23 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         if is_sql_helper_sig(name) || atoms.is_empty() {
             continue;
         }
+        let mut matched_region = false;
+        for (prefix, parent_atoms) in &int_region_parents {
+            if let Some(tag) = name.strip_prefix(prefix.as_str())
+                && atoms.iter().all(|a| parent_atoms.contains(a))
+                && let Some(val) = decode_int_region(tag)
+            {
+                value_sub_sigs.insert(name.clone());
+                for a in atoms {
+                    special_lits.insert(a.clone(), val.to_string());
+                }
+                matched_region = true;
+                break;
+            }
+        }
+        if matched_region {
+            continue;
+        }
         for (prefix, parent_atoms) in &value_parents {
             if let Some(raw_val) = name.strip_prefix(prefix.as_str())
                 && atoms.iter().all(|a| parent_atoms.contains(a))
@@ -389,6 +446,35 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
                     special_lits.insert(a.clone(), sql_quote_str(clean));
                 }
                 break;
+            }
+        }
+    }
+
+    // B70: decode hex sample hints on W26 text-check subset sigs (`*_chk_<n>_s_<hex>_...`)
+    // so `GLOB`/`length`/`lower`/`upper` columns render replayable strings in `render --format sql`.
+    let decode_hex_str = |hex: &str| -> Option<String> {
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for chunk in hex.as_bytes().as_chunks::<2>().0 {
+            let s = std::str::from_utf8(chunk).ok()?;
+            bytes.push(u8::from_str_radix(s, 16).ok()?);
+        }
+        String::from_utf8(bytes).ok()
+    };
+    let mut chk_sample_lits: BTreeMap<String, String> = BTreeMap::new();
+    for (name, atoms) in &unary_sets {
+        if let Some((_, rest)) = name.split_once("_chk_")
+            && let Some((_, hex_list)) = rest.split_once("_s_")
+        {
+            let decoded: Vec<String> = hex_list.split('_').filter_map(decode_hex_str).collect();
+            if !decoded.is_empty() {
+                for (i, a) in atoms.iter().enumerate() {
+                    chk_sample_lits
+                        .entry(a.clone())
+                        .or_insert_with(|| sql_quote_str(&decoded[i % decoded.len()]));
+                }
             }
         }
     }
@@ -530,6 +616,7 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         tables: sorted,
         atom_table,
         special_lits,
+        chk_sample_lits,
         table_cols,
         fk_deps,
         fallback_ids,
@@ -654,6 +741,9 @@ fn format_sql_val(
             .and_then(|d| d.parse().ok())
             .unwrap_or(0);
         return sql_quote_str(&samples[idx % samples.len()]);
+    }
+    if let Some(lit) = meta.chk_sample_lits.get(raw) {
+        return lit.clone();
     }
     sql_quote_str(raw)
 }

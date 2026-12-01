@@ -1381,15 +1381,27 @@ fn solve_budgeted(
     solver: &mut Cdcl,
     assumptions: &[Lit],
     remaining: &mut u64,
-    time_limit: Option<std::time::Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Solved {
     if *remaining == 0 {
         return Solved::Unknown;
     }
+    let time = match deadline {
+        Some(d) => {
+            let Some(rem) = d.checked_duration_since(std::time::Instant::now()) else {
+                return Solved::Unknown;
+            };
+            if rem.is_zero() {
+                return Solved::Unknown;
+            }
+            Some(rem)
+        }
+        None => None,
+    };
     let before = solver.conflicts();
     let budget = Budget {
         conflicts: Some(*remaining),
-        time: time_limit,
+        time,
     };
     let res = solver.solve(assumptions, &budget);
     let spent = solver.conflicts().saturating_sub(before);
@@ -1418,7 +1430,8 @@ pub(crate) fn explain_core_budgeted(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let time_limit = options.budget.time;
+    // B69: share one wall-clock deadline across every core-extraction probe.
+    let time_limit = options.budget.time.map(|d| std::time::Instant::now() + d);
 
     // Stage 0 & 1 (B14): for a state-only invariant `always P` (or static `P`),
     // check 0 rules and then every-state static rules on a single state first!

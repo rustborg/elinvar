@@ -2148,6 +2148,8 @@ impl<'m> Command<'m> {
                 base_bad_arms.push(after_n(h, t).not());
             }
         }
+        // B69: share one wall-clock deadline across base case and inductive step.
+        let ind_deadline = opts.budget.time.map(|d| std::time::Instant::now() + d);
         let base_bad = Formula::or_all(base_bad_arms);
         let (base_next, st1) = solve_fixed_states(
             eff_bounds,
@@ -2174,6 +2176,23 @@ impl<'m> Command<'m> {
                 ));
             }
             Next::Done => {}
+        }
+
+        let mut step_opts = *opts;
+        if let Some(d) = ind_deadline {
+            let Some(rem) = d.checked_duration_since(std::time::Instant::now()) else {
+                return Ok(Err(
+                    "induction step ran out of time budget; fell back to bounded traces"
+                        .to_string(),
+                ));
+            };
+            if rem.is_zero() {
+                return Ok(Err(
+                    "induction step ran out of time budget; fell back to bounded traces"
+                        .to_string(),
+                ));
+            }
+            step_opts.budget.time = Some(rem);
         }
 
         // Step 2: Inductive step over k + 1 states (0..=k) from an arbitrary state 0.
@@ -2209,7 +2228,7 @@ impl<'m> Command<'m> {
             eff_bounds,
             &step_facts.and(&step_bad),
             k + 1,
-            opts,
+            &step_opts,
             &mut *make_solver,
         )?;
         total_stats.primary_variables = total_stats.primary_variables.max(st2.primary_variables);

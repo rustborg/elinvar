@@ -1820,6 +1820,16 @@ fn parse_dml_val_strict(raw: &str, line: usize) -> Result<DmlVal, String> {
             }
         }
         Ok(DmlVal::Str(out))
+    } else if (t.starts_with("x'") || t.starts_with("X'")) && t.ends_with('\'') && t.len() >= 3 {
+        // B66: SQLite hex BLOB literal (`x'00112233'` / `X'...'`).
+        let hex = &t[2..t.len() - 1];
+        if hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(DmlVal::Str(format!("x'{}'", hex.to_ascii_lowercase())))
+        } else {
+            Err(format!(
+                "line {line}: invalid hex BLOB literal `{t}` in SQL script"
+            ))
+        }
     } else if let Ok(n) = t.parse::<i64>() {
         Ok(DmlVal::Int(n))
     } else {
@@ -2396,7 +2406,10 @@ fn trigger_when_holds(
         elinvar_als::SqlTriggerWhen::Always => true,
         elinvar_als::SqlTriggerWhen::Unknown => unknown_value,
         elinvar_als::SqlTriggerWhen::NewNeqOld(c) => {
-            new_row.and_then(|r| r.get(c)) != old_row.and_then(|r| r.get(c))
+            // B65: an omitted column (`None`) and explicit `NULL` (`Some(DmlVal::Null)`)
+            // are both SQL NULL, so `NULL IS NOT NULL` is false.
+            new_row.and_then(|r| r.get(c)).unwrap_or(&DmlVal::Null)
+                != old_row.and_then(|r| r.get(c)).unwrap_or(&DmlVal::Null)
         }
         elinvar_als::SqlTriggerWhen::NewIsNotNull(c) => new_row
             .and_then(|r| r.get(c))
@@ -2583,7 +2596,7 @@ fn propagate_on_delete(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn apply_parsed_dml(
     state: &mut DmlSnap,
     retired: &mut std::collections::BTreeMap<String, Vec<String>>,
@@ -2592,6 +2605,7 @@ fn apply_parsed_dml(
     sql_to_alloy_table: &std::collections::BTreeMap<String, String>,
     table_row_pool: &std::collections::BTreeMap<String, Vec<String>>,
     meta: &SqlAcceptsMeta,
+    only_atom: Option<&str>,
 ) -> Result<
     Vec<(
         String,
@@ -2645,6 +2659,9 @@ fn apply_parsed_dml(
             let updated_cols: Vec<String> = assigns.iter().map(|(k, _)| k.clone()).collect();
             if let Some(rows) = state.get_mut(table) {
                 for (ratom, row) in rows.iter_mut() {
+                    if only_atom.is_some_and(|a| ratom != a) {
+                        continue;
+                    }
                     if row_matches(row, filters) {
                         let old_row = row.clone();
                         let mut evaluated = Vec::with_capacity(assigns.len());
@@ -2678,6 +2695,9 @@ fn apply_parsed_dml(
             let mut deleted_rows = Vec::new();
             if let Some(rows) = state.get_mut(table) {
                 rows.retain(|(ratom, row)| {
+                    if only_atom.is_some_and(|a| ratom != a) {
+                        return true;
+                    }
                     if row_matches(row, filters) {
                         retired
                             .entry(table.clone())
@@ -3355,6 +3375,7 @@ fn evaluate_sql_script(
                 &sql_to_alloy_table,
                 &table_row_pool,
                 meta,
+                None,
             );
             for (t_sql, rows) in &dry_snap {
                 for (_, rcols) in rows {
@@ -3874,116 +3895,166 @@ fn evaluate_sql_script(
     let mut failed_rules: Vec<String> = Vec::new();
     let mut refused_by_stmt: BTreeMap<usize, Vec<String>> = BTreeMap::new();
 
-    // B19: judge each statement against the last accepted state; if refused,
-    // roll it back before evaluating later statements, just as a database does.
+    // B19/B72: judge each statement against the last accepted state; for a
+    // multi-row `UPDATE`/`DELETE`, step row-by-row inside an atomic statement
+    // transaction so single-row Alloy step predicates accept it just as SQLite
+    // does, rolling back the whole statement if any row fails a rule.
     for (si, parsed) in parsed_stmts.iter().enumerate() {
-        let mut cand_snap = accepted_snap.clone();
-        let mut cand_retired = accepted_retired.clone();
-        let mut cand_next_row = next_row_id.clone();
-        let updated_rows = apply_parsed_dml(
-            &mut cand_snap,
-            &mut cand_retired,
-            parsed,
-            &mut cand_next_row,
-            &sql_to_alloy_table,
-            &table_row_pool,
-            meta,
-        )
-        .map_err(SqlScriptEvalError::Parse)?;
-        let cand_inst =
-            match build_sql_instance(&cand_snap, &cand_retired, &u, &relations, &maps, meta) {
-                Ok(inst) => inst,
-                Err(BuildSqlError::Refused(reason)) => {
-                    if !failed_rules.contains(&reason) {
-                        failed_rules.push(reason.clone());
-                    }
-                    refused_by_stmt.insert(si, vec![reason]);
-                    continue;
-                }
-                Err(BuildSqlError::Parse(m)) => return Err(SqlScriptEvalError::Parse(m)),
-            };
-
-        let step_trace = Trace::new(
-            fixed.clone(),
-            vec![accepted_inst.clone(), cand_inst.clone()],
-            1,
-        )
-        .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
-
-        let mut stmt_reasons: Vec<String> = Vec::new();
-
-        // B33: SQLite fires `BEFORE UPDATE OF col` whenever `col` appears in
-        // `SET` on a matched row, even when the value does not change.
-        if let ParsedDml::Update { table, assigns, .. } = parsed
-            && !updated_rows.is_empty()
-        {
-            let t_alloy = sql_to_alloy_table
-                .get(table)
-                .map(String::as_str)
-                .unwrap_or(table.as_str());
-            for tr in &meta.before_update_of_triggers {
-                if tr.table != *table {
-                    continue;
-                }
-                let touches_col = tr
-                    .cols
-                    .iter()
-                    .any(|c| assigns.iter().any(|(ac, _)| ac == c));
-                if !touches_col {
-                    continue;
-                }
-                let fires_on_noop = updated_rows.iter().any(|(_, old_row, new_row)| {
-                    tr.cols.iter().all(|c| old_row.get(c) == new_row.get(c))
-                        && trigger_when_holds(&tr.when, Some(old_row), Some(new_row), false)
-                });
-                if fires_on_noop {
-                    let desc = format!("update_{t_alloy}: `{}`", tr.name);
-                    if !failed_rules.contains(&desc) {
-                        failed_rules.push(desc.clone());
-                    }
-                    if !stmt_reasons.contains(&desc) {
-                        stmt_reasons.push(desc);
-                    }
+        let target_atoms: Vec<Option<String>> = match parsed {
+            ParsedDml::Update { table, filters, .. } | ParsedDml::Delete { table, filters } => {
+                let matched: Vec<String> = accepted_snap
+                    .get(table)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|(_, row)| row_matches(row, filters))
+                            .map(|(ratom, _)| ratom.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if matched.len() > 1 {
+                    matched.into_iter().map(Some).collect()
+                } else {
+                    vec![None]
                 }
             }
-        }
-        for (rname, rformula) in &all_facts {
-            if let elinvar::logic::FormulaKind::Temporal(
-                elinvar::logic::TemporalOp::Always,
-                inner,
-            ) = rformula.kind()
-            {
-                let is_transition =
-                    rname == "fact trace" || rname.starts_with("fact Steps") || inner.is_temporal();
-                let eval_state = if is_transition { 0 } else { 1 };
-                match elinvar::logic::evaluate_trace_at(&step_trace, inner, eval_state, &[]) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if !failed_rules.contains(rname) {
-                            failed_rules.push(rname.clone());
+            ParsedDml::Insert { .. } => vec![None],
+        };
+
+        let mut tx_snap = accepted_snap.clone();
+        let mut tx_retired = accepted_retired.clone();
+        let mut tx_next_row = next_row_id.clone();
+        let mut tx_inst = accepted_inst.clone();
+        let mut tx_states: Vec<Instance> = Vec::new();
+        let mut stmt_reasons: Vec<String> = Vec::new();
+
+        for target_atom in &target_atoms {
+            let mut cand_snap = tx_snap.clone();
+            let mut cand_retired = tx_retired.clone();
+            let mut cand_next_row = tx_next_row.clone();
+            let updated_rows = apply_parsed_dml(
+                &mut cand_snap,
+                &mut cand_retired,
+                parsed,
+                &mut cand_next_row,
+                &sql_to_alloy_table,
+                &table_row_pool,
+                meta,
+                target_atom.as_deref(),
+            )
+            .map_err(SqlScriptEvalError::Parse)?;
+            let cand_inst =
+                match build_sql_instance(&cand_snap, &cand_retired, &u, &relations, &maps, meta) {
+                    Ok(inst) => inst,
+                    Err(BuildSqlError::Refused(reason)) => {
+                        if !failed_rules.contains(&reason) {
+                            failed_rules.push(reason.clone());
                         }
-                        let mut desc = rname.clone();
-                        if is_transition {
-                            let guards = diagnose_refused_guards(model, &step_trace, 0);
-                            if !guards.is_empty() {
-                                desc = format!("{rname} ({})", guards.join(", "));
-                            }
+                        if !stmt_reasons.contains(&reason) {
+                            stmt_reasons.push(reason);
+                        }
+                        break;
+                    }
+                    Err(BuildSqlError::Parse(m)) => return Err(SqlScriptEvalError::Parse(m)),
+                };
+
+            let step_trace = Trace::new(fixed.clone(), vec![tx_inst.clone(), cand_inst.clone()], 1)
+                .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
+
+            // B33/B64: SQLite fires `BEFORE UPDATE` (and `BEFORE UPDATE OF col` when
+            // `col` appears in `SET`) on every matched row, even when no value changes.
+            if let ParsedDml::Update { table, assigns, .. } = parsed
+                && !updated_rows.is_empty()
+            {
+                let t_alloy = sql_to_alloy_table
+                    .get(table)
+                    .map(String::as_str)
+                    .unwrap_or(table.as_str());
+                for tr in &meta.before_update_of_triggers {
+                    if tr.table != *table {
+                        continue;
+                    }
+                    let touches_col = tr.cols.is_empty()
+                        || tr
+                            .cols
+                            .iter()
+                            .any(|c| assigns.iter().any(|(ac, _)| ac == c));
+                    if !touches_col {
+                        continue;
+                    }
+                    let fires_on_noop = updated_rows.iter().any(|(_, old_row, new_row)| {
+                        let unchanged = if tr.cols.is_empty() {
+                            old_row.keys().chain(new_row.keys()).all(|k| {
+                                old_row.get(k).unwrap_or(&DmlVal::Null)
+                                    == new_row.get(k).unwrap_or(&DmlVal::Null)
+                            })
+                        } else {
+                            tr.cols.iter().all(|c| {
+                                old_row.get(c).unwrap_or(&DmlVal::Null)
+                                    == new_row.get(c).unwrap_or(&DmlVal::Null)
+                            })
+                        };
+                        unchanged
+                            && trigger_when_holds(&tr.when, Some(old_row), Some(new_row), false)
+                    });
+                    if fires_on_noop {
+                        let desc = format!("update_{t_alloy}: `{}`", tr.name);
+                        if !failed_rules.contains(&desc) {
+                            failed_rules.push(desc.clone());
                         }
                         if !stmt_reasons.contains(&desc) {
                             stmt_reasons.push(desc);
                         }
                     }
-                    Err(errors) => return Err(SqlScriptEvalError::Logic(errors)),
                 }
             }
+            for (rname, rformula) in &all_facts {
+                if let elinvar::logic::FormulaKind::Temporal(
+                    elinvar::logic::TemporalOp::Always,
+                    inner,
+                ) = rformula.kind()
+                {
+                    let is_transition = rname == "fact trace"
+                        || rname.starts_with("fact Steps")
+                        || inner.is_temporal();
+                    let eval_state = if is_transition { 0 } else { 1 };
+                    match elinvar::logic::evaluate_trace_at(&step_trace, inner, eval_state, &[]) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if !failed_rules.contains(rname) {
+                                failed_rules.push(rname.clone());
+                            }
+                            let mut desc = rname.clone();
+                            if is_transition {
+                                let guards = diagnose_refused_guards(model, &step_trace, 0);
+                                if !guards.is_empty() {
+                                    desc = format!("{rname} ({})", guards.join(", "));
+                                }
+                            }
+                            if !stmt_reasons.contains(&desc) {
+                                stmt_reasons.push(desc);
+                            }
+                        }
+                        Err(errors) => return Err(SqlScriptEvalError::Logic(errors)),
+                    }
+                }
+            }
+
+            if !stmt_reasons.is_empty() {
+                break;
+            }
+            tx_snap = cand_snap;
+            tx_retired = cand_retired;
+            tx_next_row = cand_next_row;
+            tx_inst = cand_inst;
+            tx_states.push(tx_inst.clone());
         }
 
         if stmt_reasons.is_empty() {
-            accepted_snap = cand_snap;
-            accepted_retired = cand_retired;
-            next_row_id = cand_next_row;
-            accepted_inst = cand_inst;
-            accepted_states.push(accepted_inst.clone());
+            accepted_snap = tx_snap;
+            accepted_retired = tx_retired;
+            next_row_id = tx_next_row;
+            accepted_inst = tx_inst;
+            accepted_states.extend(tx_states);
         } else {
             refused_by_stmt.insert(si, stmt_reasons);
         }
@@ -4075,7 +4146,17 @@ type DmlSnap = std::collections::BTreeMap<String, Vec<DmlRow>>;
 /// state, without solving again (DESIGN.md 9.1). Loads local `.als` modules
 /// beside `file`.
 pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usize) -> Output {
-    eval_with_modules(file, text, result, expression, state, true)
+    eval_with_options(
+        file,
+        text,
+        result,
+        expression,
+        state,
+        None,
+        &[],
+        false,
+        true,
+    )
 }
 
 /// `eval` on inline model text (stdin or MCP), without reading local `.als`
@@ -4087,24 +4168,65 @@ pub fn eval_inline(
     expression: &str,
     state: usize,
 ) -> Output {
-    eval_with_modules(file, text, result, expression, state, false)
+    eval_with_options(
+        file,
+        text,
+        result,
+        expression,
+        state,
+        None,
+        &[],
+        false,
+        false,
+    )
 }
 
-fn eval_with_modules(
+/// `eval` with optional `.sql` schema import, `--tables`/`--with-referencing`
+/// slicing, and `--with` sidecar Alloy text (B71).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_with_options(
     file: &str,
     text: &str,
     result: &Value,
     expression: &str,
     state: usize,
+    extra_als: Option<&str>,
+    tables: &[String],
+    with_referencing: bool,
     allow_local_modules: bool,
 ) -> Output {
-    let parsed = if allow_local_modules {
-        let loader = |module: &str| {
-            std::fs::read_to_string(elinvar_als::module_file(file, text, module)).ok()
+    let effective_text: std::borrow::Cow<'_, str> = if is_sql_path(file) {
+        let is_trace = result["trace"].is_object();
+        let imp = match elinvar_als::import_sql_with(
+            file,
+            text,
+            &elinvar_als::SqlImportOptions::new()
+                .temporal(is_trace)
+                .tables(tables.to_vec())
+                .with_referencing(with_referencing),
+        ) {
+            Ok(i) => i,
+            Err(errors) => return error_output("eval", errors),
         };
-        elinvar_als::read_with_expression_loader(file, text, expression, &loader)
+        let combined = match extra_als {
+            Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
+            _ => imp.model,
+        };
+        std::borrow::Cow::Owned(combined)
+    } else if let Some(extra) = extra_als
+        && !extra.trim().is_empty()
+    {
+        std::borrow::Cow::Owned(format!("{text}\n{extra}\n"))
     } else {
-        elinvar_als::read_with_expression(file, text, expression)
+        std::borrow::Cow::Borrowed(text)
+    };
+    let parsed = if allow_local_modules && !is_sql_path(file) {
+        let loader = |module: &str| {
+            std::fs::read_to_string(elinvar_als::module_file(file, &effective_text, module)).ok()
+        };
+        elinvar_als::read_with_expression_loader(file, &effective_text, expression, &loader)
+    } else {
+        elinvar_als::read_with_expression(file, &effective_text, expression)
     };
     let (model, term) = match parsed {
         Ok(x) => x,

@@ -365,6 +365,16 @@ fn parse_dump_val(raw: &str, line: usize) -> Result<DumpVal, String> {
             }
         }
         Ok(DumpVal::Str(out))
+    } else if (t.starts_with("x'") || t.starts_with("X'")) && t.ends_with('\'') && t.len() >= 3 {
+        // B66: SQLite hex BLOB literal (`x'00112233'` / `X'...'`) emitted by `sqlite3 .dump`.
+        let hex = &t[2..t.len() - 1];
+        if hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(DumpVal::Str(format!("x'{}'", hex.to_ascii_lowercase())))
+        } else {
+            Err(format!(
+                "line {line}: invalid hex BLOB literal `{t}` in SQL dump"
+            ))
+        }
     } else if let Ok(n) = t.parse::<i64>() {
         Ok(DumpVal::Int(n))
     } else {

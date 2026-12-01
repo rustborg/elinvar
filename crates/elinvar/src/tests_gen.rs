@@ -130,6 +130,24 @@ impl Model {
             on_case(&case);
             cases.push(case);
         };
+        // B69: share one wall-clock deadline across every solver call in `tests`
+        // so `--timeout` bounds the entire command instead of resetting per case.
+        let deadline = budget.time.map(|d| std::time::Instant::now() + d);
+        let rem_budget = || -> Option<Budget> {
+            match deadline {
+                Some(d) => {
+                    let rem = d.checked_duration_since(std::time::Instant::now())?;
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    Some(Budget {
+                        conflicts: budget.conflicts,
+                        time: Some(rem),
+                    })
+                }
+                None => Some(budget),
+            }
+        };
 
         for (si, spec) in specs.iter().enumerate() {
             if !only_tables.is_empty() {
@@ -149,6 +167,18 @@ impl Model {
                 }
             }
             // 1. Shortest trace where this step happens.
+            let Some(cur_budget) = rem_budget() else {
+                emit(TestCase {
+                    kind: TestKind::Unknown,
+                    step: spec.name.clone(),
+                    rule: None,
+                    args: Vec::new(),
+                    trace: None,
+                    sql: None,
+                    note: Some("time limit reached".to_string()),
+                });
+                break;
+            };
             let allow_body = {
                 let mut parts: Vec<Formula> =
                     spec.guards.iter().map(|g| g.formula.clone()).collect();
@@ -161,7 +191,7 @@ impl Model {
                 .named(&format!("allow_{}", spec.name))
                 .scope(scope)
                 .steps(steps)
-                .budget(budget)
+                .budget(cur_budget)
                 .report();
             if !rep.errors.is_empty() {
                 return Err(rep.errors);
@@ -198,13 +228,25 @@ impl Model {
                     // constraints such as StartEmpty) in 2 steps. Only report
                     // `DeadStep` if it cannot fire even from any valid state;
                     // otherwise report `NotReached` within `steps`.
+                    let Some(probe_budget) = rem_budget() else {
+                        emit(TestCase {
+                            kind: TestKind::Unknown,
+                            step: spec.name.clone(),
+                            rule: None,
+                            args: Vec::new(),
+                            trace: None,
+                            sql: None,
+                            note: Some("time limit reached".to_string()),
+                        });
+                        break;
+                    };
                     let probe = self
                         .without_initial_constraints()
                         .run(&reach_goal)
                         .named(&format!("probe_allow_{}", spec.name))
                         .scope(scope)
                         .steps(2)
-                        .budget(budget)
+                        .budget(probe_budget)
                         .report();
                     if probe.verdict == Some(Verdict::None) {
                         emit(TestCase {
@@ -249,6 +291,18 @@ impl Model {
 
             // 2. For each guard condition: shortest trace where that guard alone refuses the step.
             for (gi, guard) in spec.guards.iter().enumerate() {
+                let Some(guard_budget) = rem_budget() else {
+                    emit(TestCase {
+                        kind: TestKind::Unknown,
+                        step: spec.name.clone(),
+                        rule: Some(guard.label.clone()),
+                        args: Vec::new(),
+                        trace: None,
+                        sql: None,
+                        note: Some("time limit reached".to_string()),
+                    });
+                    break;
+                };
                 // B16: when rendering SQL (or when the guard is temporal),
                 // relax ONLY this guard in the transition fact and run the
                 // step's effect so the witness trace actually executes the
@@ -289,7 +343,7 @@ impl Model {
                         .named(&format!("refuse_{}_{gi}", spec.name))
                         .scope(scope)
                         .steps(steps)
-                        .budget(budget)
+                        .budget(guard_budget)
                         .report()
                 } else {
                     let goal = spec.quantify(relaxed_body.clone()).eventually();
@@ -300,7 +354,7 @@ impl Model {
                         .named(&format!("refuse_{}_{gi}", spec.name))
                         .scope(scope)
                         .steps(steps)
-                        .budget(budget)
+                        .budget(guard_budget)
                         .report()
                 };
                 // B16: if a non-temporal guard (such as a RESTRICT foreign-key
@@ -308,7 +362,10 @@ impl Model {
                 // doing so would violate a table invariant in the next state,
                 // fall back to reaching the pre-state where the guard refuses
                 // and synthesize the refused SQL statement from that state.
-                if use_relaxed && !guard.formula.is_temporal() && rep.verdict == Some(Verdict::None)
+                if use_relaxed
+                    && !guard.formula.is_temporal()
+                    && rep.verdict == Some(Verdict::None)
+                    && let Some(fb_budget) = rem_budget()
                 {
                     let goal = spec.quantify(pre_state_body.clone()).eventually();
                     let fallback = self
@@ -316,7 +373,7 @@ impl Model {
                         .named(&format!("refuse_{}_{gi}", spec.name))
                         .scope(scope)
                         .steps(steps)
-                        .budget(budget)
+                        .budget(fb_budget)
                         .report();
                     if fallback.verdict == Some(Verdict::Found) {
                         pre_state_only = true;
@@ -365,6 +422,18 @@ impl Model {
                     Some(Verdict::None) => {
                         // B22: probe from any valid state in 2 steps before
                         // claiming `UnreachableGuard`.
+                        let Some(pb1) = rem_budget() else {
+                            emit(TestCase {
+                                kind: TestKind::Unknown,
+                                step: spec.name.clone(),
+                                rule: Some(guard.label.clone()),
+                                args: Vec::new(),
+                                trace: None,
+                                sql: None,
+                                note: Some("time limit reached".to_string()),
+                            });
+                            break;
+                        };
                         let proved_unreachable = if let Some(rel) = &relaxed_model {
                             let goal = spec.quantify(relaxed_body.clone()).eventually();
                             let p1 = rel
@@ -373,9 +442,12 @@ impl Model {
                                 .named(&format!("probe_refuse_{}_{gi}", spec.name))
                                 .scope(scope)
                                 .steps(2)
-                                .budget(budget)
+                                .budget(pb1)
                                 .report();
-                            if p1.verdict == Some(Verdict::None) && !guard.formula.is_temporal() {
+                            if p1.verdict == Some(Verdict::None)
+                                && !guard.formula.is_temporal()
+                                && let Some(pb2) = rem_budget()
+                            {
                                 let p2_goal = spec.quantify(pre_state_body.clone()).eventually();
                                 let p2 = self
                                     .without_initial_constraints()
@@ -383,7 +455,7 @@ impl Model {
                                     .named(&format!("probe_pre_{}_{gi}", spec.name))
                                     .scope(scope)
                                     .steps(2)
-                                    .budget(budget)
+                                    .budget(pb2)
                                     .report();
                                 p2.verdict == Some(Verdict::None)
                             } else {
@@ -397,7 +469,7 @@ impl Model {
                                 .named(&format!("probe_refuse_{}_{gi}", spec.name))
                                 .scope(scope)
                                 .steps(2)
-                                .budget(budget)
+                                .budget(pb1)
                                 .report();
                             p.verdict == Some(Verdict::None)
                         };

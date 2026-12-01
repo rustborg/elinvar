@@ -686,6 +686,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
                 | "fuzz"
                 | "discover"
                 | "audit"
+                | "eval"
         )
     {
         return Err(format!(
@@ -704,6 +705,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
                 | "fuzz"
                 | "discover"
                 | "audit"
+                | "eval"
         )
     {
         return Err(format!("`--with` is not valid for `{verb}`"));
@@ -1496,27 +1498,31 @@ fn main() -> ExitCode {
                 Ok(pair) => pair,
                 Err(m) => return usage(&m, help, a.json),
             };
+            let (extra_sql, extra_als) = match load_sidecars(&a.with_files) {
+                Ok(pair) => pair,
+                Err(m) => return usage(&m, help, a.json),
+            };
+            let combined_text = if extra_sql.is_empty() {
+                text
+            } else {
+                format!("{text}\n{extra_sql}\n")
+            };
+            let extra_als_opt = extra_als.as_deref();
             let value = match parse_json(&result_text, result) {
                 Ok(v) => v,
                 Err(m) => return usage(&m, help, a.json),
             };
-            let out = if file == "-" {
-                verbs::eval_inline(
-                    display_path(file),
-                    &text,
-                    &value,
-                    expr,
-                    a.state.unwrap_or(0),
-                )
-            } else {
-                verbs::eval(
-                    display_path(file),
-                    &text,
-                    &value,
-                    expr,
-                    a.state.unwrap_or(0),
-                )
-            };
+            let out = verbs::eval_with_options(
+                display_path(file),
+                &combined_text,
+                &value,
+                expr,
+                a.state.unwrap_or(0),
+                extra_als_opt,
+                &a.tables,
+                a.with_referencing,
+                file != "-",
+            );
             print(&out, a.json)
         }
         "explain" => {

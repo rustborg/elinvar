@@ -7380,3 +7380,238 @@ fn w29_view_comparison_fast_at_scope_3_with_unrelated_tables_and_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pass15_b64_through_b72_regressions() {
+    let dir = temp_dir("pass15_b64_b72");
+
+    // B64: no-op UPDATE must be refused by an unconditional BEFORE UPDATE trigger.
+    let b64_schema = dir.join("b64.sql");
+    let b64_trace = dir.join("b64_trace.sql");
+    std::fs::write(
+        &b64_schema,
+        "CREATE TABLE doc (id INTEGER PRIMARY KEY, val TEXT NOT NULL);\n\
+         CREATE TRIGGER doc_frozen BEFORE UPDATE ON doc\n\
+         BEGIN SELECT RAISE(ABORT, 'frozen'); END;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b64_trace,
+        "INSERT INTO doc (id, val) VALUES (1, 'a');\n\
+         UPDATE doc SET val = 'a' WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c64, o64) = elinvar(&[
+        "accepts",
+        b64_schema.to_str().unwrap(),
+        b64_trace.to_str().unwrap(),
+    ]);
+    assert_eq!(c64, 1, "B64 no-op UPDATE must be refused: {o64}");
+    assert!(
+        o64.contains("doc_frozen"),
+        "B64 must name doc_frozen: {o64}"
+    );
+
+    // B65: AFTER UPDATE with `NEW.pol_id IS NOT OLD.pol_id` must NOT fire on NULL -> NULL.
+    let b65_schema = dir.join("b65.sql");
+    let b65_trace = dir.join("b65_trace.sql");
+    std::fs::write(
+        &b65_schema,
+        "CREATE TABLE pol (id INTEGER PRIMARY KEY);\n\
+         CREATE TABLE acct (id INTEGER PRIMARY KEY, pol_id INTEGER REFERENCES pol(id), since INTEGER);\n\
+         CREATE TABLE hist (\n\
+           acct_id INTEGER NOT NULL REFERENCES acct(id),\n\
+           since INTEGER NOT NULL,\n\
+           pol_id INTEGER NOT NULL REFERENCES pol(id),\n\
+           PRIMARY KEY (acct_id, since)\n\
+         ) WITHOUT ROWID;\n\
+         CREATE TRIGGER acct_log_ins AFTER INSERT ON acct\n\
+         WHEN NEW.pol_id IS NOT NULL\n\
+         BEGIN INSERT INTO hist VALUES (NEW.id, NEW.since, NEW.pol_id); END;\n\
+         CREATE TRIGGER acct_log_upd AFTER UPDATE OF pol_id ON acct\n\
+         WHEN NEW.pol_id IS NOT OLD.pol_id\n\
+         BEGIN INSERT INTO hist VALUES (NEW.id, NEW.since, NEW.pol_id); END;\n\
+         CREATE TRIGGER hist_fit BEFORE INSERT ON hist\n\
+         WHEN NOT EXISTS (SELECT 1 FROM acct WHERE id = NEW.acct_id AND pol_id = NEW.pol_id AND since = NEW.since)\n\
+         BEGIN SELECT RAISE(ABORT, 'bad hist'); END;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b65_trace,
+        "INSERT INTO acct (id) VALUES (1);\n\
+         UPDATE acct SET pol_id = NULL WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (c65, o65) = elinvar(&[
+        "accepts",
+        b65_schema.to_str().unwrap(),
+        b65_trace.to_str().unwrap(),
+    ]);
+    assert_eq!(c65, 0, "B65 NULL->NULL update must be allowed: {o65}");
+
+    // B66: accepts and audit accept SQLite hex BLOB literals `x'...'` / `X'...'`.
+    let b66_schema = dir.join("b66.sql");
+    let b66_data = dir.join("b66_data.sql");
+    std::fs::write(
+        &b66_schema,
+        "CREATE TABLE doc (id INTEGER PRIMARY KEY, hash BLOB NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b66_data,
+        "INSERT INTO doc (id, hash) VALUES (1, x'00112233');\n\
+         INSERT INTO doc (id, hash) VALUES (2, X'AABBCC');\n",
+    )
+    .unwrap();
+    let (c66a, o66a) = elinvar(&[
+        "accepts",
+        b66_schema.to_str().unwrap(),
+        b66_data.to_str().unwrap(),
+    ]);
+    assert_eq!(c66a, 0, "B66 accepts must allow hex BLOBs: {o66a}");
+    let (c66b, o66b) = elinvar(&[
+        "audit",
+        b66_schema.to_str().unwrap(),
+        "--data",
+        b66_data.to_str().unwrap(),
+    ]);
+    assert_eq!(c66b, 0, "B66 audit must allow hex BLOBs: {o66b}");
+
+    // B67: audit succeeds when a table with a constant time offset has 0 rows in the dump.
+    let b67_schema = dir.join("b67.sql");
+    let b67_dump = dir.join("b67_dump.sql");
+    std::fs::write(
+        &b67_schema,
+        "CREATE TABLE other (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);\n\
+         CREATE TABLE req (\n\
+           id INTEGER PRIMARY KEY,\n\
+           asked_at INTEGER NOT NULL,\n\
+           remove_after INTEGER NOT NULL,\n\
+           CHECK (remove_after BETWEEN asked_at AND asked_at + 2419200)\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b67_dump,
+        "INSERT INTO other (id, created_at) VALUES (1, 1700000000);\n",
+    )
+    .unwrap();
+    let (c67, o67) = elinvar(&[
+        "audit",
+        b67_schema.to_str().unwrap(),
+        "--data",
+        b67_dump.to_str().unwrap(),
+    ]);
+    assert_eq!(c67, 0, "B67 audit with empty offset table must pass: {o67}");
+
+    // B68: diff compares two schemas when a `CHECK (col IN (...))` gains a value -> relaxed.
+    let b68_old = dir.join("b68_old.sql");
+    let b68_new = dir.join("b68_new.sql");
+    std::fs::write(
+        &b68_old,
+        "CREATE TABLE terms (\n\
+           id INTEGER PRIMARY KEY,\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'guardian'))\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b68_new,
+        "CREATE TABLE terms (\n\
+           id INTEGER PRIMARY KEY,\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'guardian', 'assent'))\n\
+         );\n",
+    )
+    .unwrap();
+    let (c68, o68) = elinvar(&[
+        "diff",
+        b68_old.to_str().unwrap(),
+        b68_new.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c68, 1,
+        "B68 diff must succeed with loosened (exit 1): {o68}"
+    );
+    let v68: Value = serde_json::from_str(&o68).unwrap();
+    assert_eq!(v68["verdict"], "loosened", "{o68}");
+
+    // B70: `render --format sql` emits concrete ints for region-abstracted ints and
+    // replayable strings for `GLOB` columns.
+    let b70_schema = dir.join("b70.sql");
+    std::fs::write(
+        &b70_schema,
+        "CREATE TABLE policies (\n\
+           id INTEGER PRIMARY KEY,\n\
+           country TEXT NOT NULL CHECK (country GLOB '[A-Z][A-Z]'),\n\
+           keep_idle_days INTEGER NOT NULL CHECK (keep_idle_days BETWEEN 90 AND 3650)\n\
+         );\n",
+    )
+    .unwrap();
+    let (r70c, r70out) = elinvar(&[
+        "run",
+        b70_schema.to_str().unwrap(),
+        "--from-any",
+        "--scope",
+        "2",
+        "--steps",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(r70c, 0, "B70 run failed: {r70out}");
+    let r70_file = dir.join("b70_res.json");
+    std::fs::write(&r70_file, &r70out).unwrap();
+    let (ren70c, ren70out) = elinvar(&["render", r70_file.to_str().unwrap(), "--format", "sql"]);
+    assert_eq!(ren70c, 0, "B70 render --format sql failed: {ren70out}");
+    assert!(
+        !ren70out.contains("'enum_") && !ren70out.contains("policies_country_val"),
+        "B70 must not emit raw region or GLOB atom names:\n{ren70out}"
+    );
+
+    // B71: `eval` accepts `.sql` schemas with `--tables` and `--with`.
+    let b71_side = dir.join("b71_extra.als");
+    std::fs::write(&b71_side, "fun all_policies: set policies { policies }\n").unwrap();
+    let (c71, o71) = elinvar(&[
+        "eval",
+        b70_schema.to_str().unwrap(),
+        r70_file.to_str().unwrap(),
+        "all_policies",
+        "--tables",
+        "policies",
+        "--with",
+        b71_side.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        c71, 0,
+        "B71 eval on .sql with --tables and --with failed: {o71}"
+    );
+
+    // B72: `accepts` accepts multi-row UPDATE and multi-row DELETE.
+    let b72_schema = dir.join("b72.sql");
+    let b72_trace = dir.join("b72_trace.sql");
+    std::fs::write(
+        &b72_schema,
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b72_trace,
+        "INSERT INTO item (id, v) VALUES (1, 1);\n\
+         INSERT INTO item (id, v) VALUES (2, 1);\n\
+         UPDATE item SET v = 2;\n\
+         DELETE FROM item WHERE v = 2;\n",
+    )
+    .unwrap();
+    let (c72, o72) = elinvar(&[
+        "accepts",
+        b72_schema.to_str().unwrap(),
+        b72_trace.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        c72, 0,
+        "B72 multi-row UPDATE and DELETE must be allowed: {o72}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
