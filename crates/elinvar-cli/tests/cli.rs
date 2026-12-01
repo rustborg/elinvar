@@ -7761,3 +7761,74 @@ fn audit_batches_2_3_4_regressions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AGENTS.md law 21: a tall expression tree is read or refused with a code,
+/// never a stack overflow. Chains (`a + b + ...`, `x OR y OR ...`) are built
+/// by loops, so the nesting limit of B34 does not see them, yet every later
+/// pass recurses once per link.
+#[test]
+fn tall_expression_trees_are_read_or_refused_never_overflow() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_tall_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: String| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let union = |n: usize| {
+        format!(
+            "sig A {{}}\nrun {{ some {} }} for 2\n",
+            vec!["A"; n].join(" + ")
+        )
+    };
+
+    // Under the height limit: read and solved.
+    let p = write("union_ok.als", union(19_000));
+    let (c, out) = elinvar(&["run", &p, "--json"]);
+    assert_eq!(c, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "found", "{out}");
+
+    // Over it: a syntax error naming the limit.
+    let p = write("union_tall.als", union(21_000));
+    let (c, out) = elinvar(&["run", &p, "--json"]);
+    assert_eq!(c, 3, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["errors"][0]["code"], "als.syntax", "{out}");
+    assert!(out.contains("maximum height of 20000"), "{out}");
+
+    // SQL: a long OR chain under the limit is read.
+    let ors = vec!["x > 0"; 19_000].join(" OR ");
+    let p = write(
+        "or_ok.sql",
+        format!("CREATE TABLE t (x INTEGER CHECK ({ors}));\n"),
+    );
+    let (c, out) = elinvar(&["import", &p]);
+    assert_eq!(c, 0, "{out}");
+    assert!(out.contains("not (some x and int[x] =< 0)"), "{out}");
+
+    // SQL: nesting and NOT chains over the limit are skipped with a reason.
+    for (name, check) in [
+        (
+            "parens.sql",
+            format!("{}x > 0{}", "(".repeat(30_000), ")".repeat(30_000)),
+        ),
+        ("nots.sql", format!("{}x > 0", "NOT ".repeat(30_000))),
+    ] {
+        let p = write(
+            name,
+            format!("CREATE TABLE t (x INTEGER CHECK ({check}));\n"),
+        );
+        let (c, out) = elinvar(&["import", &p, "--json"]);
+        assert_eq!(c, 0, "{name}: {out}");
+        assert!(out.contains("maximum height of 20000"), "{name}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

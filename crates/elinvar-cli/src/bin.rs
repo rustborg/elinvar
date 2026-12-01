@@ -1008,6 +1008,15 @@ fn usage(message: &str, help: &str, json: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Every command runs on a thread with a stack large enough for the
+    // tallest tree the readers accept (`elinvar_cli::MODEL_STACK`).
+    match elinvar_cli::model_thread().spawn(run) {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::from(101)),
+        Err(_) => run(),
+    }
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(verb) = args.first() else {
         println!("{HELP}");

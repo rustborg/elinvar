@@ -673,7 +673,7 @@ pub fn discover(
         let n_threads = workers.min(dead_indices.len());
         std::thread::scope(|s| {
             for _ in 0..n_threads {
-                s.spawn(|| {
+                let work = || {
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if k >= dead_indices.len() {
@@ -694,7 +694,11 @@ pub fn discover(
                             sl.rejected = rej;
                         }
                     }
-                });
+                };
+                // A worker that cannot get the large stack runs on a default one.
+                if crate::model_thread().spawn_scoped(s, work).is_err() {
+                    s.spawn(work);
+                }
             }
         });
     }
@@ -742,7 +746,7 @@ pub fn discover(
         let n_threads = workers.min(chain_list.len());
         std::thread::scope(|s| {
             for _ in 0..n_threads {
-                s.spawn(|| {
+                let work = || {
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if k >= chain_list.len() {
@@ -793,7 +797,11 @@ pub fn discover(
                             }
                         }
                     }
-                });
+                };
+                // A worker that cannot get the large stack runs on a default one.
+                if crate::model_thread().spawn_scoped(s, work).is_err() {
+                    s.spawn(work);
+                }
             }
         });
     }

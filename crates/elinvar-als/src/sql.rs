@@ -1792,6 +1792,12 @@ struct Parser<'a> {
     enum_types: BTreeMap<String, Vec<String>>,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
+    /// Nesting plus `AND`, `OR`, and `NOT` links on the path being parsed,
+    /// bounded by `parse::MAX_HEIGHT` so later passes cannot overflow the
+    /// stack.
+    height: usize,
+    /// Whether the last expression stopped at that bound.
+    too_tall: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1804,9 +1810,16 @@ impl<'a> Parser<'a> {
 
     fn reset_furthest(&mut self) {
         self.furthest_pos = self.pos;
+        self.too_tall = false;
     }
 
     fn stop_detail(&self, from: usize) -> String {
+        if self.too_tall {
+            return format!(
+                "taller than the maximum height of {}: nesting plus chained AND, OR, NOT",
+                crate::parse::MAX_HEIGHT
+            );
+        }
         let idx = self.furthest_pos.max(from);
         match self.toks.get(idx) {
             Some(t) => {
@@ -1939,12 +1952,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<SqlExpr> {
-        self.parse_or()
+        // The links of this expression's chains end with it.
+        let height = self.height;
+        let out = self.parse_or();
+        self.height = height;
+        out
+    }
+
+    /// One more level under the expression being parsed; `None` once the
+    /// tree would be taller than `parse::MAX_HEIGHT`.
+    fn deeper(&mut self) -> Option<()> {
+        self.height += 1;
+        if self.height > crate::parse::MAX_HEIGHT {
+            self.too_tall = true;
+            return None;
+        }
+        Some(())
     }
 
     fn parse_or(&mut self) -> Option<SqlExpr> {
         let mut lhs = self.parse_and()?;
         while self.eat_kw("OR") {
+            self.deeper()?;
             let rhs = self.parse_and()?;
             lhs = SqlExpr::Or(Box::new(lhs), Box::new(rhs));
         }
@@ -1954,6 +1983,7 @@ impl<'a> Parser<'a> {
     fn parse_and(&mut self) -> Option<SqlExpr> {
         let mut lhs = self.parse_not()?;
         while self.eat_kw("AND") {
+            self.deeper()?;
             let rhs = self.parse_not()?;
             lhs = SqlExpr::And(Box::new(lhs), Box::new(rhs));
         }
@@ -1962,6 +1992,7 @@ impl<'a> Parser<'a> {
 
     fn parse_not(&mut self) -> Option<SqlExpr> {
         if self.eat_kw("NOT") {
+            self.deeper()?;
             return Some(SqlExpr::Not(Box::new(self.parse_not()?)));
         }
         self.parse_cmp()
@@ -2524,7 +2555,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Option<SqlExpr> {
-        let expr = self.parse_primary_inner()?;
+        let height = self.height;
+        let expr = self.deeper().and_then(|()| self.parse_primary_inner());
+        self.height = height;
+        let expr = expr?;
         self.skip_pg_type_cast();
         Some(expr)
     }
@@ -8714,6 +8748,8 @@ fn import_sql_with_peer(
         enum_types: BTreeMap::new(),
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
+        height: 0,
+        too_tall: false,
     };
     let ParsedSchema {
         tables: mut raw_tables,
@@ -9307,6 +9343,8 @@ fn import_sql_with_peer(
                 enum_types: BTreeMap::new(),
                 top_skipped: Vec::new(),
                 top_ignored: Vec::new(),
+                height: 0,
+                too_tall: false,
             };
             if let Ok(mut peer_schema) = peer_parser.parse_all() {
                 expand_views_in_schema(
@@ -12088,6 +12126,8 @@ pub fn diff_sql_plan(
             enum_types: BTreeMap::new(),
             top_skipped: Vec::new(),
             top_ignored: Vec::new(),
+            height: 0,
+            too_tall: false,
         };
         let schema = parser.parse_all().map_err(|e| vec![e])?;
         Ok((schema, parser.top_skipped))

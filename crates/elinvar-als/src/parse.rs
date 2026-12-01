@@ -288,11 +288,20 @@ pub struct FileT {
 /// nested input produces a syntax error instead of overflowing the stack (B34).
 const MAX_DEPTH: usize = 128;
 
+/// Maximum height of an expression tree: its nesting plus every link of a
+/// left-nested chain such as `a + b + c` or `a.b.c` on one path. Chains are
+/// parsed by loops, so `MAX_DEPTH` never sees them, but every later pass
+/// over the tree recurses once per link; past this height the reader would
+/// overflow the stack instead of reporting an error.
+pub(crate) const MAX_HEIGHT: usize = 20_000;
+
 pub struct Parser<'f> {
     file: &'f str,
     toks: Vec<(Tok, Pos)>,
     at: usize,
     depth: usize,
+    /// Chain links on the path being parsed (see `MAX_HEIGHT`).
+    links: usize,
 }
 
 type P<T> = Result<T, Error>;
@@ -328,6 +337,7 @@ impl<'f> Parser<'f> {
             toks,
             at: 0,
             depth: 0,
+            links: 0,
         }
     }
 
@@ -343,6 +353,23 @@ impl<'f> Parser<'f> {
         let res = f(self);
         self.depth -= 1;
         res
+    }
+
+    /// One more link of a left-nested chain under the expression being
+    /// parsed; an error once the tree would be taller than `MAX_HEIGHT`.
+    fn link(&mut self, pos: Pos) -> P<()> {
+        self.links += 1;
+        if self.depth + self.links > MAX_HEIGHT {
+            return Err(syntax(
+                self.file,
+                pos,
+                format!(
+                    "expression is taller than the maximum height of {MAX_HEIGHT} \
+                     (nesting plus chained operators)"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -1001,6 +1028,14 @@ impl<'f> Parser<'f> {
     /// (`level` 0) to tightest, using iterative precedence climbing so nested
     /// expressions use minimal stack depth (B34).
     pub fn expr(&mut self, level: u8) -> P<Node> {
+        // The links of this expression's chains end with it.
+        let links = self.links;
+        let out = self.expr_chained(level);
+        self.links = links;
+        out
+    }
+
+    fn expr_chained(&mut self, level: u8) -> P<Node> {
         let pos = self.pos();
         // Quantifiers and let reach as far right as they can.
         if level <= 1 {
@@ -1093,6 +1128,7 @@ impl<'f> Parser<'f> {
         // Iterative infix precedence climbing (levels 1..=15).
         let mut had_cmp = false;
         loop {
+            self.link(pos)?;
             // Level 15: `:>`
             if level <= 15 && self.eat_sym(":>") {
                 let b = self.operand(16)?;
@@ -1334,6 +1370,7 @@ impl<'f> Parser<'f> {
         let pos = self.pos();
         let mut a = self.unary()?;
         loop {
+            self.link(pos)?;
             if self.eat_sym(".") {
                 let b = self.unary()?;
                 a = Node {
@@ -1389,6 +1426,7 @@ impl<'f> Parser<'f> {
         while self.is_sym("'") {
             let pos = a.pos;
             self.next();
+            self.link(pos)?;
             a = Node {
                 term: Term::Prime(Box::new(a)),
                 pos,
