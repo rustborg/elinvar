@@ -273,7 +273,7 @@ pub(crate) fn expand_date_domain(
             for d in &shift_sources {
                 for &n in int_values {
                     if n != 0
-                        && n.abs() <= 200
+                        && n.abs() <= 36_600
                         && let Some(shifted) = shift_date_str(d, n, &sh.unit, fmt)
                     {
                         base_dates.insert(shifted);
@@ -286,7 +286,7 @@ pub(crate) fn expand_date_domain(
             for d in &shift_sources {
                 for &n in nums {
                     if n != 0
-                        && n.abs() <= 200
+                        && n.abs() <= 36_600
                         && let Some(shifted) = shift_date_str(d, n, &sh.unit, fmt)
                     {
                         base_dates.insert(shifted);
@@ -454,10 +454,18 @@ pub(crate) fn populate_sql_date_fn(
             let mut quads: Vec<(String, String, String, String)> = Vec::new();
             for (i, dstr) in date_strings.iter().enumerate() {
                 for (ord_atom, n) in &ord_pairs {
-                    let amt = (*n).max(1);
-                    let target_idx = match shift_date_str(dstr, amt, unit, fmt) {
-                        Some(shifted) => ceil_date_idx(date_strings, &shifted, i, true),
-                        None => (i + 1).min(date_atoms.len() - 1),
+                    let target_idx = if *n == 0 {
+                        i
+                    } else if *n > 0 {
+                        match shift_date_str(dstr, *n, unit, fmt) {
+                            Some(shifted) => ceil_date_idx(date_strings, &shifted, i, true),
+                            None => (i + 1).min(date_atoms.len() - 1),
+                        }
+                    } else {
+                        match shift_date_str(dstr, *n, unit, fmt) {
+                            Some(shifted) => floor_date_idx(date_strings, &shifted, i, true),
+                            None => i.saturating_sub(1),
+                        }
                     };
                     quads.push((
                         fn_atom.to_string(),

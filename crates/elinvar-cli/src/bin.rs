@@ -252,7 +252,7 @@ flags:
 exit status: 0 imported; 3 errors (or skipped rules with `--strict`).";
 
 const RENDER_HELP: &str =
-    "elinvar render FILE [--format dot|mermaid|sql] [--dot] [--mermaid] [--sql] [--state K] [--json]
+    "elinvar render FILE [--format dot|mermaid|sql] [--dot] [--mermaid] [--sql] [--state K] [--values SPEC] [--json]
 
 Renders either:
   - a result JSON file from `elinvar check --json` or `elinvar run --json`, as
@@ -261,24 +261,33 @@ Renders either:
     its signatures, `var` relations, `extends` hierarchy, fields, and step predicates.
 
 flags:
-  --format FMT  output format: `dot` (default), `mermaid`, or `sql`
-  --dot         shorthand for `--format dot`
-  --mermaid     shorthand for `--format mermaid`
-  --sql         shorthand for `--format sql` (result JSON only)
-  --state K     for a trace result, render only state K (from 0)
-  --json        print `{ elinvar, format, diagram, ... }` as JSON
+  --format FMT    output format: `dot` (default), `mermaid`, or `sql`
+  --dot           shorthand for `--format dot`
+  --mermaid       shorthand for `--format mermaid`
+  --sql           shorthand for `--format sql` (result JSON only)
+  --state K       for a trace result, render only state K (from 0)
+  --values SPEC   sample column values for `--sql` (`table.col=v1,v2` or `@file`, repeatable)
+  --json          print `{ elinvar, format, diagram, ... }` as JSON
 
 exit status: 0 rendered; 3 errors.";
 
-const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--json]
+const EVAL_HELP: &str = "elinvar eval FILE RESULT EXPR [--state K] [--with FILE] [--tables A,B [--with-referencing]] [--json]
 
-Evaluates EXPR, an expression or a formula in the model of FILE, on the instance
-or trace of RESULT, a file with the JSON of one result of `elinvar check --json`
-or `elinvar run --json` for that model. Relations are matched by name. With a
-trace, --state K picks the state, from 0 (default 0).
+Evaluates EXPR, an expression or a formula in the model of FILE (an Alloy `.als`
+model, a `.sql` schema, or a SQL migrations directory), on the instance or trace
+of RESULT, a file with the JSON of one result of `elinvar check --json` or
+`elinvar run --json` for that model. Relations are matched by name. With a trace,
+--state K picks the state, from 0 (default 0).
 
 An expression prints its tuples, `{A, B}` or `{A -> B}`; a formula prints `true`
 or `false`.
+
+flags:
+  --state K            for a trace result, evaluate at state K (from 0, default 0)
+  --with FILE          append sidecar `.als` promises or `.sql` views/queries (repeatable)
+  --tables A,B         narrow a `.sql` schema to these tables and their FK targets
+  --with-referencing   with `--tables`, also include tables pointing into the slice
+  --json               print the evaluated result as JSON (schema: `elinvar explain schema:eval`)
 
 exit status: 0 evaluated; 3 errors.";
 
@@ -332,9 +341,10 @@ With `schema:<name>` (`schema:result`, `schema:diff`, `schema:import`, `schema:r
 const SERVE_HELP: &str = "elinvar serve --mcp
 
 Serves the Model Context Protocol over stdin and stdout, one JSON-RPC message per
-line. Exposes tools (check, run, tests, accepts, discover, diff, import_sql, render, eval,
-explain), server instructions on initialize, and resources (`skill://elinvar/SKILL.md`
-and `elinvar://schema/<verb>-v1.json`). The server keeps no state between calls.";
+line. Exposes tools (check, run, tests, accepts, discover, audit, diff, import_sql,
+render, eval, explain), server instructions on initialize, and resources
+(`skill://elinvar/SKILL.md` and `elinvar://schema/<verb>-v1.json`). The server
+keeps no state between calls.";
 
 struct Args {
     positional: Vec<String>,
@@ -595,6 +605,9 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.junit && a.sarif {
         return Err("cannot pass both `--junit` and `--sarif`".to_string());
     }
+    if (a.junit || a.sarif) && a.json {
+        return Err("cannot combine `--junit` or `--sarif` with `--json`".to_string());
+    }
     if a.over.brief && !matches!(verb, "check" | "run") {
         return Err(format!(
             "`--brief` is only valid for `check` and `run`, not `{verb}`"
@@ -639,6 +652,12 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
             "`--all` and `--limit` are only valid for `run`, not `{verb}`"
         ));
     }
+    if a.limit.is_some() && !a.all {
+        return Err("`--limit` requires `--all`".to_string());
+    }
+    if verb == "run" && a.format_set && a.format == elinvar::DiagramFormat::Sql && !a.all {
+        return Err("`--sql` on `run` requires `--all`".to_string());
+    }
     if a.format_set {
         let sql_on_other =
             a.format == elinvar::DiagramFormat::Sql && matches!(verb, "tests" | "run");
@@ -673,6 +692,12 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
         return Err(format!(
             "`--from-any` is only valid for `import`, `check`, `run`, and `diff`, not `{verb}`"
         ));
+    }
+    if verb == "import" && (a.from_empty || a.from_any) && !a.temporal {
+        return Err("`--from-empty` and `--from-any` on `import` require `--temporal`".to_string());
+    }
+    if a.with_referencing && a.tables.is_empty() {
+        return Err("`--with-referencing` requires `--tables`".to_string());
     }
     if (!a.tables.is_empty() || a.with_referencing)
         && !matches!(
@@ -1513,7 +1538,7 @@ fn main() -> ExitCode {
                 Err(m) => return usage(&m, help, a.json),
             };
             let out = verbs::eval_with_options(
-                display_path(file),
+                &sql_display_path(file),
                 &combined_text,
                 &value,
                 expr,
@@ -1521,7 +1546,7 @@ fn main() -> ExitCode {
                 extra_als_opt,
                 &a.tables,
                 a.with_referencing,
-                file != "-",
+                file != "-" && !is_sql_input(file),
             );
             print(&out, a.json)
         }

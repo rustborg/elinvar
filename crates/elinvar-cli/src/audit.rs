@@ -1036,6 +1036,15 @@ fn evaluate_dump_on_model(
         }
     }
 
+    // Ensure every ordered signature has at least 1 atom so `<alias>/first` is
+    // non-empty even when the table using it has 0 rows in the dump.
+    for osig in ordered_aliases.keys() {
+        ordered_vals
+            .entry(osig.clone())
+            .or_default()
+            .insert(DumpVal::Int(0));
+    }
+
     // Allocate ordered atoms in natural sorted order (`DumpVal` derives Ord so Ints sort numerically and Strs sort lexicographically!).
     let mut ordered_atom_map: BTreeMap<(String, DumpVal), String> = BTreeMap::new();
     let mut ordered_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1552,7 +1561,11 @@ pub fn audit(
         Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
         _ => imp.model.clone(),
     };
-    let model = match elinvar_als::read(schema_file, &combined) {
+    let model = match elinvar_als::read_with(
+        schema_file,
+        &combined,
+        elinvar_als::ReadOptions::default().default_bitwidth(imp.bitwidth),
+    ) {
         Ok(m) => m,
         Err(errors) => return error_output("audit", errors),
     };

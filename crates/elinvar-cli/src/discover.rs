@@ -394,6 +394,9 @@ pub fn discover(
     opts: &DiscoverOptions,
     on_progress: Option<&dyn Fn(&str)>,
 ) -> Output {
+    let deadline = opts
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
     let imp = match elinvar_als::import_sql_with(
         file,
         sql_text,
@@ -471,9 +474,6 @@ pub fn discover(
         .collect();
 
     let per_cand_conflicts = opts.budget.unwrap_or(DEFAULT_DISCOVER_CONFLICTS);
-    let deadline = opts
-        .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
 
     if let Some(cb) = on_progress {
         cb(&format!(
@@ -558,8 +558,26 @@ pub fn discover(
                         .explain_holds()
                 {
                     core.used
-                } else if deadline.is_some_and(|d| Instant::now() >= d) {
-                    Vec::new()
+                } else if let Some(d) = deadline {
+                    if let Some(rem) = d.checked_duration_since(Instant::now())
+                        && !rem.is_zero()
+                    {
+                        let fb_budget =
+                            Budget::conflicts(per_cand_conflicts.min(EXPLAIN_CAP_CONFLICTS))
+                                .with_time(rem.min(Duration::from_secs(3)));
+                        model
+                            .command(spec)
+                            .scope(explain_scope)
+                            .steps(2)
+                            .budget(fb_budget)
+                            .explain_holds()
+                            .ok()
+                            .flatten()
+                            .map(|core| core.used)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     model
                         .command(spec)

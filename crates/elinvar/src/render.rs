@@ -272,7 +272,15 @@ fn render_states_with_notes(
 fn is_sql_helper_sig(name: &str) -> bool {
     matches!(
         name,
-        "Int" | "seq/Int" | "SqlBool" | "SqlTrue" | "SqlFalse" | "first" | "next" | "SqlDateFn"
+        "Int"
+            | "seq/Int"
+            | "SqlBool"
+            | "SqlTrue"
+            | "SqlFalse"
+            | "first"
+            | "next"
+            | "SqlDateFn"
+            | "SqlOrdFn"
     ) || name.starts_with('$')
         || name.ends_with("/first")
         || name.ends_with("/next")
@@ -304,6 +312,9 @@ struct SqlMeta {
     /// Atom -> SQL literal hint decoded from W26 `_chk_*_s_*` subset sigs
     /// (lower priority than explicit `--values` / `sample_values`, B70).
     chk_sample_lits: BTreeMap<String, String>,
+    /// Atom -> fallback SQL literal for ordered (`first`/`next`) sigs
+    /// (lower priority than explicit `--values` and `_chk_*_s_*` hints, B70).
+    ord_rank_lits: BTreeMap<String, String>,
     /// Table -> ordered column names (Alloy relation names, plus clean SQL column names).
     table_cols: BTreeMap<String, Vec<(String, String)>>,
     /// Foreign-key edges: `child_table -> BTreeSet<parent_table>`.
@@ -480,6 +491,9 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
     }
 
     // Ordered signatures via `first` / `next` (or `alias/first`, `alias/next`).
+    // Stored in `ord_rank_lits` so explicit `--values` and `_chk_*_s_*` hints
+    // take precedence over bare integer ranks (B70).
+    let mut ord_rank_lits: BTreeMap<String, String> = BTreeMap::new();
     for (uname, atoms) in &unary_sets {
         if uname == "first" || uname.ends_with("/first") {
             let next_name = if let Some(prefix) = uname.strip_suffix("/first") {
@@ -495,9 +509,11 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
                 let mut rank = 1usize;
                 let mut seen = BTreeSet::new();
                 while seen.insert(cur) {
-                    special_lits
-                        .entry(cur.to_string())
-                        .or_insert_with(|| rank.to_string());
+                    if !special_lits.contains_key(cur) {
+                        ord_rank_lits
+                            .entry(cur.to_string())
+                            .or_insert_with(|| rank.to_string());
+                    }
                     rank += 1;
                     match next_map.get(cur) {
                         Some(&nxt) => cur = nxt,
@@ -617,6 +633,7 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         atom_table,
         special_lits,
         chk_sample_lits,
+        ord_rank_lits,
         table_cols,
         fk_deps,
         fallback_ids,
@@ -701,28 +718,33 @@ fn format_sql_val(
         return raw.to_string();
     }
     if let Some(target_table) = meta.atom_table.get(raw) {
-        // Resolve FK row atom to the referenced row's `id` value if present.
+        // Resolve FK row atom to the referenced row's PK (`id`, or first present
+        // column on tables with non-`id` / `WITHOUT ROWID` PKs).
         for src in [Some(rows), prev_rows].into_iter().flatten() {
-            if let Some(id_raw) = src
-                .get(target_table)
-                .and_then(|m| m.get(raw))
-                .and_then(|cols| cols.get("id"))
-            {
-                if id_raw.parse::<i64>().is_ok() {
-                    return id_raw.clone();
+            if let Some(tcols) = src.get(target_table).and_then(|m| m.get(raw)) {
+                let pk_pair = tcols.get("id").map(|v| ("id", v)).or_else(|| {
+                    meta.table_cols.get(target_table).and_then(|defs| {
+                        defs.iter()
+                            .find_map(|(_, cn)| tcols.get(cn).map(|v| (cn.as_str(), v)))
+                    })
+                });
+                if let Some((pk_col, id_raw)) = pk_pair {
+                    if id_raw.parse::<i64>().is_ok() {
+                        return id_raw.clone();
+                    }
+                    if let Some(lit) = meta.special_lits.get(id_raw) {
+                        return lit.clone();
+                    }
+                    return format_sql_val(
+                        meta,
+                        rows,
+                        prev_rows,
+                        target_table,
+                        pk_col,
+                        id_raw,
+                        sample_values,
+                    );
                 }
-                if let Some(lit) = meta.special_lits.get(id_raw) {
-                    return lit.clone();
-                }
-                return format_sql_val(
-                    meta,
-                    rows,
-                    prev_rows,
-                    target_table,
-                    "id",
-                    id_raw,
-                    sample_values,
-                );
             }
         }
         if let Some(&fid) = meta.fallback_ids.get(raw) {
@@ -743,6 +765,9 @@ fn format_sql_val(
         return sql_quote_str(&samples[idx % samples.len()]);
     }
     if let Some(lit) = meta.chk_sample_lits.get(raw) {
+        return lit.clone();
+    }
+    if let Some(lit) = meta.ord_rank_lits.get(raw) {
         return lit.clone();
     }
     sql_quote_str(raw)

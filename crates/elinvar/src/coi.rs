@@ -114,6 +114,7 @@ pub(crate) fn partition_coi(
     struct ArmInfo {
         written: BTreeSet<usize>,
         read: BTreeSet<usize>,
+        framed: BTreeSet<usize>,
         uses_int: bool,
         is_stutter: bool,
     }
@@ -125,10 +126,11 @@ pub(crate) fn partition_coi(
                 .iter()
                 .map(|arm| {
                     let is_stutter = is_pure_stutter_arm(arm, &all_rels);
-                    let (written, read, uses_int) = arm_written_and_read(arm, &all_rels);
+                    let (written, read, framed, uses_int) = arm_written_and_read(arm, &all_rels);
                     ArmInfo {
                         written,
                         read,
+                        framed,
                         uses_int,
                         is_stutter,
                     }
@@ -182,7 +184,15 @@ pub(crate) fn partition_coi(
                 }
                 FactItem::Transition(_) => {
                     for info in &trans_info[t_idx] {
-                        if info.written.iter().any(|r| coi_var_rels.contains(r)) {
+                        // A non-stutter arm affects `coi_var_rels` if it writes any
+                        // COI relation OR leaves any changing COI relation unframed
+                        // (omitting `R' = R` in Alloy/TLA+ allows arbitrary havoc on `R'`).
+                        let affects_coi = info.written.iter().any(|r| coi_var_rels.contains(r))
+                            || (!info.is_stutter
+                                && coi_var_rels.iter().any(|&r| {
+                                    all_rels[r].is_changing() && !info.framed.contains(&r)
+                                }));
+                        if affects_coi {
                             for &r in info.written.iter().chain(info.read.iter()) {
                                 coi_all_rels.insert(r);
                                 if !fixed_const_rels.contains(&r) {
@@ -290,7 +300,11 @@ pub(crate) fn partition_coi(
                         dropped_uses_int |= drop_stutter_int;
                         coi_arms.push(c_arm);
                         drop_stutter.push(d_arm);
-                    } else if info.written.iter().any(|r| coi_var_rels.contains(r)) {
+                    } else if info.written.iter().any(|r| coi_var_rels.contains(r))
+                        || coi_var_rels
+                            .iter()
+                            .any(|&r| all_rels[r].is_changing() && !info.framed.contains(&r))
+                    {
                         let c_arm = strip_frames_outside(arm, &all_rels, &coi_var_rels);
                         let mut dummy = false;
                         collect_formula_rels(
@@ -573,7 +587,7 @@ impl CoiPartition {
                 &self.coi_var_rels,
             ));
         }
-        let (written, _, _) = arm_written_and_read(arm, &self.all_rels);
+        let (written, _, _, _) = arm_written_and_read(arm, &self.all_rels);
         if written.iter().any(|r| self.coi_var_rels.contains(r)) {
             Some(strip_frames_outside(
                 arm,
@@ -772,8 +786,10 @@ where
                 else {
                     return Ok(None);
                 };
-                // Law 13: referee the merged counterexample against the FULL model.
-                if evaluate_trace(&full_trace, &ref_formula) == Ok(true) {
+                // Law 13: referee the merged counterexample against the FULL model and bounds.
+                if full_trace.within(full_bounds)
+                    && evaluate_trace(&full_trace, &ref_formula) == Ok(true)
+                {
                     reduced.instance = None;
                     reduced.trace = Some(full_trace);
                     Ok(Some(reduced))
@@ -789,7 +805,8 @@ where
                 else {
                     return Ok(None);
                 };
-                if evaluate(&full_inst, &ref_formula) == Ok(true) {
+                if full_bounds.admits(&full_inst) && evaluate(&full_inst, &ref_formula) == Ok(true)
+                {
                     reduced.instance = Some(full_inst);
                     reduced.trace = None;
                     Ok(Some(reduced))
@@ -845,7 +862,14 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                 let mut map = Vec::with_capacity(decls.len());
                 for (d, v) in decls.iter().zip(vars.iter()) {
                     let ve = Expr::variable(v);
-                    guards.push(ve.is_in(&d.expr));
+                    // Substitute earlier comprehension variables into dependent decls (`{x: A, y: x.r | ...}`).
+                    let dom = if map.is_empty() {
+                        d.expr.clone()
+                    } else {
+                        let mut em = BTreeMap::new();
+                        crate::skolem::substitute_expr(&d.expr, &map, &mut em)
+                    };
+                    guards.push(ve.is_in(&dom));
                     map.push((d.var.clone(), ve));
                 }
                 let mut memo = BTreeMap::new();
@@ -898,15 +922,23 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                     .collect();
                 let mut map = Vec::with_capacity(decls.len());
                 let mut fresh_decls = Vec::with_capacity(decls.len());
+                let mut sub_one_vars: Vec<Variable> = Vec::with_capacity(decls.len());
                 for (d, fv) in decls.iter().zip(fresh_vars.iter()) {
+                    let dom = if map.is_empty() {
+                        d.expr.clone()
+                    } else {
+                        let mut em = BTreeMap::new();
+                        crate::skolem::substitute_expr(&d.expr, &map, &mut em)
+                    };
                     map.push((d.var.clone(), Expr::variable(fv)));
-                    fresh_decls.push(Decl::new(fv, &d.expr));
+                    fresh_decls.push(Decl::new(fv, &dom));
+                    sub_one_vars.push(fv.clone());
                 }
                 let mut memo = BTreeMap::new();
                 let lhs_body = crate::skolem::substitute_formula(body, &map, &mut memo);
                 let rhs_mem = tuple_in_expr(&fresh_vars, rhs);
                 let imp = Formula::all(fresh_decls, &lhs_body.implies(&rhs_mem));
-                decompose_inner(&imp, out);
+                decompose_inner(&imp, &sub_one_vars, out);
             }
             _ => out.push(lhs.is_in(rhs)),
         }
@@ -925,19 +957,24 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
         }
     }
 
-    fn unfold_membership(f: &Formula) -> Formula {
+    fn unfold_membership(f: &Formula, one_vars: &[Variable]) -> Formula {
         if let FormulaKind::Subset(lhs, rhs) = f.kind()
             && has_comprehension(rhs)
         {
             let mut vars = Vec::new();
-            if extract_var_tuple(lhs, &mut vars) && !vars.is_empty() {
+            // Only distribute `v in (A + B)` / `v in (A - B)` when every
+            // variable is bound with `DeclMult::One` (a singleton atom).
+            if extract_var_tuple(lhs, &mut vars)
+                && !vars.is_empty()
+                && vars.iter().all(|v| one_vars.contains(v))
+            {
                 return tuple_in_expr(&vars, rhs);
             }
         }
         f.clone()
     }
 
-    fn decompose_inner(f: &Formula, out: &mut Vec<Formula>) {
+    fn decompose_inner(f: &Formula, one_vars: &[Variable], out: &mut Vec<Formula>) {
         if out.len() >= MAX_OBLIGATIONS {
             out.push(f.clone());
             return;
@@ -945,14 +982,14 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
         match f.kind() {
             FormulaKind::And(parts) => {
                 for p in parts {
-                    decompose_inner(p, out);
+                    decompose_inner(p, one_vars, out);
                 }
             }
             FormulaKind::Iff(a, b) => {
-                let ua = unfold_membership(a);
-                let ub = unfold_membership(b);
-                decompose_inner(&ua.implies(&ub), out);
-                decompose_inner(&ub.implies(&ua), out);
+                let ua = unfold_membership(a, one_vars);
+                let ub = unfold_membership(b, one_vars);
+                decompose_inner(&ua.implies(&ub), one_vars, out);
+                decompose_inner(&ub.implies(&ua), one_vars, out);
             }
             FormulaKind::Equal(a, b) if has_comprehension(a) || has_comprehension(b) => {
                 unfold_subset(a, b, out);
@@ -962,13 +999,13 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                 unfold_subset(a, b, out);
             }
             FormulaKind::Implies(a, b) => {
-                let ua = unfold_membership(a);
-                let ub = unfold_membership(b);
+                let ua = unfold_membership(a, one_vars);
+                let ub = unfold_membership(b, one_vars);
                 let mut lhs_arms = Vec::new();
                 split_or(&ua, &mut lhs_arms);
                 if lhs_arms.len() > 1 && out.len() + lhs_arms.len() <= MAX_OBLIGATIONS {
                     for arm in lhs_arms {
-                        decompose_inner(&arm.implies(&ub), out);
+                        decompose_inner(&arm.implies(&ub), one_vars, out);
                     }
                 } else if let FormulaKind::Quantified(Quantifier::Some, decls, body) = ua.kind() {
                     let mut body_arms = Vec::new();
@@ -976,7 +1013,7 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                     if body_arms.len() > 1 && out.len() + body_arms.len() <= MAX_OBLIGATIONS {
                         for arm in body_arms {
                             let lifted = Formula::some(decls.clone(), &arm);
-                            decompose_inner(&lifted.implies(&ub), out);
+                            decompose_inner(&lifted.implies(&ub), one_vars, out);
                         }
                     } else {
                         out.push(ua.implies(&ub));
@@ -986,8 +1023,15 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                 }
             }
             FormulaKind::Quantified(Quantifier::All, decls, body) => {
+                let mut next_one: Vec<Variable> = one_vars.to_vec();
+                for d in decls {
+                    next_one.retain(|v| v != &d.var);
+                    if d.mult == DeclMult::One {
+                        next_one.push(d.var.clone());
+                    }
+                }
                 let mut sub = Vec::new();
-                decompose_inner(body, &mut sub);
+                decompose_inner(body, &next_one, &mut sub);
                 if sub.len() > 1 && out.len() + sub.len() <= MAX_OBLIGATIONS {
                     for s in sub {
                         out.push(Formula::all(decls.clone(), &s));
@@ -1001,7 +1045,7 @@ pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
     }
 
     let mut out = Vec::new();
-    decompose_inner(f, &mut out);
+    decompose_inner(f, &[], &mut out);
     if out.is_empty() { vec![f.clone()] } else { out }
 }
 
@@ -1223,6 +1267,9 @@ fn fill_sql_date_fn_rel(
     int_vals: &BTreeMap<u64, i64>,
 ) -> Option<TupleSet> {
     let u = bounds.universe();
+    if bounds.lower(rel).is_some_and(|lo| !lo.is_empty()) {
+        return None;
+    }
     let up = bounds.upper(rel)?;
     let arity = rel.arity();
     if (arity != 3 && arity != 4) || n == 0 {
@@ -1973,9 +2020,12 @@ where
         || full_facts.is_temporal()
         || assertion.is_temporal();
 
-    // Helper: checks whether a 1-state instance `inst` satisfies `formula`
-    // (using `evaluate_trace` on the 1-state stuttering trace when temporal).
+    // Helper: checks whether a 1-state instance `inst` satisfies `full_bounds`
+    // and `formula` (Law 13 refereeing).
     let check_full_inst = |inst: &Instance, formula: &Formula| -> bool {
+        if !full_bounds.admits(inst) {
+            return false;
+        }
         if full_is_temporal {
             evaluate_trace(&Trace::of_instance(inst), formula) == Ok(true)
         } else {
@@ -2815,14 +2865,16 @@ fn is_pure_stutter_arm(arm: &Formula, all_rels: &[Relation]) -> bool {
     frame_relations_of(arm, all_rels).is_some()
 }
 
-/// Computes `(written, read, uses_int)` for a transition arm, ignoring pure
-/// frame conjuncts (`same_U` / `U' = U`).
+/// Computes `(written, read, framed, uses_int)` for a transition arm, collecting
+/// top-level framed relations (`same_U` / `U' = U`) separately from non-frame
+/// written and read relations.
 fn arm_written_and_read(
     arm: &Formula,
     all_rels: &[Relation],
-) -> (BTreeSet<usize>, BTreeSet<usize>, bool) {
+) -> (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>, bool) {
     let mut written = BTreeSet::new();
     let mut read = BTreeSet::new();
+    let mut framed = BTreeSet::new();
     let mut uses_int = false;
     let mut dummy_univ = false;
 
@@ -2831,23 +2883,25 @@ fn arm_written_and_read(
         all_rels: &[Relation],
         written: &mut BTreeSet<usize>,
         read: &mut BTreeSet<usize>,
+        framed: &mut BTreeSet<usize>,
         uses_int: &mut bool,
         dummy_univ: &mut bool,
     ) {
-        if frame_relations_of(f, all_rels).is_some() {
+        if let Some(frels) = frame_relations_of(f, all_rels) {
+            framed.extend(frels);
             return;
         }
         match f.kind() {
             FormulaKind::And(fs) => {
                 for sub in fs {
-                    visit_arm(sub, all_rels, written, read, uses_int, dummy_univ);
+                    visit_arm(sub, all_rels, written, read, framed, uses_int, dummy_univ);
                 }
             }
             FormulaKind::Quantified(Quantifier::Some, decls, body) => {
                 for d in decls {
                     collect_expr_rels(&d.expr, all_rels, read, dummy_univ, uses_int);
                 }
-                visit_arm(body, all_rels, written, read, uses_int, dummy_univ);
+                visit_arm(body, all_rels, written, read, framed, uses_int, dummy_univ);
             }
             _ => {
                 collect_formula_rels(f, all_rels, read, dummy_univ, uses_int);
@@ -2861,10 +2915,11 @@ fn arm_written_and_read(
         all_rels,
         &mut written,
         &mut read,
+        &mut framed,
         &mut uses_int,
         &mut dummy_univ,
     );
-    (written, read, uses_int)
+    (written, read, framed, uses_int)
 }
 
 /// Strips pure frame conjuncts whose framed relations are completely outside

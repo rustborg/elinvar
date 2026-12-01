@@ -5,7 +5,7 @@ the same commit as any change of focus. The reasons and the full record are in
 [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); the plan by phase is in
 [section 11](docs/DESIGN.md#11-roadmap).
 
-Updated 2026-11-30.
+Updated 2026-12-01.
 
 ## Now
 
@@ -30,6 +30,33 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-12-01: deep 4-subsystem audit fixes across engine, SQL import/diff, SQL runtime/fuzz, and CLI:
+  - Core engine (`elinvar`): fixed COI arm framing soundness (refuse dropping unframed non-stutter
+    arms), restricted `unfold_membership` to singleton `One` variables and substituted dependent
+    comprehension decls, enforced Law 13 `full_bounds.admits` checks in COI/relaxed witness
+    extension, separated assertion premises from model init and added deadlocking-state checks in
+    `try_inductive`, guarded `explain_core_budgeted` and `tests_gen` probe timeouts cleanly
+    (Law 14), and fixed `render --format sql` helper filtering (`SqlOrdFn`), `--values` precedence
+    over ordered-rank fallbacks, and non-`id` PK resolution.
+  - SQL import and diff (`elinvar-als`): restricted view `LIMIT 1` to constant-literal projections,
+    primed `AFTER` trigger `WHEN` subqueries to observe post-state, guarded `ScalarSubquery`
+    `ORDER BY ... LIMIT 1` against `NULL`, scanned `ifnull` fallbacks in peer schema scanning,
+    demoted one-sided `CHECK (col IN (...))` to open domains in `import_sql_with_peer` so `diff`
+    never claims false `equivalent`, and fixed composite FK `ON DELETE SET NULL` and mixed
+    `CASCADE` + `SET NULL` actions.
+  - SQL runtime, `accepts`, `audit`, `dates`, `fuzz`, `discover` (`elinvar-cli`): passed
+    `imp.bitwidth` in `accepts`, `audit`, and `fuzz`; rejected `INSERT OR IGNORE`/`OR REPLACE`
+    explicitly; fixed `SqlIntRegion` + `BEFORE UPDATE` stutter bypass; upgraded `WHERE` parsing
+    to support `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, and SQL 3VL; guarded
+    empty ordered-sig tables in `audit`; raised date shift cap and handled `0` / negative shifts
+    in `dates`; fixed temporal template synthesis in `fuzz`; and
+    started `discover` deadline at function entry.
+  - CLI, docs, and error codes (`elinvar-cli`, `xtask`, `SKILL.md`): fixed `eval` on SQL
+    migration directories, rejected silent flag drops (`--with-referencing` without `--tables`,
+    `import --from-empty`/`--from-any` without `--temporal`, `ci --junit`/`--sarif` with
+    `--json`, `run --limit`/`--sql` without `--all`), registered `audit.parse` and `ci.manifest`
+    in `CLI_CODES` and `docs/CODES.md`, dynamically listed schemas in `explain`, and synced
+    `RENDER_HELP`, `EVAL_HELP`, `SERVE_HELP`, and `SKILL.md`.
 - 2026-11-30: closed every fifteenth-pass item in `ISSUES.md` (`B62`, `B64`-`B72`):
   - `B64`: exported unconditional `BEFORE UPDATE` triggers alongside `BEFORE UPDATE OF`
     so `accepts` refuses no-op `UPDATE` statements just as SQLite does.

@@ -27,7 +27,7 @@ reading them one at a time does not find.
    unread rule, or `--tables a,b` with optional `--with-referencing` and `--only-ruled`
    to narrow large schemas. Keep promises and queries in sidecar files and pass them
    with `--with promises.als --with queries.sql` on `check`, `run`, `tests`, `accepts`,
-   `diff`, `fuzz`, `discover`, and `audit` without editing generated models.
+   `diff`, `fuzz`, `discover`, `audit`, and `eval` without editing generated models.
 2. `elinvar check model.als --json` (or `elinvar check schema.sql --with promises.als`,
    or `-` to read from stdin). One call per check; nothing is kept between calls.
    Useful flags: `--explain` (minimal unsat core of facts and step guards, cheap-first
@@ -77,7 +77,8 @@ reading them one at a time does not find.
      never reached.
 
 Ask questions about a counterexample without solving again:
-`elinvar eval model.als result.json 'Item.shared' --state 2`.
+`elinvar eval model.als result.json 'Item.shared' --state 2` (also works on `.sql`
+schemas and migration directories with `--with` and `--tables`).
 
 ## Verdicts
 

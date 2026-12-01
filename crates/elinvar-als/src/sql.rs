@@ -3744,11 +3744,15 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Allow `LIMIT 1` on existence queries (`SELECT 1 ... LIMIT 1`) since set
-        // semantics (`{1}` iff any matching row exists) are identical.
+        // Allow `LIMIT 1` only on constant existence queries (`SELECT 1 ... LIMIT 1`)
+        // since set semantics (`{1}` iff any matching row exists) are identical.
         if self.eat_kw("LIMIT") {
+            let is_const_proj = matches!(
+                &proj,
+                SqlViewProj::Exprs(es) if es.len() == 1 && matches!(es[0].0, SqlExpr::Lit(_))
+            );
             match self.parse_lit() {
-                Some(SqlLit::Num(1)) => {}
+                Some(SqlLit::Num(1)) if is_const_proj => {}
                 _ => return None,
             }
         }
@@ -5164,6 +5168,9 @@ struct EmitCtx<'a> {
     params: BTreeMap<String, (String, ParamKind)>,
     /// Whether `EXISTS (SELECT ...)` subqueries are allowed (triggers only).
     allow_exists: bool,
+    /// True inside `AFTER` triggers so `EXISTS`/`SELECT` subqueries read post-state
+    /// tables (`T'`) and post-state columns (`(q.c)'`).
+    subquery_primed: bool,
     /// Counter for unique subquery variable names `q1`, `q2`, ...
     sub_counter: usize,
     /// Collected integer literals for bitwidth calculation.
@@ -5206,6 +5213,7 @@ impl<'a> EmitCtx<'a> {
             derived_cols: BTreeMap::new(),
             params: BTreeMap::new(),
             allow_exists: false,
+            subquery_primed: false,
             sub_counter: 0,
             int_lits: Vec::new(),
             text_check_sigs,
@@ -6045,7 +6053,7 @@ impl<'a> EmitCtx<'a> {
                     let bind = RowBinding {
                         table_idx: sub_ti,
                         row_var: Some(qvar.clone()),
-                        primed: false,
+                        primed: self.subquery_primed,
                     };
                     if first_bind.is_none() {
                         first_bind = Some(bind.clone());
@@ -6056,7 +6064,11 @@ impl<'a> EmitCtx<'a> {
                     if let Some(a) = &item.alias {
                         sub_quals.insert(a.to_ascii_lowercase(), bind.clone());
                     }
-                    decls.push(format!("{qvar}: {}", sub_t.alloy_name));
+                    if self.subquery_primed {
+                        decls.push(format!("{qvar}: {}'", sub_t.alloy_name));
+                    } else {
+                        decls.push(format!("{qvar}: {}", sub_t.alloy_name));
+                    }
                 }
                 SqlFromSource::Subquery { select, cols } => {
                     let (inner_decls, inner_cond, inner_ctx) = self.build_select_scope(select)?;
@@ -6147,6 +6159,7 @@ impl<'a> EmitCtx<'a> {
             derived_cols: sub_derived,
             params: self.params.clone(),
             allow_exists: true,
+            subquery_primed: self.subquery_primed,
             sub_counter: self.sub_counter,
             int_lits: Vec::new(),
             text_check_sigs: self.text_check_sigs,
@@ -6284,8 +6297,10 @@ impl<'a> EmitCtx<'a> {
                         );
                     };
                     let cr1 = sub1.resolve_col(ord_q, ord_name)?;
+                    let nn1 = cr1.binding.col_nonnull(self.tables, cr1.col_idx);
                     let acc1 = cr1.binding.col_access(self.tables, cr1.col_idx);
                     let (eff1, kind1) = sub1.effective_col_expr(&cr1, &acc1);
+                    match1 = match1.and(nn1);
 
                     // Build a second independent copy of the SELECT scope for comparison.
                     self.sub_counter = sub1.sub_counter;
@@ -8017,12 +8032,34 @@ fn scan_schema_into(
         }
     }
     for idx in indexes {
-        if let Some(&ti) = scanner.table_by_lower.get(&idx.table.to_ascii_lowercase())
-            && let Some(filter) = &idx.filter
-        {
-            let mut quals = BTreeMap::new();
-            quals.insert(idx.table.to_ascii_lowercase(), ti);
-            scanner.scan_expr(filter, Some(ti), &quals);
+        if let Some(&ti) = scanner.table_by_lower.get(&idx.table.to_ascii_lowercase()) {
+            if let Some(filter) = &idx.filter {
+                let mut quals = BTreeMap::new();
+                quals.insert(idx.table.to_ascii_lowercase(), ti);
+                scanner.scan_expr(filter, Some(ti), &quals);
+            }
+            for (col_name, lit) in &idx.ifnull_fallbacks {
+                if let Some(&ci) = scanner.col_maps[ti].get(&col_name.to_ascii_lowercase()) {
+                    match lit {
+                        SqlLit::Str(s) => {
+                            scanner
+                                .str_lits
+                                .entry((ti, ci))
+                                .or_default()
+                                .insert(s.clone());
+                        }
+                        SqlLit::Num(n) => {
+                            scanner.has_int_lit.insert((ti, ci));
+                            scanner
+                                .int_lits_on_col
+                                .entry((ti, ci))
+                                .or_default()
+                                .insert(*n);
+                        }
+                        SqlLit::Bool(_) | SqlLit::Null => {}
+                    }
+                }
+            }
         }
     }
     for tr in triggers {
@@ -9277,9 +9314,14 @@ fn import_sql_with_peer(
                     &mut peer_schema.triggers,
                     &mut peer_schema.views,
                 );
-                // B68: merge peer `CHECK (col IN (...))` enum values into `enum_vals`
-                // (sorted deterministically) so `diff` gives both schemas the same
-                // enum signature while each side's own `CHECK` fact restricts its set.
+                // B68: align closed `CHECK (col IN (...))` enums across `diff` pairs.
+                // - When BOTH schemas have a closed `IN (...)` on `(ti, ci)`, take the
+                //   sorted union enum (each side's own `CHECK` fact restricts its set).
+                // - When ONLY ONE schema has `CHECK (col IN (...))` and the other is
+                //   unconstrained `TEXT`, demote BOTH sides to an open `Domain` with
+                //   `str_lits` so the unconstrained side is never falsely closed to
+                //   the enum (which would report false `equivalent`).
+                let mut peer_enum_vals: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
                 for pt in &peer_schema.tables {
                     let Some(&ti) = table_by_lower.get(&pt.name.to_ascii_lowercase()) else {
                         continue;
@@ -9296,7 +9338,7 @@ fn import_sql_with_peer(
                             && !single_fks.contains_key(&(ti, ci))
                             && list.iter().all(|l| matches!(l, SqlLit::Str(_)))
                         {
-                            let entry = enum_vals.entry((ti, ci)).or_default();
+                            let entry = peer_enum_vals.entry((ti, ci)).or_default();
                             for l in list {
                                 if let SqlLit::Str(s) = l
                                     && !entry.contains(s)
@@ -9307,9 +9349,39 @@ fn import_sql_with_peer(
                         }
                     }
                 }
-                for vals in enum_vals.values_mut() {
-                    vals.sort();
-                    vals.dedup();
+                let all_enum_keys: BTreeSet<(usize, usize)> = enum_vals
+                    .keys()
+                    .chain(peer_enum_vals.keys())
+                    .copied()
+                    .collect();
+                for key in all_enum_keys {
+                    match (enum_vals.contains_key(&key), peer_enum_vals.get(&key)) {
+                        (true, Some(pvals)) => {
+                            let entry = enum_vals.entry(key).or_default();
+                            for s in pvals {
+                                if !entry.contains(s) {
+                                    entry.push(s.clone());
+                                }
+                            }
+                            entry.sort();
+                            entry.dedup();
+                        }
+                        (true, None) => {
+                            if let Some(own) = enum_vals.remove(&key) {
+                                let lits = scanner.str_lits.entry(key).or_default();
+                                for s in own {
+                                    lits.insert(s);
+                                }
+                            }
+                        }
+                        (false, Some(pvals)) => {
+                            let lits = scanner.str_lits.entry(key).or_default();
+                            for s in pvals {
+                                lits.insert(s.clone());
+                            }
+                        }
+                        (false, None) => {}
+                    }
                 }
                 scan_schema_into(
                     &mut scanner,
@@ -11640,6 +11712,7 @@ fn emit_view_query(
                 derived_cols: BTreeMap::new(),
                 params: params.clone(),
                 allow_exists: true,
+                subquery_primed: false,
                 sub_counter: 0,
                 int_lits: Vec::new(),
                 text_check_sigs,
@@ -12601,6 +12674,7 @@ fn frame_other_rows(t: &ResolvedTable, excluded: &str) -> Option<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trigger_ctx<'a>(
     tables: &'a [ResolvedTable],
     table_by_lower: &'a BTreeMap<String, usize>,
@@ -12609,6 +12683,7 @@ fn trigger_ctx<'a>(
     ti: usize,
     has_old: bool,
     has_new: bool,
+    subquery_primed: bool,
 ) -> EmitCtx<'a> {
     let mut quals = BTreeMap::new();
     if has_old {
@@ -12646,6 +12721,7 @@ fn trigger_ctx<'a>(
         derived_cols: BTreeMap::new(),
         params: BTreeMap::new(),
         allow_exists: true,
+        subquery_primed,
         sub_counter: 0,
         int_lits: Vec::new(),
         text_check_sigs,
@@ -12692,6 +12768,7 @@ fn emit_trigger_fire_cond(
             ti,
             has_old,
             has_new,
+            tr.timing == TriggerTiming::After,
         );
         ctx.date_ord_gid = date_fn.date_ord_gid;
         let tv = ctx.emit_tv(when)?;
@@ -12934,7 +13011,7 @@ fn emit_temporal_steps(
                     // Foreign-key delete effects on tables referencing `ti`.
                     for (si, s) in tables.iter().enumerate() {
                         let mut cascade_preds: Vec<String> = Vec::new();
-                        let mut set_null_cols: Vec<usize> = Vec::new();
+                        let mut set_null_preds: BTreeMap<usize, Vec<String>> = BTreeMap::new();
                         for (sci, scol) in s.columns.iter().enumerate() {
                             if let ResolvedKind::Ref { target_table, .. } = scol.kind
                                 && target_table == ti
@@ -12960,7 +13037,10 @@ fn emit_temporal_steps(
                                         cascade_preds.push(format!("x.{} = r", scol.alloy_name));
                                     }
                                     FkDeleteAction::SetNull if si != ti => {
-                                        set_null_cols.push(sci);
+                                        set_null_preds
+                                            .entry(sci)
+                                            .or_default()
+                                            .push(format!("x.{} = r", scol.alloy_name));
                                     }
                                     _ => {
                                         // Self-referencing CASCADE/SET NULL falls back to table invariant.
@@ -12998,15 +13078,43 @@ fn emit_temporal_steps(
                                 }
                                 FkDeleteAction::SetNull if si != ti => {
                                     for &sc in &cfk.cols {
-                                        if !set_null_cols.contains(&sc) {
-                                            set_null_cols.push(sc);
-                                        }
+                                        set_null_preds
+                                            .entry(sc)
+                                            .or_default()
+                                            .push(format!("({mexpr})"));
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        if !cascade_preds.is_empty() {
+                        if !cascade_preds.is_empty() && !set_null_preds.is_empty() {
+                            modified_tables.insert(si);
+                            let del_set = format!(
+                                "{{ x: {} | {} }}",
+                                s.alloy_name,
+                                cascade_preds.join(" or ")
+                            );
+                            lines.push(format!("{}' = {} - {del_set}", s.alloy_name, s.alloy_name));
+                            lines.push(format!(
+                                "{}' = {} + {del_set}",
+                                s.retired_sig_name, s.retired_sig_name
+                            ));
+                            let live_dom = format!("({} - {del_set})", s.alloy_name);
+                            let keep_dom = format!("({} - {del_set})", s.row_sig_name);
+                            for (sci, scol) in s.columns.iter().enumerate() {
+                                let cname = &scol.alloy_name;
+                                if let Some(preds) = set_null_preds.get(&sci) {
+                                    let m = preds.join(" or ");
+                                    lines.push(format!(
+                                        "all x: {keep_dom} | ((x in {live_dom} and ({m})) implies no (x.{cname})') and ((x not in {live_dom} or not ({m})) implies (x.{cname})' = x.{cname})"
+                                    ));
+                                } else {
+                                    lines.push(format!(
+                                        "all x: {keep_dom} | (x.{cname})' = x.{cname}"
+                                    ));
+                                }
+                            }
+                        } else if !cascade_preds.is_empty() {
                             modified_tables.insert(si);
                             let del_set = format!(
                                 "{{ x: {} | {} }}",
@@ -13021,15 +13129,16 @@ fn emit_temporal_steps(
                             if let Some(f) = frame_other_rows(s, &del_set) {
                                 lines.push(f);
                             }
-                        } else if !set_null_cols.is_empty() {
+                        } else if !set_null_preds.is_empty() {
                             modified_tables.insert(si);
                             lines.push(format!("{}' = {}", s.alloy_name, s.alloy_name));
                             lines.push(format!("{}' = {}", s.retired_sig_name, s.retired_sig_name));
                             for (sci, scol) in s.columns.iter().enumerate() {
                                 let cname = &scol.alloy_name;
-                                if set_null_cols.contains(&sci) {
+                                if let Some(preds) = set_null_preds.get(&sci) {
+                                    let m = preds.join(" or ");
                                     lines.push(format!(
-                                        "all x: {} | ((x in {} and x.{cname} = r) implies no (x.{cname})') and ((x not in {} or x.{cname} != r) implies (x.{cname})' = x.{cname})",
+                                        "all x: {} | ((x in {} and ({m})) implies no (x.{cname})') and ((x not in {} or not ({m})) implies (x.{cname})' = x.{cname})",
                                         s.row_sig_name, s.alloy_name, s.alloy_name
                                     ));
                                 } else {
@@ -13212,6 +13321,7 @@ fn emit_temporal_steps(
                                 ti,
                                 has_old,
                                 has_new,
+                                tr.timing == TriggerTiming::After,
                             );
                             let mut assigns = Vec::new();
                             let mut assigned_set = BTreeSet::new();

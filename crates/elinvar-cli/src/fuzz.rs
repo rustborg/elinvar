@@ -643,7 +643,13 @@ fn solve_row_templates(
             let all_enum_covered = primary_enum.as_ref().is_some_and(|(_, atoms)| {
                 atoms.iter().take(16).all(|a| covered_enum_vals.contains(a))
             });
-            if use_temporal
+            // Skip the temporal pass when the slice uses `SqlDateFn` (expensive
+            // 4-ary shift tables, B54) or when `use_temporal = false` already
+            // covered all roles and there are no insert triggers.
+            if use_temporal && imp_t.date_format.is_some() {
+                break;
+            }
+            if !use_temporal
                 && !found_templates.is_empty()
                 && (primary_enum.is_none() || all_enum_covered)
             {
@@ -2730,6 +2736,9 @@ fn synthesize_aimed_scripts(
     deadline: Option<Instant>,
 ) -> Vec<Vec<String>> {
     let aimed_limit = (opts.scripts / 3).min(24);
+    // Schemas with `SqlDateFn` date shifts have expensive 4-ary shift tables and
+    // abstract ordered date atoms that `render_trace_as_sql` cannot turn back
+    // into calendar date strings; skip aimed test synthesis on them (B54).
     if aimed_limit == 0
         || compiled.import.tables.is_empty()
         || compiled.import.date_format.is_some()

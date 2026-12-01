@@ -149,7 +149,7 @@ impl Model {
             }
         };
 
-        for (si, spec) in specs.iter().enumerate() {
+        'specs: for (si, spec) in specs.iter().enumerate() {
             if !only_tables.is_empty() {
                 let s_low = spec.name.to_ascii_lowercase();
                 let target_table = s_low
@@ -177,7 +177,7 @@ impl Model {
                     sql: None,
                     note: Some("time limit reached".to_string()),
                 });
-                break;
+                break 'specs;
             };
             let allow_body = {
                 let mut parts: Vec<Formula> =
@@ -248,32 +248,51 @@ impl Model {
                         .steps(2)
                         .budget(probe_budget)
                         .report();
-                    if probe.verdict == Some(Verdict::None) {
-                        emit(TestCase {
-                            kind: TestKind::DeadStep,
-                            step: spec.name.clone(),
-                            rule: None,
-                            args: Vec::new(),
-                            trace: None,
-                            sql: None,
-                            note: Some(format!(
-                                "step `{}` cannot fire from any valid state within scope {scope}",
-                                spec.name
-                            )),
-                        });
-                    } else {
-                        emit(TestCase {
-                            kind: TestKind::NotReached,
-                            step: spec.name.clone(),
-                            rule: None,
-                            args: Vec::new(),
-                            trace: None,
-                            sql: None,
-                            note: Some(format!(
-                                "step `{}` was not reached within {steps} steps (raise --steps)",
-                                spec.name
-                            )),
-                        });
+                    match probe.verdict {
+                        Some(Verdict::None) => {
+                            emit(TestCase {
+                                kind: TestKind::DeadStep,
+                                step: spec.name.clone(),
+                                rule: None,
+                                args: Vec::new(),
+                                trace: None,
+                                sql: None,
+                                note: Some(format!(
+                                    "step `{}` cannot fire from any valid state within scope {scope}",
+                                    spec.name
+                                )),
+                            });
+                        }
+                        Some(Verdict::Found) => {
+                            emit(TestCase {
+                                kind: TestKind::NotReached,
+                                step: spec.name.clone(),
+                                rule: None,
+                                args: Vec::new(),
+                                trace: None,
+                                sql: None,
+                                note: Some(format!(
+                                    "step `{}` was not reached within {steps} steps (raise --steps)",
+                                    spec.name
+                                )),
+                            });
+                        }
+                        _ => {
+                            emit(TestCase {
+                                kind: TestKind::Unknown,
+                                step: spec.name.clone(),
+                                rule: None,
+                                args: Vec::new(),
+                                trace: None,
+                                sql: None,
+                                note: probe
+                                    .note
+                                    .or_else(|| Some("budget or time limit reached".to_string())),
+                            });
+                            if rem_budget().is_none() {
+                                break 'specs;
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -301,7 +320,7 @@ impl Model {
                         sql: None,
                         note: Some("time limit reached".to_string()),
                     });
-                    break;
+                    break 'specs;
                 };
                 // B16: when rendering SQL (or when the guard is temporal),
                 // relax ONLY this guard in the transition fact and run the
@@ -420,8 +439,9 @@ impl Model {
                         });
                     }
                     Some(Verdict::None) => {
-                        // B22: probe from any valid state in 2 steps before
-                        // claiming `UnreachableGuard`.
+                        // B22/Law 14: probe from any valid state in 2 steps before
+                        // claiming `UnreachableGuard`; never misclassify `Unknown`
+                        // or timeout as `UnreachableGuard` or `NotReached`.
                         let Some(pb1) = rem_budget() else {
                             emit(TestCase {
                                 kind: TestKind::Unknown,
@@ -432,9 +452,9 @@ impl Model {
                                 sql: None,
                                 note: Some("time limit reached".to_string()),
                             });
-                            break;
+                            break 'specs;
                         };
-                        let proved_unreachable = if let Some(rel) = &relaxed_model {
+                        let probe_verdict: Option<Verdict> = if let Some(rel) = &relaxed_model {
                             let goal = spec.quantify(relaxed_body.clone()).eventually();
                             let p1 = rel
                                 .without_initial_constraints()
@@ -444,22 +464,24 @@ impl Model {
                                 .steps(2)
                                 .budget(pb1)
                                 .report();
-                            if p1.verdict == Some(Verdict::None)
-                                && !guard.formula.is_temporal()
-                                && let Some(pb2) = rem_budget()
-                            {
-                                let p2_goal = spec.quantify(pre_state_body.clone()).eventually();
-                                let p2 = self
-                                    .without_initial_constraints()
-                                    .run(&p2_goal)
-                                    .named(&format!("probe_pre_{}_{gi}", spec.name))
-                                    .scope(scope)
-                                    .steps(2)
-                                    .budget(pb2)
-                                    .report();
-                                p2.verdict == Some(Verdict::None)
+                            if p1.verdict == Some(Verdict::None) && !guard.formula.is_temporal() {
+                                if let Some(pb2) = rem_budget() {
+                                    let p2_goal =
+                                        spec.quantify(pre_state_body.clone()).eventually();
+                                    let p2 = self
+                                        .without_initial_constraints()
+                                        .run(&p2_goal)
+                                        .named(&format!("probe_pre_{}_{gi}", spec.name))
+                                        .scope(scope)
+                                        .steps(2)
+                                        .budget(pb2)
+                                        .report();
+                                    p2.verdict
+                                } else {
+                                    Some(Verdict::Unknown)
+                                }
                             } else {
-                                p1.verdict == Some(Verdict::None)
+                                p1.verdict
                             }
                         } else {
                             let goal = spec.quantify(pre_state_body.clone()).eventually();
@@ -471,34 +493,51 @@ impl Model {
                                 .steps(2)
                                 .budget(pb1)
                                 .report();
-                            p.verdict == Some(Verdict::None)
+                            p.verdict
                         };
-                        if proved_unreachable {
-                            emit(TestCase {
-                                kind: TestKind::UnreachableGuard,
-                                step: spec.name.clone(),
-                                rule: Some(guard.label.clone()),
-                                args: Vec::new(),
-                                trace: None,
-                                sql: None,
-                                note: Some(format!(
-                                    "guard `{}` of `{}` cannot decide from any valid state within scope {scope}",
-                                    guard.label, spec.name
-                                )),
-                            });
-                        } else {
-                            emit(TestCase {
-                                kind: TestKind::NotReached,
-                                step: spec.name.clone(),
-                                rule: Some(guard.label.clone()),
-                                args: Vec::new(),
-                                trace: None,
-                                sql: None,
-                                note: Some(format!(
-                                    "guard `{}` of `{}` was not reached within {steps} steps (raise --steps)",
-                                    guard.label, spec.name
-                                )),
-                            });
+                        match probe_verdict {
+                            Some(Verdict::None) => {
+                                emit(TestCase {
+                                    kind: TestKind::UnreachableGuard,
+                                    step: spec.name.clone(),
+                                    rule: Some(guard.label.clone()),
+                                    args: Vec::new(),
+                                    trace: None,
+                                    sql: None,
+                                    note: Some(format!(
+                                        "guard `{}` of `{}` cannot decide from any valid state within scope {scope}",
+                                        guard.label, spec.name
+                                    )),
+                                });
+                            }
+                            Some(Verdict::Found) => {
+                                emit(TestCase {
+                                    kind: TestKind::NotReached,
+                                    step: spec.name.clone(),
+                                    rule: Some(guard.label.clone()),
+                                    args: Vec::new(),
+                                    trace: None,
+                                    sql: None,
+                                    note: Some(format!(
+                                        "guard `{}` of `{}` was not reached within {steps} steps (raise --steps)",
+                                        guard.label, spec.name
+                                    )),
+                                });
+                            }
+                            _ => {
+                                emit(TestCase {
+                                    kind: TestKind::Unknown,
+                                    step: spec.name.clone(),
+                                    rule: Some(guard.label.clone()),
+                                    args: Vec::new(),
+                                    trace: None,
+                                    sql: None,
+                                    note: Some("budget or time limit reached".to_string()),
+                                });
+                                if rem_budget().is_none() {
+                                    break 'specs;
+                                }
+                            }
                         }
                     }
                     _ => {

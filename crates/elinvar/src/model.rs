@@ -2081,9 +2081,6 @@ impl<'m> Command<'m> {
         let mut init_only = Vec::new();
         let mut state_invs = Vec::new();
         let mut step_rels = Vec::new();
-        if let Some(ei) = extra_init {
-            init_only.push(ei);
-        }
         let mut conjuncts = Vec::new();
         flatten_and_conjuncts(eff_facts, &mut conjuncts);
         for c in conjuncts {
@@ -2142,18 +2139,37 @@ impl<'m> Command<'m> {
             base_parts.push(after_n(&step_rel, t));
         }
         let base_facts = Formula::and_all(base_parts);
+        let base_check_facts = match &extra_init {
+            Some(ei) => base_facts.and(ei),
+            None => base_facts.clone(),
+        };
         let mut base_bad_arms: Vec<Formula> = (0..k).map(|t| after_n(&joint, t).not()).collect();
         if is_transition && let Some(h) = &helpers_joint {
             for t in 0..base_states {
                 base_bad_arms.push(after_n(h, t).not());
             }
         }
-        // B69: share one wall-clock deadline across base case and inductive step.
+        // B69: share one wall-clock deadline across base case, inductive step,
+        // non-vacuity check, and COI witness check.
         let ind_deadline = opts.budget.time.map(|d| std::time::Instant::now() + d);
+        let rem_opts = |base: Options| -> Option<Options> {
+            match ind_deadline {
+                Some(d) => {
+                    let rem = d.checked_duration_since(std::time::Instant::now())?;
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    let mut o = base;
+                    o.budget.time = Some(rem);
+                    Some(o)
+                }
+                None => Some(base),
+            }
+        };
         let base_bad = Formula::or_all(base_bad_arms);
         let (base_next, st1) = solve_fixed_states(
             eff_bounds,
-            &base_facts.and(&base_bad),
+            &base_check_facts.and(&base_bad),
             base_states,
             opts,
             &mut *make_solver,
@@ -2178,22 +2194,11 @@ impl<'m> Command<'m> {
             Next::Done => {}
         }
 
-        let mut step_opts = *opts;
-        if let Some(d) = ind_deadline {
-            let Some(rem) = d.checked_duration_since(std::time::Instant::now()) else {
-                return Ok(Err(
-                    "induction step ran out of time budget; fell back to bounded traces"
-                        .to_string(),
-                ));
-            };
-            if rem.is_zero() {
-                return Ok(Err(
-                    "induction step ran out of time budget; fell back to bounded traces"
-                        .to_string(),
-                ));
-            }
-            step_opts.budget.time = Some(rem);
-        }
+        let Some(step_opts) = rem_opts(*opts) else {
+            return Ok(Err(
+                "induction step ran out of time budget; fell back to bounded traces".to_string(),
+            ));
+        };
 
         // Step 2: Inductive step over k + 1 states (0..=k) from an arbitrary state 0.
         // Run before the non-vacuity witness check so non-inductive candidates fail
@@ -2237,46 +2242,111 @@ impl<'m> Command<'m> {
 
         match step_next {
             Next::Done => {
-                // Verify initial prefix is satisfiable so Vacuous is never masked.
-                let (vac_next, st_v) = solve_fixed_states(
+                // Verify `eff_facts` admits a real infinite lasso trace (without
+                // `extra_init`) so neither deadlocking initial states nor
+                // unsatisfiable assertion premises can give a false Vacuous/Proved.
+                // Fast path: solve `base_facts` (no `fact trace`) and referee its
+                // 1-state stuttering trace against `eff_facts` in ~1 ms; only fall
+                // back to full lasso solving when the base witness cannot stutter.
+                let Some(vac_opts0) = rem_opts(*opts) else {
+                    return Ok(Err(
+                        "induction non-vacuity check ran out of time budget; fell back to bounded traces"
+                            .to_string(),
+                    ));
+                };
+                let (vac_fast, st_vf) = solve_fixed_states(
                     eff_bounds,
                     &base_facts,
                     base_states,
-                    opts,
+                    &vac_opts0,
                     &mut *make_solver,
                 )?;
-                total_stats.conflicts += st_v.conflicts;
-                match vac_next {
-                    Next::Done if k == 1 => {
-                        return Ok(Ok(Outcome {
-                            verdict: Verdict::Vacuous,
-                            instance: None,
-                            trace: None,
-                            labels: Vec::new(),
-                            note: None,
-                            stats: total_stats,
-                        }));
+                total_stats.conflicts += st_vf.conflicts;
+                let fast_ok = match &vac_fast {
+                    Next::Instance(inst) => {
+                        elinvar_logic::evaluate_trace(
+                            &elinvar_logic::Trace::of_instance(inst),
+                            eff_facts,
+                        ) == Ok(true)
                     }
-                    Next::Done | Next::Unknown => {
+                    Next::Trace(tr) => {
+                        tr.states().first().is_some_and(|s0| {
+                            let mut inst = tr.fixed().clone();
+                            for (rel, ts) in s0.entries() {
+                                if rel.is_changing() {
+                                    let _ = inst.set(rel, ts.clone());
+                                }
+                            }
+                            elinvar_logic::evaluate_trace(
+                                &elinvar_logic::Trace::of_instance(&inst),
+                                eff_facts,
+                            ) == Ok(true)
+                        })
+                    }
+                    Next::Done | Next::Unknown => false,
+                };
+                if !fast_ok {
+                    let Some(mut vac_opts) = rem_opts(*opts) else {
                         return Ok(Err(
-                            "induction could not confirm a non-vacuous base prefix; fell back to bounded traces"
+                            "induction non-vacuity check ran out of time budget; fell back to bounded traces"
                                 .to_string(),
                         ));
+                    };
+                    vac_opts.steps = 1;
+                    let mut vac_out =
+                        run_with_solver(eff_bounds, eff_facts, &vac_opts, &mut *make_solver)?;
+                    total_stats.conflicts += vac_out.stats.conflicts;
+                    if vac_out.verdict == Verdict::None {
+                        let Some(mut vac_opts2) = rem_opts(*opts) else {
+                            return Ok(Err(
+                                "induction non-vacuity check ran out of time budget; fell back to bounded traces"
+                                    .to_string(),
+                            ));
+                        };
+                        vac_opts2.steps = opts.steps.max(2);
+                        vac_out =
+                            run_with_solver(eff_bounds, eff_facts, &vac_opts2, &mut *make_solver)?;
+                        total_stats.conflicts += vac_out.stats.conflicts;
                     }
-                    Next::Instance(_) | Next::Trace(_) => {}
+                    match vac_out.verdict {
+                        Verdict::Found => {}
+                        Verdict::None => {
+                            return Ok(Ok(Outcome {
+                                verdict: Verdict::Vacuous,
+                                instance: None,
+                                trace: None,
+                                labels: Vec::new(),
+                                note: None,
+                                stats: total_stats,
+                            }));
+                        }
+                        _ => {
+                            return Ok(Err(
+                                "induction could not confirm a non-vacuous trace; fell back to bounded traces"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                 }
                 // W25: when COI dropped unrelated tables, confirm the dropped
                 // component admits a 1-state stuttering witness so we never
                 // mask a vacuous dropped component as `Proved`.
-                if let Some(part) = &coi_part
-                    && part
-                        .find_dropped_stutter_witness(bounds, opts, &mut *make_solver)?
+                if let Some(part) = &coi_part {
+                    let Some(coi_opts) = rem_opts(*opts) else {
+                        return Ok(Err(
+                            "dropped COI witness check ran out of time budget; fell back to bounded traces"
+                                .to_string(),
+                        ));
+                    };
+                    if part
+                        .find_dropped_stutter_witness(bounds, &coi_opts, &mut *make_solver)?
                         .is_none()
-                {
-                    return Ok(Err(
-                        "dropped COI component could not confirm a 1-state witness; fell back to bounded traces"
-                            .to_string(),
-                    ));
+                    {
+                        return Ok(Err(
+                            "dropped COI component could not confirm a 1-state witness; fell back to bounded traces"
+                                .to_string(),
+                        ));
+                    }
                 }
                 let kind = if k == 1 {
                     "induction".to_string()

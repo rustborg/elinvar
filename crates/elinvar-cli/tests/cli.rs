@@ -7615,3 +7615,149 @@ fn pass15_b64_through_b72_regressions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_batches_2_3_4_regressions() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_audit_b234_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Batch 2: `diff` adding a CHECK (col IN (...)) to an open column must report `tightened`,
+    // not false `equivalent` or `model.diff_mismatch`.
+    let old_s = dir.join("old_in.sql");
+    let new_s = dir.join("new_in.sql");
+    std::fs::write(
+        &old_s,
+        "CREATE TABLE ticket (id INTEGER PRIMARY KEY, status TEXT NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &new_s,
+        "CREATE TABLE ticket (id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('open', 'closed')));\n",
+    )
+    .unwrap();
+    let (dc, dout) = elinvar(&[
+        "diff",
+        old_s.to_str().unwrap(),
+        new_s.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(dc == 0 || dc == 1, "diff failed unexpectedly: {dout}");
+    let dj: serde_json::Value = serde_json::from_str(&dout).unwrap();
+    assert_eq!(
+        dj["verdict"], "tightened",
+        "adding CHECK IN to open column must be tightened: {dj}"
+    );
+
+    // Batch 3: `accepts` supports `WHERE !=`, SQL 3VL (`= NULL` matches 0 rows),
+    // rejects `INSERT OR IGNORE`, and refuses no-op UPDATE on SqlIntRegion + BEFORE UPDATE trigger.
+    let reg_s = dir.join("reg_update.sql");
+    std::fs::write(
+        &reg_s,
+        "CREATE TABLE cfg (\n\
+           id INTEGER PRIMARY KEY,\n\
+           days INTEGER NOT NULL CHECK (days >= 1 AND days <= 3650)\n\
+         );\n\
+         CREATE TRIGGER no_upd BEFORE UPDATE ON cfg\n\
+         BEGIN SELECT RAISE(ABORT, 'immutable'); END;\n",
+    )
+    .unwrap();
+    let reg_trace = dir.join("reg_trace.sql");
+    std::fs::write(
+        &reg_trace,
+        "INSERT INTO cfg (id, days) VALUES (1, 100);\n\
+         UPDATE cfg SET days = 200 WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (rc, rout) = elinvar(&[
+        "accepts",
+        reg_s.to_str().unwrap(),
+        reg_trace.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        rc, 1,
+        "UPDATE on SqlIntRegion with unconditional BEFORE UPDATE trigger must be refused: {rout}"
+    );
+
+    let where_s = dir.join("where_3vl.sql");
+    std::fs::write(
+        &where_s,
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, v INTEGER);\n",
+    )
+    .unwrap();
+    let where_t = dir.join("where_3vl_trace.sql");
+    std::fs::write(
+        &where_t,
+        "INSERT INTO item (id, v) VALUES (1, 10);\n\
+         INSERT INTO item (id, v) VALUES (2, NULL);\n\
+         UPDATE item SET v = 20 WHERE id != 1;\n\
+         DELETE FROM item WHERE v = NULL;\n",
+    )
+    .unwrap();
+    let (wc, wout) = elinvar(&[
+        "accepts",
+        where_s.to_str().unwrap(),
+        where_t.to_str().unwrap(),
+    ]);
+    assert_eq!(wc, 0, "WHERE != and 3VL = NULL must succeed: {wout}");
+
+    let or_ign_t = dir.join("or_ignore.sql");
+    std::fs::write(
+        &or_ign_t,
+        "INSERT OR IGNORE INTO item (id, v) VALUES (1, 1);\n",
+    )
+    .unwrap();
+    let (ic, iout) = elinvar(&[
+        "accepts",
+        where_s.to_str().unwrap(),
+        or_ign_t.to_str().unwrap(),
+    ]);
+    assert_eq!(ic, 3, "INSERT OR IGNORE must error explicitly: {iout}");
+
+    // Batch 3: `audit` on empty table with an ordered column (constant offset) succeeds.
+    let ord_s = dir.join("ord_empty.sql");
+    let ord_d = dir.join("ord_dump.sql");
+    std::fs::write(
+        &ord_s,
+        "CREATE TABLE span (id INTEGER PRIMARY KEY, lo INTEGER NOT NULL, hi INTEGER NOT NULL CHECK (hi >= lo));\n",
+    )
+    .unwrap();
+    std::fs::write(&ord_d, "-- empty dump\n").unwrap();
+    let (ac, aout) = elinvar(&[
+        "audit",
+        ord_s.to_str().unwrap(),
+        "--data",
+        ord_d.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ac, 0,
+        "audit on empty ordered-column table must hold: {aout}"
+    );
+
+    // Batch 4: `explain` knows CLI error codes, and silent flag combinations are rejected.
+    let (ec1, eout1) = elinvar(&["explain", "audit.parse"]);
+    assert_eq!(ec1, 0, "explain audit.parse failed: {eout1}");
+    let (ec2, eout2) = elinvar(&["explain", "ci.manifest"]);
+    assert_eq!(ec2, 0, "explain ci.manifest failed: {eout2}");
+
+    for bad_args in [
+        &["import", old_s.to_str().unwrap(), "--from-empty"][..],
+        &["import", old_s.to_str().unwrap(), "--with-referencing"][..],
+        &["ci", "--junit", "--json"][..],
+        &["run", old_s.to_str().unwrap(), "--limit", "2"][..],
+    ] {
+        let (bc, bout) = elinvar(bad_args);
+        assert_eq!(
+            bc, 3,
+            "silent flag combination {bad_args:?} must exit 3: {bout}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -548,3 +548,78 @@ fn render_dot_newline_and_mermaid_n_underscore_names() {
     assert!(!mmd.contains("persos0_1"), "{mmd}");
     assert!(!mmd.contains("is0_stock"), "{mmd}");
 }
+
+#[test]
+fn audit_batch1_coi_and_induction_soundness() {
+    use elinvar::Model;
+    // 1. `partition_coi` must NOT drop a non-stutter transition arm that leaves
+    //    a COI changing relation unframed (havoc).
+    let mut m1 = Model::new();
+    let r = m1.changing_set("R");
+    let s = m1.changing_set("S");
+    let t = m1.set("T");
+    let a = m1.subset("A", &t);
+    let _ = a;
+    let s_elem = m1.changing_set("S_elem");
+    m1.fact(s_elem.is_in(&s).always());
+    m1.fact(t.one());
+    m1.fact(r.no());
+    let stutter = r
+        .prime()
+        .equals(&r)
+        .and(&s.prime().equals(&s))
+        .and(&s_elem.prime().equals(&s_elem));
+    let unframed = s.prime().equals(&s).and(&s_elem.prime().equals(&s)); // R' is unconstrained!
+    m1.fact(stutter.or(&unframed).always());
+    let rep1 = m1
+        .check(&r.no().always())
+        .named("RStaysEmpty")
+        .scope(2)
+        .steps(3)
+        .report();
+    assert_eq!(
+        rep1.verdict,
+        Some(Verdict::Counterexample),
+        "COI must not drop unframed transition arm: {}",
+        rep1.story
+    );
+
+    // 2. `try_inductive` must return `Vacuous` on a deadlocking initial state
+    //    (0 infinite lasso traces), never `Proved`.
+    let mut m2 = Model::new();
+    let x = m2.changing_set("X");
+    m2.fact(x.no());
+    m2.fact(x.some().and(&x.prime().equals(&x)).always()); // unsatisfiable from X = empty
+    let rep2 = m2
+        .check(&x.no().always())
+        .named("DeadlockVacuous")
+        .scope(2)
+        .steps(2)
+        .by_induction(1)
+        .report();
+    assert_eq!(
+        rep2.verdict,
+        Some(Verdict::Vacuous),
+        "deadlocking model must be Vacuous, not Proved: {}",
+        rep2.story
+    );
+
+    // 3. `try_inductive` on `A implies always P` where `full_facts` is satisfiable
+    //    but `A` is unsatisfiable must return `Proved` (or `Holds`), NOT `Vacuous`.
+    let mut m3 = Model::new();
+    let y = m3.changing_set("Y");
+    m3.fact(y.no());
+    m3.fact(y.prime().equals(&y).always());
+    let rep3 = m3
+        .check(&y.some().implies(&y.some().always()))
+        .named("UnsatPremiseNotVacuous")
+        .scope(2)
+        .steps(2)
+        .by_induction(1)
+        .report();
+    assert!(
+        matches!(rep3.verdict, Some(Verdict::Proved | Verdict::Holds)),
+        "unsatisfiable assertion premise must not report Vacuous: {}",
+        rep3.story
+    );
+}

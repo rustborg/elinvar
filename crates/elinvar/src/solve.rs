@@ -1470,6 +1470,12 @@ pub(crate) fn explain_core_budgeted(
                 .filter_map(|(i, (_, f))| every_state_rule(f).map(|sf| (i, sf)))
                 .collect();
             if !static_pairs.is_empty() {
+                if *remaining == 0 || time_limit.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Ok(CoreResult::Incomplete {
+                        core: None,
+                        note: "core extraction did not finish within budget".to_string(),
+                    });
+                }
                 let mut cur_b = sk_p.bounds.clone();
                 let mut sk_static = Vec::with_capacity(static_pairs.len());
                 let mut static_ok = true;
@@ -1581,6 +1587,12 @@ pub(crate) fn explain_core_budgeted(
     let mut active_solvers: Vec<(Cdcl, Vec<Lit>)> = Vec::new();
     let mut union_mask = vec![false; rules.len()];
     for shape in shape_list {
+        if *remaining == 0 || time_limit.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(CoreResult::Incomplete {
+                core: None,
+                note: "core extraction did not finish within budget".to_string(),
+            });
+        }
         let mut circuit = Circuit::new();
         let mut solver = Cdcl::new();
         let (root, rule_bools) = {

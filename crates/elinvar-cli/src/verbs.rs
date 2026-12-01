@@ -1461,7 +1461,7 @@ pub(crate) fn compile_sql_for_fuzz(
         Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
         _ => imp.model.clone(),
     };
-    let model = read_model("fuzz", file, &combined, false)?;
+    let model = read_model_with_bw("fuzz", file, &combined, false, Some(imp.bitwidth))?;
     let table_columns: std::collections::BTreeMap<String, Vec<String>> = imp
         .table_columns
         .iter()
@@ -1550,7 +1550,7 @@ fn accepts_with_modules(
             Some(extra) if !extra.trim().is_empty() => format!("{}\n{extra}\n", imp.model),
             _ => imp.model,
         };
-        let m = match read_model("accepts", file, &combined, false) {
+        let m = match read_model_with_bw("accepts", file, &combined, false, Some(imp.bitwidth)) {
             Ok(m) => m,
             Err(out) => return out,
         };
@@ -2201,6 +2201,25 @@ enum BuildSqlError {
     Parse(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DmlFilterOp {
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Clone, Debug)]
+struct DmlFilter {
+    col: String,
+    op: DmlFilterOp,
+    val: DmlVal,
+}
+
 enum ParsedDml {
     Insert {
         table: String,
@@ -2211,11 +2230,11 @@ enum ParsedDml {
         line: usize,
         table: String,
         assigns: Vec<(String, DmlSetExpr)>,
-        filters: Vec<(String, DmlVal)>,
+        filters: Vec<DmlFilter>,
     },
     Delete {
         table: String,
-        filters: Vec<(String, DmlVal)>,
+        filters: Vec<DmlFilter>,
     },
 }
 
@@ -2226,9 +2245,20 @@ fn parse_dml_stmt(
     let stmt = dstmt.sql.as_str();
     let up = stmt.to_ascii_uppercase();
     if up.starts_with("INSERT") {
-        let after_into = split_once_kw(stmt, "INTO")
-            .map(|(_, r)| r.trim())
-            .ok_or_else(|| format!("line {}: malformed INSERT statement: `{stmt}`", dstmt.line))?;
+        let Some((before_into, after_into_raw)) = split_once_kw(stmt, "INTO") else {
+            return Err(format!(
+                "line {}: malformed INSERT statement: `{stmt}`",
+                dstmt.line
+            ));
+        };
+        if !before_into.trim().eq_ignore_ascii_case("INSERT") {
+            return Err(format!(
+                "line {}: `{}` conflict clauses are not supported; write plain `INSERT INTO`",
+                dstmt.line,
+                before_into.trim()
+            ));
+        }
+        let after_into = after_into_raw.trim();
         let Some((before_vals, vals_part)) = split_once_kw(after_into, "VALUES") else {
             if split_once_kw(after_into, "SELECT").is_some() {
                 return Err(format!(
@@ -3981,18 +4011,22 @@ fn evaluate_sql_script(
                     if !touches_col {
                         continue;
                     }
+                    let same_inst = tx_inst
+                        .entries()
+                        .all(|(r, ts)| cand_inst.get(r) == Some(ts));
                     let fires_on_noop = updated_rows.iter().any(|(_, old_row, new_row)| {
-                        let unchanged = if tr.cols.is_empty() {
-                            old_row.keys().chain(new_row.keys()).all(|k| {
-                                old_row.get(k).unwrap_or(&DmlVal::Null)
-                                    == new_row.get(k).unwrap_or(&DmlVal::Null)
-                            })
-                        } else {
-                            tr.cols.iter().all(|c| {
-                                old_row.get(c).unwrap_or(&DmlVal::Null)
-                                    == new_row.get(c).unwrap_or(&DmlVal::Null)
-                            })
-                        };
+                        let unchanged = same_inst
+                            || if tr.cols.is_empty() {
+                                old_row.keys().chain(new_row.keys()).all(|k| {
+                                    old_row.get(k).unwrap_or(&DmlVal::Null)
+                                        == new_row.get(k).unwrap_or(&DmlVal::Null)
+                                })
+                            } else {
+                                tr.cols.iter().all(|c| {
+                                    old_row.get(c).unwrap_or(&DmlVal::Null)
+                                        == new_row.get(c).unwrap_or(&DmlVal::Null)
+                                })
+                            };
                         unchanged
                             && trigger_when_holds(&tr.when, Some(old_row), Some(new_row), false)
                     });
@@ -4091,7 +4125,7 @@ fn evaluate_sql_script(
     Ok((trace, stmts, failed_rules, refused_by_stmt))
 }
 
-fn parse_simple_where(clause: Option<&str>, line: usize) -> Result<Vec<(String, DmlVal)>, String> {
+fn parse_simple_where(clause: Option<&str>, line: usize) -> Result<Vec<DmlFilter>, String> {
     let Some(w) = clause else {
         return Ok(Vec::new());
     };
@@ -4103,18 +4137,55 @@ fn parse_simple_where(clause: Option<&str>, line: usize) -> Result<Vec<(String, 
             None => (rest.trim(), None),
         };
         if !part.is_empty() {
-            if let Some((col_raw, rhs_raw)) = part.split_once('=') {
-                out.push((
-                    col_raw.trim().trim_matches('"').to_ascii_lowercase(),
-                    parse_dml_val_strict(rhs_raw, line)?,
-                ));
-            } else if let Some((col_raw, rhs_raw)) = split_once_kw(part, "IS")
-                && rhs_raw.trim().eq_ignore_ascii_case("null")
-            {
-                out.push((
-                    col_raw.trim().trim_matches('"').to_ascii_lowercase(),
-                    DmlVal::Null,
-                ));
+            let cmp_hit = ["!=", "<>", "<=", ">=", "=", "<", ">"]
+                .into_iter()
+                .find_map(|op| {
+                    part.split_once(op).map(|(l, r)| {
+                        let kind = match op {
+                            "!=" | "<>" => DmlFilterOp::Neq,
+                            "<=" => DmlFilterOp::Lte,
+                            ">=" => DmlFilterOp::Gte,
+                            "<" => DmlFilterOp::Lt,
+                            ">" => DmlFilterOp::Gt,
+                            _ => DmlFilterOp::Eq,
+                        };
+                        (l, kind, r)
+                    })
+                });
+            if let Some((col_raw, op, rhs_raw)) = cmp_hit {
+                let col = col_raw.trim().trim_matches('"').to_ascii_lowercase();
+                if col.is_empty() || !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(format!(
+                        "line {line}: unsupported WHERE condition `{part}` in SQL trace"
+                    ));
+                }
+                out.push(DmlFilter {
+                    col,
+                    op,
+                    val: parse_dml_val_strict(rhs_raw, line)?,
+                });
+            } else if let Some((col_raw, rhs_raw)) = split_once_kw(part, "IS") {
+                let rhs_t = rhs_raw.trim();
+                let col = col_raw.trim().trim_matches('"').to_ascii_lowercase();
+                if rhs_t.eq_ignore_ascii_case("null") {
+                    out.push(DmlFilter {
+                        col,
+                        op: DmlFilterOp::IsNull,
+                        val: DmlVal::Null,
+                    });
+                } else if let Some((_, after_not)) = split_once_kw(rhs_t, "NOT")
+                    && after_not.trim().eq_ignore_ascii_case("null")
+                {
+                    out.push(DmlFilter {
+                        col,
+                        op: DmlFilterOp::IsNotNull,
+                        val: DmlVal::Null,
+                    });
+                } else {
+                    return Err(format!(
+                        "line {line}: unsupported WHERE condition `{part}` in SQL trace"
+                    ));
+                }
             } else {
                 return Err(format!(
                     "line {line}: unsupported WHERE condition `{part}` in SQL trace"
@@ -4129,13 +4200,24 @@ fn parse_simple_where(clause: Option<&str>, line: usize) -> Result<Vec<(String, 
     Ok(out)
 }
 
-fn row_matches(
-    row: &std::collections::BTreeMap<String, DmlVal>,
-    filters: &[(String, DmlVal)],
-) -> bool {
-    filters.iter().all(|(k, v)| match v {
-        DmlVal::Null => row.get(k).is_none_or(|rv| matches!(rv, DmlVal::Null)),
-        _ => row.get(k).is_some_and(|rv| rv == v),
+fn row_matches(row: &std::collections::BTreeMap<String, DmlVal>, filters: &[DmlFilter]) -> bool {
+    filters.iter().all(|f| {
+        let rv = row.get(&f.col).unwrap_or(&DmlVal::Null);
+        match f.op {
+            DmlFilterOp::IsNull => matches!(rv, DmlVal::Null),
+            DmlFilterOp::IsNotNull => !matches!(rv, DmlVal::Null),
+            // SQL three-valued logic: any comparison with NULL is UNKNOWN (false in WHERE).
+            DmlFilterOp::Eq => {
+                !matches!(rv, DmlVal::Null) && !matches!(f.val, DmlVal::Null) && rv == &f.val
+            }
+            DmlFilterOp::Neq => {
+                !matches!(rv, DmlVal::Null) && !matches!(f.val, DmlVal::Null) && rv != &f.val
+            }
+            DmlFilterOp::Lt => dml_cmp(rv, "<", &f.val),
+            DmlFilterOp::Lte => dml_cmp(rv, "<=", &f.val),
+            DmlFilterOp::Gt => dml_cmp(rv, ">", &f.val),
+            DmlFilterOp::Gte => dml_cmp(rv, ">=", &f.val),
+        }
     })
 }
 
@@ -5398,9 +5480,26 @@ pub fn render_model_text(
     }
 }
 
-/// Every code: the logic's, the engine's, and the reader's.
+/// Error codes emitted by CLI-only verbs (`audit`, `ci`).
+pub const CLI_CODES: &[elinvar::logic::Code] = &[
+    elinvar::logic::Code::new(
+        "audit.parse",
+        "a SQL data dump passed to `elinvar audit --data` has an unreadable INSERT statement or value",
+        "check the SQL dump syntax and pass INSERT statements from `sqlite3 .dump` or `pg_dump --inserts`",
+    ),
+    elinvar::logic::Code::new(
+        "ci.manifest",
+        "a CI manifest passed to `elinvar ci` cannot be parsed or has an invalid entry",
+        "check the manifest TOML fields (`[[check]]`, `[[run]]`, `[[accepts]]`, `[[diff]]`, `[[discover]]`, `[[tests]]`) and referenced file paths",
+    ),
+];
+
+/// Every code: the logic's, the engine's, the reader's, and the CLI's.
 fn all_codes() -> Vec<&'static elinvar::logic::Code> {
-    elinvar::codes().chain(elinvar_als::ALS_CODES).collect()
+    elinvar::codes()
+        .chain(elinvar_als::ALS_CODES)
+        .chain(CLI_CODES)
+        .collect()
 }
 
 /// The agent guide embedded in the binary (`elinvar explain skill`), kept in
@@ -5480,17 +5579,22 @@ pub fn explain(subject: Option<&str>) -> Output {
                 text: format!("{}\n  when: {}\n  fix: {}\n", c.code, c.when, c.fix),
                 status: 0,
             },
-            None => Output {
-                json: json!({ "elinvar": 1, "error": format!("no code or subject `{code}`") }),
-                text: format!(
-                    "no code or subject `{code}`; `elinvar explain` lists every code, \
-                     `elinvar explain schema` lists every JSON Schema (`schema:result`, \
-                     `schema:diff`, `schema:import`, `schema:render`, `schema:eval`, \
-                     `schema:tests`, `schema:accepts`), and \
-                     `elinvar explain skill` prints the agent guide\n"
-                ),
-                status: 3,
-            },
+            None => {
+                let schema_list = crate::schemas::SCHEMAS
+                    .iter()
+                    .map(|s| format!("`{}`", s.subject))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Output {
+                    json: json!({ "elinvar": 1, "error": format!("no code or subject `{code}`") }),
+                    text: format!(
+                        "no code or subject `{code}`; `elinvar explain` lists every code, \
+                         `elinvar explain schema` lists every JSON Schema ({schema_list}), and \
+                         `elinvar explain skill` prints the agent guide\n"
+                    ),
+                    status: 3,
+                }
+            }
         },
     }
 }
