@@ -4852,7 +4852,7 @@ fn alloc_unique(base: &str, used: &mut BTreeSet<String>) -> String {
 
 /// Alloy formula AST with lightweight algebraic simplification so 3-valued SQL
 /// translations emit clean, readable Alloy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AlloyF {
     True,
     False,
@@ -4887,56 +4887,70 @@ impl AlloyF {
     }
 
     fn and(self, other: Self) -> Self {
-        let mut items = Vec::new();
-        for side in [self, other] {
-            match side {
-                AlloyF::False => return AlloyF::False,
-                AlloyF::True => {}
-                AlloyF::And(sub) => {
-                    for x in sub {
-                        if !items.contains(&x) {
-                            items.push(x);
-                        }
-                    }
-                }
-                x => {
-                    if !items.contains(&x) {
-                        items.push(x);
-                    }
-                }
-            }
-        }
-        match items.len() {
-            0 => AlloyF::True,
-            1 => items.pop().expect("len is 1"),
-            _ => AlloyF::And(items),
-        }
+        AlloyF::and_all([self, other])
     }
 
     fn or(self, other: Self) -> Self {
+        AlloyF::or_all([self, other])
+    }
+
+    /// The conjunction of `parts`, as folding `and` over them gives: nested
+    /// conjunctions flattened one level, `true` dropped, duplicates kept
+    /// once in first-seen order. A set finds the duplicates, so a long list
+    /// costs `n log n`, not `n^2` per step.
+    fn and_all(parts: impl IntoIterator<Item = AlloyF>) -> Self {
+        match AlloyF::junction(parts, AlloyF::False, AlloyF::True, |f| match f {
+            AlloyF::And(sub) => Ok(sub),
+            other => Err(other),
+        }) {
+            Ok(items) => AlloyF::And(items),
+            Err(f) => f,
+        }
+    }
+
+    /// The disjunction of `parts`; see `and_all`.
+    fn or_all(parts: impl IntoIterator<Item = AlloyF>) -> Self {
+        match AlloyF::junction(parts, AlloyF::True, AlloyF::False, |f| match f {
+            AlloyF::Or(sub) => Ok(sub),
+            other => Err(other),
+        }) {
+            Ok(items) => AlloyF::Or(items),
+            Err(f) => f,
+        }
+    }
+
+    /// The distinct items of a junction, or the formula it reduces to:
+    /// `absorbing` if any part is, `identity` if no item is left, the item
+    /// itself if one is.
+    fn junction(
+        parts: impl IntoIterator<Item = AlloyF>,
+        absorbing: AlloyF,
+        identity: AlloyF,
+        split: impl Fn(AlloyF) -> Result<Vec<AlloyF>, AlloyF>,
+    ) -> Result<Vec<AlloyF>, AlloyF> {
         let mut items = Vec::new();
-        for side in [self, other] {
-            match side {
-                AlloyF::True => return AlloyF::True,
-                AlloyF::False => {}
-                AlloyF::Or(sub) => {
-                    for x in sub {
-                        if !items.contains(&x) {
-                            items.push(x);
-                        }
-                    }
-                }
-                x => {
-                    if !items.contains(&x) {
-                        items.push(x);
-                    }
+        let mut seen = BTreeSet::new();
+        for part in parts {
+            if part == absorbing {
+                return Err(absorbing);
+            }
+            if part == identity {
+                continue;
+            }
+            let sub = match split(part) {
+                Ok(sub) => sub,
+                Err(x) => vec![x],
+            };
+            for x in sub {
+                if seen.insert(x.clone()) {
+                    items.push(x);
                 }
             }
         }
         match items.len() {
-            0 => AlloyF::False,
-            1 => items.pop().expect("len is 1"),
-            _ => AlloyF::Or(items),
+            0 => Err(identity),
+            1 => Err(items.pop().expect("len is 1")),
+            _ => Ok(items),
         }
     }
 
@@ -5532,7 +5546,7 @@ impl<'a> EmitCtx<'a> {
                         )
                     }
                     ResolvedKind::Int => {
-                        let mut disj = AlloyF::False;
+                        let mut eqs = Vec::new();
                         for lit in list {
                             let SqlLit::Num(n) = lit else {
                                 return Err(format!(
@@ -5545,9 +5559,9 @@ impl<'a> EmitCtx<'a> {
                                 format!("int[{acc}] = {n}"),
                                 Some(format!("int[{acc}] != {n}")),
                             );
-                            disj = disj.or(eq);
+                            eqs.push(eq);
                         }
-                        disj
+                        AlloyF::or_all(eqs)
                     }
                     ResolvedKind::IntRegion { intervals, .. } => {
                         let mut names = Vec::new();

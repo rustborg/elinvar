@@ -815,3 +815,30 @@ END;
     assert_eq!(full_ref.tables.len(), 3, "tables: {:?}", full_ref.tables);
     assert!(full_ref.outside_referencing_tables.is_empty());
 }
+
+/// A long integer `IN` list is one disjunction built in one pass: with a
+/// fold of binary `or`, each step rescanned every earlier value, and 20,000
+/// values took minutes.
+#[test]
+fn long_integer_in_list_imports_in_one_pass() {
+    let values: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+    let sql = format!(
+        "CREATE TABLE t (x INTEGER CHECK (x IN ({}, 0, 7)));",
+        values.join(", ")
+    );
+    let started = std::time::Instant::now();
+    let imp = elinvar_als::import_sql("in.sql", &sql).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        started.elapsed()
+    );
+    // Every value once, the repeated 0 and 7 dropped, in the order written.
+    assert!(
+        imp.model.contains("int[x] = 0 or int[x] = 1 or"),
+        "{}",
+        &imp.model[..400]
+    );
+    assert!(imp.model.contains("or int[x] = 19999)"));
+    assert_eq!(imp.model.matches("int[x] = 7 ").count(), 1);
+}
