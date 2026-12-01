@@ -455,10 +455,64 @@ fn sanitize_enum_ident(s: &str) -> String {
     out
 }
 
+/// Extracts the Alloy enum atom names declared for `col_alloy` on `owner_sig`
+/// in a generated SQL Alloy model (B62).
+fn enum_atoms_for_col(model: &str, owner_sig: &str, col_alloy: &str) -> Vec<String> {
+    let mut in_sig = false;
+    let mut enum_sig: Option<String> = None;
+    let sig_pat = format!("sig {owner_sig}");
+    for line in model.lines() {
+        let t = line.trim();
+        if !in_sig {
+            if (t.starts_with(&sig_pat)
+                || t.starts_with(&format!("var {sig_pat}"))
+                || t.starts_with(&format!("abstract {sig_pat}")))
+                && t.contains('{')
+            {
+                in_sig = true;
+            }
+            continue;
+        }
+        if t.starts_with('}') {
+            break;
+        }
+        let body = t.strip_prefix("var ").unwrap_or(t);
+        if let Some((lhs, rhs)) = body.split_once(':')
+            && lhs.trim() == col_alloy
+        {
+            let rhs_clean = rhs.trim().trim_end_matches(',');
+            if let Some(last) = rhs_clean.split_whitespace().last() {
+                enum_sig = Some(last.to_string());
+                break;
+            }
+        }
+    }
+    let Some(esig) = enum_sig else {
+        return Vec::new();
+    };
+    let enum_prefix = format!("enum {esig} ");
+    for line in model.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(&enum_prefix)
+            && let Some(start) = rest.find('{')
+            && let Some(end) = rest.rfind('}')
+            && end > start
+        {
+            return rest[start + 1..end]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Uses Elinvar's solver on a tiny 1-table slice for each table that has
-/// `CHECK` constraints or `BEFORE INSERT` triggers to synthesize up to 6
-/// diverse valid row templates (including a bootstrap template with NULL
-/// self-FKs when applicable, B62).
+/// `CHECK` constraints or `BEFORE INSERT` triggers to synthesize diverse valid
+/// row templates: one per enum value on the table's primary enum column (e.g.
+/// every `accounts.role`, preferring bootstrap rows with NULL self-FKs first),
+/// plus up to 4 additional blocking rounds (B62).
 fn solve_row_templates(
     file: &str,
     sql_text: &str,
@@ -483,9 +537,14 @@ fn solve_row_templates(
             continue;
         }
 
-        // Prefer a temporal slice when the table has `BEFORE INSERT` triggers so
-        // synthesized rows also satisfy insert guards; fall back to static slice.
         let mut found_templates: Vec<RowTemplate> = Vec::new();
+        // Track which enum values have already been covered on the primary enum column
+        // so temporal + static fallback covers every role without duplicate work.
+        let mut covered_enum_vals: BTreeSet<String> = BTreeSet::new();
+
+        // Prefer a temporal slice when the table has `BEFORE INSERT` triggers so
+        // synthesized rows also satisfy insert guards; fall back to static slice
+        // for any enum value (or whole table) that temporal couldn't synthesize.
         let modes: &[bool] = if has_insert_triggers {
             &[true, false]
         } else {
@@ -493,7 +552,7 @@ fn solve_row_templates(
         };
 
         for &use_temporal in modes {
-            if !found_templates.is_empty() || deadline.is_some_and(|d| Instant::now() >= d) {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
             let Ok(imp_t) = elinvar_als::import_sql_with(
@@ -561,40 +620,46 @@ fn solve_row_templates(
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            let mut block_clauses: Vec<String> = Vec::new();
-            let max_templates = 6usize;
-
-            for round in 0..max_templates {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    break;
-                }
-                let mut conds: Vec<String> = Vec::new();
-                if round == 0 && !self_fks.is_empty() {
-                    for sfk in &self_fks {
-                        if use_temporal {
-                            conds.push(format!("no (r.{sfk})'"));
-                        } else {
-                            conds.push(format!("no r.{sfk}"));
-                        }
+            // Find the primary enum column (most enum values, e.g. `accounts.role`)
+            // so we explicitly synthesize a template for every enum value (B62).
+            let primary_enum: Option<(String, Vec<String>)> = cols
+                .iter()
+                .filter_map(|c| {
+                    let cl = c.sql_name.to_ascii_lowercase();
+                    let ca = sql_to_alloy_col.get(&cl)?;
+                    let atoms = enum_atoms_for_col(&base_model, &owner_sig, ca);
+                    if atoms.len() >= 2 {
+                        Some((ca.clone(), atoms))
+                    } else {
+                        None
                     }
-                }
-                for bc in &block_clauses {
-                    conds.push(format!("not ({bc})"));
-                }
+                })
+                .max_by_key(|(_, atoms)| atoms.len());
 
+            let all_enum_covered = primary_enum.as_ref().is_some_and(|(_, atoms)| {
+                atoms.iter().take(16).all(|a| covered_enum_vals.contains(a))
+            });
+            if !use_temporal
+                && !found_templates.is_empty()
+                && (primary_enum.is_none() || all_enum_covered)
+            {
+                break;
+            }
+
+            let solve_one = |extra_conds: &[String]| -> Option<(RowTemplate, Vec<String>)> {
                 let body = if use_temporal {
-                    if conds.is_empty() {
+                    if extra_conds.is_empty() {
                         format!("some r: {owner_sig} | insert_{t_alloy_s}[r]")
                     } else {
                         format!(
                             "some r: {owner_sig} | insert_{t_alloy_s}[r] and {}",
-                            conds.join(" and ")
+                            extra_conds.join(" and ")
                         )
                     }
-                } else if conds.is_empty() {
+                } else if extra_conds.is_empty() {
                     format!("some r: {owner_sig} | some r")
                 } else {
-                    format!("some r: {owner_sig} | {}", conds.join(" and "))
+                    format!("some r: {owner_sig} | {}", extra_conds.join(" and "))
                 };
 
                 let mut solved: Option<(elinvar_als::AlsModel, elinvar::logic::Instance, u64)> =
@@ -630,8 +695,6 @@ fn solve_row_templates(
                             && let Some(tr) = outcome.trace
                             && tr.states().len() >= 2
                         {
-                            // Extract the newly inserted row atom (`T_state1 - T_state0`)
-                            // and build a combined state-1 instance.
                             let rels = als.model.relations();
                             if let Some(t_rel) = rels
                                 .iter()
@@ -674,13 +737,7 @@ fn solve_row_templates(
                         break;
                     }
                 }
-                let Some((als, inst, row_idx)) = solved else {
-                    if round == 0 && !self_fks.is_empty() {
-                        continue;
-                    }
-                    break;
-                };
-
+                let (als, inst, row_idx) = solved?;
                 let u = inst.universe();
                 let n = u.size() as u64;
                 let rels = als.model.relations();
@@ -775,15 +832,88 @@ fn solve_row_templates(
                     };
                     cells.insert(cl, cell);
                 }
+                Some((RowTemplate { cells }, block_parts))
+            };
 
-                let tpl = RowTemplate { cells };
-                if !found_templates.contains(&tpl) {
-                    found_templates.push(tpl);
+            // Phase 1: explicitly synthesize one template per enum value on the
+            // primary enum column (e.g. every `accounts.role`) so fuzz never gets
+            // stuck on the easiest role (B62).
+            if let Some((ref enum_col, ref atoms)) = primary_enum {
+                let acc = if use_temporal {
+                    format!("(r.{enum_col})'")
+                } else {
+                    format!("r.{enum_col}")
+                };
+                for atom in atoms.iter().take(16) {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                    if covered_enum_vals.contains(atom) {
+                        continue;
+                    }
+                    let mut pin = vec![format!("{acc} = {atom}")];
+                    // Prefer a bootstrap row (NULL self-FK) first when applicable.
+                    let mut hit = None;
+                    if !self_fks.is_empty() {
+                        let mut boot = pin.clone();
+                        for sfk in &self_fks {
+                            if use_temporal {
+                                boot.push(format!("no (r.{sfk})'"));
+                            } else {
+                                boot.push(format!("no r.{sfk}"));
+                            }
+                        }
+                        hit = solve_one(&boot);
+                    }
+                    if hit.is_none() {
+                        hit = solve_one(&pin);
+                    }
+                    pin.clear();
+                    if let Some((tpl, _)) = hit {
+                        covered_enum_vals.insert(atom.clone());
+                        if !found_templates.contains(&tpl) {
+                            found_templates.push(tpl);
+                        }
+                    }
                 }
-                if block_parts.is_empty() {
-                    break;
+            }
+
+            // Phase 2: up to 4 general blocking rounds for tables without enums
+            // (or to discover additional boolean/nullable combinations).
+            if found_templates.is_empty() || primary_enum.is_none() {
+                let mut block_clauses: Vec<String> = Vec::new();
+                let max_rounds = if primary_enum.is_some() { 2 } else { 6 };
+                for round in 0..max_rounds {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                    let mut conds: Vec<String> = Vec::new();
+                    if round == 0 && !self_fks.is_empty() {
+                        for sfk in &self_fks {
+                            if use_temporal {
+                                conds.push(format!("no (r.{sfk})'"));
+                            } else {
+                                conds.push(format!("no r.{sfk}"));
+                            }
+                        }
+                    }
+                    for bc in &block_clauses {
+                        conds.push(format!("not ({bc})"));
+                    }
+                    let Some((tpl, block_parts)) = solve_one(&conds) else {
+                        if round == 0 && !self_fks.is_empty() {
+                            continue;
+                        }
+                        break;
+                    };
+                    if !found_templates.contains(&tpl) {
+                        found_templates.push(tpl);
+                    }
+                    if block_parts.is_empty() {
+                        break;
+                    }
+                    block_clauses.push(block_parts.join(" and "));
                 }
-                block_clauses.push(block_parts.join(" and "));
             }
         }
 
@@ -2480,6 +2610,224 @@ impl FuzzCoverage {
     }
 }
 
+/// Extracts a `PendingEffect::Insert` from an aimed `INSERT INTO t (c1, ...) VALUES (v1, ...);`
+/// statement so `cov.rows_inserted` and `tracker` stay synchronized for follow-up mutations (B62).
+fn parse_aimed_insert_effect(stmt: &str, imp: &SqlImport) -> Option<PendingEffect> {
+    let trimmed = stmt.trim().trim_end_matches(';').trim();
+    let rest = trimmed
+        .strip_prefix("INSERT INTO ")
+        .or_else(|| trimmed.strip_prefix("insert into "))?;
+    let (tbl_raw, after_tbl) = rest.split_once('(')?;
+    let tbl_clean = tbl_raw.trim().trim_matches('"').trim_matches('`');
+    let table = imp
+        .tables
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(tbl_clean))?
+        .clone();
+    let (cols_part, after_cols) = after_tbl.split_once(')')?;
+    let vals_idx = after_cols.to_ascii_uppercase().find("VALUES")?;
+    let after_vals = &after_cols[vals_idx + "VALUES".len()..];
+    let (_, inner_vals) = after_vals.split_once('(')?;
+    let vals_part = inner_vals.rsplit_once(')')?.0;
+
+    let col_names: Vec<String> = cols_part
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').trim_matches('`').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Split VALUES respecting single-quoted strings.
+    let mut vals: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut chars = vals_part.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            cur.push(ch);
+            if in_str && chars.peek() == Some(&'\'') {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                in_str = !in_str;
+            }
+        } else if ch == ',' && !in_str {
+            vals.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        vals.push(cur.trim().to_string());
+    }
+    if col_names.len() != vals.len() {
+        return None;
+    }
+    let mut row = BTreeMap::new();
+    for (c, v) in col_names.into_iter().zip(vals) {
+        row.insert(c, v);
+    }
+    Some(PendingEffect::Insert {
+        table,
+        row,
+        is_setup: false,
+    })
+}
+
+/// Uses Elinvar's solver (`generate_tests_for_tables`, same engine as `elinvar tests --sql`)
+/// to synthesize aimed seed scripts that reach and refuse each table's rules, bounded by a
+/// fraction of the fuzz budget so random variations always run too (B62).
+fn synthesize_aimed_scripts(
+    compiled: &CompiledSqlModel,
+    plan: &FuzzPlan,
+    opts: &FuzzOptions,
+    deadline: Option<Instant>,
+) -> Vec<Vec<String>> {
+    let aimed_limit = (opts.scripts / 3).min(24);
+    if aimed_limit == 0
+        || compiled.import.tables.is_empty()
+        || compiled.import.date_format.is_some()
+    {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    let synth_budget_dur = match deadline {
+        Some(d) => {
+            let rem = d.saturating_duration_since(now);
+            if rem < Duration::from_millis(500) {
+                return Vec::new();
+            }
+            (rem / 4).min(Duration::from_secs(8))
+        }
+        None => Duration::from_secs(6),
+    };
+    let synth_deadline = now + synth_budget_dur;
+
+    let mut sql_to_alloy: BTreeMap<String, String> = BTreeMap::new();
+    for (a, s) in &compiled.import.alloy_to_sql_table {
+        sql_to_alloy.insert(s.clone(), a.clone());
+    }
+    let mut trigger_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for tr in &compiled.import.after_triggers {
+        let src_alloy = sql_to_alloy
+            .get(&tr.source_table)
+            .cloned()
+            .unwrap_or_else(|| tr.source_table.clone());
+        let tgt_alloy = sql_to_alloy
+            .get(&tr.target_table)
+            .cloned()
+            .unwrap_or_else(|| tr.target_table.clone());
+        let entry = trigger_targets.entry(src_alloy).or_default();
+        if !entry.contains(&tgt_alloy) {
+            entry.push(tgt_alloy);
+        }
+    }
+
+    // Prioritize explicitly requested `--tables`, then deeper tables with triggers/checks.
+    let mut target_tables: Vec<String> = Vec::new();
+    for req in &opts.tables {
+        if let Some(t) = compiled
+            .import
+            .tables
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(req))
+            && !target_tables.contains(t)
+        {
+            target_tables.push(t.clone());
+        }
+    }
+    let mut rest: Vec<String> = compiled
+        .import
+        .tables
+        .iter()
+        .filter(|t| !target_tables.contains(t))
+        .cloned()
+        .collect();
+    rest.sort_by(|a, b| {
+        let da = plan.fk_depth.get(a).copied().unwrap_or(0);
+        let db = plan.fk_depth.get(b).copied().unwrap_or(0);
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    target_tables.extend(rest);
+
+    let steps = (compiled.import.max_fk_depth + 2).clamp(4, 7);
+    let mut per_case_budget = elinvar::sat::Budget::conflicts(15_000);
+    per_case_budget.time = Some(Duration::from_millis(300));
+
+    let mut scripts: Vec<Vec<String>> = Vec::new();
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for table in target_tables {
+        if scripts.len() >= aimed_limit || Instant::now() >= synth_deadline {
+            break;
+        }
+        let _ = compiled.model.model.generate_tests_for_tables(
+            2,
+            steps,
+            per_case_budget,
+            true,
+            &compiled.import.sample_values,
+            &[table],
+            &trigger_targets,
+            |tc| {
+                if scripts.len() >= aimed_limit || Instant::now() >= synth_deadline {
+                    return;
+                }
+                if !matches!(
+                    tc.kind,
+                    elinvar::TestKind::Allowed | elinvar::TestKind::Refused
+                ) {
+                    return;
+                }
+                let Some(sql_block) = tc.sql.as_deref() else {
+                    return;
+                };
+                let stmts: Vec<String> = sql_block
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| {
+                        let up = l.to_ascii_uppercase();
+                        (up.starts_with("INSERT ")
+                            || up.starts_with("UPDATE ")
+                            || up.starts_with("DELETE "))
+                            && l.ends_with(';')
+                    })
+                    .map(ToString::to_string)
+                    .collect();
+                let valid_types = stmts.iter().all(|s| {
+                    if !s.to_ascii_uppercase().starts_with("INSERT ") {
+                        return true;
+                    }
+                    let Some(PendingEffect::Insert { table, row, .. }) =
+                        parse_aimed_insert_effect(s, &compiled.import)
+                    else {
+                        return false;
+                    };
+                    let Some(cols) = compiled.import.table_columns.get(&table) else {
+                        return false;
+                    };
+                    row.iter().all(|(cn, val)| {
+                        let Some(c) = cols.iter().find(|c| c.sql_name.eq_ignore_ascii_case(cn))
+                        else {
+                            return true;
+                        };
+                        if c.kind == SqlColKind::Text {
+                            val.eq_ignore_ascii_case("NULL") || val.starts_with('\'')
+                        } else {
+                            true
+                        }
+                    })
+                });
+                if !stmts.is_empty() && valid_types && seen.insert(stmts.clone()) {
+                    scripts.push(stmts);
+                }
+            },
+        );
+    }
+
+    scripts
+}
+
 /// Runs `elinvar fuzz` on a SQL schema against an external database (N25).
 pub fn fuzz(
     file: &str,
@@ -2532,6 +2880,7 @@ pub fn fuzz(
     let mut cov = FuzzCoverage::new(&compiled);
     let mut plan = FuzzPlan::build(&compiled, &opts.tables);
     plan.row_templates = solve_row_templates(file, sql_text, &compiled.import, deadline);
+    let aimed_scripts = synthesize_aimed_scripts(&compiled, &plan, opts, deadline);
 
     let timeout_output = |scripts_run: usize,
                           statements_run: usize,
@@ -2596,23 +2945,60 @@ pub fn fuzz(
         let mut tracker = ScriptTracker::new();
         let mut failed_setup: BTreeMap<String, usize> = BTreeMap::new();
         let (focus_table, _) = plan.choose_script_target(&compiled.import, &cov, script_idx);
+        let aimed_stmts: &[String] = aimed_scripts
+            .get(script_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut aimed_cursor = 0usize;
 
         for _step_idx in 0..opts.length {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
             }
-            let unfired_kinds = plan.unfired_kinds_for(&focus_table, &cov);
-            let Some((stmt, effect)) = generate_statement(
-                &mut rng,
-                &compiled.import,
-                &plan,
-                &mut tracker,
-                &focus_table,
-                &unfired_kinds,
-                &failed_setup,
-            ) else {
-                break;
+            let (stmt, effect, from_aimed) = if aimed_cursor < aimed_stmts.len() {
+                let s = aimed_stmts[aimed_cursor].clone();
+                aimed_cursor += 1;
+                let eff = parse_aimed_insert_effect(&s, &compiled.import);
+                (s, eff, true)
+            } else {
+                let unfired_kinds = plan.unfired_kinds_for(&focus_table, &cov);
+                let Some((s, eff)) = generate_statement(
+                    &mut rng,
+                    &compiled.import,
+                    &plan,
+                    &mut tracker,
+                    &focus_table,
+                    &unfired_kinds,
+                    &failed_setup,
+                ) else {
+                    break;
+                };
+                (s, Some(eff), false)
             };
+            let mut full = accepted_prefix.clone();
+            full.push(stmt.clone());
+            let (model_ok, model_rules) =
+                match eval_sql_script_on_compiled(&compiled, &full.join("\n")) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        if from_aimed {
+                            // Aimed SQL shape unsupported by `accepts`: abandon the
+                            // rest of this aimed prefix and fall back to mutations.
+                            aimed_cursor = aimed_stmts.len();
+                            continue;
+                        }
+                        return error_output(
+                            "fuzz",
+                            vec![Error::with_fix(
+                                "sql.script",
+                                format!(
+                                    "fuzzer generated an unsupported statement `{stmt}`: {msg}"
+                                ),
+                                "report this fuzzer generator bug",
+                            )],
+                        );
+                    }
+                };
             let (db_ok, db_err) = match runner.step(&accepted_prefix, &stmt) {
                 Ok(pair) => pair,
                 Err(msg) => {
@@ -2629,24 +3015,6 @@ pub fn fuzz(
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return timeout_output(scripts_run, statements_run, &cov, &explained_by_unread);
             }
-            let mut full = accepted_prefix.clone();
-            full.push(stmt.clone());
-            let (model_ok, model_rules) =
-                match eval_sql_script_on_compiled(&compiled, &full.join("\n")) {
-                    Ok(pair) => pair,
-                    Err(msg) => {
-                        return error_output(
-                            "fuzz",
-                            vec![Error::with_fix(
-                                "sql.script",
-                                format!(
-                                    "fuzzer generated an unsupported statement `{stmt}`: {msg}"
-                                ),
-                                "report this fuzzer generator bug",
-                            )],
-                        );
-                    }
-                };
             statements_run += 1;
             if db_ok {
                 cov.db_allowed += 1;
@@ -2777,16 +3145,18 @@ pub fn fuzz(
             }
 
             if db_ok && model_ok {
-                if let PendingEffect::Insert { ref table, .. } = effect {
+                if let Some(PendingEffect::Insert { ref table, .. }) = effect {
                     *cov.rows_inserted.entry(table.clone()).or_insert(0) += 1;
                 }
                 accepted_prefix.push(stmt);
-                apply_effect(&mut tracker, &compiled.import, &plan, effect);
-            } else if let PendingEffect::Insert {
+                if let Some(eff) = effect {
+                    apply_effect(&mut tracker, &compiled.import, &plan, eff);
+                }
+            } else if let Some(PendingEffect::Insert {
                 ref table,
                 is_setup: true,
                 ..
-            } = effect
+            }) = effect
             {
                 *failed_setup.entry(table.clone()).or_insert(0) += 1;
             }

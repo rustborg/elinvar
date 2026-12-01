@@ -30,6 +30,18 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-11-30: closed every fourteenth-pass item in `ISSUES.md` (`B62`, `W29`):
+  - `W29`: added layered per-obligation relaxation in `try_check_single_state_relaxed`
+    (Tier 1 bounds-only, Tier 2 structural typing/FK/PK facts only, Tier 3 per-obligation
+    read-column closure, Tier 4 full relaxed facts), extended `decompose_check_obligations`
+    for `Intersection`, `Difference`, and `(some d | A or B) implies Q`, and decomposed
+    `holds_warnings` rule-free checks so view equivalence checks at scope 3 stay fast
+    regardless of unrelated tables, columns, enums, or guards.
+  - `B62`: diversified `solve_row_templates` across every enum value on a table's primary
+    enum column (e.g. every `accounts.role`, preferring bootstrap NULL self-FK rows first
+    with static fallback per role) and added `synthesize_aimed_scripts` using
+    `generate_tests_for_tables` so `fuzz` plays solver-aimed allowed/refused seed scripts
+    first and mutates around their live database states.
 - 2026-11-30: closed every thirteenth-pass item in `ISSUES.md` (`B63`, `B62`):
   - `B63`: abstracted non-arithmetic integer columns compared against large constants
     (outside 6-bit `Int`, e.g. `keep_idle_days BETWEEN 90 AND 3650`) into finite

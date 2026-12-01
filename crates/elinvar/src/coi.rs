@@ -822,7 +822,7 @@ fn split_and(f: &Formula, out: &mut Vec<Formula>) {
 /// so negated set equalities over `Comprehension`s (such as SQL views compared
 /// against written-out queries) are Skolemized per arm instead of building an
 /// N^k disjunction grid.
-fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
+pub(crate) fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
     use elinvar_logic::{Decl, DeclMult, Variable};
 
     const MAX_OBLIGATIONS: usize = 32;
@@ -831,6 +831,12 @@ fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
         match target.kind() {
             ExprKind::Binary(BinaryOp::Union, a, b) => {
                 tuple_in_expr(vars, a).or(&tuple_in_expr(vars, b))
+            }
+            ExprKind::Binary(BinaryOp::Intersection, a, b) => {
+                tuple_in_expr(vars, a).and(&tuple_in_expr(vars, b))
+            }
+            ExprKind::Binary(BinaryOp::Difference, a, b) => {
+                tuple_in_expr(vars, a).and(&tuple_in_expr(vars, b).not())
             }
             ExprKind::Comprehension(decls, body)
                 if decls.len() == vars.len() && decls.iter().all(|d| d.mult == DeclMult::One) =>
@@ -859,7 +865,11 @@ fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
     fn has_comprehension(e: &Expr) -> bool {
         match e.kind() {
             ExprKind::Comprehension(_, _) => true,
-            ExprKind::Binary(BinaryOp::Union, a, b) => has_comprehension(a) || has_comprehension(b),
+            ExprKind::Binary(
+                BinaryOp::Union | BinaryOp::Intersection | BinaryOp::Difference,
+                a,
+                b,
+            ) => has_comprehension(a) || has_comprehension(b),
             _ => false,
         }
     }
@@ -873,6 +883,10 @@ fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
             ExprKind::Binary(BinaryOp::Union, a, b) => {
                 unfold_subset(a, rhs, out);
                 unfold_subset(b, rhs, out);
+            }
+            ExprKind::Binary(BinaryOp::Difference, a, b) if has_comprehension(a) => {
+                // `a - b in rhs` <=> `a in rhs + b`
+                unfold_subset(a, &rhs.union(b), out);
             }
             ExprKind::Comprehension(decls, body)
                 if !decls.is_empty() && decls.iter().all(|d| d.mult == DeclMult::One) =>
@@ -956,6 +970,17 @@ fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
                     for arm in lhs_arms {
                         decompose_inner(&arm.implies(&ub), out);
                     }
+                } else if let FormulaKind::Quantified(Quantifier::Some, decls, body) = ua.kind() {
+                    let mut body_arms = Vec::new();
+                    split_or(body, &mut body_arms);
+                    if body_arms.len() > 1 && out.len() + body_arms.len() <= MAX_OBLIGATIONS {
+                        for arm in body_arms {
+                            let lifted = Formula::some(decls.clone(), &arm);
+                            decompose_inner(&lifted.implies(&ub), out);
+                        }
+                    } else {
+                        out.push(ua.implies(&ub));
+                    }
                 } else {
                     out.push(ua.implies(&ub));
                 }
@@ -978,6 +1003,48 @@ fn decompose_check_obligations(f: &Formula) -> Vec<Formula> {
     let mut out = Vec::new();
     decompose_inner(f, &mut out);
     if out.is_empty() { vec![f.clone()] } else { out }
+}
+
+/// W29: True when `f` is a pure structural typing/FK/uniqueness fact (no
+/// `CHECK`s, no `Int` arithmetic, no ordering axioms) used in Tier 2 of
+/// layered per-obligation relaxation.
+fn is_structural_typing_fact(f: &Formula) -> bool {
+    match f.kind() {
+        FormulaKind::Subset(lhs, _) => matches!(lhs.kind(), ExprKind::Relation(_)),
+        FormulaKind::Quantified(Quantifier::All, decls, body) if decls.len() == 1 => {
+            match body.kind() {
+                FormulaKind::Multiplicity(
+                    elinvar_logic::Multiplicity::One | elinvar_logic::Multiplicity::Lone,
+                    me,
+                ) => matches!(
+                    me.kind(),
+                    ExprKind::Binary(BinaryOp::Join, l, r)
+                        if matches!(l.kind(), ExprKind::Variable(v) if *v == decls[0].var)
+                            && matches!(r.kind(), ExprKind::Relation(_))
+                ),
+                FormulaKind::Subset(lhs, rhs) => {
+                    matches!(
+                        lhs.kind(),
+                        ExprKind::Binary(BinaryOp::Join, l, r)
+                            if matches!(l.kind(), ExprKind::Variable(v) if *v == decls[0].var)
+                                && matches!(r.kind(), ExprKind::Relation(_))
+                    ) && matches!(rhs.kind(), ExprKind::Relation(_))
+                }
+                _ => false,
+            }
+        }
+        FormulaKind::Quantified(Quantifier::All, decls, body) if decls.len() == 2 => {
+            matches!(
+                body.kind(),
+                FormulaKind::Implies(a, b)
+                    if matches!(a.kind(), FormulaKind::Equal(_, _))
+                        && matches!(b.kind(), FormulaKind::Equal(l, r)
+                            if matches!(l.kind(), ExprKind::Variable(_))
+                                && matches!(r.kind(), ExprKind::Variable(_)))
+            )
+        }
+        _ => false,
+    }
 }
 
 fn split_and_forall(f: &Formula, out: &mut Vec<Formula>) {
@@ -1631,28 +1698,258 @@ where
     let mut single_opts = *opts;
     single_opts.steps = 1;
 
-    let mut reduced = if obligations.len() <= 1 {
-        let target = obligations.first().unwrap_or(&assert_body);
+    // W29: Solve each decomposed obligation with layered relaxation:
+    //   Tier 1: bounds-only (`Formula::truth()`) projected to `ob`'s relations
+    //   Tier 2: structural typing/FK/PK facts projected to `ob`'s closure
+    //   Tier 3: per-obligation read-column closure (drops sibling arms' tables)
+    //   Tier 4: full `relaxed_bounds` / `relaxed_facts`
+    // Because every tier is a strict relaxation of `full_facts`, `Holds` at any
+    // tier is mathematically sound (and non-vacuity of `full_facts` is still
+    // verified below). Counterexamples fall through to the full `relaxed_facts`
+    // so sibling facts are never missed.
+    let cap_opts = |base: Options, max_c: u64| -> Options {
+        let mut o = base;
+        let c = o.budget.conflicts.map_or(max_c, |v| v.min(max_c));
+        o.budget.conflicts = Some(c);
+        o
+    };
+
+    let mut solve_obligation = |ob: &Formula| -> Result<Outcome, Vec<elinvar_logic::Error>> {
+        let mut ob_seed = BTreeSet::new();
+        let mut ob_u = false;
+        let mut ob_int = false;
+        collect_formula_rels(ob, &all_rels, &mut ob_seed, &mut ob_u, &mut ob_int);
+
+        if !ob_u && !ob_seed.is_empty() {
+            // Tier 1: bounds-only (`Formula::truth()`).
+            let mut t1_rels = ob_seed.clone();
+            if ob_int && let Some(ir) = int_rel_idx {
+                t1_rels.insert(ir);
+            }
+            if let Some(t1_bounds) = project_bounds(full_bounds, &all_rels, &t1_rels, ob_int) {
+                let t1_opts = cap_opts(single_opts, 2_000);
+                let out = check_with_solver(
+                    &t1_bounds,
+                    &Formula::truth(),
+                    ob,
+                    &t1_opts,
+                    &mut *make_solver,
+                )?;
+                if out.verdict == Verdict::Holds {
+                    return Ok(out);
+                }
+            }
+
+            // Tier 2: structural typing/FK/PK facts only (no CHECKs, no Int/order axioms).
+            let mut t2_var: BTreeSet<usize> = ob_seed
+                .iter()
+                .copied()
+                .filter(|r| !fixed_const_rels.contains(r))
+                .collect();
+            let mut t2_all: BTreeSet<usize> = ob_seed.clone();
+            let mut t2_int = ob_int;
+            loop {
+                let pv = t2_var.len();
+                let pa = t2_all.len();
+                for item in &state_items {
+                    if !is_structural_typing_fact(&item.formula) {
+                        continue;
+                    }
+                    let mut has_field = false;
+                    let mut any_kept_field = false;
+                    for &r in &item.rels {
+                        if fixed_const_rels.contains(&r) {
+                            continue;
+                        }
+                        if all_rels[r].arity() >= 2 {
+                            has_field = true;
+                            if t2_var.contains(&r) {
+                                any_kept_field = true;
+                            }
+                        }
+                    }
+                    let relevant = if has_field {
+                        any_kept_field
+                    } else if let FormulaKind::Subset(lhs, _) = item.formula.kind()
+                        && let ExprKind::Relation(a) = lhs.kind()
+                        && let Some(ai) = rel_idx(&all_rels, a)
+                    {
+                        t2_var.contains(&ai)
+                    } else {
+                        false
+                    };
+                    if relevant {
+                        for &r in &item.rels {
+                            t2_all.insert(r);
+                            if !fixed_const_rels.contains(&r) {
+                                t2_var.insert(r);
+                            }
+                        }
+                        t2_int |= item.uses_int;
+                    }
+                }
+                if t2_var.len() == pv && t2_all.len() == pa {
+                    break;
+                }
+            }
+            let mut t2_conjuncts = Vec::new();
+            for item in &state_items {
+                if !is_structural_typing_fact(&item.formula) {
+                    continue;
+                }
+                let var_count = item
+                    .rels
+                    .iter()
+                    .filter(|r| !fixed_const_rels.contains(r))
+                    .count();
+                let include = if var_count == 0 {
+                    item.rels.iter().all(|r| t2_all.contains(r))
+                } else {
+                    item.rels
+                        .iter()
+                        .all(|r| fixed_const_rels.contains(r) || t2_var.contains(r))
+                };
+                if include {
+                    t2_conjuncts.push(item.formula.clone());
+                    t2_all.extend(item.rels.iter().copied());
+                    t2_int |= item.uses_int;
+                }
+            }
+            if !t2_conjuncts.is_empty() {
+                if t2_int && let Some(ir) = int_rel_idx {
+                    t2_all.insert(ir);
+                }
+                if let Some(t2_bounds) = project_bounds(full_bounds, &all_rels, &t2_all, t2_int) {
+                    let t2_opts = cap_opts(single_opts, 5_000);
+                    let out = check_with_solver(
+                        &t2_bounds,
+                        &Formula::and_all(t2_conjuncts),
+                        ob,
+                        &t2_opts,
+                        &mut *make_solver,
+                    )?;
+                    if out.verdict == Verdict::Holds {
+                        return Ok(out);
+                    }
+                }
+            }
+
+            // Tier 3: per-obligation read-column closure when `obligations.len() > 1`
+            // drops extra relations compared to the union `kept_var_rels`.
+            if obligations.len() > 1 {
+                let mut t3_var: BTreeSet<usize> = ob_seed
+                    .iter()
+                    .copied()
+                    .filter(|r| !fixed_const_rels.contains(r))
+                    .collect();
+                let mut t3_all: BTreeSet<usize> = ob_seed;
+                let mut t3_int = ob_int;
+                loop {
+                    let pv = t3_var.len();
+                    let pa = t3_all.len();
+                    let pi = t3_int;
+                    for item in &state_items {
+                        let mut has_field = false;
+                        let mut any_kept_field = false;
+                        for &r in &item.rels {
+                            if fixed_const_rels.contains(&r) {
+                                continue;
+                            }
+                            if all_rels[r].arity() >= 2 {
+                                has_field = true;
+                                if t3_var.contains(&r) {
+                                    any_kept_field = true;
+                                }
+                            }
+                        }
+                        let relevant = if has_field {
+                            any_kept_field
+                        } else if let FormulaKind::Subset(lhs, _) = item.formula.kind()
+                            && let ExprKind::Relation(a) = lhs.kind()
+                            && let Some(ai) = rel_idx(&all_rels, a)
+                        {
+                            t3_var.contains(&ai)
+                        } else {
+                            false
+                        };
+                        if relevant {
+                            for &r in &item.rels {
+                                t3_all.insert(r);
+                                if !fixed_const_rels.contains(&r) {
+                                    t3_var.insert(r);
+                                }
+                            }
+                            t3_int |= item.uses_int;
+                        }
+                    }
+                    if t3_var.len() == pv && t3_all.len() == pa && t3_int == pi {
+                        break;
+                    }
+                }
+                if t3_var.len() < kept_var_rels.len() {
+                    let mut t3_conjuncts = Vec::new();
+                    for item in &state_items {
+                        let var_count = item
+                            .rels
+                            .iter()
+                            .filter(|r| !fixed_const_rels.contains(r))
+                            .count();
+                        let include = if var_count == 0 {
+                            item.rels.iter().all(|r| t3_all.contains(r))
+                        } else {
+                            item.rels
+                                .iter()
+                                .all(|r| fixed_const_rels.contains(r) || t3_var.contains(r))
+                        };
+                        if include {
+                            t3_conjuncts.push(item.formula.clone());
+                            t3_all.extend(item.rels.iter().copied());
+                            t3_int |= item.uses_int;
+                        }
+                    }
+                    if t3_int && let Some(ir) = int_rel_idx {
+                        t3_all.insert(ir);
+                    }
+                    if let Some(t3_bounds) = project_bounds(full_bounds, &all_rels, &t3_all, t3_int)
+                    {
+                        let out = check_with_solver(
+                            &t3_bounds,
+                            &Formula::and_all(t3_conjuncts),
+                            ob,
+                            &single_opts,
+                            &mut *make_solver,
+                        )?;
+                        if matches!(
+                            out.verdict,
+                            Verdict::Holds | Verdict::Vacuous | Verdict::Unknown
+                        ) {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 4: full `relaxed_bounds` / `relaxed_facts`.
         check_with_solver(
             &relaxed_bounds,
             &relaxed_facts,
-            target,
+            ob,
             &single_opts,
             &mut *make_solver,
-        )?
+        )
+    };
+
+    let mut reduced = if obligations.len() <= 1 {
+        let target = obligations.first().unwrap_or(&assert_body);
+        solve_obligation(target)?
     } else {
         let mut combined_conflicts = 0u64;
         let mut max_gates = 0usize;
         let mut max_primary = 0u32;
         let mut final_out: Option<Outcome> = None;
         for ob in &obligations {
-            let mut out = check_with_solver(
-                &relaxed_bounds,
-                &relaxed_facts,
-                ob,
-                &single_opts,
-                &mut *make_solver,
-            )?;
+            let mut out = solve_obligation(ob)?;
             combined_conflicts = combined_conflicts.saturating_add(out.stats.conflicts);
             max_gates = max_gates.max(out.stats.gates);
             max_primary = max_primary.max(out.stats.primary_variables);

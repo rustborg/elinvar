@@ -2649,26 +2649,41 @@ impl<'m> Command<'m> {
         };
 
         // 1. Rule-free holds: `!assertion` is UNSAT under bounds alone (no facts).
-        // W27: with no facts, only relations mentioned in `assertion` matter,
-        // and `!(always P)` for non-temporal `P` is SAT iff `!P` is SAT in 1 step.
-        let (triv_body, triv_single_step) = match self.formula.kind() {
+        // W27/W29: with no facts, only relations mentioned in each decomposed
+        // obligation matter, and `!(always P)` for non-temporal `P` is SAT iff
+        // `!P` is SAT in 1 step.
+        let (triv_assert, triv_single_step) = match self.formula.kind() {
             elinvar_logic::FormulaKind::Temporal(elinvar_logic::TemporalOp::Always, inner)
                 if !inner.is_temporal() =>
             {
-                (inner.not(), true)
+                (inner.clone(), true)
             }
-            _ => (self.formula.not(), !self.formula.is_temporal()),
+            _ => (self.formula.clone(), !self.formula.is_temporal()),
         };
-        let triv_proj = crate::coi::project_bounds_for_formula(&bounds, &triv_body);
-        let triv_bounds = triv_proj.as_ref().unwrap_or(&bounds);
         let mut triv_opts = self.effective_options(&Formula::truth());
         if triv_single_step {
             triv_opts.steps = 1;
         }
         triv_opts.budget = cap(triv_opts.budget);
-        if let Ok(res) = run_with_solver(triv_bounds, &triv_body, &triv_opts, &mut *make_solver)
-            && res.verdict == crate::solve::Verdict::None
-        {
+        let triv_obligations = if triv_single_step {
+            crate::coi::decompose_check_obligations(&triv_assert)
+        } else {
+            vec![triv_assert]
+        };
+        let mut all_triv_unsat = !triv_obligations.is_empty();
+        for ob in &triv_obligations {
+            let neg_ob = ob.not();
+            let triv_proj = crate::coi::project_bounds_for_formula(&bounds, &neg_ob);
+            let triv_bounds = triv_proj.as_ref().unwrap_or(&bounds);
+            match run_with_solver(triv_bounds, &neg_ob, &triv_opts, &mut *make_solver) {
+                Ok(res) if res.verdict == crate::solve::Verdict::None => {}
+                _ => {
+                    all_triv_unsat = false;
+                    break;
+                }
+            }
+        }
+        if all_triv_unsat {
             out.push(
                 model_error(
                     "model.trivial_holds",

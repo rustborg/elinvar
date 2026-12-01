@@ -7232,3 +7232,151 @@ fn b63_large_int_check_uses_finite_regions_and_keeps_bitwidth_small() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn b62_fuzz_diversifies_roles_and_aims_scripts_past_listener_guard() {
+    let dir = temp_dir("b62_role_diversity");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE policies (\n\
+           id INTEGER PRIMARY KEY,\n\
+           keep_idle_days INTEGER NOT NULL CHECK (keep_idle_days BETWEEN 90 AND 3650)\n\
+         );\n\
+         CREATE TABLE people (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);\n\
+         CREATE TABLE texts (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);\n\
+         CREATE TABLE accounts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           person_id INTEGER NOT NULL REFERENCES people(id),\n\
+           role TEXT NOT NULL CHECK (role IN ('listener', 'teacher', 'adult', 'student', 'child')),\n\
+           sponsor_id INTEGER REFERENCES accounts(id),\n\
+           policy_id INTEGER REFERENCES policies(id),\n\
+           policy_since INTEGER,\n\
+           created_at INTEGER NOT NULL,\n\
+           CHECK (role NOT IN ('student', 'child') OR sponsor_id IS NOT NULL),\n\
+           CHECK ((sponsor_id IS NULL AND role <> 'listener') = (policy_id IS NOT NULL)),\n\
+           CHECK ((policy_id IS NULL) = (policy_since IS NULL))\n\
+         );\n\
+         CREATE TABLE takes (\n\
+           id INTEGER PRIMARY KEY,\n\
+           author_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           text_id INTEGER NOT NULL REFERENCES texts(id)\n\
+         );\n\
+         CREATE TRIGGER takes_not_listener BEFORE INSERT ON takes\n\
+         WHEN EXISTS (SELECT 1 FROM accounts a WHERE a.id = NEW.author_id AND a.role = 'listener')\n\
+         BEGIN SELECT RAISE(ABORT, 'listeners cannot record takes'); END;\n",
+    )
+    .unwrap();
+
+    let (code, out) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "sqlite3",
+        "--tables",
+        "takes",
+        "--scripts",
+        "20",
+        "--length",
+        "12",
+        "--seed",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "B62 role-diversity fuzz must agree: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "agreed", "{out}");
+    let takes_rows = v["rows_inserted"]["takes"].as_u64().unwrap_or(0);
+    assert!(
+        takes_rows > 0,
+        "B62 fuzz must synthesize non-listener accounts and insert rows into takes: {out}"
+    );
+    let fired_listener_guard = v["rule_refusals"]["takes_not_listener"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        fired_listener_guard > 0,
+        "B62 fuzz must also fire takes_not_listener guard: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w29_view_comparison_fast_at_scope_3_with_unrelated_tables_and_guards() {
+    let dir = temp_dir("w29_view_cmp");
+    let schema = dir.join("schema.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE accounts (\n\
+           id INTEGER PRIMARY KEY,\n\
+           role TEXT NOT NULL CHECK (role IN ('listener', 'teacher', 'adult', 'student'))\n\
+         );\n\
+         CREATE TABLE takes (\n\
+           id INTEGER PRIMARY KEY,\n\
+           owner_id INTEGER NOT NULL REFERENCES accounts(id)\n\
+         );\n\
+         CREATE TABLE shares (\n\
+           id INTEGER PRIMARY KEY,\n\
+           take_id INTEGER NOT NULL REFERENCES takes(id),\n\
+           listener_id INTEGER NOT NULL REFERENCES accounts(id),\n\
+           ended_at INTEGER\n\
+         );\n\
+         CREATE VIEW heard_shares AS\n\
+           SELECT s.take_id AS take_id, s.listener_id AS listener_id\n\
+             FROM shares s WHERE s.ended_at IS NULL\n\
+           UNION ALL\n\
+           SELECT t.id, t.owner_id FROM takes t;\n\
+         CREATE TABLE extra_policy (\n\
+           id INTEGER PRIMARY KEY,\n\
+           keep_idle_days INTEGER NOT NULL CHECK (keep_idle_days BETWEEN 90 AND 3650),\n\
+           kind TEXT NOT NULL CHECK (kind IN ('a', 'b', 'c', 'd', 'e'))\n\
+         );\n\
+         CREATE TABLE extra_log (\n\
+           id INTEGER PRIMARY KEY,\n\
+           policy_id INTEGER NOT NULL REFERENCES extra_policy(id),\n\
+           note TEXT NOT NULL,\n\
+           created_at INTEGER NOT NULL\n\
+         );\n\
+         CREATE TRIGGER extra_log_guard BEFORE INSERT ON extra_log\n\
+         WHEN EXISTS (SELECT 1 FROM extra_policy p WHERE p.id = NEW.policy_id AND p.kind = 'e')\n\
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;\n",
+    )
+    .unwrap();
+
+    let promises = dir.join("promises.als");
+    std::fs::write(
+        &promises,
+        "fun written_out: takes -> accounts {\n\
+           { t: takes, a: accounts |\n\
+             (some s: shares | s.take_id = t and s.listener_id = a and no s.ended_at)\n\
+             or (t.owner_id = a) }\n\
+         }\n\
+         assert ViewMatchesWrittenOut {\n\
+           always (heard_shares = written_out)\n\
+         }\n\
+         check ViewMatchesWrittenOut for 3\n",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let (code, out) = elinvar(&[
+        "check",
+        schema.to_str().unwrap(),
+        "ViewMatchesWrittenOut",
+        "--with",
+        promises.to_str().unwrap(),
+        "--from-any",
+        "--json",
+    ]);
+    let elapsed = start.elapsed();
+    assert_eq!(code, 0, "W29 view comparison failed: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "holds", "{out}");
+    assert!(
+        elapsed.as_secs() < 15,
+        "W29 view comparison at scope 3 took too long ({elapsed:?}): {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
