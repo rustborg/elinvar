@@ -146,6 +146,9 @@ pub struct Translator<'c> {
     /// order (LOGIC.md 16.1).
     width: usize,
     ints: Vec<(u64, i64)>,
+    deadline: Option<std::time::Instant>,
+    timed_out: bool,
+    ticks: u32,
 }
 
 /// One primary variable: its relation's position in the bounds, the state
@@ -226,8 +229,36 @@ impl<'c> Translator<'c> {
                 .int_atoms()
                 .map(|(a, v)| (a as u64, v))
                 .collect(),
+            deadline: None,
+            timed_out: false,
+            ticks: 0,
         };
         (tr, primaries, loop_vars)
+    }
+
+    /// Sets an optional wall-clock deadline checked periodically during translation
+    /// (B69, Law 17: can only abort translation into `Unknown`, never change an instance).
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Whether translation stopped early because the wall-clock deadline expired.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    fn check_deadline(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if let Some(d) = self.deadline {
+            self.ticks = self.ticks.wrapping_add(1);
+            if self.ticks & 0xff == 0 && std::time::Instant::now() >= d {
+                self.timed_out = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// Constrains the loop selector variables so that exactly one state is
@@ -695,6 +726,9 @@ impl<'c> Translator<'c> {
 
     /// The value of a formula.
     pub fn formula(&mut self, f: &Formula) -> Bool {
+        if self.check_deadline() {
+            return Bool::FALSE;
+        }
         let fv = self.formula_free(f);
         let key = (node_id_formula(f), self.pos, self.key(&fv));
         if let Some(&b) = self.formula_cache.get(&key) {

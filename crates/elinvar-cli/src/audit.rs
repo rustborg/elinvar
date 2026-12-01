@@ -578,7 +578,66 @@ fn check_structural_rules(
         }
     }
 
-    // 2. Partial unique indexes (`WHERE null_col IS NULL`).
+    // 2. Partial unique indexes (`WHERE null_col IS NULL`), multi-column `UNIQUE`,
+    //    and unfiltered `CREATE UNIQUE INDEX` constraints (W30).
+    for (tname, ulist) in &imp.table_uniques {
+        let t_low = tname.to_ascii_lowercase();
+        let Some(rows) = rows_by_table.get(&t_low) else {
+            continue;
+        };
+        for ucols in ulist {
+            let key_cols: Vec<String> = ucols.iter().map(|c| c.to_ascii_lowercase()).collect();
+            let mut seen: BTreeSet<Vec<DumpVal>> = BTreeSet::new();
+            for (line, row) in rows {
+                let key: Vec<DumpVal> = key_cols
+                    .iter()
+                    .map(|c| row.get(c).cloned().unwrap_or(DumpVal::Null))
+                    .collect();
+                if key.iter().any(|v| matches!(v, DumpVal::Null)) {
+                    continue;
+                }
+                if !seen.insert(key) {
+                    out.push(RuleViolation {
+                        rule: format!("UNIQUE {t_low}({})", ucols.join(", ")),
+                        table: Some(tname.clone()),
+                        detail: format!(
+                            "duplicate key ({}) in UNIQUE constraint on `{t_low}` at line {line}",
+                            ucols.join(", ")
+                        ),
+                        line: Some(*line),
+                    });
+                }
+            }
+        }
+    }
+    for (tname, idx_name, ucols) in &imp.unique_indexes {
+        let t_low = tname.to_ascii_lowercase();
+        let Some(rows) = rows_by_table.get(&t_low) else {
+            continue;
+        };
+        let key_cols: Vec<String> = ucols.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let mut seen: BTreeSet<Vec<DumpVal>> = BTreeSet::new();
+        for (line, row) in rows {
+            let key: Vec<DumpVal> = key_cols
+                .iter()
+                .map(|c| row.get(c).cloned().unwrap_or(DumpVal::Null))
+                .collect();
+            if key.iter().any(|v| matches!(v, DumpVal::Null)) {
+                continue;
+            }
+            if !seen.insert(key) {
+                out.push(RuleViolation {
+                    rule: format!("UNIQUE INDEX {idx_name}"),
+                    table: Some(tname.clone()),
+                    detail: format!(
+                        "duplicate key ({}) in UNIQUE INDEX `{idx_name}` at line {line}",
+                        ucols.join(", ")
+                    ),
+                    line: Some(*line),
+                });
+            }
+        }
+    }
     for idx in &imp.partial_unique_indexes {
         let t_low = idx.table.to_ascii_lowercase();
         let Some(rows) = rows_by_table.get(&t_low) else {
@@ -679,6 +738,114 @@ fn evaluate_dump_on_model(
     ),
     String,
 > {
+    // W30: pre-select the single-state facts and promises that still need Alloy
+    // evaluation (skipping O(N^2)/O(N^3) structural facts already verified in
+    // O(N) by `check_structural_rules`, plus trivially true domain/retired facts
+    // and CHECK facts on empty tables).
+    let mut structural_facts_done: BTreeSet<String> = BTreeSet::new();
+    structural_facts_done.insert("fact SqlOrdFn_monotone".to_string());
+    for t in &imp.tables {
+        let tid = imp
+            .sql_to_alloy_table
+            .get(t)
+            .map(String::as_str)
+            .unwrap_or(t.as_str());
+        structural_facts_done.insert(format!("fact {tid}_domain"));
+        structural_facts_done.insert(format!("fact {tid}_retired_disjoint"));
+        let row_count = rows_by_table
+            .get(&t.to_ascii_lowercase())
+            .map_or(0, Vec::len);
+        if row_count == 0 {
+            structural_facts_done.insert(format!("fact {tid}_checks"));
+        }
+        if let Some(cols) = imp.table_columns.get(t) {
+            for c in cols {
+                if c.unique {
+                    structural_facts_done.insert(format!("fact {tid}_unique_{}", c.alloy_name));
+                }
+            }
+        }
+        if let Some(ulist) = imp.table_uniques.get(t) {
+            for idx in 0..ulist.len() {
+                structural_facts_done.insert(format!("fact {tid}_unique_{}", idx + 1));
+            }
+        }
+    }
+    for (tname, idx_name, _) in &imp.unique_indexes {
+        let tid = imp
+            .sql_to_alloy_table
+            .get(tname)
+            .map(String::as_str)
+            .unwrap_or(tname.as_str());
+        structural_facts_done.insert(format!("fact {tid}_uniq_{idx_name}"));
+    }
+    for idx in &imp.partial_unique_indexes {
+        let tid = imp
+            .sql_to_alloy_table
+            .get(&idx.table)
+            .map(String::as_str)
+            .unwrap_or(idx.table.as_str());
+        structural_facts_done.insert(format!("fact {tid}_uniq_{}", idx.name));
+        structural_facts_done.insert(format!("fact {}", idx.name));
+    }
+
+    let mut active_facts: Vec<(String, elinvar::logic::Formula)> = Vec::new();
+    for (fname, formula) in model.model.all_facts_named() {
+        if fname == "fact trace"
+            || fname == "fact StartEmpty"
+            || fname.ends_with("_no_row_reuse")
+            || fname.starts_with("sig ")
+            || fname.starts_with("field ")
+            || structural_facts_done.contains(&fname)
+            || crate::dates::is_synthetic_date_fn_rule(&fname)
+        {
+            continue;
+        }
+        let inner = match formula.kind() {
+            FormulaKind::Temporal(TemporalOp::Always, sub) => sub.clone(),
+            _ => formula,
+        };
+        if inner.is_temporal() {
+            continue;
+        }
+        active_facts.push((fname, inner));
+    }
+
+    let mut active_promises: Vec<(String, elinvar::logic::Formula)> = Vec::new();
+    let mut skipped_promises = Vec::new();
+    for spec in &model.commands {
+        if !spec.check {
+            continue;
+        }
+        let cmd = model.command(spec);
+        let f = cmd.formula();
+        let inner = match f.kind() {
+            FormulaKind::Temporal(TemporalOp::Always, sub) => sub.clone(),
+            _ => f.clone(),
+        };
+        if inner.is_temporal() {
+            skipped_promises.push((
+                spec.name.clone(),
+                "requires multiple states (uses temporal step operators)".to_string(),
+            ));
+            continue;
+        }
+        active_promises.push((spec.name.clone(), inner));
+    }
+
+    if active_facts.is_empty() && active_promises.is_empty() {
+        return Ok((Vec::new(), Vec::new(), skipped_promises));
+    }
+
+    let need_date_fn = active_facts
+        .iter()
+        .chain(active_promises.iter())
+        .any(|(_, f)| f.to_string().contains("SqlDateFn"));
+    let need_ord_fn = active_facts
+        .iter()
+        .chain(active_promises.iter())
+        .any(|(_, f)| f.to_string().contains("SqlOrdFn"));
+
     // Use a tiny scope-2 bounds build (<1ms regardless of dump size!) purely
     // to inspect each relation's schema metadata (at scope 2, `one sig` and
     // `enum` members have `upper.len() == 1`, while normal sigs have `>= 2`).
@@ -1240,11 +1407,13 @@ fn evaluate_dump_on_model(
             fixed.set(rel, ts).map_err(|e| e.message)?;
         } else {
             let short = rname.rsplit('.').next().unwrap_or(rname);
-            let is_date_fn_rel = date_sig_opt.is_some()
+            let is_date_fn_rel = need_date_fn
+                && date_sig_opt.is_some()
                 && singleton_atoms.contains_key("SqlDateFn")
                 && (rel.arity() == 3 || rel.arity() == 4)
                 && (short.starts_with("to_date_") || short.starts_with("add_"));
-            let is_ord_fn_rel = singleton_atoms.contains_key("SqlOrdFn")
+            let is_ord_fn_rel = need_ord_fn
+                && singleton_atoms.contains_key("SqlOrdFn")
                 && rel.arity() == 3
                 && imp.ord_shifts.iter().any(|s| s.field == short);
             if !is_date_fn_rel && !is_ord_fn_rel {
@@ -1254,8 +1423,10 @@ fn evaluate_dump_on_model(
         }
     }
 
-    // B48: populate `SqlDateFn` relations with exact real Gregorian calendar maps.
-    if let Some(date_sig) = &date_sig_opt
+    // B48: populate `SqlDateFn` relations with exact real Gregorian calendar maps
+    // only when an active single-state fact or promise actually references it (W30).
+    if need_date_fn
+        && let Some(date_sig) = &date_sig_opt
         && let Some(fn_atom) = singleton_atoms.get("SqlDateFn")
     {
         let date_strings = ordered_str_values
@@ -1280,8 +1451,10 @@ fn evaluate_dump_on_model(
         )?;
     }
 
-    // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic.
-    if !imp.ord_shifts.is_empty()
+    // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic
+    // only when an active single-state fact or promise actually references it (W30).
+    if need_ord_fn
+        && !imp.ord_shifts.is_empty()
         && let Some(fn_atom) = singleton_atoms.get("SqlOrdFn")
     {
         crate::dates::populate_sql_ord_fn(
@@ -1450,28 +1623,14 @@ fn evaluate_dump_on_model(
 
     let trace = Trace::new(fixed, vec![state0], 0).map_err(|e| e.message)?;
 
-    // Evaluate all single-state schema facts (CHECK constraints, composite UNIQUE, etc.).
+    // Evaluate remaining single-state schema facts (CHECK constraints, composite UNIQUE, etc.).
     let mut fact_violations = Vec::new();
-    for (fname, formula) in model.model.all_facts_named() {
-        if fname == "fact trace"
-            || fname == "fact StartEmpty"
-            || fname.ends_with("_no_row_reuse")
-            || crate::dates::is_synthetic_date_fn_rule(&fname)
-        {
-            continue;
-        }
-        let inner = match formula.kind() {
-            FormulaKind::Temporal(TemporalOp::Always, sub) => sub,
-            _ => &formula,
-        };
-        if inner.is_temporal() {
-            continue;
-        }
+    for (fname, inner) in &active_facts {
         match evaluate_trace_at(&trace, inner, 0, &[]) {
             Ok(true) => {}
             Ok(false) => {
                 fact_violations.push(RuleViolation {
-                    rule: fname,
+                    rule: fname.clone(),
                     table: None,
                     detail: "schema rule does not hold on the dumped rows".to_string(),
                     line: None,
@@ -1489,26 +1648,9 @@ fn evaluate_dump_on_model(
 
     // Evaluate every single-state `check` promise from `--with promises.als`.
     let mut promises = Vec::new();
-    let mut skipped_promises = Vec::new();
-    for spec in &model.commands {
-        if !spec.check {
-            continue;
-        }
-        let cmd = model.command(spec);
-        let f = cmd.formula();
-        let inner = match f.kind() {
-            FormulaKind::Temporal(TemporalOp::Always, sub) => sub,
-            _ => f,
-        };
-        if inner.is_temporal() {
-            skipped_promises.push((
-                spec.name.clone(),
-                "requires multiple states (uses temporal step operators)".to_string(),
-            ));
-            continue;
-        }
+    for (pname, inner) in &active_promises {
         match evaluate_trace_at(&trace, inner, 0, &[]) {
-            Ok(holds) => promises.push((spec.name.clone(), holds)),
+            Ok(holds) => promises.push((pname.clone(), holds)),
             Err(es) => {
                 return Err(es
                     .into_iter()

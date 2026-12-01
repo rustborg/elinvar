@@ -196,6 +196,7 @@ struct Search {
     cur_loop: usize,
     saved: Option<(Instance, Vec<Instance>, usize, Vec<Lit>)>,
     exhausted: bool,
+    timed_out: bool,
 }
 
 impl Search {
@@ -206,22 +207,38 @@ impl Search {
         options: &Options,
         mut solver: Box<dyn Solver>,
     ) -> Search {
+        let deadline = options.budget.time.map(|t| Instant::now() + t);
+        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
         let mut circuit = Circuit::new();
-        let (root, primaries, loop_vars) = {
+        let mut timed_out = expired();
+        let (root, primaries, loop_vars) = if timed_out {
+            (Bool::FALSE, Vec::new(), Vec::new())
+        } else {
             let (mut tr, primaries, loop_vars) = Translator::new(&mut circuit, bounds, shape);
+            tr.set_deadline(deadline);
             let mut root = tr.formula(formula);
-            if !loop_vars.is_empty() && root != Bool::FALSE {
+            if tr.timed_out() || expired() {
+                timed_out = true;
+            }
+            if !timed_out && !loop_vars.is_empty() && root != Bool::FALSE {
                 let lc = tr.loop_constraint();
                 root = tr.circuit.and([root, lc]);
             }
-            if options.symmetry_breaking && root != Bool::FALSE {
+            if !timed_out && options.symmetry_breaking && root != Bool::FALSE {
                 let sbp =
                     symmetry::predicate(&mut tr, bounds, &primaries, options.predicate_length);
                 root = tr.circuit.and([root, sbp]);
+                if expired() {
+                    timed_out = true;
+                }
             }
             (root, primaries, loop_vars)
         };
-        let satisfiable = circuit.assert(solver.as_mut(), root);
+        let satisfiable = if timed_out {
+            false
+        } else {
+            circuit.assert(solver.as_mut(), root)
+        };
         Search {
             bounds: bounds.clone(),
             shape,
@@ -233,6 +250,7 @@ impl Search {
             cur_loop: 0,
             saved: None,
             exhausted: !satisfiable,
+            timed_out,
         }
     }
 
@@ -260,6 +278,9 @@ impl Search {
     /// ruled out afterwards (LOGIC.md 12.6 and 13.4). `None` when there are
     /// no more; `Err` when the budget ran out.
     fn next(&mut self, budget: &Budget) -> Result<Option<(Instance, Vec<Instance>, usize)>, ()> {
+        if self.timed_out {
+            return Err(());
+        }
         if self.exhausted {
             return Ok(None);
         }
@@ -342,6 +363,9 @@ impl Search {
         assumptions: &[Lit],
         budget: &Budget,
     ) -> Result<Option<(Instance, Vec<Instance>)>, ()> {
+        if self.timed_out {
+            return Err(());
+        }
         if self.exhausted {
             return Ok(None);
         }
@@ -1110,6 +1134,7 @@ where
     } else {
         Shape::single(depth)
     };
+    let deadline = options.budget.time.map(|t| Instant::now() + t);
     let solver = Box::new(make_solver()) as Box<dyn Solver>;
     let mut search = Search::new(&sk.bounds, &sk.formula, shape, options, solver);
     let stats = |s: &Search| Stats {
@@ -1117,7 +1142,17 @@ where
         gates: s.circuit.gate_count(),
         conflicts: s.solver.conflicts(),
     };
-    match search.solve_assuming(&[], &options.budget) {
+    let mut eff_budget = options.budget;
+    if let Some(d) = deadline {
+        let Some(rem) = d.checked_duration_since(Instant::now()) else {
+            return Ok((Next::Unknown, stats(&search)));
+        };
+        if rem.is_zero() {
+            return Ok((Next::Unknown, stats(&search)));
+        }
+        eff_budget.time = Some(rem);
+    }
+    match search.solve_assuming(&[], &eff_budget) {
         Ok(Some((fixed, st))) => {
             let st_out = stats(&search);
             let next = if temporal {

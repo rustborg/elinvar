@@ -523,6 +523,7 @@ pub fn discover(
                 .prove_by_induction(1)
             {
                 Ok(Some(out)) => Some(out.verdict),
+                Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => Some(Verdict::Unknown),
                 Ok(None) | Err(_) => None,
             };
             (v, None)
@@ -653,7 +654,7 @@ pub fn discover(
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
-        .clamp(1, 8);
+        .clamp(1, if deadline.is_some() { 4 } else { 8 });
 
     // Phase 1: check `never_populated` across all target tables in parallel so
     // dead tables skip all remaining candidates cleanly.
@@ -681,6 +682,13 @@ pub fn discover(
                         }
                         let idx = dead_indices[k];
                         let cand = &candidates[idx];
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            if let Ok(mut sl) = slots[idx].lock() {
+                                sl.checked = true;
+                                sl.unfinished = true;
+                            }
+                            continue;
+                        }
                         let (verdict, prov, rej) = eval_candidate(cand);
                         if verdict == Some(Verdict::Proved)
                             && let Ok(mut dt) = dead_tables_mu.lock()
@@ -758,6 +766,13 @@ pub fn discover(
                         let mut unique = false;
                         for &idx in &chain_list[k] {
                             let cand = &candidates[idx];
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                if let Ok(mut sl) = slots[idx].lock() {
+                                    sl.checked = true;
+                                    sl.unfinished = true;
+                                }
+                                continue;
+                            }
                             if cand.kind == "protected_by_reference" && never_deleted {
                                 continue;
                             }

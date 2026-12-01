@@ -289,6 +289,7 @@ fn is_sql_helper_sig(name: &str) -> bool {
         || name.ends_with("_enum")
         || name.ends_with("_val")
         || name.ends_with("_ord")
+        || name.contains("_ord_")
         || name.contains("_val_chk_")
         || name.contains("_ord_chk_")
         || (name.contains("_chk_") && (name.contains("_val") || name.contains("_ord")))
@@ -415,7 +416,7 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         .filter(|(k, _)| k.ends_with("_int_enum"))
         .map(|(k, v)| (format!("{k}_"), v.iter().cloned().collect()))
         .collect();
-    let value_parents: Vec<(String, BTreeSet<String>)> = unary_sets
+    let value_parents: Vec<(String, String, BTreeSet<String>)> = unary_sets
         .iter()
         .filter(|(k, _)| (k.ends_with("_enum") && !k.ends_with("_int_enum")) || k.ends_with("_val"))
         .map(|(k, v)| {
@@ -423,7 +424,11 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
                 .strip_suffix("_enum")
                 .or_else(|| k.strip_suffix("_val"))
                 .unwrap_or(k);
-            (format!("{prefix}_"), v.iter().cloned().collect())
+            (
+                format!("{k}_"),
+                format!("{prefix}_"),
+                v.iter().cloned().collect(),
+            )
         })
         .collect();
     for (name, atoms) in &unary_sets {
@@ -447,8 +452,10 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
         if matched_region {
             continue;
         }
-        for (prefix, parent_atoms) in &value_parents {
-            if let Some(raw_val) = name.strip_prefix(prefix.as_str())
+        for (full_prefix, short_prefix, parent_atoms) in &value_parents {
+            if let Some(raw_val) = name
+                .strip_prefix(full_prefix.as_str())
+                .or_else(|| name.strip_prefix(short_prefix.as_str()))
                 && atoms.iter().all(|a| parent_atoms.contains(a))
             {
                 value_sub_sigs.insert(name.clone());
@@ -494,8 +501,12 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
     // Stored in `ord_rank_lits` so explicit `--values` and `_chk_*_s_*` hints
     // take precedence over bare integer ranks (B70).
     let mut ord_rank_lits: BTreeMap<String, String> = BTreeMap::new();
+    let mut ordered_helper_sigs: BTreeSet<String> = BTreeSet::new();
     for (uname, atoms) in &unary_sets {
         if uname == "first" || uname.ends_with("/first") {
+            if let Some(prefix) = uname.strip_suffix("/first") {
+                ordered_helper_sigs.insert(prefix.to_string());
+            }
             let next_name = if let Some(prefix) = uname.strip_suffix("/first") {
                 format!("{prefix}/next")
             } else {
@@ -528,7 +539,10 @@ fn build_sql_meta(fixed: &Instance, states: &[Instance]) -> SqlMeta {
     let mut tables: Vec<String> = Vec::new();
     let mut atom_table: BTreeMap<String, String> = BTreeMap::new();
     for name in &unary_order {
-        if is_sql_helper_sig(name) || value_sub_sigs.contains(name) {
+        if is_sql_helper_sig(name)
+            || value_sub_sigs.contains(name)
+            || ordered_helper_sigs.contains(name)
+        {
             continue;
         }
         tables.push(name.clone());

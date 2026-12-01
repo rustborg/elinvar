@@ -464,13 +464,21 @@ fn sanitize_enum_ident(s: &str) -> String {
 fn enum_atoms_for_col(model: &str, owner_sig: &str, col_alloy: &str) -> Vec<String> {
     let mut in_sig = false;
     let mut enum_sig: Option<String> = None;
-    let sig_pat = format!("sig {owner_sig}");
+    let sig_space = format!("sig {owner_sig} ");
+    let sig_brace = format!("sig {owner_sig}{{");
+    let var_sig_space = format!("var sig {owner_sig} ");
+    let var_sig_brace = format!("var sig {owner_sig}{{");
+    let abs_sig_space = format!("abstract sig {owner_sig} ");
+    let abs_sig_brace = format!("abstract sig {owner_sig}{{");
     for line in model.lines() {
         let t = line.trim();
         if !in_sig {
-            if (t.starts_with(&sig_pat)
-                || t.starts_with(&format!("var {sig_pat}"))
-                || t.starts_with(&format!("abstract {sig_pat}")))
+            if (t.starts_with(&sig_space)
+                || t.starts_with(&sig_brace)
+                || t.starts_with(&var_sig_space)
+                || t.starts_with(&var_sig_brace)
+                || t.starts_with(&abs_sig_space)
+                || t.starts_with(&abs_sig_brace))
                 && t.contains('{')
             {
                 in_sig = true;
@@ -644,14 +652,11 @@ fn solve_row_templates(
                 atoms.iter().take(16).all(|a| covered_enum_vals.contains(a))
             });
             // Skip the temporal pass when the slice uses `SqlDateFn` (expensive
-            // 4-ary shift tables, B54) or when `use_temporal = false` already
-            // covered all roles and there are no insert triggers.
-            if use_temporal && imp_t.date_format.is_some() {
-                break;
-            }
-            if !use_temporal
-                && !found_templates.is_empty()
-                && (primary_enum.is_none() || all_enum_covered)
+            // 4-ary shift tables, B54) and static solving already covered all
+            // primary enum roles (or there is no enum column).
+            if use_temporal
+                && imp_t.date_format.is_some()
+                && (!found_templates.is_empty() && (primary_enum.is_none() || all_enum_covered))
             {
                 break;
             }
@@ -694,7 +699,7 @@ fn solve_row_templates(
                     };
                     let mut cmd = als.command(spec);
                     let mut budget =
-                        elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 15_000 });
+                        elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 40_000 });
                     if let Some(d) = deadline {
                         let rem = d.saturating_duration_since(Instant::now());
                         budget.time = Some(rem.min(Duration::from_millis(if use_temporal {
@@ -825,11 +830,14 @@ fn solve_row_templates(
                                 } else if let Some(evals) =
                                     imp_t.enum_values.get(&(t_low.clone(), cl.clone()))
                                 {
+                                    // Strip `_sql` suffix added to Alloy keywords (e.g. `open_sql`).
+                                    let bare_no_sql = bare.strip_suffix("_sql").unwrap_or(bare);
                                     let matched = evals
                                         .iter()
                                         .filter(|ev| {
                                             let san = sanitize_enum_ident(ev);
                                             bare.ends_with(&format!("_{san}"))
+                                                || bare_no_sql.ends_with(&format!("_{san}"))
                                         })
                                         .max_by_key(|ev| ev.len())
                                         .cloned();
@@ -1184,9 +1192,17 @@ impl FuzzPlan {
         }
         if let Some(parents) = self.fk_parents.get(target) {
             for (p, min_needed) in parents {
-                if tracker.row_count(p) < *min_needed
-                    && failed_setup.get(p).copied().unwrap_or(0) < 2
-                {
+                // B62: when a parent table has multiple distinct solver-synthesized
+                // role/enum templates (e.g. `accounts` with listener/adult/child),
+                // populate up to 3 diverse parent rows during setup so child tables
+                // (`takes`, `groups`, etc.) see non-listener parents.
+                let tpl_target = self
+                    .row_templates
+                    .get(&p.to_ascii_lowercase())
+                    .map(|ts| ts.len().clamp(1, 3))
+                    .unwrap_or(1);
+                let needed = (*min_needed).max(tpl_target);
+                if tracker.row_count(p) < needed && failed_setup.get(p).copied().unwrap_or(0) < 2 {
                     if let Some(deeper) =
                         self.next_setup_table(p, tracker, failed_setup, false, visited)
                     {
@@ -1847,7 +1863,27 @@ fn build_insert_statement(
                 })
                 .collect();
             if !compat.is_empty() {
-                compat[rng.range(compat.len())]
+                // B62: prefer compatible templates that introduce an enum value
+                // (e.g. a new `accounts.role`) not yet present in live rows.
+                let novel: Vec<&RowTemplate> = compat
+                    .iter()
+                    .copied()
+                    .filter(|tpl| {
+                        tpl.cells.iter().any(|(cl, cell)| {
+                            if let TemplateCell::Enum(ev) = cell {
+                                let q = sql_quote(ev);
+                                !tracker.live_col_values(&t_low, cl).iter().any(|v| v == &q)
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .collect();
+                if !novel.is_empty() {
+                    novel[rng.range(novel.len())]
+                } else {
+                    compat[rng.range(compat.len())]
+                }
             } else {
                 &ts[rng.range(ts.len())]
             }

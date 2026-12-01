@@ -30,6 +30,19 @@ MSRV 1.94 (AGENTS.md law 9).
 
 ## Done lately
 
+- 2026-12-01: closed all four Pass 17 items in `ISSUES.md` (`B62`, `B69`, `B73`, `W30`):
+  - `B73`: filtered `*_ord_*` and `util/ordering` helper signatures (`time_ord_2`, etc.) from
+    SQL replay in `render.rs`, and stripped full `{sig}_` enum prefixes before short prefixes
+    so shared enums render `'assent'` instead of `'enum_assent'`.
+  - `B69`: added periodic wall-clock deadline checks inside `Translator::formula` and
+    `Search::new`, subtracted translation time from `solve_fixed_states` solver budgets, and
+    handled expired deadlines cleanly across `discover`'s worker loops.
+  - `W30`: skipped O(N^2)/O(N^3) structural Alloy facts in `audit` that `check_structural_rules`
+    already verified in O(N) (and `SqlDateFn`/`SqlOrdFn` population when no active single-state
+    fact or promise references them), dropping 1,800-row dumps from >30s to ~1s.
+  - `B62`: fixed Alloy keyword `_sql` suffix matching and exact sig-header matching in
+    `solve_row_templates`, raised static template budget, populated up to 3 diverse parent rows
+    during `fuzz` setup, and prioritized templates introducing novel enum values.
 - 2026-12-01: deep 4-subsystem audit fixes across engine, SQL import/diff, SQL runtime/fuzz, and CLI:
   - Core engine (`elinvar`): fixed COI arm framing soundness (refuse dropping unframed non-stutter
     arms), restricted `unfold_membership` to singleton `One` variables and substituted dependent

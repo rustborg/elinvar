@@ -676,6 +676,10 @@ pub struct SqlImport {
     pub sql_to_alloy_table: BTreeMap<String, String>,
     /// Partial unique indexes of the form `UNIQUE INDEX ... ON t(cols) WHERE m IS NULL` (B43).
     pub partial_unique_indexes: Vec<SqlPartialUnique>,
+    /// Multi-column `UNIQUE (c1, c2, ...)` table constraints keyed by original SQL table name (W30).
+    pub table_uniques: BTreeMap<String, Vec<Vec<String>>>,
+    /// Unfiltered `CREATE UNIQUE INDEX` constraints `(table, index_name, cols)` without `ifnull` fallbacks (W30).
+    pub unique_indexes: Vec<(String, String, Vec<String>)>,
     /// Map from lowercase retired-row Alloy sig name (`t_retired`) to lowercase
     /// SQL table name in `--temporal` mode (N24).
     pub alloy_retired_to_sql_table: BTreeMap<String, String>,
@@ -10931,6 +10935,48 @@ fn import_sql_with_peer(
         }
     }
 
+    // W30: expose multi-column table UNIQUE constraints and unfiltered UNIQUE indexes
+    // so `audit` can verify them in O(N) instead of O(N^3) Alloy evaluation.
+    let mut table_uniques: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    for rt in &resolved_tables {
+        if !rt.uniques.is_empty() {
+            let list: Vec<Vec<String>> = rt
+                .uniques
+                .iter()
+                .map(|ucols| {
+                    ucols
+                        .iter()
+                        .map(|&ci| rt.columns[ci].sql_name.clone())
+                        .collect()
+                })
+                .collect();
+            table_uniques.insert(rt.sql_name.clone(), list);
+        }
+    }
+    let mut unique_indexes: Vec<(String, String, Vec<String>)> = Vec::new();
+    for idx in &raw_indexes {
+        if idx.filter.is_some() || !idx.ifnull_fallbacks.is_empty() {
+            continue;
+        }
+        let Some(&ti) = table_by_lower.get(&idx.table.to_ascii_lowercase()) else {
+            continue;
+        };
+        let rt = &resolved_tables[ti];
+        let mut resolved_cols = Vec::new();
+        let mut all_found = true;
+        for c in &idx.cols {
+            if let Some(&ci) = rt.col_by_lower.get(&c.to_ascii_lowercase()) {
+                resolved_cols.push(rt.columns[ci].sql_name.clone());
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found && !resolved_cols.is_empty() {
+            unique_indexes.push((rt.sql_name.clone(), idx.name.clone(), resolved_cols));
+        }
+    }
+
     let date_shifts: Vec<SqlDateShift> = date_fn
         .shifts
         .iter()
@@ -11039,6 +11085,8 @@ fn import_sql_with_peer(
         table_columns,
         sql_to_alloy_table,
         partial_unique_indexes,
+        table_uniques,
+        unique_indexes,
         alloy_retired_to_sql_table,
         date_format: date_fn.format,
         date_shifts,

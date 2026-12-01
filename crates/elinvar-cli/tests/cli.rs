@@ -7762,6 +7762,198 @@ fn audit_batches_2_3_4_regressions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn pass17_b62_b69_b73_w30_regressions() {
+    let dir = std::env::temp_dir().join(format!(
+        "elinvar_pass17_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // B73: `diff` SQL replay must never emit `INSERT INTO time_ord_2 DEFAULT VALUES;`
+    // or `'enum_*'` prefixed enum strings.
+    let b73_old = dir.join("b73_old.sql");
+    let b73_new = dir.join("b73_new.sql");
+    std::fs::write(
+        &b73_old,
+        "CREATE TABLE span (\n\
+           id INTEGER PRIMARY KEY,\n\
+           t1 INTEGER NOT NULL,\n\
+           t2 INTEGER NOT NULL CHECK (t2 >= t1),\n\
+           u1 INTEGER NOT NULL,\n\
+           u2 INTEGER NOT NULL CHECK (u2 >= u1)\n\
+         );\n\
+         CREATE TABLE terms_versions (\n\
+           id INTEGER PRIMARY KEY,\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'privacy'))\n\
+         );\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b73_new,
+        "CREATE TABLE span (\n\
+           id INTEGER PRIMARY KEY,\n\
+           t1 INTEGER NOT NULL,\n\
+           t2 INTEGER NOT NULL CHECK (t2 >= t1),\n\
+           u1 INTEGER NOT NULL,\n\
+           u2 INTEGER NOT NULL CHECK (u2 >= u1)\n\
+         );\n\
+         CREATE TABLE terms_versions (\n\
+           id INTEGER PRIMARY KEY,\n\
+           what TEXT NOT NULL CHECK (what IN ('terms', 'privacy', 'assent'))\n\
+         );\n",
+    )
+    .unwrap();
+    let (c73, o73) = elinvar(&["diff", b73_old.to_str().unwrap(), b73_new.to_str().unwrap()]);
+    assert!(c73 == 0 || c73 == 1, "B73 diff failed: {o73}");
+    assert!(
+        !o73.contains("time_ord_2") && !o73.contains("'enum_"),
+        "B73 SQL replay must not emit time_ord_2 or 'enum_*':\n{o73}"
+    );
+
+    // B69: `discover --timeout 2s` must stop promptly (no overrun during translation/solving).
+    let b69_s = dir.join("b69.sql");
+    std::fs::write(
+        &b69_s,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, born TEXT NOT NULL, age INTEGER NOT NULL CHECK (age >= 13));\n\
+         CREATE TABLE accounts (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id), role TEXT NOT NULL CHECK (role IN ('listener', 'speaker')));\n\
+         CREATE TABLE takes (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), created_at INTEGER NOT NULL);\n\
+         CREATE TRIGGER age_guard BEFORE INSERT ON takes\n\
+         WHEN EXISTS (SELECT 1 FROM accounts a JOIN people p ON p.id = a.person_id WHERE a.id = NEW.account_id AND strftime('%Y-%m', NEW.created_at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+13 years'))\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n",
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let (c69, o69) = elinvar(&[
+        "discover",
+        b69_s.to_str().unwrap(),
+        "--tables",
+        "takes",
+        "--timeout",
+        "2s",
+    ]);
+    let elapsed69 = t0.elapsed();
+    assert!(
+        c69 == 0 || c69 == 2,
+        "B69 discover exited unexpectedly ({c69}): {o69}"
+    );
+    assert!(
+        elapsed69.as_secs_f64() < 10.0,
+        "B69 discover --timeout 2s overran ({elapsed69:?})"
+    );
+
+    // W30: `audit` on an 1,800-row dump with PK, UNIQUE, partial UNIQUE, FK, CHECK, and SqlDateFn
+    // must complete in well under 10s (debug build).
+    let w30_s = dir.join("w30.sql");
+    std::fs::write(
+        &w30_s,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, born TEXT NOT NULL);\n\
+         CREATE TABLE items (\n\
+           id INTEGER PRIMARY KEY,\n\
+           owner_id INTEGER NOT NULL REFERENCES people(id),\n\
+           code TEXT NOT NULL UNIQUE,\n\
+           kind TEXT NOT NULL CHECK (kind IN ('a', 'b')),\n\
+           score INTEGER NOT NULL CHECK (score >= 0 AND score <= 10),\n\
+           ended_at INTEGER\n\
+         );\n\
+         CREATE UNIQUE INDEX items_open_idx ON items (owner_id, kind) WHERE ended_at IS NULL;\n\
+         CREATE TRIGGER item_age BEFORE INSERT ON items\n\
+         WHEN EXISTS (SELECT 1 FROM people p WHERE p.id = NEW.owner_id AND strftime('%Y-%m', NEW.ended_at, 'unixepoch') <= strftime('%Y-%m', p.born || '-01', '+13 years'))\n\
+         BEGIN SELECT RAISE(ABORT, 'too young'); END;\n",
+    )
+    .unwrap();
+    let mut dump = String::new();
+    for i in 1..=600 {
+        dump.push_str(&format!(
+            "INSERT INTO people (id, email, born) VALUES ({i}, 'u{i}@example.com', '2000-01');\n"
+        ));
+    }
+    for i in 1..=1200 {
+        let owner = ((i - 1) % 600) + 1;
+        let kind = if i <= 600 { "a" } else { "b" };
+        dump.push_str(&format!(
+            "INSERT INTO items (id, owner_id, code, kind, score, ended_at) VALUES ({i}, {owner}, 'c{i}', '{kind}', 5, NULL);\n"
+        ));
+    }
+    let w30_d = dir.join("w30_dump.sql");
+    std::fs::write(&w30_d, &dump).unwrap();
+    let t_w30 = std::time::Instant::now();
+    let (cw30, ow30) = elinvar(&[
+        "audit",
+        w30_s.to_str().unwrap(),
+        "--data",
+        w30_d.to_str().unwrap(),
+    ]);
+    let elapsed_w30 = t_w30.elapsed();
+    assert_eq!(cw30, 0, "W30 1,800-row audit must hold: {ow30}");
+    assert!(
+        elapsed_w30.as_secs_f64() < 10.0,
+        "W30 1,800-row audit was too slow: {elapsed_w30:?}"
+    );
+
+    // B62: `fuzz --tables takes` populates diverse roles (including Alloy keyword `'open'`
+    // and sponsored `'child'`) and reaches `takes` past `takes_not_listener`.
+    if std::process::Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let b62_s = dir.join("b62_pass17.sql");
+        std::fs::write(
+            &b62_s,
+            "CREATE TABLE policies (id INTEGER PRIMARY KEY);\n\
+             CREATE TABLE accounts (\n\
+               id INTEGER PRIMARY KEY,\n\
+               role TEXT NOT NULL CHECK (role IN ('listener', 'open', 'child')),\n\
+               policy_id INTEGER REFERENCES policies(id),\n\
+               sponsor_id INTEGER REFERENCES accounts(id),\n\
+               CHECK (\n\
+                 (role = 'listener' AND policy_id IS NULL AND sponsor_id IS NULL) OR\n\
+                 (role = 'open' AND policy_id IS NOT NULL AND sponsor_id IS NULL) OR\n\
+                 (role = 'child' AND policy_id IS NOT NULL AND sponsor_id IS NOT NULL)\n\
+               )\n\
+             );\n\
+             CREATE TABLE takes (\n\
+               id INTEGER PRIMARY KEY,\n\
+               account_id INTEGER NOT NULL REFERENCES accounts(id)\n\
+             );\n\
+             CREATE TRIGGER takes_not_listener BEFORE INSERT ON takes\n\
+             WHEN EXISTS (SELECT 1 FROM accounts a WHERE a.id = NEW.account_id AND a.role = 'listener')\n\
+             BEGIN SELECT RAISE(ABORT, 'listeners cannot post takes'); END;\n",
+        )
+        .unwrap();
+        let (cf, of) = elinvar(&[
+            "fuzz",
+            b62_s.to_str().unwrap(),
+            "--tables",
+            "takes",
+            "--against",
+            "sqlite3",
+            "--scripts",
+            "15",
+            "--length",
+            "10",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        assert_eq!(cf, 0, "B62 pass17 fuzz failed: {of}");
+        let fj: serde_json::Value = serde_json::from_str(&of).unwrap();
+        assert_eq!(fj["verdict"], "agreed", "B62 pass17 disagreed: {fj}");
+        let takes_rows = fj["rows_inserted"]["takes"].as_u64().unwrap_or(0);
+        assert!(
+            takes_rows > 0,
+            "B62 pass17 fuzz must insert rows into takes past takes_not_listener: {fj}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AGENTS.md law 21: a tall expression tree is read or refused with a code,
 /// never a stack overflow. Chains (`a + b + ...`, `x OR y OR ...`) are built
 /// by loops, so the nesting limit of B34 does not see them, yet every later
