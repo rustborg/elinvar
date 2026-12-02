@@ -1,14 +1,14 @@
 # Pre-publish TODOs
 
-Updated: 2026-11-29.
+Updated: 2026-12-02.
 
-Remaining items before publishing Elinvar `0.1.0` to crates.io and GitHub
-Releases. All previously checked items (crate license bundling, `bitslice` and
+Remaining items before releasing Elinvar `0.1.0` as GitHub Release archives.
+The crates are not published on crates.io (DESIGN.md section 13). All previously checked items (crate license bundling, `bitslice` and
 workspace-path test guards, install docs, docs.rs metadata, CLI/MCP flag and
 error-envelope fixes, Mermaid/DOT/explainer/sandbox bug fixes, `.gitattributes`,
 Windows path/agent portability, CI/release/docs workflows, `CHANGELOG.md`,
 upstream Kodkod citations and doc headers, `cargo x package`, `cargo x msrv` on
-Rust `1.94.0`, `cargo x corpus` across all 212 Alloy 6.2.0 commands, and the
+Rust `1.94.0`, `cargo x corpus` across all 224 Alloy 6.2.0 commands, and the
 `coverage` / `crap` / `mutants` / `verus` / `bench` harnesses) have been
 completed and cleared.
 
@@ -17,10 +17,8 @@ completed and cleared.
 - [ ] Push local commits on `main` to `origin/main`.
 - [ ] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
   Windows (including golden first instances on all three platforms).
-- [ ] Verify and reserve the four crate names on crates.io (`elinvar-logic`,
-  `elinvar`, `elinvar-als`, `elinvar-cli`).
-- [ ] Publish crates in dependency order once all checks are green:
-  `elinvar-logic` -> `elinvar` -> `elinvar-als` -> `elinvar-cli`.
+- [ ] Tag `v0.1.0` once all checks are green, so `release.yml` builds and
+  attaches the archives.
 
 ## 2. Pre-release baselines and CI gates
 

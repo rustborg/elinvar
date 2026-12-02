@@ -1068,7 +1068,11 @@ Decided on 2026-11-28, by the user:
   unread for want of them.
 - The minimum supported Rust version is 1.94 (AGENTS.md law 9), the
   version `macerator` needs; `cargo x msrv` runs the tests on it. Set with
-  the user on 2026-11-28; the crates are not published yet.
+  the user on 2026-11-28.
+- The crates are not published on crates.io. Elinvar is installed from the
+  repository (`cargo install --git`), a checkout, or the archives a tagged
+  release builds (`cargo x dist`). Set with the user on 2026-11-28; recorded
+  here on 2026-12-02.
 - SIMD, through `macerator`, for brute-force enumeration: a bit-sliced
   counter in `elinvar` (section 10). The solver's hot path, unit
   propagation, walks pointers and gains nothing from SIMD, so it does not
@@ -1159,8 +1163,9 @@ Open:
 
 ## 14. Naming and licensing
 
-- The name is Elinvar ([README.md](../README.md)). Crate names are not reserved on crates.io
-  yet: `elinvar`, `elinvar-logic`, `elinvar-als`, and `elinvar-cli`.
+- The name is Elinvar ([README.md](../README.md)). The crates, `elinvar`, `elinvar-logic`,
+  `elinvar-als`, and `elinvar-cli`, are not on crates.io (section 13), and
+  their names are not reserved there.
 - Elinvar is not affiliated with Alloy, Kodkod, Electrum, or Pardinus, and
   credits them in the README and in [NOTICES.md](../NOTICES.md).
 - Elinvar is dual licensed, MIT OR Apache-2.0 (`LICENSE-MIT`,

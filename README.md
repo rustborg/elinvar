@@ -29,10 +29,10 @@ Every rule can look right on its own while the interaction between two rules hid
 
 ## Quick start
 
-Install the `elinvar` binary (published in the `elinvar-cli` crate):
+Elinvar is not published on crates.io. Install the `elinvar` binary from the repository:
 
 ```sh
-cargo install elinvar-cli
+cargo install --git https://github.com/antimora/elinvar elinvar-cli
 ```
 
 Or build from a local checkout:
@@ -40,6 +40,9 @@ Or build from a local checkout:
 ```sh
 cargo install --path crates/elinvar-cli
 ```
+
+A tagged release also has archives for Linux, macOS, and Windows on the repository's
+releases page, each with the binary, `SKILL.md`, the licenses, and a SHA-256 checksum.
 
 Check a design right from stdin (no temp file needed). Here, each employee has at most one
 manager, nobody is their own manager, and we promise everyone reaches someone at the top:

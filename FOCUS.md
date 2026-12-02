@@ -5,13 +5,14 @@ the same commit as any change of focus. The reasons and the full record are in
 [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); the plan by phase is in
 [section 11](docs/DESIGN.md#11-roadmap).
 
-Updated 2026-12-01.
+Updated 2026-12-02.
 
 ## Now
 
 Every phase of the roadmap is built, plus bounded integers and a pluggable `Solver`
-API. What remains is CI green on three platforms, then publishing the crates with
-MSRV 1.94 (AGENTS.md law 9).
+API. What remains is CI green on three platforms, then a tagged release with binary
+archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
+([DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions)).
 
 ## Owed
 

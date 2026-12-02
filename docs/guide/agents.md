@@ -10,10 +10,11 @@ through the **CLI** or through **MCP**. Both return the same JSON; MCP offers ev
 Install the binary once:
 
 ```sh
-cargo install elinvar-cli
+cargo install --git https://github.com/antimora/elinvar elinvar-cli
 ```
 
-(Or from a local checkout: `cargo install --path crates/elinvar-cli`.)
+(Or from a local checkout: `cargo install --path crates/elinvar-cli`. Elinvar is not on
+crates.io.)
 
 Add Elinvar to your MCP client configuration (Claude Code, Claude Desktop, Cursor, etc.):
 
