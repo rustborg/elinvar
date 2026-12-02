@@ -4943,7 +4943,7 @@ pub fn diff_with_options_and_extra(
         match report.verdict {
             Some(DiffVerdict::Equivalent) => 0,
             Some(DiffVerdict::Tightened | DiffVerdict::Loosened | DiffVerdict::Diverged) => 1,
-            Some(DiffVerdict::Unknown) => 2,
+            Some(DiffVerdict::Unknown | DiffVerdict::Vacuous) => 2,
             Some(_) | None => 3,
         }
     };
@@ -5164,7 +5164,7 @@ pub fn diff_of_with_extra(
         match report.verdict {
             Some(DiffVerdict::Equivalent) => 0,
             Some(DiffVerdict::Tightened | DiffVerdict::Loosened | DiffVerdict::Diverged) => 1,
-            Some(DiffVerdict::Unknown) => 2,
+            Some(DiffVerdict::Unknown | DiffVerdict::Vacuous) => 2,
             Some(_) | None => 3,
         }
     };

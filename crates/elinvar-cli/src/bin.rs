@@ -206,6 +206,8 @@ Verdicts:
   loosened    NEW allows at least one case (or gains a tuple) OLD forbids
   diverged    each side allows a case (or tuple) the other lacks
   unknown     the budget ran out first
+  vacuous     with `--of`, the two models together allow no case, so there is
+              nothing to compare the functions on: fix the rules
 
 flags:
   --migration FILE     apply SQL migration FILE on top of BASE and diff BASE vs BASE+FILE
@@ -226,7 +228,7 @@ flags:
   --budget N           at most N solver conflicts per solve
   --timeout DUR        wall-clock time limit per solve (e.g. `500ms`, `30s`, `2m`)
 
-exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown or not_compared; 3 errors.";
+exit status: 0 equivalent; 1 tightened, loosened, or diverged; 2 unknown, vacuous, or not_compared; 3 errors.";
 
 const IMPORT_HELP: &str =
     "elinvar import FILE|DIR [--with FILE] [--json] [--strict] [--temporal [--from-empty | --from-any]] [--tables A,B [--with-referencing]] [--only-ruled]

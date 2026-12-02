@@ -60,7 +60,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 |---|---|
 | `0` | Every promise holds (`check`), instance found (`run`), models are `equivalent` (`diff`), or utility command succeeded |
 | `1` | Counterexample found (`check`), no instance (`run`), or models differ (`diff`: `tightened`, `loosened`, `diverged`) |
-| `2` | Verdict is `vacuous` (contradictory rules) or `unknown` (solver budget reached) |
+| `2` | Verdict is `vacuous` (contradictory rules, also `diff --of`) or `unknown` (solver budget reached) |
 | `3` | Model error (syntax, unknown name, arity mismatch), bad flag, or unreadable input |
 
 ## Row identity in SQL temporal models

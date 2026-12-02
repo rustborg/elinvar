@@ -29,6 +29,10 @@ pub enum DiffVerdict {
     Diverged,
     /// One of the checks ran out of budget.
     Unknown,
+    /// `diff --of`: the two models together allow no case, so there is
+    /// nothing to compare the functions on. The rules are wrong, not the
+    /// functions equal (DESIGN.md section 7.6).
+    Vacuous,
 }
 
 impl fmt::Display for DiffVerdict {
@@ -39,6 +43,7 @@ impl fmt::Display for DiffVerdict {
             DiffVerdict::Loosened => "loosened",
             DiffVerdict::Diverged => "diverged",
             DiffVerdict::Unknown => "unknown",
+            DiffVerdict::Vacuous => "vacuous",
         };
         f.write_str(s)
     }
@@ -466,6 +471,9 @@ pub fn diff_functions(
         (Some(Verdict::Counterexample), Some(Verdict::Counterexample)) => DiffVerdict::Diverged,
         (Some(Verdict::Counterexample), _) => DiffVerdict::Tightened,
         (_, Some(Verdict::Counterexample)) => DiffVerdict::Loosened,
+        // Both checks share the facts of both models: when those allow no
+        // case, "the same tuples" would claim more than is known (law 14).
+        (Some(Verdict::Vacuous), _) | (_, Some(Verdict::Vacuous)) => DiffVerdict::Vacuous,
         _ => DiffVerdict::Equivalent,
     };
 
@@ -500,6 +508,13 @@ pub fn diff_functions(
         let gained = eval_diff(&rep_new, &new_expr_in_old.difference(old_expr)).unwrap_or_default();
         let _ = writeln!(story, "\ntuples gained by new: {gained}");
         story.push_str(&rep_new.story);
+    }
+    if verdict == DiffVerdict::Vacuous {
+        let _ = writeln!(
+            story,
+            "  the two models together allow no case up to scope {scope}, so their functions \
+             cannot be compared: the rules contradict each other."
+        );
     }
     if verdict == DiffVerdict::Equivalent {
         if has_changing {
@@ -927,7 +942,11 @@ fn diff_facts_assertion(
     let mut assumed_conjuncts = Vec::new();
     split_and_diff(&assumed.all_facts(), &mut assumed_conjuncts);
 
-    let target_rebound = rebind_formula(&target.all_facts(), assumed_map);
+    // A `one` set is exact through the bounds, which differ between the two
+    // sides; say it as a fact so a side without it is compared against it.
+    let mut target_facts = vec![target.all_facts()];
+    target_facts.extend(target.one_set_facts());
+    let target_rebound = rebind_formula(&Formula::and_all(target_facts), assumed_map);
     let mut target_conjuncts = Vec::new();
     split_and_diff(&target_rebound, &mut target_conjuncts);
 

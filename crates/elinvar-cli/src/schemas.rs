@@ -36,7 +36,7 @@ pub const DIFF_SCHEMA: &str = r##"{
         "elinvar": { "const": 1 },
         "verdict": {
           "description": "null when there are errors",
-          "enum": ["equivalent", "tightened", "loosened", "diverged", "unknown", null]
+          "enum": ["equivalent", "tightened", "loosened", "diverged", "unknown", "vacuous", null]
         },
         "only_in_old": { "oneOf": [{ "$ref": "#/$defs/result" }, { "type": "null" }] },
         "only_in_new": { "oneOf": [{ "$ref": "#/$defs/result" }, { "type": "null" }] },

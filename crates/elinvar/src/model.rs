@@ -878,6 +878,17 @@ impl Model {
         out
     }
 
+    /// `one A` for each set declared `one` (`one sig`, a member of an
+    /// `enum`). The bounds alone make such a set exact, so no fact says it;
+    /// `diff`, which compares facts, needs it said.
+    pub(crate) fn one_set_facts(&self) -> Vec<Formula> {
+        self.sets
+            .iter()
+            .filter(|s| s.kind == SetKind::One)
+            .map(|s| Expr::relation(&s.relation).one())
+            .collect()
+    }
+
     /// The indices of the sets that extend set `i`, in declaration order.
     fn extensions(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         (0..self.sets.len()).filter(move |&j| {

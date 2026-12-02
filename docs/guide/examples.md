@@ -228,6 +228,8 @@ check OnlyInOld: COUNTEREXAMPLE with Employee: 2
   smallest one) while allowing nothing new.
 - `loosened` (exit `1`): the new model allows at least one new case (and shows it).
 - `diverged` (exit `1`): each allows cases the other forbids (and shows both).
+- `vacuous` (exit `2`, `--of` only): the two models together allow no case, so their
+  functions cannot be compared.
 
 ---
 

@@ -436,6 +436,14 @@ did the work.
 rules exists within this scope and this many steps. A larger scope may
 allow one.
 
+`diff` gives `equivalent`, `tightened`, `loosened`, `diverged`, or
+`unknown`, from two checks: each model's rules against the other's. A
+model's rules include what its bounds alone say, such as that a `one` set
+has exactly one atom. `diff --of` compares two functions over the cases
+both models allow; when they allow none, its verdict is `vacuous`, never
+`equivalent`. Two whole models that each allow no case are `equivalent`,
+which is true of them.
+
 If the first solve shows there is no counterexample and the second runs out
 of budget, the verdict is `unknown`, and it says what is known: no
 counterexample up to this scope, and whether the rules allow any case not

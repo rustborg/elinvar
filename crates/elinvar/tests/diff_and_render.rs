@@ -181,3 +181,44 @@ fn prelude_quantifiers_and_temporal_helpers() {
     assert_eq!(out.verdict, Verdict::Found);
     assert_eq!(format!("{out}"), "found");
 }
+
+/// A `one` set is exact through its bounds alone; `diff` must still see
+/// that `sig A` allows 0 or 2 atoms where `one sig A` allows exactly one.
+#[test]
+fn diff_sees_a_one_set_declared_by_bounds() {
+    let plain = {
+        let mut m = Model::new();
+        m.set("A");
+        m
+    };
+    let one = {
+        let mut m = Model::new();
+        m.one("A");
+        m
+    };
+    let tightened = diff_models(&plain, &one, 3, &Options::default());
+    assert_eq!(tightened.verdict, Some(DiffVerdict::Tightened));
+    let loosened = diff_models(&one, &plain, 3, &Options::default());
+    assert_eq!(loosened.verdict, Some(DiffVerdict::Loosened));
+    let same = diff_models(&one, &one, 3, &Options::default());
+    assert_eq!(same.verdict, Some(DiffVerdict::Equivalent));
+}
+
+/// DESIGN.md section 7.6: when the two models together allow no case,
+/// `diff --of` says `vacuous`, not that the functions agree.
+#[test]
+fn diff_of_functions_over_no_case_is_vacuous() {
+    let make = |some_a: bool| {
+        let mut m = Model::new();
+        let a = m.set("A");
+        m.set("B");
+        m.fact(if some_a { a.some() } else { a.no() });
+        m
+    };
+    let (old, new) = (make(true), make(false));
+    let a_old = Expr::relation(old.relations().first().unwrap());
+    let rep = elinvar::diff_functions(&old, &a_old, &new, &a_old, 3, 4, &Options::default());
+    assert_eq!(rep.verdict, Some(DiffVerdict::Vacuous));
+    assert_eq!(format!("{}", DiffVerdict::Vacuous), "vacuous");
+    assert!(format!("{rep}").contains("allow no case"));
+}
