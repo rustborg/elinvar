@@ -611,6 +611,17 @@ builder turns them into bounds and facts (R11).
   order, `first` the first of them and `next` each to the one after. This is
   the order Alloy fixes for `util/ordering` whatever symmetry breaking says
   (DESIGN.md section 7.5).
+- An ordering on a set that extends or is `in` another gives it `first` and
+  `next` bounded above by its top-level set's atoms, `first` alone and
+  `next` every pair, and a fact that they are a total order of the set:
+  `one first`, `first in s`, `next in s -> s`, `no next.first`, each atom
+  of `s` with at most one before and one after it, `s in first.*next`, and
+  `no ^next & iden`. Each command makes the set's size exact, its own scope
+  if it has one and its top-level set's otherwise, as Alloy 6.2.0 answers
+  for `util/ordering[exactly elem]` (`corpus/language/ordered_subsig.als`).
+  The order is the solver's to find, not fixed by atoms, because the set's
+  atoms are not known before solving. An ordering on a set that changes
+  over time is `model.not_a_set`.
 - A set that extends another may have a scope too, as in Alloy
   (`ScopeComputer` and `BoundsComputer` at `59ba203`). When none of the
   extensions under an unordered top-level set changes over time and their
@@ -641,7 +652,7 @@ builder turns them into bounds and facts (R11).
 |---|---|---|
 | `model.bitwidth` | a command asks for a bitwidth above 16 in a model with `Int` | the bitwidth |
 | `model.no_scope` | a command leaves a top-level set without a scope | the set |
-| `model.not_a_set` | a scope is given for something that is not a top-level set of the model | the expression |
+| `model.not_a_set` | a scope is given for something that is not a top-level set of the model, or an ordering for a set that changes over time | the expression |
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | the action, the expression |
 | `model.changing_after_action` | a changing relation is declared after an action, whose frame then misses it | the relation |
 | `model.diff_mismatch` | two models compared with `diff` do not declare the same signatures and fields with the same arities and mutability | the mismatched relation |
@@ -938,7 +949,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `disj f, g: e` among a signature's fields | for each atom of the signature, `f` and `g` hold no tuple in common |
 | `all disj x, y: e \| F` | `x` and `y` differ |
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
-| `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the top-level set `S` (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with no declaration of the name, as `next`. With several orderings open, `next` alone means the one whose set is the type of what it meets: the last column of the left side of a join, the first column of the other side of any other operator, the parameter's signature for a call's argument, and the first column of the argument of `min [e]` and the like |
+| `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the signature `S`, top-level or not (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with no declaration of the name, as `next`. With several orderings open, `next` alone means the one whose set is the type of what it meets: the last column of the left side of a join, the first column of the other side of any other operator, the parameter's signature for a call's argument, and the first column of the argument of `min [e]` and the like |
 | a subset of a union of signatures, `sig C in A + B { ... }`, and a subset of it | a relation of arity 1 over the sets of `A` and `B`, with the fact `C in A + B` and its multiplicity; its fields range over the same sets. A signature that extends a subset signature is an error (`als.syntax`), as in Alloy (`CompModule.java` at `59ba203`) |
 | a field over a union of signatures, `f: set A + B` | a relation whose column ranges over the top-level sets of `A` and `B` |
 | a field named in several signatures | the one the type of what it meets picks out, on either side of a join or a restriction and under `^`, `*`, and `~` |
@@ -968,7 +979,7 @@ solve, carrying each instance into the next: `execute_greedyCommand` in
 alone, when it runs, while the file's other commands run, `open` of a library module other than `util/ordering`, `util/relation`,
 `util/graph`, `util/boolean`, `util/ternary`, `util/natural`, `util/history`,
 `util/integer`, and `util/sequniv`, or of a model's own module whose file is
-not found (model text given without a file, as over MCP, has none), an ordering on a signature that extends or is `in` another, a declaration
+not found (model text given without a file, as over MCP, has none), an ordering on a subset of a union of signatures, a declaration
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature, an overloaded field or an ordering's function whose meaning the type
 does not settle, scopes on signatures

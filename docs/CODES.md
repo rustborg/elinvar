@@ -42,7 +42,7 @@ fix, and its place (AGENTS.md law 21).
 | `enumerate.too_large` | brute-force enumeration over more free tuples than its cap | shrink the upper bounds, raise the cap, or use the solver |
 | `model.bitwidth` | a command asks for a bitwidth above 16 in a model with integers, whose `Int` set would have 2^w atoms | give the command a bitwidth from 1 to 16 with `bitwidth` |
 | `model.no_scope` | a command leaves a top-level set without a scope | give the set a scope with `scope`, `scope_of`, or `exactly` |
-| `model.not_a_set` | a scope is given for something that is not a top-level set of the model | give scopes only to the model's top-level sets |
+| `model.not_a_set` | a scope is given for something that is not a top-level set of the model, or an ordering for a set that changes over time | give scopes only to the model's top-level sets |
 | `model.not_changing` | an action's effect names something that is not a changing relation of the model | name a relation declared with `changing_field`, `changing_relation`, or `changing_subset` |
 | `model.changing_after_action` | a changing relation is declared after an action, so that action's frame misses it | declare every changing relation before the first action |
 | `model.diff_mismatch` | two models being compared with `diff` do not declare the same signatures and fields with the same arities and mutability | compare models that share the same signatures, fields, arities, and `var` declarations |

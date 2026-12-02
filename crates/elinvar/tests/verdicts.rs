@@ -652,11 +652,15 @@ fn model_building_mistakes_have_codes() {
     m.action("bad", [&fixed], |s, [x]| s.add(&fixed, x));
     assert_eq!(codes(&m, None), ["model.not_changing"]);
 
-    // A scope on a set declared `in` another, and an ordering on one.
+    // A scope on a set declared `in` another. LOGIC.md 12.9: an ordering
+    // on one is read, and on one that changes over time is not.
     let mut m = Model::new();
     let top = m.set("T");
     let inner = m.subset("S", &top);
     assert_eq!(codes(&m, Some(&inner)), ["model.not_a_set"]);
     m.ordering(&inner);
+    assert!(codes(&m, None).is_empty());
+    let moving = m.changing_subset("M", &top);
+    m.ordering(&moving);
     assert_eq!(codes(&m, None), ["model.not_a_set"]);
 }

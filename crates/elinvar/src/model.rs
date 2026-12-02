@@ -23,7 +23,7 @@ pub const MODEL_CODES: &[Code] = &[
     ),
     Code::new(
         "model.not_a_set",
-        "a scope is given for something that is not a top-level set of the model",
+        "a scope is given for something that is not a top-level set of the model, or an ordering for a set that changes over time",
         "give scopes only to the model's top-level sets",
     ),
     Code::new(
@@ -580,8 +580,12 @@ impl Model {
         Some(Expr::relation(&self.sets[self.top(i)].relation))
     }
 
-    /// An ordering of a top-level set (LOGIC.md 12.9): its scope becomes
-    /// exact, and `first` and `next` follow its atoms in order.
+    /// An ordering of a set (LOGIC.md 12.9). On a top-level set, its scope
+    /// becomes exact, and `first` and `next` follow its atoms in order. On
+    /// a set that extends or is `in` another, `first` and `next` are a total
+    /// order of it that the solver finds, and each command makes its size
+    /// exact. An ordering on a set that changes over time is
+    /// `model.not_a_set`.
     ///
     /// # Panics
     ///
@@ -602,10 +606,36 @@ impl Model {
         let first = Relation::unary(format!("{name}/first"));
         let next = Relation::binary(format!("{name}/next"));
         if matches!(self.sets[i].kind, SetKind::Sub { .. }) {
-            self.errors.push(model_error(
-                "model.not_a_set",
-                format!("an ordering on `{name}`, which is not a top-level set"),
-            ));
+            if self.sets[i].relation.is_changing() {
+                self.errors.push(model_error(
+                    "model.not_a_set",
+                    format!("an ordering on `{name}`, which changes over time"),
+                ));
+            } else {
+                // LOGIC.md 12.9: `first` and `next` are free, and a fact
+                // makes them a total order of the set; each command makes
+                // the set's size exact (`scope_facts`).
+                let (s, f, nx) = (
+                    Expr::relation(&self.sets[i].relation),
+                    Expr::relation(&first),
+                    Expr::relation(&next),
+                );
+                let x = Variable::new("x");
+                let xe = Expr::variable(&x);
+                let order = Formula::and_all([
+                    f.one(),
+                    f.is_in(&s),
+                    nx.is_in(&s.product(&s)),
+                    nx.join(&f).no(),
+                    Formula::all(
+                        vec![Decl::new(&x, &s)],
+                        &xe.join(&nx).lone().and(&nx.join(&xe).lone()),
+                    ),
+                    s.is_in(&f.join(&nx.reflexive_closure())),
+                    nx.closure().intersection(&Expr::iden()).no(),
+                ]);
+                self.fact_named(format!("ordering {name}"), order);
+            }
         }
         self.orderings
             .push((i, first.clone(), next.clone(), is_enum));
@@ -1480,6 +1510,25 @@ impl<'m> Command<'m> {
                 size_fact(e, *k, *exact),
             ));
         }
+        // LOGIC.md 12.9: util/ordering's parameter is `exactly elem`, so an
+        // ordered subset has exactly its own scope, or else its top-level
+        // set's, as Alloy 6.2.0 answers.
+        for (i, _, _, _) in &m.orderings {
+            if !matches!(m.sets[*i].kind, SetKind::Sub { .. }) {
+                continue;
+            }
+            let k = match self.own_scope(*i) {
+                Some((k, _)) => Some(k),
+                None => self.size_of(m.top(*i)).map(|(k, _)| k),
+            };
+            if let Some(k) = k {
+                let e = Expr::relation(&m.sets[*i].relation);
+                out.push((
+                    format!("ordering {}", m.sets[*i].relation.name()),
+                    size_fact(&e, k, true),
+                ));
+            }
+        }
         out
     }
 
@@ -1794,9 +1843,24 @@ impl<'m> Command<'m> {
             b.bound_upper(&r.relation, upper)
                 .map_err(at_place(&r.place))?;
         }
-        // LOGIC.md 12.9: an ordering follows its set's atoms in order.
+        // LOGIC.md 12.9: an ordering follows its set's atoms in order; one
+        // on a subset ranges over its top-level set's atoms.
         for (i, first, next, _) in &m.orderings {
             let place = &m.sets[*i].place;
+            if matches!(m.sets[*i].kind, SetKind::Sub { .. }) {
+                let atoms: Vec<u64> = ranges[m.top(*i)].clone().collect();
+                let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
+                let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
+                for &a in &atoms {
+                    f.insert_index(a).map_err(at_place(place))?;
+                    for &c in &atoms {
+                        nx.insert_index(a * n + c).map_err(at_place(place))?;
+                    }
+                }
+                b.bound_upper(first, f).map_err(at_place(place))?;
+                b.bound_upper(next, nx).map_err(at_place(place))?;
+                continue;
+            }
             let atoms: Vec<u64> = ranges[*i].clone().collect();
             let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
             let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;

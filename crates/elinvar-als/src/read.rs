@@ -86,13 +86,6 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
     ),
 ];
 
-/// Whether `name` is declared `extends` or `in` another signature.
-fn is_sub_sig(sigs: &[SigT], name: &str) -> bool {
-    sigs.iter().any(|s| {
-        (s.extends.is_some() || s.inside.is_some()) && s.names.iter().any(|(n, _)| n == name)
-    })
-}
-
 pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Error {
     let fix = ALS_CODES
         .iter()
@@ -488,11 +481,11 @@ pub fn read_with_function_loader(
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
     for (alias, (elem, pos)) in &tree.orderings {
-        if is_sub_sig(&tree.sigs, elem) {
-            // LOGIC.md 15.2: an ordering is on a top-level set.
+        if r.union_cols(elem).is_some() {
+            // LOGIC.md 15.2: an ordering on a subset of a union.
             r.err(
                 "als.unsupported",
-                format!("`open util/ordering[{elem}]`: an ordering on a signature that extends or is `in` another is not read (LOGIC.md 15.2)"),
+                format!("`open util/ordering[{elem}]`: an ordering on a subset of a union of signatures is not read (LOGIC.md 15.2)"),
                 *pos,
             );
             continue;
@@ -1073,11 +1066,11 @@ fn read_inner(
         r.ints();
     }
     for (alias, (elem, pos)) in &tree.orderings {
-        if is_sub_sig(&tree.sigs, elem) {
-            // LOGIC.md 15.2: an ordering is on a top-level set.
+        if r.union_cols(elem).is_some() {
+            // LOGIC.md 15.2: an ordering on a subset of a union.
             r.err(
                 "als.unsupported",
-                format!("`open util/ordering[{elem}]`: an ordering on a signature that extends or is `in` another is not read (LOGIC.md 15.2)"),
+                format!("`open util/ordering[{elem}]`: an ordering on a subset of a union of signatures is not read (LOGIC.md 15.2)"),
                 *pos,
             );
             continue;
