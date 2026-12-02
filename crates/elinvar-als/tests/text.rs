@@ -147,6 +147,19 @@ fn errors_have_codes_and_places_in_the_text() {
         // first number (which once gave a wrong `none`).
         ("sig A {}\nrun { #A = 3 } for 1..3 A", "als.unsupported", 2),
         ("sig A {}\nrun {} for 3 but 1..9:2 A", "als.unsupported", 2),
+        // LOGIC.md 15.2: strings, and an ordering on a signature that
+        // extends or is `in` another, are refused as unsupported.
+        ("sig A {}\nrun { \"x\" = \"x\" }", "als.unsupported", 2),
+        (
+            "sig A {}\nsig B extends A {}\nopen util/ordering[B]\nrun {}",
+            "als.unsupported",
+            3,
+        ),
+        (
+            "sig A {}\nsig B in A {}\nopen util/ordering[B]\nrun {}",
+            "als.unsupported",
+            3,
+        ),
         (
             "sig A { f: set A }\nfact { A + f in A }\nrun {}",
             "arity.mismatch",
@@ -615,6 +628,46 @@ fn calls_resolve_to_the_right_function() {
         assert_eq!(r.verdict, Some(Verdict::Holds), "{}: {}", c.name, r.story);
     }
     assert_eq!(m.commands.len(), 6);
+}
+
+/// LOGIC.md 15.1: `int2elem` and `elem2int` of `util/integer.als` at
+/// `59ba203`, `{e: s | #^next.e = int i}` and `Int[#^next.e]`. Hand-worked on
+/// the order A0, A1, A2: the element at 1 is A1, `last` is at 2, and nothing
+/// is at 3.
+#[test]
+fn int2elem_and_elem2int_place_elements_of_an_order() {
+    let text = "open util/ordering[A]
+        sig A {}
+        check Places {
+            int2elem[0, next, A] = first and int2elem[1, next, A] = first.next
+            and elem2int[last, next] = 2 and no int2elem[3, next, A]
+        } for exactly 3 A
+        check RoundTrip { all a: A | int2elem[elem2int[a, next], next, A] = a } for exactly 5 A
+        run LastAtOne { elem2int[last, next] = 1 } for exactly 3 A";
+    let m = elinvar_als::read("int2elem.als", text).unwrap();
+    let verdicts: Vec<Option<Verdict>> = m
+        .commands
+        .iter()
+        .map(|c| {
+            let r = m.command(c).report();
+            // The order and its set are not integers, and are no type mistake.
+            assert!(
+                !r.warnings.iter().any(|w| w.code == "als.empty_by_type"),
+                "{}: {:?}",
+                c.name,
+                r.warnings
+            );
+            r.verdict
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            Some(Verdict::Holds),
+            Some(Verdict::Holds),
+            Some(Verdict::None)
+        ]
+    );
 }
 
 /// LOGIC.md 15.1: sequences (`seq T`, `seq/Int`, `for N seq`, `util/sequniv`)

@@ -941,7 +941,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `a < b`, `a > b`, `a =< b` and `a <= b`, `a >= b`, each negated by `!` or `not` | integer comparisons ([section 16.3](#163-comparisons-and-the-set-of-an-integer)) |
 | `a = b`, `a != b` | integer comparison when both sides are integers, and set equality otherwise, an integer side cast to its atom. `+` and `-` are always union and difference, of integers too, as in Alloy (`ExprBinary.java` at `59ba203`: "these are always relational operators now"): `#a = #b + 1` compares the set `Int[#a]` with `Int[#b] + Int[1]` |
 | `for 5 Int`, `for 5 int` | a bitwidth of 5 for the command; 4 without one, as in Alloy |
-| the functions and predicates of `util/integer`, which Alloy opens in every module, so that `open util/integer` adds nothing: `add`, `plus`, `sub`, `minus`, `mul`, `div`, `rem`, `negate`, `signum`, `larger`, `smaller`, `eq`, `gt`, `lt`, `gte`, `lte`, `zero`, `pos`, `neg`, `nonpos`, `nonneg`, `max`, `min`, `next`, `prev`, `prevs`, `nexts` (also qualified as `int/...` or `integer/...`), called as `f[a, b]`, `a.f[b]`, or `a.f` | their meaning in `util/integer.als` at `59ba203`, unless the model declares the name |
+| the functions and predicates of `util/integer`, which Alloy opens in every module, so that `open util/integer` adds nothing: `add`, `plus`, `sub`, `minus`, `mul`, `div`, `rem`, `negate`, `signum`, `larger`, `smaller`, `eq`, `gt`, `lt`, `gte`, `lte`, `zero`, `pos`, `neg`, `nonpos`, `nonneg`, `max`, `min`, `next`, `prev`, `prevs`, `nexts`, and `int2elem` and `elem2int`, the element at a place in an order and the place of an element (also qualified as `int/...` or `integer/...`), called as `f[a, b]`, `a.f[b]`, or `a.f` | their meaning in `util/integer.als` at `59ba203`, unless the model declares the name |
 | sequences: `seq T` in fields (`f: seq T`, `var f: seq T`) and declarations, `seq/Int`, `for N seq` (default 4, capped by bitwidth), and the functions and predicates of `util/sequniv`: `isSeq`, `elems`, `first`, `last`, `rest`, `butlast`, `isEmpty`, `hasDups`, `inds`, `lastIdx`, `afterLastIdx`, `idxOf`, `lastIdxOf`, `indsOf`, `add`, `setAt`, `insert`, `delete`, `append`, `subseq` (also qualified as `seq/...`) | a relation `seq/Int -> lone T` covering a contiguous prefix of `seq/Int` from `0`, with each helper defined as in `util/sequniv.als` at `59ba203` |
 | a scope on a module's signature, as `3 msg/Tick` | the scope of that signature |
 | `open util/graph[A]` and `open util/graph[B]`, a library module opened with two lists of arguments | two modules, as Alloy makes one for each list: each copy's declarations are named `alias/name`. Two opens of `util/ordering` on one set are one ordering |
@@ -952,16 +952,15 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Strings, `int2elem` and `elem2int` of `util/integer`, `sum disj`, the unbounded `1..` steps and a growing scope on a
+Strings (`String` and string literals), `sum disj`, the unbounded `1..` steps and a growing scope on a
 signature (`for 1..3 A`, `for 1..9:2 A`, which Alloy grows from solve to
 solve, carrying each instance into the next: `execute_greedyCommand` in
 `TranslateAlloyToKodkod.java` at `59ba203`), each an error of that command
 alone, when it runs, while the file's other commands run, `open` of a library module other than `util/ordering`, `util/relation`,
 `util/graph`, `util/boolean`, and `util/history`, or of a model's own module whose file is
-not found (model text given without a file, as over MCP, has none), an ordering on a set that is not top-level, a declaration
+not found (model text given without a file, as over MCP, has none), an ordering on a signature that extends or is `in` another, a declaration
 over sets or relations that skolemization cannot remove (an error of the
-logic, `logic.higher_order`), a field whose columns cannot be told apart by signature (such as one over
-`univ`), an overloaded field or an ordering's function whose meaning the type
+logic, `logic.higher_order`), a field whose columns cannot be told apart by signature, an overloaded field or an ordering's function whose meaning the type
 does not settle, scopes on signatures
 declared `in` another, `;` between formulas, and functions and predicates
 that call themselves. Each is

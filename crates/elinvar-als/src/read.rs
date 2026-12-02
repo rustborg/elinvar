@@ -86,6 +86,13 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
     ),
 ];
 
+/// Whether `name` is declared `extends` or `in` another signature.
+fn is_sub_sig(sigs: &[SigT], name: &str) -> bool {
+    sigs.iter().any(|s| {
+        (s.extends.is_some() || s.inside.is_some()) && s.names.iter().any(|(n, _)| n == name)
+    })
+}
+
 pub(crate) fn als_error(code: &'static str, message: String, place: Place) -> Error {
     let fix = ALS_CODES
         .iter()
@@ -253,7 +260,7 @@ impl AlsModel {
 /// parameters.
 /// The functions and predicates of util/integer read, with their number of
 /// parameters (LOGIC.md 15.1).
-const INT_BUILTINS: [(&str, usize); 25] = [
+const INT_BUILTINS: [(&str, usize); 27] = [
     ("add", 2),
     ("plus", 2),
     ("sub", 2),
@@ -279,6 +286,8 @@ const INT_BUILTINS: [(&str, usize); 25] = [
     ("min", 1),
     ("prevs", 1),
     ("nexts", 1),
+    ("int2elem", 3),
+    ("elem2int", 2),
 ];
 
 /// Sequence functions and predicates (`util/sequniv.als` at `59ba203`,
@@ -475,6 +484,15 @@ pub fn read_with_function_loader(
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
     for (alias, (elem, pos)) in &tree.orderings {
+        if is_sub_sig(&tree.sigs, elem) {
+            // LOGIC.md 15.2: an ordering is on a top-level set.
+            r.err(
+                "als.unsupported",
+                format!("`open util/ordering[{elem}]`: an ordering on a signature that extends or is `in` another is not read (LOGIC.md 15.2)"),
+                *pos,
+            );
+            continue;
+        }
         match r.sig(elem) {
             Some(set) => {
                 let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
@@ -1039,6 +1057,15 @@ fn read_inner(
         r.ints();
     }
     for (alias, (elem, pos)) in &tree.orderings {
+        if is_sub_sig(&tree.sigs, elem) {
+            // LOGIC.md 15.2: an ordering is on a top-level set.
+            r.err(
+                "als.unsupported",
+                format!("`open util/ordering[{elem}]`: an ordering on a signature that extends or is `in` another is not read (LOGIC.md 15.2)"),
+                *pos,
+            );
+            continue;
+        }
         match r.sig(elem) {
             Some(set) => {
                 // One ordering per set: Alloy makes one instance of a module
@@ -3071,7 +3098,8 @@ impl<'t> Reader<'t> {
             .strip_prefix("int/")
             .or_else(|| name.strip_prefix("integer/"))
             .unwrap_or(name);
-        if !qualified {
+        // `int2elem` and `elem2int` take an order and its elements, not integers.
+        if !qualified && !matches!(bare, "int2elem" | "elem2int") {
             for a in args {
                 if let Val::E(e) = a
                     && let Some(cols) = self.col_types(e)
@@ -3102,6 +3130,24 @@ impl<'t> Reader<'t> {
                 "prevs" => es.join(&prev.closure()),
                 _ => es.join(&next.closure()),
             }));
+        }
+        // util/integer.als at 59ba203: `int2elem` is {e: s | #^next.e = int i}
+        // and `elem2int` is Int[#^next.e], the place of an element in an order.
+        if bare == "int2elem" {
+            let i = self.as_int(args[0].clone(), pos)?;
+            let next = self.as_expr(args[1].clone(), pos)?;
+            let set = self.as_expr(args[2].clone(), pos)?;
+            let e = Variable::new("int2elem_e");
+            let before = next.closure().join(&Expr::variable(&e));
+            return Some(Val::E(Expr::comprehension(
+                vec![Decl::new(&e, &set)],
+                &before.count().equals(&i),
+            )));
+        }
+        if bare == "elem2int" {
+            let e = self.as_expr(args[0].clone(), pos)?;
+            let next = self.as_expr(args[1].clone(), pos)?;
+            return Some(Val::I(next.closure().join(&e).count()));
         }
         let mut ns = Vec::new();
         for a in args {

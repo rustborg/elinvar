@@ -157,6 +157,13 @@ impl<'a> Lexer<'a> {
                     lx.bump();
                 }
                 out.push((Tok::Sym(s), pos));
+            } else if c == b'"' {
+                // LOGIC.md 15.2: strings are not read.
+                return Err(crate::read::als_error(
+                    "als.unsupported",
+                    "a string literal is not read (LOGIC.md 15.2)".to_string(),
+                    Place::new(file, pos.line, pos.column),
+                ));
             } else {
                 return Err(syntax(
                     file,
