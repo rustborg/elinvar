@@ -47,7 +47,7 @@
       }
     },
     "core": {
-      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples",
+      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples; on a run with no instance, the minimal subset that, with the run's constraint, allows no instance",
       "type": "object",
       "required": ["used", "unused"],
       "additionalProperties": false,

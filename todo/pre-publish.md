@@ -28,8 +28,7 @@ Work not yet done:
   ordering on a subset of a union, `util/sequence`, `util/seqrel`, and `String`. Each new construct
   gets a model in `corpus/language/` and its answers from
   `cargo x oracle --only`.
-- [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, an
-  `--explain` on `run`, and solver and symmetry-breaking flags.
+- [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, and solver and symmetry-breaking flags.
 
 ## 2. Pre-release baselines and CI gates
 

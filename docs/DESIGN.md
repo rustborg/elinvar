@@ -703,6 +703,7 @@ arguments (AGENTS.md law 32):
 elinvar check sharing.als                    every check in the file
 elinvar check sharing.als NotesNeedAccess    one of them
 elinvar check sharing.als --explain          with minimal unsat-core facts/guards on holds/proved/vacuous
+elinvar run sharing.als --explain            with the minimal unsat-core facts on a run with no instance
 elinvar check sharing.als --induction        prove `always P` for any number of steps by k-induction
 elinvar check sharing.als --climb --budget 100000
                                              climb scopes under budget until a hole or budget runs out

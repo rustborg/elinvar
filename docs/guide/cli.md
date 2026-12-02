@@ -45,7 +45,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | Flag | Applies to | Meaning |
 |---|---|---|
 | `--json` | all verbs and `--version` | Output structured JSON (including CLI usage and file errors) |
-| `--explain` | `check` | Extract minimal unsatisfiable core of rules on `holds` or `vacuous` |
+| `--explain` | `check`, `run` | Extract minimal unsatisfiable core of rules on `holds` or `vacuous`, or on a run with no instance |
 | `--scope N` | `check`, `run`, `diff` | Override the default atom limit per top-level signature |
 | `--steps N` | `check`, `run`, `diff` | Override the maximum trace length in states |
 | `--from-any` / `--from-empty` | `check`, `run`, `diff`, `import` | For `.sql` schemas, start from any allowed state (`diff` and `import` default) or empty tables (`check` and `run` default) |

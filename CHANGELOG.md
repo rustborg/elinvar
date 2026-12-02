@@ -169,6 +169,8 @@ All notable changes to Elinvar are documented in this file.
   by the types of the arguments, and `util/ternary` and `util/natural`.
 - `open util/ordering[S]` where `S` extends or is `in` another signature.
 - `util/time`, and a predicate or function passed to a macro by name.
+- `run --explain`: the rules that, with the run's predicate, allow no
+  instance.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,

@@ -67,7 +67,7 @@ pub const RESULT_SCHEMA: &str = r##"{
       }
     },
     "core": {
-      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples",
+      "description": "when --explain is requested on a holds or vacuous check, the minimal subset of rules that suffices to rule out counterexamples; on a run with no instance, the minimal subset that, with the run's constraint, allows no instance",
       "type": "object",
       "required": ["used", "unused"],
       "additionalProperties": false,
@@ -290,8 +290,9 @@ pub struct Report {
     pub warnings: Vec<Error>,
     /// Statistics.
     pub stats: Stats,
-    /// When requested on a `holds` or `vacuous` check, which named rules
-    /// formed the minimal unsatisfiable core (REQUIREMENTS.md section 8).
+    /// When requested on a `holds` or `vacuous` check, or a `run` with no
+    /// instance, which named rules formed the minimal unsatisfiable core
+    /// (REQUIREMENTS.md section 8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<HoldsCore>,
     /// The text, made from the fields above.
@@ -572,9 +573,10 @@ impl Command<'_> {
     }
 
     /// Runs the command and, when a `check` concludes `holds`, `proved`, or
-    /// `vacuous`, also extracts the minimal unsatisfiable core of named rules
-    /// that established it (REQUIREMENTS.md section 8, B13, B14). The command's
-    /// conflict budget covers both the check and the core extraction.
+    /// `vacuous`, or a `run` finds no instance, also extracts the minimal
+    /// unsatisfiable core of named rules that established it (REQUIREMENTS.md
+    /// section 8, B13, B14). The command's conflict budget covers both the
+    /// solve and the core extraction.
     pub fn report_explained(&self) -> Report {
         let mut report = self.report();
         let total_budget = self
@@ -588,6 +590,17 @@ impl Command<'_> {
             Some(Verdict::Holds | Verdict::Proved) => {
                 self.explain_assertion_budgeted(&mut remaining).ok()
             }
+            Some(Verdict::None) => match self.explain_no_instance_budgeted(&mut remaining) {
+                Ok((res, alone)) => {
+                    if alone && !matches!(res, crate::solve::CoreResult::NotUnsat) {
+                        report.note = Some(
+                            "the rules allow no case at all, whatever the run asks".to_string(),
+                        );
+                    }
+                    Some(res)
+                }
+                Err(_) => None,
+            },
             _ => None,
         };
         match res {
@@ -984,6 +997,20 @@ fn format_story(r: &Report, brief: bool) -> String {
         Some(Verdict::None) => {
             let _ = writeln!(out, "{title}: no instance{expect_tag}");
             let _ = writeln!(out, "  {searched}.");
+            if let Some(core) = &r.core {
+                if let Some(n) = &r.note {
+                    let _ = writeln!(out, "  note: {n}");
+                }
+                let used = if core.used.is_empty() {
+                    "(none: the run's own constraint allows no case)".to_string()
+                } else {
+                    core.used.join(", ")
+                };
+                let _ = writeln!(out, "  used rules: {used}");
+                if !core.unused.is_empty() {
+                    let _ = writeln!(out, "  unused rules: {}", core.unused.join(", "));
+                }
+            }
         }
         Some(Verdict::Unknown) | None => {
             let _ = writeln!(out, "{title}: UNKNOWN{expect_tag}");

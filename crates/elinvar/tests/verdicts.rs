@@ -460,6 +460,27 @@ fn unsat_core_explains_holds_and_vacuous() {
     assert_eq!(core.used, vec!["irref".to_string()]);
     assert_eq!(core.unused, vec!["typed".to_string(), "sym".to_string()]);
 
+    // REQUIREMENTS.md section 8: a run with no instance names the rules
+    // that, with its constraint, allow none: `likes` would be fine, but a
+    // person who knows itself breaks `Irreflexive` alone.
+    let report = m
+        .run(&knows.intersection(&Expr::iden()).some())
+        .named("SelfKnows")
+        .scope(3)
+        .report_explained();
+    assert_eq!(report.verdict, Some(Verdict::None));
+    let core = report
+        .core
+        .as_ref()
+        .expect("explained run with no instance has core");
+    assert_eq!(core.used, vec!["Irreflexive".to_string()]);
+    assert!(report.note.is_none());
+    assert!(report.story.contains("used rules: Irreflexive"));
+    // A run that finds an instance has no core.
+    let found = m.run(&knows.some()).scope(3).report_explained();
+    assert_eq!(found.verdict, Some(Verdict::Found));
+    assert!(found.core.is_none());
+
     // Vacuous model: conflicting rules appear in `used`.
     let mut vac = Model::new();
     let s = vac.set("S");
@@ -472,6 +493,19 @@ fn unsat_core_explains_holds_and_vacuous() {
         .scope(2)
         .report_explained();
     assert_eq!(vac_report.verdict, Some(Verdict::Vacuous));
+    // A run under rules that allow no case says so, with the conflict.
+    let vac_run = vac.run(&s.some()).scope(2).report_explained();
+    assert_eq!(vac_run.verdict, Some(Verdict::None));
+    assert_eq!(
+        vac_run.core.as_ref().map(|c| c.used.clone()),
+        Some(vec!["NonEmpty".to_string(), "Empty".to_string()])
+    );
+    assert!(
+        vac_run
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("no case at all"))
+    );
     let vac_core = vac_report
         .core
         .as_ref()

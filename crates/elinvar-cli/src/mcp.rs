@@ -68,7 +68,7 @@ fn model_props() -> Value {
         "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
         "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
         "timeout": { "type": "string", "description": "wall-clock time limit per solve (e.g. `30s`, `500ms`, `2m`)" },
-        "explain": { "type": "boolean", "description": "on holds, proved, or vacuous checks, extract the minimal unsat core of rules that established the verdict" },
+        "explain": { "type": "boolean", "description": "on holds, proved, or vacuous checks, or a run with no instance, extract the minimal unsat core of rules that established the verdict" },
         "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" },
         "induction": { "type": "integer", "minimum": 1, "description": "prove `always P` for any number of steps by k-induction" },
         "climb": { "type": "boolean", "description": "climb scopes automatically under budget until a hole is found or budget runs out" },

@@ -309,7 +309,7 @@ fn solve_with_modules(
             if !check && over.shrink {
                 cmd = cmd.shrink(true);
             }
-            if over.explain && check {
+            if over.explain {
                 cmd.report_explained()
             } else {
                 cmd.report()

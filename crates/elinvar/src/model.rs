@@ -2598,6 +2598,44 @@ impl<'m> Command<'m> {
         crate::solve::explain_core_budgeted(&bounds, &rules, &Formula::falsity(), &opts, remaining)
     }
 
+    /// Why a `run` has no instance within its scope (REQUIREMENTS.md
+    /// section 8): a minimal core of the named rules that, with the run's
+    /// own constraint, admits none, or, when the rules alone admit none,
+    /// a minimal core of the rules alone, with `true` beside it.
+    pub(crate) fn explain_no_instance_budgeted(
+        &self,
+        remaining: &mut u64,
+    ) -> Result<(crate::solve::CoreResult, bool), Vec<Error>> {
+        if self.is_check {
+            return Ok((crate::solve::CoreResult::NotUnsat, false));
+        }
+        let bounds = self.bounds()?;
+        let mut rules = self.model.named_facts();
+        rules.extend(self.scope_facts(Some(&bounds)));
+        rules.extend(self.extra_facts.iter().cloned());
+        let facts = self.facts_for(Some(&bounds));
+        let opts = self.effective_options(&facts);
+        let alone = crate::solve::explain_core_budgeted(
+            &bounds,
+            &rules,
+            &Formula::falsity(),
+            &opts,
+            remaining,
+        )?;
+        if !matches!(alone, crate::solve::CoreResult::NotUnsat) {
+            return Ok((alone, true));
+        }
+        // No instance of F is a check of `not F`.
+        let with_run = crate::solve::explain_core_budgeted(
+            &bounds,
+            &rules,
+            &self.formula.not(),
+            &opts,
+            remaining,
+        )?;
+        Ok((with_run, false))
+    }
+
     pub(crate) fn explain_assertion_budgeted(
         &self,
         remaining: &mut u64,

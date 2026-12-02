@@ -839,7 +839,7 @@ writes and `cargo x verify` checks is current. Its fields:
 | `errors` | every error, each with `code`, `message`, `fix`, and `place` |
 | `warnings` | optional; non-fatal warnings about the model or command (such as wrapped integer literals or step predicates leaving changing relations unconstrained), each with `code`, `message`, `fix`, and `place` |
 | `stats` | primary variables, gates, and conflicts |
-| `core` | optional; present when `--explain` / `report_explained` is used on a `holds` or `vacuous` check: `{ used, unused }`, the minimal subset of named rules that suffices to rule out counterexamples |
+| `core` | optional; present when `--explain` / `report_explained` is used on a `holds` or `vacuous` check: `{ used, unused }`, the minimal subset of named rules that suffices to rule out counterexamples; or on a `run` with no instance: the minimal subset that, with the run's constraint, allows no instance, or, when the rules alone allow none, the minimal subset of them that allows none, with a `note` saying so |
 | `story` | the text of [section 14.2](#142-stories) |
 
 A field with nothing to hold is `null`, or an empty list. Atoms, relations,

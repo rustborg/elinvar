@@ -804,7 +804,7 @@ fn cli_and_mcp_reject_unknown_or_inapplicable_flags_and_bad_types() {
     // Unknown single-dash flag, inapplicable flags, and extra explain arg exit 3.
     for args in [
         &["check", "-x", "--json"][..],
-        &["run", "-", "--explain", "--json"][..],
+        &["run", "-", "--explain", "--all", "--json"][..],
         &["import", "-", "--scope", "3", "--json"][..],
         &["check", "-", "--mermaid", "--json"][..],
         &["explain", "a", "b", "--json"][..],
@@ -8628,4 +8628,22 @@ fn tall_expression_trees_are_read_or_refused_never_overflow() {
         assert!(out.contains("maximum height of 20000"), "{name}: {out}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// REQUIREMENTS.md section 8: `run --explain` with no instance names the
+/// rules that, with the run's predicate, allow none.
+#[test]
+fn run_explain_names_the_rules_that_allow_no_instance() {
+    let model = "sig P { knows: set P }\nfact Irreflexive { no knows & iden }\nfact Sym { knows = ~knows }\nrun SelfKnows { some knows & iden } for 3\n";
+    let (code, out) = elinvar_stdin(&["run", "-", "--explain", "--json"], model);
+    assert_eq!(code, 1, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["verdict"], "none", "{out}");
+    assert_eq!(v["core"]["used"], serde_json::json!(["fact Irreflexive"]));
+    assert!(
+        v["story"]
+            .as_str()
+            .unwrap()
+            .contains("used rules: fact Irreflexive")
+    );
 }

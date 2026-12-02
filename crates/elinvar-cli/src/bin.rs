@@ -85,7 +85,7 @@ flags:
 exit status: 0 all hold/proved (or every `expect` is met); 1 a counterexample (or an `expect` is not met); 2 unknown or vacuous; 3 errors.";
 
 const RUN_HELP: &str =
-    "elinvar run FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--brief] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar run FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--shrink] [--all [--limit N] [--sql]] [--json] [--explain] [--brief] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `run` command of FILE (an Alloy 6 model or `.sql` schema), or only
 the one named NAME (its label, or the predicate it runs), and shows an instance
@@ -96,6 +96,8 @@ pass `--from-any` to start from any state the schema's rules allow.
 
 With `--with FILE`, appends sidecar `.als` predicates/commands or `.sql` views.
 With `--shrink`, shrinks the found instance to the fewest atoms and tuples.
+With `--explain`, when there is no instance, names the minimal set of rules
+that, with the run's predicate, allows none.
 With `--all`, enumerates every non-isomorphic instance up to the scope (capped at
 `--limit N`, default 1000). With `--sql`, renders each instance as SQL inserts.
 
@@ -573,9 +575,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
 /// Rejects flags that do not apply to `verb` (AGENTS.md law 20: nothing fails
 /// silently).
 fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
-    if a.over.explain && verb != "check" {
+    if a.over.explain && verb != "check" && verb != "run" {
         return Err(format!(
-            "`--explain` is only valid for `check`, not `{verb}`"
+            "`--explain` is only valid for `check` and `run`, not `{verb}`"
         ));
     }
     if a.over.inductive.is_some() && verb != "check" {
@@ -672,6 +674,12 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.limit.is_some() && !a.all {
         return Err("`--limit` requires `--all`".to_string());
+    }
+    if a.all && a.over.explain {
+        return Err(
+            "`--explain` explains a run with no instance; `--all` lists instances, so they do not go together"
+                .to_string(),
+        );
     }
     if verb == "run" && a.format_set && a.format == elinvar::DiagramFormat::Sql && !a.all {
         return Err("`--sql` on `run` requires `--all`".to_string());
