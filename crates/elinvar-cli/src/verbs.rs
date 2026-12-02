@@ -5514,6 +5514,21 @@ pub const CLI_CODES: &[elinvar::logic::Code] = &[
         "check the SQL dump syntax and pass INSERT statements from `sqlite3 .dump` or `pg_dump --inserts`",
     ),
     elinvar::logic::Code::new(
+        "audit.dropped_rows",
+        "a SQL dump passed to `elinvar audit --data` inserts rows into a table that is not in the audited schema, or not in its `--tables` slice; those rows are not audited",
+        "add the table to the schema or to `--tables`, or remove its rows from the dump if they do not belong to this database",
+    ),
+    elinvar::logic::Code::new(
+        "audit.ignored_statement",
+        "a SQL dump passed to `elinvar audit --data` has a statement that is neither an INSERT nor one that carries no rows (such as `COPY`, `UPDATE`, or text that is not SQL); it is not read",
+        "dump with `sqlite3 DB .dump` or `pg_dump --inserts`, which write every row as an INSERT",
+    ),
+    elinvar::logic::Code::new(
+        "audit.no_rows",
+        "a SQL dump passed to `elinvar audit --data` has no INSERT statement, so the audit read no row and its `clean` says nothing about any data",
+        "check that the file is the dump of the database meant; an empty database needs no audit",
+    ),
+    elinvar::logic::Code::new(
         "ci.manifest",
         "a CI manifest passed to `elinvar ci` cannot be parsed or has an invalid entry",
         "check the manifest TOML fields (`[[check]]`, `[[run]]`, `[[accepts]]`, `[[diff]]`, `[[discover]]`, `[[tests]]`) and referenced file paths",

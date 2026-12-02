@@ -309,6 +309,12 @@ FOREIGN KEY, CHECK, enum) and every single-state promise directly without
 invoking the SAT solver (R7). Multi-step temporal promises are listed under
 `skipped_promises`.
 
+What the dump holds and the audit does not read is a warning: rows of a table
+not in SCHEMA or its `--tables` slice (`audit.dropped_rows`), a statement that
+is not an INSERT, such as `COPY` or `UPDATE` (`audit.ignored_statement`), and a
+dump with no INSERT at all (`audit.no_rows`). A file with no INSERT and other
+text is not a dump, and is an error (`audit.parse`).
+
 flags:
   --data FILE          SQL dump file containing INSERT statements (required; `-` for stdin)
   --with FILE          append sidecar `.als` promises or `.sql` views/queries (repeatable)

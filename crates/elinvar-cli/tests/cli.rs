@@ -4580,6 +4580,93 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// AGENTS.md law 20: rows and statements of a dump that `audit` does not
+/// read are warned about, and a file that is not a dump is refused rather
+/// than called clean.
+#[test]
+fn audit_warns_about_what_it_does_not_read() {
+    let dir = std::env::temp_dir().join(format!("elinvar_audit_drop_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("s.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n > 0));\n",
+    )
+    .unwrap();
+    let audit = |name: &str, dump: &str| -> (i32, Value) {
+        let p = dir.join(name);
+        std::fs::write(&p, dump).unwrap();
+        let (c, out) = elinvar(&[
+            "audit",
+            schema.to_str().unwrap(),
+            "--data",
+            p.to_str().unwrap(),
+            "--json",
+        ]);
+        (c, serde_json::from_str(&out).unwrap())
+    };
+
+    // Rows of a table the schema lacks: audited rows are still checked, and
+    // the dropped ones are counted, at the line of their first INSERT.
+    let (c, v) = audit(
+        "drop.sql",
+        "INSERT INTO t VALUES (1, 5);\nINSERT INTO nosuch VALUES (1, -3), (2, -4);\n",
+    );
+    assert_eq!(c, 0, "{v}");
+    assert_eq!(v["rows_audited"], 1, "{v}");
+    assert_eq!(v["warnings"][0]["code"], "audit.dropped_rows", "{v}");
+    assert_eq!(v["warnings"][0]["place"]["line"], 2, "{v}");
+    assert!(
+        v["warnings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 row(s) inserted into `nosuch`"),
+        "{v}"
+    );
+
+    // A statement that changes rows but is not an INSERT.
+    let (_, v) = audit(
+        "update.sql",
+        "INSERT INTO t VALUES (1, 5);\nUPDATE t SET n = -1;\n",
+    );
+    assert_eq!(v["warnings"][0]["code"], "audit.ignored_statement", "{v}");
+    assert_eq!(v["warnings"][0]["place"]["line"], 2, "{v}");
+
+    // Dump boilerplate passes without a warning.
+    let (_, v) = audit(
+        "plain.sql",
+        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO t VALUES (1, 5);\nCOMMIT;\n",
+    );
+    assert_eq!(v["warnings"], serde_json::json!([]), "{v}");
+
+    // An empty dump is clean, with a warning that nothing was read.
+    let (c, v) = audit("empty.sql", "");
+    assert_eq!(c, 0, "{v}");
+    assert_eq!(v["verdict"], "clean", "{v}");
+    assert_eq!(v["warnings"][0]["code"], "audit.no_rows", "{v}");
+
+    // A file with no INSERT and something else in it is not a dump.
+    for (name, text) in [
+        ("csv.sql", "id,n\n1,-5\n"),
+        (
+            "copy.sql",
+            "COPY public.t (id, n) FROM stdin;\n1\t-5\n\\.\n",
+        ),
+    ] {
+        let (c, v) = audit(name, text);
+        assert_eq!(c, 3, "{name}: {v}");
+        assert_eq!(v["errors"][0]["code"], "audit.parse", "{name}: {v}");
+        assert!(
+            v["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a SQL dump"),
+            "{v}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn accepts_fuzz_and_audit_preserve_ordered_values_and_real_dates_b47_b48() {
     let dir = std::env::temp_dir().join(format!(

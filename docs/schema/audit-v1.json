@@ -6,7 +6,7 @@
   "oneOf": [
     {
       "type": "object",
-      "required": ["elinvar", "command", "verdict", "rows_audited", "tables", "rule_violations", "promises", "skipped_promises", "unread_rules", "story"],
+      "required": ["elinvar", "command", "verdict", "rows_audited", "tables", "rule_violations", "promises", "skipped_promises", "unread_rules", "warnings", "story"],
       "additionalProperties": false,
       "properties": {
         "elinvar": { "const": 1 },
@@ -56,6 +56,30 @@
           }
         },
         "unread_rules": { "type": "integer", "minimum": 0 },
+        "warnings": {
+          "type": "array",
+          "description": "rows and statements of the dump that were not read: audit.dropped_rows, audit.ignored_statement, audit.no_rows",
+          "items": {
+            "type": "object",
+            "required": ["code", "message", "fix", "place"],
+            "additionalProperties": false,
+            "properties": {
+              "code": { "enum": ["audit.dropped_rows", "audit.ignored_statement", "audit.no_rows"] },
+              "message": { "type": "string" },
+              "fix": { "type": "string" },
+              "place": {
+                "type": "object",
+                "required": ["file", "line", "column"],
+                "additionalProperties": false,
+                "properties": {
+                  "file": { "type": "string" },
+                  "line": { "type": "integer", "minimum": 1 },
+                  "column": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        },
         "story": { "type": "string" }
       }
     },

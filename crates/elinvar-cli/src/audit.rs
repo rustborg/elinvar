@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use elinvar::logic::{FormulaKind, Instance, TemporalOp, Trace, Universe, evaluate_trace_at};
+use elinvar::logic::{
+    Error, FormulaKind, Instance, Place, TemporalOp, Trace, Universe, evaluate_trace_at,
+};
 use serde_json::{Value, json};
 
 use crate::verbs::{Output, error_output};
@@ -401,11 +403,55 @@ fn default_to_dump_val(d: &elinvar_als::SqlDefault) -> DumpVal {
 }
 
 type TableRow = (usize, BTreeMap<String, DumpVal>);
+/// A dump's rows, by lowercased table name.
+type RowsByTable = BTreeMap<String, Vec<TableRow>>;
 
+/// Statements a dump carries beside its rows, which hold no data: they are
+/// passed over without a warning.
+const DUMP_BOILERPLATE: &[&str] = &[
+    "ALTER",
+    "ANALYZE",
+    "BEGIN",
+    "COMMENT",
+    "COMMIT",
+    "CREATE",
+    "DROP",
+    "END",
+    "GRANT",
+    "LOCK",
+    "PRAGMA",
+    "RELEASE",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "START",
+    "UNLOCK",
+    "USE",
+    "VACUUM",
+];
+
+/// A warning from the `CLI_CODES` table, at a line of the dump.
+fn dump_warning(code: &'static str, message: String, file: &str, line: usize) -> Error {
+    let fix = crate::verbs::CLI_CODES
+        .iter()
+        .find(|c| c.code == code)
+        .map_or("", |c| c.fix);
+    Error::with_fix(code, message, fix).at(Place::new(
+        file,
+        u32::try_from(line).unwrap_or(u32::MAX),
+        1,
+    ))
+}
+
+/// The rows of a dump by table, and a warning for each statement or row it
+/// did not read (AGENTS.md law 20).
 fn parse_dump_rows(
+    data_file: &str,
     data_sql: &str,
     imp: &elinvar_als::SqlImport,
-) -> Result<BTreeMap<String, Vec<TableRow>>, String> {
+) -> Result<(RowsByTable, Vec<Error>), String> {
     let mut cols_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (tname, cols) in &imp.table_columns {
         cols_by_table.insert(
@@ -421,12 +467,38 @@ fn parse_dump_rows(
         rows_by_table.insert(t.clone(), Vec::new());
     }
 
+    let mut warnings = Vec::new();
+    let mut inserts = 0usize;
+    // Rows of tables the audited schema lacks: count and first line.
+    let mut dropped: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for stmt in split_dump_statements(data_sql) {
         let up = stmt.sql.to_ascii_uppercase();
         if !up.starts_with("INSERT") {
-            // Skip BEGIN/COMMIT/PRAGMA/SET/CREATE/ALTER/SELECT statements in dump files.
+            let word: String = up
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            if !DUMP_BOILERPLATE.contains(&word.as_str()) {
+                let shown: String = stmt.sql.trim().chars().take(60).collect();
+                let message = if word == "COPY" {
+                    format!(
+                        "a `COPY` statement was not read, and its rows were not audited; \
+                         dump with `pg_dump --inserts`: `{shown}`"
+                    )
+                } else {
+                    format!("a statement that is not an INSERT was not read: `{shown}`")
+                };
+                warnings.push(dump_warning(
+                    "audit.ignored_statement",
+                    message,
+                    data_file,
+                    stmt.line,
+                ));
+            }
             continue;
         }
+        inserts += 1;
         let after_into = split_once_kw_top(&stmt.sql, "INTO")
             .map(|(_, r)| r.trim())
             .ok_or_else(|| format!("line {}: malformed INSERT statement", stmt.line))?;
@@ -449,7 +521,11 @@ fn parse_dump_rows(
             (clean_sql_ident(before_vals), None)
         };
         let Some(schema_cols) = cols_by_table.get(&tname) else {
-            // Table is outside `--tables` slice or not part of the schema: ignore its rows.
+            // Table is outside `--tables` slice or not part of the schema:
+            // its rows are not audited, and a warning says how many.
+            let rows = split_value_tuples(vals_part).map_or(1, |t| t.len());
+            let e = dropped.entry(tname).or_insert((0, stmt.line));
+            e.0 += rows;
             continue;
         };
         let target_cols: &[String] = match explicit_cols.as_deref() {
@@ -487,7 +563,34 @@ fn parse_dump_rows(
                 .push((stmt.line, row));
         }
     }
-    Ok(rows_by_table)
+    for (table, (rows, line)) in dropped {
+        warnings.push(dump_warning(
+            "audit.dropped_rows",
+            format!(
+                "{rows} row(s) inserted into `{table}` were not audited: the table is not in \
+                 the schema, or not in its `--tables` slice"
+            ),
+            data_file,
+            line,
+        ));
+    }
+    if inserts == 0 {
+        // Nothing read and something passed over: not a dump at all.
+        if let Some(first) = warnings.first() {
+            return Err(format!(
+                "`{data_file}` has no INSERT statement, so it is not a SQL dump (line {}: {})",
+                first.place.as_ref().map_or(1, |p| p.line),
+                first.message
+            ));
+        }
+        warnings.push(dump_warning(
+            "audit.no_rows",
+            "the dump has no INSERT statement, so no row was audited".to_string(),
+            data_file,
+            1,
+        ));
+    }
+    Ok((rows_by_table, warnings))
 }
 
 /// Runs O(N) direct structural checks (`NOT NULL`, `PK`, `UNIQUE`, partial
@@ -1686,7 +1789,7 @@ pub fn audit(
         Err(errors) => return error_output("audit", errors),
     };
 
-    let rows_by_table = match parse_dump_rows(data_sql, &imp) {
+    let (rows_by_table, warnings) = match parse_dump_rows(data_file, data_sql, &imp) {
         Ok(r) => r,
         Err(msg) => return audit_parse_error(msg),
     };
@@ -1750,6 +1853,10 @@ pub fn audit(
     for (pname, reason) in &skipped_promises {
         let _ = writeln!(text, "  skipped promise {pname}: {reason}");
     }
+    for w in &warnings {
+        let line = w.place.as_ref().map_or(1, |p| p.line);
+        let _ = writeln!(text, "warning[{}]: line {line}: {}", w.code, w.message);
+    }
     if !imp.skipped.is_empty() {
         let noun = if imp.skipped.len() == 1 {
             "rule"
@@ -1801,6 +1908,7 @@ pub fn audit(
             "promises": promises_json,
             "skipped_promises": skipped_json,
             "unread_rules": imp.skipped.len(),
+            "warnings": warnings,
             "story": text,
         }),
     }
