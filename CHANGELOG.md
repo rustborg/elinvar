@@ -143,6 +143,8 @@ All notable changes to Elinvar are documented in this file.
 - Shrinking stopped when the command's time limit ran out, so a slower
   machine could return a less shrunk instance. It is bounded by its own
   conflict budget only, as LOGIC.md 14.3 says.
+- A place in a migrations directory named the directory and a line of the
+  joined text; it names the migration file and its own line.
 
 ### Added
 

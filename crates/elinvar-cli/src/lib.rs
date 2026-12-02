@@ -17,6 +17,8 @@ pub mod fuzz;
 #[doc(hidden)]
 pub mod mcp;
 #[doc(hidden)]
+pub mod migrations;
+#[doc(hidden)]
 pub mod schemas;
 #[doc(hidden)]
 pub mod verbs;

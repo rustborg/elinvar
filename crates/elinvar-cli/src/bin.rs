@@ -828,41 +828,8 @@ fn read(path: &str) -> Result<String, Refusal> {
             .map_err(|e| Refusal::input(format!("cannot read stdin: {e}")))?;
         Ok(buf)
     } else if std::path::Path::new(path).is_dir() {
-        // N28: reading a migrations directory concatenates `*.sql` files in sorted filename order.
-        let entries = std::fs::read_dir(path)
-            .map_err(|e| Refusal::input(format!("cannot read directory `{path}`: {e}")))?;
-        let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-        for ent in entries {
-            let ent =
-                ent.map_err(|e| Refusal::input(format!("cannot read entry in `{path}`: {e}")))?;
-            let p = ent.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
-            {
-                let fname = ent.file_name().to_string_lossy().into_owned();
-                files.push((fname, p));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        if files.is_empty() {
-            return Err(Refusal::input(format!(
-                "directory `{path}` contains no `.sql` files"
-            )));
-        }
-        let mut out = String::new();
-        for (fname, fpath) in files {
-            let body = std::fs::read_to_string(&fpath)
-                .map_err(|e| Refusal::input(format!("cannot read `{}`: {e}", fpath.display())))?;
-            out.push_str(&format!("-- migration: {fname}\n"));
-            out.push_str(&body);
-            if !body.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-        Ok(out)
+        // SQL.md section 1.1: the files joined, their places kept.
+        elinvar_cli::migrations::read(std::path::Path::new(path)).map_err(Refusal::input)
     } else {
         std::fs::read_to_string(path)
             .map_err(|e| Refusal::input(format!("cannot read `{path}`: {e}")))
@@ -935,13 +902,15 @@ fn read_pair(a: &str, b: &str) -> Result<(String, String), Refusal> {
 fn print(out: &Output, json: bool) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let _ = if json {
+        let mut v = out.json.clone();
+        elinvar_cli::migrations::remap_json(&mut v);
         writeln!(
             stdout,
             "{}",
-            serde_json::to_string_pretty(&out.json).unwrap_or_default()
+            serde_json::to_string_pretty(&v).unwrap_or_default()
         )
     } else {
-        write!(stdout, "{}", out.text)
+        write!(stdout, "{}", elinvar_cli::migrations::remap_text(&out.text))
     };
     ExitCode::from(out.status)
 }

@@ -4736,6 +4736,36 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SQL.md section 1.1: a place in a migrations directory names the
+/// migration file and the line in it, in JSON and in text.
+#[test]
+fn places_in_a_migrations_directory_name_the_file() {
+    let dir = std::env::temp_dir().join(format!("elinvar_migrations_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("001_a.sql"),
+        "CREATE TABLE a (id INTEGER PRIMARY KEY);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("002_b.sql"),
+        "CREATE TABLE b (id INTEGER PRIMARY KEY);\n\nCREATE TABLE c (id INTEGER PRIMARY KEY,,);\n",
+    )
+    .unwrap();
+    let d = dir.to_str().unwrap();
+    let want = dir.join("002_b.sql").display().to_string();
+    let (c, out) = elinvar(&["import", d, "--json"]);
+    assert_eq!(c, 3, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let place = &v["errors"][0]["place"];
+    assert_eq!(place["file"], want.as_str(), "{out}");
+    assert_eq!(place["line"], 3, "{out}");
+    let (_, text) = elinvar(&["check", d]);
+    assert!(text.contains(&format!("{want}:3:")), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SQL.md section 4.6: a CASCADE delete reaches rows two tables away, as
 /// SQLite's does (`PRAGMA foreign_keys=ON` deletes `b`'s and `c`'s rows).
 #[test]

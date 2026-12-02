@@ -25,7 +25,9 @@ A schema is a `.sql` file or a directory. A directory is read as a list of
 migrations: its regular files whose extension is `sql`, in any case, are
 sorted by file name in byte order and joined, each preceded by a line
 `-- migration: NAME` and followed by an empty line. A directory with no
-such file is `cli.input`.
+such file is `cli.input`. A place in a result or a message, in JSON and in
+text, names the migration file and the line in it; the comments of a
+generated model count lines of the joined text.
 
 `--with FILE`, repeatable, adds a sidecar. A sidecar whose name ends in
 `.sql` is appended to the schema text, so it can add views and named

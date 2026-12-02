@@ -425,35 +425,7 @@ fn resolve_rel(base_dir: Option<&Path>, raw: &str) -> PathBuf {
 fn read_file_or_sql_dir(path: &Path) -> Result<(String, bool, String), String> {
     let disp = path.to_string_lossy().into_owned();
     if path.is_dir() {
-        let entries =
-            std::fs::read_dir(path).map_err(|e| format!("cannot read directory `{disp}`: {e}"))?;
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for ent in entries {
-            let ent = ent.map_err(|e| format!("cannot read entry in `{disp}`: {e}"))?;
-            let p = ent.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
-            {
-                files.push((ent.file_name().to_string_lossy().into_owned(), p));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        if files.is_empty() {
-            return Err(format!("directory `{disp}` contains no `.sql` files"));
-        }
-        let mut out = String::new();
-        for (fname, fpath) in files {
-            let body = std::fs::read_to_string(&fpath)
-                .map_err(|e| format!("cannot read `{}`: {e}", fpath.display()))?;
-            let _ = writeln!(out, "-- migration: {fname}");
-            out.push_str(&body);
-            if !body.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push('\n');
-        }
+        let out = crate::migrations::read(path)?;
         let sql_disp = format!("{}.sql", disp.trim_end_matches('/'));
         Ok((out, true, sql_disp))
     } else {

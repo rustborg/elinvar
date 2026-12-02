@@ -24,8 +24,6 @@ completed and cleared.
 
 Work not yet done:
 
-- [ ] A migrations directory's places name the directory, with lines
-  counted in the joined text.
 - [ ] Alloy text still refused (LOGIC.md 15.2): `sig C in A + B`, an
   ordering on a signature that extends or is `in` another, predicates
   overloaded by receiver type, `util/natural`, `util/ternary`,
