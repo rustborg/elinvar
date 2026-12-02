@@ -367,6 +367,12 @@ struct Reader<'t> {
     asserts: Vec<(&'t str, &'t Node)>,
     /// `seq/Int` subset of `Int`, created lazily when a model uses `seq`.
     seq_int: Option<Expr>,
+    /// Each string literal of the file, with its set (LOGIC.md 15.1).
+    strings: Vec<(String, Expr)>,
+    /// `String`, when the file names it or has a string literal.
+    string_set: Option<Expr>,
+    /// The string literals read so far, in order.
+    strings_read: Vec<String>,
     calls: Vec<String>,
     int_literals: Vec<(i64, Place)>,
     warnings: Vec<Error>,
@@ -467,6 +473,9 @@ pub fn read_with_function_loader(
         seq_int: None,
         calls: Vec::new(),
         int_literals: Vec::new(),
+        strings: Vec::new(),
+        string_set: None,
+        strings_read: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
     };
@@ -480,6 +489,7 @@ pub fn read_with_function_loader(
     }
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
+    r.strings(&tree);
     for (alias, (elem, pos)) in &tree.orderings {
         if r.union_cols(elem).is_some() {
             // LOGIC.md 15.2: an ordering on a subset of a union.
@@ -596,6 +606,61 @@ pub fn read_with_function(
 
 /// The modules Elinvar reads besides `util/ordering` (LOGIC.md 15.1), in
 /// its own words, with their parameter.
+/// Calls `f` on every node of `tree`.
+fn each_node(tree: &FileT, f: &mut dyn FnMut(&Node)) {
+    fn walk(n: &Node, f: &mut dyn FnMut(&Node)) {
+        f(n);
+        match &n.term {
+            Term::Name(_)
+            | Term::Number(_)
+            | Term::Str(_)
+            | Term::None
+            | Term::Univ
+            | Term::Iden => {}
+            Term::Prefix(_, a) | Term::Prime(a) => walk(a, f),
+            Term::Infix(_, a, b) => {
+                walk(a, f);
+                walk(b, f);
+            }
+            Term::Chain(_, items) | Term::Block(items) => items.iter().for_each(|i| walk(i, f)),
+            Term::IfElse(a, b, c) => {
+                walk(a, f);
+                walk(b, f);
+                walk(c, f);
+            }
+            Term::Box(a, args) => {
+                walk(a, f);
+                args.iter().for_each(|i| walk(i, f));
+            }
+            Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+                decls.iter().for_each(|d| walk(&d.expr, f));
+                walk(body, f);
+            }
+            Term::Let(binds, body) => {
+                binds.iter().for_each(|(_, e)| walk(e, f));
+                walk(body, f);
+            }
+        }
+    }
+    for s in &tree.sigs {
+        s.fields.iter().for_each(|d| walk(&d.expr, f));
+        if let Some(fact) = &s.fact {
+            walk(fact, f);
+        }
+    }
+    tree.facts.iter().for_each(|(_, n)| walk(n, f));
+    for p in tree.preds.iter().chain(&tree.funs) {
+        p.params.iter().for_each(|d| walk(&d.expr, f));
+        walk(&p.body, f);
+    }
+    tree.asserts.iter().for_each(|(_, _, n)| walk(n, f));
+    for c in &tree.commands {
+        if let Err(n) = &c.target {
+            walk(n, f);
+        }
+    }
+}
+
 pub(crate) fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     match name {
         "util/relation" => Some((include_str!("modules/relation.als"), None)),
@@ -742,7 +807,7 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
                 }
                 unqualify(body, aliases);
             }
-            Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+            Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => {}
         }
     }
     if aliases.is_empty() {
@@ -1049,6 +1114,9 @@ fn read_inner(
         seq_int: None,
         calls: Vec::new(),
         int_literals: Vec::new(),
+        strings: Vec::new(),
+        string_set: None,
+        strings_read: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
     };
@@ -1062,6 +1130,7 @@ fn read_inner(
     }
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
+    r.strings(&tree);
     if options.alloy_int_atoms {
         // Alloy's integer atoms are in every universe (ScopeComputer.java).
         r.ints();
@@ -1345,6 +1414,48 @@ impl<'t> Reader<'t> {
     }
 
     /// Signatures, each after the one it extends or is in.
+    /// LOGIC.md 15.1: `String`, and for each string literal of the file a
+    /// set that extends it, named by the literal in quotes, as Alloy names
+    /// its atom. Each command makes the set exactly one atom if the command
+    /// reads the literal and none otherwise (`commands`).
+    fn strings(&mut self, tree: &FileT) {
+        // Alloy 6.2.0 refuses `sig String` as a syntax error at the name.
+        if let Some((_, pos)) = tree
+            .sigs
+            .iter()
+            .flat_map(|s| &s.names)
+            .find(|(n, _)| n == "String")
+        {
+            self.err(
+                "als.syntax",
+                "`String` is a built-in signature and cannot be declared".to_string(),
+                *pos,
+            );
+            return;
+        }
+        let mut lits: Vec<String> = Vec::new();
+        let mut named = false;
+        each_node(tree, &mut |n: &Node| match &n.term {
+            Term::Str(s) if !lits.contains(s) => lits.push(s.clone()),
+            Term::Name(x) if x == "String" => named = true,
+            _ => {}
+        });
+        named |= tree
+            .commands
+            .iter()
+            .any(|c| c.scope.sets.iter().any(|(s, ..)| s == "String"));
+        if lits.is_empty() && !named {
+            return;
+        }
+        let set = self.m.set("String");
+        for s in lits {
+            let e = self.m.extends(&format!("\"{s}\""), &set);
+            self.strings.push((s, e));
+        }
+        self.sigs.push(("String".to_string(), set.clone()));
+        self.string_set = Some(set);
+    }
+
     fn signatures(&mut self, sigs: &'t [SigT]) {
         let mut pending: Vec<(&SigT, &(String, Pos))> = sigs
             .iter()
@@ -2232,7 +2343,7 @@ impl<'t> Reader<'t> {
                     }
                     scan_vars(body, preds, var_set, in_prime, visited, primed, mentioned);
                 }
-                Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+                Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => {}
             }
         }
 
@@ -2317,7 +2428,7 @@ impl<'t> Reader<'t> {
                     binds.iter().any(|(_, e)| node_has_prime(e, preds, visited))
                         || node_has_prime(body, preds, visited)
                 }
-                Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+                Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => false,
             }
         }
 
@@ -2325,6 +2436,7 @@ impl<'t> Reader<'t> {
             match &node.term {
                 Term::Name(n) => n.clone(),
                 Term::Number(n) => n.to_string(),
+                Term::Str(s) => format!("{s:?}"),
                 Term::None => "none".to_string(),
                 Term::Univ => "univ".to_string(),
                 Term::Iden => "iden".to_string(),
@@ -2640,11 +2752,14 @@ impl<'t> Reader<'t> {
 
     fn commands(&mut self, tree: &'t FileT) -> Vec<CommandSpec> {
         let mut out = Vec::new();
+        // The literals of the facts and fields, which every command reads.
+        let in_facts = self.strings_read.len();
         for (k, c) in tree.commands.iter().enumerate() {
             // B17: isolate warnings and integer literals raised inside this
             // command's own assertion/predicate so they do not bleed into other commands.
             let warn_before = self.warnings.len();
             let lit_before = self.int_literals.len();
+            let str_before = self.strings_read.len();
             let target_node: Option<&'t Node> = match &c.target {
                 Err(block) => Some(block),
                 Ok((target, _)) => {
@@ -2691,6 +2806,7 @@ impl<'t> Reader<'t> {
             let mut scopes = Vec::new();
             let mut bitwidth = None;
             let mut seq_scope = None;
+            let mut string_scope: Option<usize> = None;
             let mut unsupported = None;
             for (set, n, exact, pos) in &c.scope.sets {
                 // `for 5 Int` is the bitwidth (LOGIC.md 15.1).
@@ -2703,7 +2819,17 @@ impl<'t> Reader<'t> {
                     continue;
                 }
                 if set == "String" {
-                    self.err("als.unsupported", format!("a scope on `{set}`"), *pos);
+                    // ScopeComputer.java at 59ba203: "Sig String must have
+                    // an exact scope."
+                    if *exact {
+                        string_scope = Some(*n as usize);
+                    } else {
+                        self.err(
+                            "als.syntax",
+                            "`String` must have an exact scope: `exactly N String`".to_string(),
+                            *pos,
+                        );
+                    }
                     continue;
                 }
                 match self.sig(set) {
@@ -2750,6 +2876,20 @@ impl<'t> Reader<'t> {
                         *upos,
                     );
                 }
+            }
+            // LOGIC.md 15.1: the literals this command reads are one atom
+            // each, the others none, and `String` is exactly its literals,
+            // or its exact scope if that is more, as Alloy's
+            // ScopeComputer.compute gives it.
+            let read: Vec<String> = self.strings_read.drain(str_before..).collect();
+            if let Some(string) = &self.string_set {
+                let mut used = 0;
+                for (s, e) in &self.strings {
+                    let here = self.strings_read[..in_facts].contains(s) || read.contains(s);
+                    used += usize::from(here);
+                    scopes.push((e.clone(), usize::from(here), true));
+                }
+                scopes.push((string.clone(), used.max(string_scope.unwrap_or(0)), true));
             }
             let cmd_warnings: Vec<Error> = self.warnings.drain(warn_before..).collect();
             let cmd_int_literals: Vec<(i64, Place)> =
@@ -2941,7 +3081,7 @@ impl<'t> Reader<'t> {
                     binds.iter().any(|(_, e)| has_prime(e, preds, visited))
                         || has_prime(body, preds, visited)
                 }
-                Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+                Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => false,
             }
         }
 
@@ -3775,7 +3915,7 @@ impl<'t> Reader<'t> {
             }
             _ => {}
         }
-        if matches!(name, "int" | "String" | "seq") {
+        if matches!(name, "int" | "seq") {
             self.err("als.unsupported", format!("`{name}` (LOGIC.md 15.2)"), pos);
             return None;
         }
@@ -3951,6 +4091,19 @@ impl<'t> Reader<'t> {
                 self.ints();
                 self.int_literals.push((*k, self.place(n.pos)));
                 Val::I(IntExpr::constant(*k))
+            }
+            Term::Str(s) => {
+                let Some((_, e)) = self.strings.iter().find(|(t, _)| t == s) else {
+                    self.err(
+                        "als.unsupported",
+                        format!("the string literal {s:?} outside the model's own text"),
+                        n.pos,
+                    );
+                    return None;
+                };
+                let e = e.clone();
+                self.strings_read.push(s.clone());
+                Val::E(e)
             }
             Term::None => Val::E(Expr::none()),
             Term::Univ => Val::E(self.m.univ()),

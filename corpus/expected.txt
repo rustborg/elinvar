@@ -100,6 +100,17 @@ corpus/language/shifts.als	13	LeftToRight	SAT	360
 corpus/language/shifts.als	14	Double	UNSAT	351
 corpus/language/shifts.als	15	SignKept	UNSAT	366
 corpus/language/shifts.als	16	NotSo	SAT	384
+corpus/language/strings.als	0	Two	SAT	283
+corpus/language/strings.als	1	Three	UNSAT	282
+corpus/language/strings.als	2	Count	SAT	284
+corpus/language/strings.als	3	Count3	UNSAT	283
+corpus/language/strings.als	4	Padded	SAT	287
+corpus/language/strings.als	5	Other	SAT	284
+corpus/language/strings.als	6	OtherCount	SAT	289
+corpus/language/strings.als	7	Distinct	UNSAT	274
+corpus/language/strings.als	8	NotSo	SAT	276
+corpus/language/strings.als	9	NickOff	UNSAT	282
+corpus/language/strings.als	10	Empty	UNSAT	275
 corpus/language/sums.als	0	Pairs	UNSAT	329
 corpus/language/sums.als	1	NotSix	UNSAT	315
 corpus/language/sums.als	2	Single	UNSAT	308

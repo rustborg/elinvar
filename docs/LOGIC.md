@@ -930,7 +930,8 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `var` field | a changing relation |
 | a defined field, `g = e` | a relation of the signature and the columns of `e`, with the fact, for each `this`, that `this.g = e` (`isIn` in `TranslateAlloyToKodkod.java` at `59ba203`). As in any field, a field name in `e` is read on `this`, so `f.@f` is `this.f.f`, and `f.f` joins `this.f` with `this.f` (Alloy's name resolution 1, `CompModule.java` at `59ba203`). It cannot be `var` or `disj`, as in Alloy |
 | `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` or of a signature it extends or is in read as `this.f` |
-| `fact`, `fact name`, `fact "name"` | a fact; a string literal is read only here and as the name of an assertion |
+| `fact`, `fact name`, `fact "name"` | a fact; a string literal here, or as the name of an assertion, is a name |
+| `String`, and a string literal `"abc"` in an expression | `String` is a top-level set, and each literal of the file a set that extends it, named `"abc"` with its quotes, as Alloy names its atom. Each command makes the set of a literal it reads, in the facts, the fields, or its own formula and the predicates and functions that formula calls, exactly one atom, and the set of any other literal none; `String` is exactly the literals the command reads, or `exactly N String` if `N` is more, as Alloy's `ScopeComputer.compute` gives it at `59ba203` (`corpus/language/strings.als`). A scope on `String` that is not exact, and a declaration `sig String`, are `als.syntax`, as in Alloy. The atoms past the literals are named `String2` and on, where Alloy names them `"String0"` and on |
 | `private` before `open`, `pred`, `fun`, `let`, `sig`, or a field | nothing: in Alloy it hides the declaration from a module that opens this one (`Vis` in `Alloy.cup` at `59ba203`), and a model's own declarations are all visible to it |
 | a number written `12`, `0x0F`, `0x_0F`, or `0b1_01` | its value, as `Alloy.lex` at `59ba203` reads it: hex digits come in pairs, `_` is passed over after `0x` and `0b`, and digits followed by a letter or `_` (`1_000`), or a value above `2^31 - 1`, is `als.syntax` |
 | `pred`, `fun`, with parameters | inlined at each use: `p[a, b]`, `a.p[b]`, and `p` with no parameters |
@@ -972,7 +973,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Strings (`String`, and string literals other than the name of a fact or assertion), the unbounded `1..` steps and a growing scope on a
+The unbounded `1..` steps and a growing scope on a
 signature (`for 1..3 A`, `for 1..9:2 A`, which Alloy grows from solve to
 solve, carrying each instance into the next: `execute_greedyCommand` in
 `TranslateAlloyToKodkod.java` at `59ba203`), each an error of that command

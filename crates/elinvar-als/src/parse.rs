@@ -272,6 +272,8 @@ pub enum Term {
     Name(String),
     /// A number; negative only where Alloy merges `- k` into one.
     Number(i64),
+    /// A string literal, `"abc"`, without its quotes (LOGIC.md 15.1).
+    Str(String),
     None,
     Univ,
     Iden,
@@ -1797,12 +1799,9 @@ impl<'f> Parser<'f> {
                 }
                 _ => Term::Name(self.name()?.0),
             },
-            Tok::Str(_) => {
-                return Err(crate::read::als_error(
-                    "als.unsupported",
-                    "a string literal is not read (LOGIC.md 15.2)".to_string(),
-                    Place::new(self.file, pos.line, pos.column),
-                ));
+            Tok::Str(t) => {
+                self.next();
+                Term::Str(t)
             }
             _ => return self.error("an expression or a formula"),
         };
@@ -1935,7 +1934,12 @@ impl<'m> Expander<'m> {
         }
         let mark = self.bound.len();
         match &mut n.term {
-            Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+            Term::Name(_)
+            | Term::Number(_)
+            | Term::Str(_)
+            | Term::None
+            | Term::Univ
+            | Term::Iden => {}
             Term::Prefix(_, a) | Term::Prime(a) => self.node(a)?,
             Term::Infix(_, a, b) => {
                 self.node(a)?;
@@ -2053,7 +2057,9 @@ impl<'m> Expander<'m> {
 /// or a `let`'s.
 fn binds_name(n: &Node, name: &str) -> bool {
     match &n.term {
-        Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+        Term::Name(_) | Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => {
+            false
+        }
         Term::Prefix(_, a) | Term::Prime(a) => binds_name(a, name),
         Term::Infix(_, a, b) => binds_name(a, name) || binds_name(b, name),
         Term::Chain(_, items) | Term::Block(items) => items.iter().any(|i| binds_name(i, name)),
@@ -2091,7 +2097,7 @@ fn substitute(n: &mut Node, by: &[(String, Node)]) {
             .collect()
     };
     match &mut n.term {
-        Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+        Term::Name(_) | Term::Number(_) | Term::Str(_) | Term::None | Term::Univ | Term::Iden => {}
         Term::Prefix(_, a) | Term::Prime(a) => substitute(a, by),
         Term::Infix(_, a, b) => {
             substitute(a, by);
