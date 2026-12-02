@@ -165,6 +165,8 @@ All notable changes to Elinvar are documented in this file.
   6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
 - `open util/sequniv`, with or without `as`.
 - `sig C in A + B`, a subset of a union of signatures.
+- Overloaded predicates and functions (`pred A.p`, `pred B.p`), told apart
+  by the types of the arguments, and `util/ternary` and `util/natural`.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,

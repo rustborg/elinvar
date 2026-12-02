@@ -25,9 +25,7 @@ completed and cleared.
 Work not yet done:
 
 - [ ] Alloy text still refused (LOGIC.md 15.2): an
-  ordering on a signature that extends or is `in` another, predicates
-  overloaded by receiver type, `util/natural`, `util/ternary`,
-  `util/time`, `util/sequence`, `util/seqrel`, and `String`. Each new construct
+  ordering on a signature that extends or is `in` another, `util/time`, `util/sequence`, `util/seqrel`, and `String`. Each new construct
   gets a model in `corpus/language/` and its answers from
   `cargo x oracle --only`.
 - [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, an

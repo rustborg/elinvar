@@ -56,7 +56,7 @@ fix, and its place (AGENTS.md law 21).
 | `als.unsupported` | a construct outside the subset of LOGIC.md section 15.2 | rewrite the model without it; LOGIC.md section 15.2 lists what is not read |
 | `als.sort` | a formula where an expression belongs, or the other way round | write an expression where a set or relation is wanted, and a formula where true or false is |
 | `als.duplicate` | two declarations of one name | give each signature, field, predicate, function, and assertion its own name |
-| `als.arguments` | a predicate or function called with the wrong number of arguments | pass one argument per parameter |
+| `als.arguments` | a predicate or function called with the wrong number of arguments, or with arguments whose types fit none or more than one of its overloads | pass one argument per parameter, of the types of the declaration meant |
 | `als.no_command` | a command name the file does not have | name a command of the file, or give none to run them all |
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | give the JSON of one result of `elinvar check --json` or `elinvar run --json` for this model |
 | `sql.skipped` | SQL import with `--strict` encountered a statement or constraint it does not read | rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments |

@@ -677,9 +677,11 @@ impl<'f> Parser<'f> {
                             }
                         } else if name == "util/ordering" && args.len() == 1 {
                             f.orderings.push((alias, args.remove(0)));
-                        } else if matches!(name.as_str(), "util/relation" | "util/boolean")
-                            || (matches!(name.as_str(), "util/graph" | "util/history")
-                                && args.len() == 1)
+                        } else if matches!(
+                            name.as_str(),
+                            "util/relation" | "util/boolean" | "util/ternary" | "util/natural"
+                        ) || (matches!(name.as_str(), "util/graph" | "util/history")
+                            && args.len() == 1)
                         {
                             if name == "util/history" {
                                 // W15: util/history[Tick] automatically orders `Tick`.

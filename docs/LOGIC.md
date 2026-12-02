@@ -923,6 +923,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `private` before `open`, `pred`, `fun`, `let`, `sig`, or a field | nothing: in Alloy it hides the declaration from a module that opens this one (`Vis` in `Alloy.cup` at `59ba203`), and a model's own declarations are all visible to it |
 | a number written `12`, `0x0F`, `0x_0F`, or `0b1_01` | its value, as `Alloy.lex` at `59ba203` reads it: hex digits come in pairs, `_` is passed over after `0x` and `0b`, and digits followed by a letter or `_` (`1_000`), or a value above `2^31 - 1`, is `als.syntax` |
 | `pred`, `fun`, with parameters | inlined at each use: `p[a, b]`, `a.p[b]`, and `p` with no parameters |
+| predicates and functions of one name, `pred A.p`, `pred B.p`, `fun f[x: A]`, `fun f[x: B]`, including those of two modules, such as `dom` of `util/relation` and of `util/ternary` | overloads, as Alloy keeps them (`CompModule.addFunc` at `59ba203`): a call is to the one with as many parameters as arguments; among several, the one where each argument has its parameter's arity and shares a top-level set with it in every column. A call whose arguments fit none or more than one is `als.arguments`. A declaration of the model's own hides a module's of one name and number of parameters |
 | a macro, `let m[a, b] { F }`, `let m[a, b] = e`, `let m { F }`, or `let m = e`, at the top of a file | each call, `m[x, y]`, `x.m[y]`, `x.m` with one parameter, or `m` with none, replaced by the body with each parameter bound to its argument, the arguments read where the call is: a variable of the body never captures one of an argument's, and a variable bound around a call hides a macro of its name. Its parameters have no type, so an argument may be a formula. A call with the wrong number of arguments is `als.arguments`, and a macro that calls itself is `als.unsupported` |
 | `assert name { F }`, `assert "name" { F }` | an assertion for `check` |
 | `run`, `check`, with a name, a predicate or assertion, or a block | a command |
@@ -941,7 +942,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | a subset of a union of signatures, `sig C in A + B { ... }`, and a subset of it | a relation of arity 1 over the sets of `A` and `B`, with the fact `C in A + B` and its multiplicity; its fields range over the same sets. A signature that extends a subset signature is an error (`als.syntax`), as in Alloy (`CompModule.java` at `59ba203`) |
 | a field over a union of signatures, `f: set A + B` | a relation whose column ranges over the top-level sets of `A` and `B` |
 | a field named in several signatures | the one the type of what it meets picks out, on either side of a join or a restriction and under `^`, `*`, and `~` |
-| `open util/relation`, `open util/graph[S]`, `open util/boolean`, `open util/history[Tick]`, with or without `as` | their predicates, functions, and signatures, in Elinvar's own statement of them (`crates/elinvar-als/src/modules/`), with Alloy's names and parameters (plus Elinvar's `util/history[Tick]` for timestamped append-only histories, which also opens `util/ordering[Tick]`); called as `alias/name` or `name`, a declaration of the model's own winning over a module's of one name and number of parameters |
+| `open util/relation`, `open util/graph[S]`, `open util/boolean`, `open util/ternary`, `open util/natural`, `open util/history[Tick]`, with or without `as` | their predicates, functions, and signatures, in Elinvar's own statement of them (`crates/elinvar-als/src/modules/`), with Alloy's names and parameters (plus Elinvar's `util/history[Tick]` for timestamped append-only histories, which also opens `util/ordering[Tick]`); called as `alias/name` or `name`, a declaration of the model's own winning over a module's of one name and number of parameters |
 | `open m [A, B] as a` of the model's own module `m` | the module's signatures, fields, facts, predicates, functions, and assertions, each named `a/name`, with the module's parameters read as `A` and `B`, and a module it opens as `b` named `a/b`; its commands are not the model's. The file is found beside the opening one, as Alloy finds it: the opening file's own `module` name says how deep it sits. A name used without its module means the one declaration that ends in `/name`; a field so named among several is chosen by type |
 | `module m [A, B]` heading the model itself | `A` and `B` are signatures, unless the model declares them |
 | a number, `#e`, `sum x: e \| n`, `int[e]`, `int e`, `Int[n]`, and `Int` | the integers of [section 16](#16-integers): `Int` is the builder's set of integer atoms, made the first time a model uses an integer. As in Alloy, which casts the same way (`TranslateAlloyToKodkod`, `toInt` and `toSet` at `59ba203`), a set where an integer belongs is the sum of its integer atoms, and an integer where a set belongs is its atom |
@@ -965,8 +966,8 @@ signature (`for 1..3 A`, `for 1..9:2 A`, which Alloy grows from solve to
 solve, carrying each instance into the next: `execute_greedyCommand` in
 `TranslateAlloyToKodkod.java` at `59ba203`), each an error of that command
 alone, when it runs, while the file's other commands run, `open` of a library module other than `util/ordering`, `util/relation`,
-`util/graph`, `util/boolean`, `util/history`, `util/integer`, and
-`util/sequniv`, or of a model's own module whose file is
+`util/graph`, `util/boolean`, `util/ternary`, `util/natural`, `util/history`,
+`util/integer`, and `util/sequniv`, or of a model's own module whose file is
 not found (model text given without a file, as over MCP, has none), an ordering on a signature that extends or is `in` another, a declaration
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature, an overloaded field or an ordering's function whose meaning the type
@@ -984,7 +985,7 @@ and macros that call themselves. Each is
 | `als.unsupported` | a construct of section 15.2 | the construct |
 | `als.sort` | a formula where an expression belongs, or the other way round | what was expected |
 | `als.duplicate` | two declarations of one name | the name |
-| `als.arguments` | a predicate or function called with the wrong number of arguments | both numbers |
+| `als.arguments` | a predicate or function called with the wrong number of arguments, or with arguments whose types fit none or more than one of its overloads | both numbers, or the number of overloads and of those that fit |
 | `als.no_command` | a command name the file does not have | the name |
 | `eval.result` | `elinvar eval` is given a result it cannot read as an instance or trace of the model | what is missing |
 | `sql.skipped` | `elinvar import --strict` found a SQL statement or constraint the importer does not read | the skipped SQL and reason |

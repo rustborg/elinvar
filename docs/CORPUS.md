@@ -2,7 +2,7 @@
 
 Status: phases 1 to 5 built, 2026-11-29; counts updated 2026-12-02. Every
 file of Alloy's example corpus is read and all 224 commands Alloy answers
-agree with Alloy 6.2.0, the planted holes among them, and so do the 59
+agree with Alloy 6.2.0, the planted holes among them, and so do the 85
 commands of the language cases ([section 4](#4-expected-answers)); twelve models are also translated in Rust
 ([section 6](#6-the-first-ten)), two of them temporal; seven planted holes
 are found, the README's sharing example among them.
@@ -155,8 +155,8 @@ every language case,
 one command at a time, and writes each command's answer to
 `corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
 none. It first ran on 2026-11-28, with a JDK unpacked under
-`target/oracle/`. Its last run, on 2026-12-02, has 287 rows: 283 commands
-answered, 59 of them the language cases', and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
+`target/oracle/`. Its last run, on 2026-12-02, has 313 rows: 309 commands
+answered, 85 of them the language cases', and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
 which Alloy does not compile, the file `ins`, which has no commands, and the
 two commands of `temporal/trash` that ask for unbounded steps, `for 1..
 steps`, which REQUIREMENTS.md section 6 leaves out). A command that leaves
@@ -171,7 +171,7 @@ new language case gets its answers without a full run.
 `cargo x corpus` compares every command of every model with those answers
 (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them with
 Alloy's 16 integer atoms in every universe, a model's own modules read
-beside it, and a budget of 2,000,000 conflicts per command: all 283 agree,
+beside it, and a budget of 2,000,000 conflicts per command: all 309 agree,
 none disagrees, and none runs out of budget. A command of a model Elinvar
 reads with no row in `corpus/expected.txt` fails the comparison, so the
 answers cannot fall behind the corpus.

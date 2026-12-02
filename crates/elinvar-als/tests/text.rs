@@ -171,6 +171,12 @@ fn errors_have_codes_and_places_in_the_text() {
         ("sig A {}\nfact { some A\n  A }", "als.sort", 3),
         ("sig A {\n", "als.syntax", 2),
         ("sig A {}\nsig A {}", "als.duplicate", 2),
+        // LOGIC.md 15.1: overloads the arguments' types do not settle.
+        (
+            "sig A {}\nsig B {}\npred p[x: A + B] {}\npred p[x: A] {}\nrun { some a: A | p[a] }",
+            "als.arguments",
+            5,
+        ),
         // CompModule.java at 59ba203: a subset signature is not extended.
         (
             "sig A {}\nsig B in A {}\nsig C extends B {}",

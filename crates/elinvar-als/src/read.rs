@@ -36,8 +36,8 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
     ),
     elinvar::logic::Code::new(
         "als.arguments",
-        "a predicate or function called with the wrong number of arguments",
-        "pass one argument per parameter",
+        "a predicate or function called with the wrong number of arguments, or with arguments whose types fit none or more than one of its overloads",
+        "pass one argument per parameter, of the types of the declaration meant",
     ),
     elinvar::logic::Code::new(
         "als.no_command",
@@ -608,6 +608,8 @@ fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
         "util/relation" => Some((include_str!("modules/relation.als"), None)),
         "util/graph" => Some((include_str!("modules/graph.als"), Some("node"))),
         "util/boolean" => Some((include_str!("modules/boolean.als"), None)),
+        "util/ternary" => Some((include_str!("modules/ternary.als"), None)),
+        "util/natural" => Some((include_str!("modules/natural.als"), None)),
         "util/history" => Some((include_str!("modules/history.als"), Some("Tick"))),
         _ => None,
     }
@@ -631,6 +633,12 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
             separate.push(name.clone());
         }
     }
+    let own: Vec<(String, usize)> = tree
+        .preds
+        .iter()
+        .chain(&tree.funs)
+        .map(|p| (p.name.clone(), p.params.iter().map(|d| d.names.len()).sum()))
+        .collect();
     while let Some((name, args, alias)) = queue.pop() {
         if separate.contains(&name) {
             let (text, param) = module_text(&name).expect("the parser opens only modules it knows");
@@ -678,10 +686,9 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
             (&mut tree.funs, module.funs),
         ] {
             for p in theirs {
-                if !mine
-                    .iter()
-                    .any(|q| q.name == p.name && count(q) == count(&p))
-                {
+                // The model's own declaration wins; two modules' declarations
+                // of one name are overloads (`relation/dom`, `ternary/dom`).
+                if !own.iter().any(|(n, c)| *n == p.name && *c == count(&p)) {
                     mine.push(p);
                 }
             }
@@ -689,6 +696,9 @@ fn merge_modules(tree: &mut FileT) -> Result<(), Error> {
         let mut sigs = module.sigs;
         sigs.append(&mut tree.sigs);
         tree.sigs = sigs;
+        // util/natural's facts and its ordering of `Natural`.
+        tree.facts.extend(module.facts);
+        tree.orderings.extend(module.orderings);
     }
     // `alias/name` for a module's declaration is `name`.
     fn unqualify(n: &mut Node, aliases: &[String]) {
@@ -1292,12 +1302,9 @@ impl<'t> Reader<'t> {
         for s in &tree.sigs {
             names.extend(s.names.iter().cloned());
         }
-        // Predicates and functions are told apart by their numbers of
-        // parameters, as Alloy tells overloads apart.
-        for p in tree.preds.iter().chain(&tree.funs) {
-            let count: usize = p.params.iter().map(|d| d.names.len()).sum();
-            names.push((format!("{}/{count}", p.name), p.pos));
-        }
+        // Predicates and functions of one name are overloads, told apart
+        // at each call (`call`): Alloy keeps a list of them per name
+        // (`CompModule.addFunc` at 59ba203), so they are not checked here.
         for (n, p, _) in &tree.asserts {
             names.push((n.clone(), *p));
         }
@@ -3556,6 +3563,42 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// Whether each argument's type fits its parameter's: the same arity,
+    /// and each column sharing a top-level set, as Alloy picks among
+    /// overloads. A parameter type that names an earlier parameter fits.
+    fn arguments_fit(&mut self, p: &ParamsT, args: &[Val]) -> bool {
+        let (errors, warnings) = (self.errors.len(), self.warnings.len());
+        let env = Env::default();
+        let mut fits = true;
+        let mut args = args.iter();
+        for d in &p.params {
+            let ty = self.expr(&d.expr, &env);
+            for _ in &d.names {
+                let arg = match args.next() {
+                    Some(Val::E(e)) => e.clone(),
+                    Some(Val::I(i)) => i.to_set(),
+                    Some(Val::F(_)) | None => {
+                        fits = false;
+                        continue;
+                    }
+                };
+                let Some(ty) = &ty else { continue };
+                if ty.arity() != arg.arity() {
+                    fits = false;
+                } else if let (Some(tc), Some(ac)) = (self.col_types(ty), self.col_types(&arg)) {
+                    let share = |x: &Vec<String>, y: &Vec<String>| {
+                        x.is_empty() || y.is_empty() || x.iter().any(|t| y.contains(t))
+                    };
+                    fits &= tc.iter().zip(&ac).all(|(x, y)| share(x, y));
+                }
+            }
+        }
+        // Reading a type here is a trial: what it reports is not the model's.
+        self.errors.truncate(errors);
+        self.warnings.truncate(warnings);
+        fits
+    }
+
     /// Inlines a call (LOGIC.md 15.1).
     fn call(&mut self, name: &str, args: Vec<Val>, pos: Pos) -> Option<Val> {
         let resolved = self.resolve(name);
@@ -3587,23 +3630,44 @@ impl<'t> Reader<'t> {
             }
             return Some(self.ordering_call(o, k, &exprs));
         }
-        // Among overloads, the one with as many parameters as arguments.
-        let count = |p: &&ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
-        let pred = self
+        // LOGIC.md 15.1: among the declarations with as many parameters as
+        // arguments, the one whose parameter types the arguments fit, as
+        // Alloy resolves overloads.
+        let count = |p: &ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
+        let candidates: Vec<(&'t ParamsT, bool)> = self
             .preds
             .iter()
-            .find(|p| p.name == name && count(p) == args.len());
-        let fun = self
-            .funs
-            .iter()
-            .find(|p| p.name == name && count(p) == args.len());
-        let (p, is_fun) = match (pred, fun) {
-            (Some(p), _) => (*p, false),
-            (None, Some(f)) => (*f, true),
-            (None, None) => match self.preds.iter().find(|p| p.name == name) {
+            .map(|p| (*p, false))
+            .chain(self.funs.iter().map(|f| (*f, true)))
+            .filter(|(p, _)| p.name == name && count(p) == args.len())
+            .collect();
+        let (p, is_fun) = match candidates.as_slice() {
+            [] => match self.preds.iter().find(|p| p.name == name) {
                 Some(p) => (*p, false),
                 None => (*self.funs.iter().find(|p| p.name == name)?, true),
             },
+            [one] => *one,
+            several => {
+                let fit: Vec<(&'t ParamsT, bool)> = several
+                    .iter()
+                    .copied()
+                    .filter(|(p, _)| self.arguments_fit(p, &args))
+                    .collect();
+                let [one] = fit.as_slice() else {
+                    self.err(
+                        "als.arguments",
+                        format!(
+                            "`{name}` has {} declarations with {} parameters, and the arguments' types fit {} of them",
+                            several.len(),
+                            args.len(),
+                            fit.len()
+                        ),
+                        pos,
+                    );
+                    return None;
+                };
+                *one
+            }
         };
         let params: Vec<&String> = p
             .params
