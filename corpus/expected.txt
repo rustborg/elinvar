@@ -42,6 +42,11 @@ corpus/language/sequence.als	3	ChainNever	UNSAT	307
 corpus/language/sequence.als	4	BodyStops	UNSAT	307
 corpus/language/sequence.als	5	Inside	SAT	294
 corpus/language/sequence.als	6	Loosest	UNSAT	306
+corpus/language/sequniv.als	0	Default	SAT	465
+corpus/language/sequniv.als	1	Alias	SAT	388
+corpus/language/sequniv.als	2	Bare	SAT	364
+corpus/language/sequniv.als	3	SameFirst	UNSAT	339
+corpus/language/sequniv.als	4	NotSo	SAT	377
 corpus/language/shifts.als	0	Left	SAT	388
 corpus/language/shifts.als	1	Wraps	SAT	373
 corpus/language/shifts.als	2	Negative	SAT	376

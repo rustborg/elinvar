@@ -161,6 +161,7 @@ All notable changes to Elinvar are documented in this file.
 - The integer shifts `<<`, `>>`, and `>>>`, in the library (`IntOp`,
   `IntExpr::shift_left` and the others) and in Alloy text, with Alloy
   6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
+- `open util/sequniv`, with or without `as`.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,

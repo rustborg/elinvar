@@ -662,6 +662,17 @@ impl<'f> Parser<'f> {
                         // Alloy opens util/integer in every module, so an open
                         // of it adds nothing (LOGIC.md 15.1).
                         if name == "util/integer" {
+                        } else if name == "util/sequniv" && args.is_empty() {
+                            // LOGIC.md 15.1: the sequence functions, which a
+                            // model that uses `seq` has as `seq/...` anyway;
+                            // `alias/f` from here on is `seq/f`.
+                            for k in self.at..self.toks.len().saturating_sub(1) {
+                                if matches!(&self.toks[k].0, Tok::Name(n) if *n == alias)
+                                    && matches!(self.toks[k + 1].0, Tok::Sym("/"))
+                                {
+                                    self.toks[k].0 = Tok::Name("seq".to_string());
+                                }
+                            }
                         } else if name == "util/ordering" && args.len() == 1 {
                             f.orderings.push((alias, args.remove(0)));
                         } else if matches!(name.as_str(), "util/relation" | "util/boolean")
