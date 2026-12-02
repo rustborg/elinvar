@@ -21,6 +21,7 @@ Load only what the task needs:
 | changing relations, temporal formulas, traces, actions | [DESIGN.md section 8](docs/DESIGN.md#8-time) |
 | crates, Rust API, command line, results, stories | [DESIGN.md sections 5](docs/DESIGN.md#5-architecture) and [9](docs/DESIGN.md#9-front-doors) |
 | anything that must give the same answer twice | [DESIGN.md section 7.8](docs/DESIGN.md#78-determinism) |
+| SQL import and the verbs that use it (`import`, `accepts`, `fuzz`, `audit`, `discover`, `ci`) | [SQL.md](docs/SQL.md) |
 | the models checked against Alloy, and planted holes | [CORPUS.md](docs/CORPUS.md) |
 
 If the documents and this file disagree, stop and say so.

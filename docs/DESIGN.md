@@ -724,6 +724,8 @@ elinvar serve --mcp                          the same verbs as MCP tools
 - `--json` on every verb prints the result as one JSON document
   ([section 9.5](#95-results-as-data)). Without it the same result is rendered as text.
 - `--scope`, `--steps`, and `--budget` override what the file says.
+- How a SQL schema becomes a model, and what `import`, `accepts`, `fuzz`,
+  `audit`, `discover`, and `ci` do with it, is [SQL.md](SQL.md).
 - Exit status: 0 when every promise holds or the instance was found; 1 when
   a counterexample was found or no instance exists; 2 when a verdict is
   `unknown` or `vacuous`; 3 when the model has errors. The JSON says the

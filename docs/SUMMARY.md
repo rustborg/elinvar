@@ -24,5 +24,6 @@
 
 - [Design](DESIGN.md)
 - [The logic](LOGIC.md)
+- [SQL](SQL.md)
 - [The corpus](CORPUS.md)
 - [Error codes](CODES.md)
