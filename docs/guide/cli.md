@@ -91,7 +91,8 @@ You never need to look up error codes or JSON formats in the source code:
 elinvar explain                   # list every error code
 elinvar explain arity.mismatch    # when a code triggers and how to fix it
 elinvar explain schema            # list every verb's JSON Schema
-elinvar explain schema:result     # print the JSON Schema (v1) for check/run results
+elinvar explain schema:result     # print the JSON Schema (v1) for one check/run result
+elinvar explain schema:results    # every shape check/run print: one, several, --summary, run --all
 elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, schema:usage
 elinvar explain skill             # print the embedded agent skill guide
 ```

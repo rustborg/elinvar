@@ -1078,6 +1078,104 @@ pub const AUDIT_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for everything `check` and `run` print with `--json`
+/// (version 1). One result is `schema:result`, referred to by its `$id`.
+pub const RESULTS_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/results-v1.json",
+  "title": "Elinvar check and run output, version 1",
+  "description": "What `check` and `run` print with `--json`: one result (schema:result) when the file has one command or the command is named; an array of results, in the file's order, when it has more; with `check --summary`, a summary of the checks; with `run --all`, the instances found.",
+  "oneOf": [
+    { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" },
+    {
+      "type": "array",
+      "minItems": 2,
+      "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" }
+    },
+    {
+      "description": "check --summary",
+      "type": "object",
+      "required": ["elinvar", "command", "summary", "unused_by_any"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "check" },
+        "summary": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "verdict", "scope", "expect", "expect_met", "warnings", "needed_rules"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "verdict": {
+                "description": "null when the check has errors",
+                "enum": ["counterexample", "holds", "proved", "vacuous", "unknown", null]
+              },
+              "scope": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/sizes" },
+              "expect": { "type": ["integer", "null"], "minimum": 0 },
+              "expect_met": { "type": ["boolean", "null"] },
+              "warnings": { "type": "array", "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/error" } },
+              "needed_rules": {
+                "description": "with --explain, the rules a holds check needed",
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
+        "unused_by_any": {
+          "description": "with --explain, the rules no holds check needed",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    {
+      "description": "run --all",
+      "type": "object",
+      "required": ["elinvar", "command", "name", "count", "complete", "instances"],
+      "additionalProperties": false,
+      "properties": {
+        "elinvar": { "const": 1 },
+        "command": { "const": "run" },
+        "name": { "type": "string" },
+        "count": { "type": "integer", "minimum": 0 },
+        "complete": { "description": "every instance up to the scope was found, within the budget and --limit", "type": "boolean" },
+        "instances": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+              {
+                "description": "a trace, without the steps a result's trace names",
+                "type": "object",
+                "required": ["fixed", "states", "loop_to"],
+                "additionalProperties": false,
+                "properties": {
+                  "fixed": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+                  "states": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" }
+                  },
+                  "loop_to": { "type": "integer", "minimum": 0 }
+                }
+              }
+            ]
+          }
+        },
+        "sql": {
+          "description": "with --format sql, each instance as SQL statements",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  ]
+}
+"##;
+
 /// JSON Schema for a refusal before any verb runs (version 1): a usage error
 /// or an unreadable input, printed with `--json` in place of the verb's result.
 pub const USAGE_SCHEMA: &str = r##"{
@@ -1108,6 +1206,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar Result JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for check and run results.",
         text: elinvar::RESULT_SCHEMA,
+    },
+    SchemaSpec {
+        name: "results",
+        subject: "schema:results",
+        file: "docs/schema/results-v1.json",
+        uri: "elinvar://schema/results-v1.json",
+        title: "Elinvar Check and Run Output JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for every shape check and run print: one result, an array of results, a summary, or run --all.",
+        text: RESULTS_SCHEMA,
     },
     SchemaSpec {
         name: "diff",

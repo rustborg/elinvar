@@ -250,7 +250,7 @@ fn tools() -> Value {
         },
         {
             "name": "explain",
-            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, schema:usage, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
+            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:results, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, schema:usage, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }

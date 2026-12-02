@@ -94,7 +94,8 @@ schemas and migration directories with `--with` and `--tables`).
 | errors | the model has errors; each has `code`, `place`, and `fix` | 3 |
 
 `elinvar explain CODE` explains any error code; `elinvar explain schema` lists the
-versioned JSON Schemas for every verb (`schema:result`, `schema:diff`, `schema:import`,
+versioned JSON Schemas for every verb (`schema:result` for one check or run result,
+`schema:results` for a file with several commands, `--summary`, or `run --all`, `schema:diff`, `schema:import`,
 `schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`,
 `schema:discover`, `schema:ci`, `schema:audit`, and `schema:usage` for a bad flag
 or unreadable input); `elinvar explain skill` prints this

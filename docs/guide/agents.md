@@ -34,9 +34,9 @@ When an MCP client connects to `elinvar serve --mcp`, it automatically receives:
   conditions.
 - **Embedded MCP resources** (`resources/list` and `resources/read`):
   - `skill://elinvar/SKILL.md`: the full agent guide and supported Alloy 6 subset.
-  - `elinvar://schema/<name>-v1.json`: the twelve versioned JSON Schemas of
-    `elinvar explain schema`: `result`, `diff`, `import`, `render`, `eval`, `tests`,
-    `accepts`, `fuzz`, `discover`, `ci`, `audit`, and `usage`.
+  - `elinvar://schema/<name>-v1.json`: the thirteen versioned JSON Schemas of
+    `elinvar explain schema`: `result`, `results`, `diff`, `import`, `render`, `eval`,
+    `tests`, `accepts`, `fuzz`, `discover`, `ci`, `audit`, and `usage`.
 - **Eleven stateless tools** (`tools/list` and `tools/call`):
   - `check`: check assertions (supports `explain: true` for minimal unsat cores).
   - `run`: find an example instance of a predicate.
