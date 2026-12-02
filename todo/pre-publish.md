@@ -25,7 +25,7 @@ completed and cleared.
 Work not yet done:
 
 - [ ] Alloy text still refused (LOGIC.md 15.2): an
-  ordering on a subset of a union, `util/time`, `util/sequence`, `util/seqrel`, and `String`. Each new construct
+  ordering on a subset of a union, `util/sequence`, `util/seqrel`, and `String`. Each new construct
   gets a model in `corpus/language/` and its answers from
   `cargo x oracle --only`.
 - [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, an

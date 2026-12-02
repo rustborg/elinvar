@@ -596,13 +596,14 @@ pub fn read_with_function(
 
 /// The modules Elinvar reads besides `util/ordering` (LOGIC.md 15.1), in
 /// its own words, with their parameter.
-fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+pub(crate) fn module_text(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     match name {
         "util/relation" => Some((include_str!("modules/relation.als"), None)),
         "util/graph" => Some((include_str!("modules/graph.als"), Some("node"))),
         "util/boolean" => Some((include_str!("modules/boolean.als"), None)),
         "util/ternary" => Some((include_str!("modules/ternary.als"), None)),
         "util/natural" => Some((include_str!("modules/natural.als"), None)),
+        "util/time" => Some((include_str!("modules/time.als"), None)),
         "util/history" => Some((include_str!("modules/history.als"), Some("Tick"))),
         _ => None,
     }

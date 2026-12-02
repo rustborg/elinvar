@@ -368,6 +368,9 @@ pub struct CommandT {
 
 #[derive(Clone, Debug, Default)]
 pub struct FileT {
+    /// The file's macros, as declared: `open util/time` gives the opening
+    /// file the module's.
+    pub macros: Vec<Macro>,
     pub sigs: Vec<SigT>,
     pub facts: Vec<(Option<String>, Node)>,
     pub preds: Vec<ParamsT>,
@@ -610,6 +613,7 @@ impl<'f> Parser<'f> {
             match self.peek().clone() {
                 Tok::End => {
                     expand_macros(&mut f, &macros, self.file)?;
+                    f.macros = macros;
                     return Ok(f);
                 }
                 Tok::Name(w) => match w.as_str() {
@@ -682,7 +686,16 @@ impl<'f> Parser<'f> {
                             "util/relation" | "util/boolean" | "util/ternary" | "util/natural"
                         ) || (matches!(name.as_str(), "util/graph" | "util/history")
                             && args.len() == 1)
+                            || (name == "util/time" && args.is_empty())
                         {
+                            if name == "util/time" {
+                                // LOGIC.md 15.1: its macros are expanded in
+                                // the file that opens it.
+                                let (text, _) = crate::read::module_text(&name)
+                                    .expect("util/time is a module Elinvar has");
+                                let toks = Lexer::tokens(&name, text)?;
+                                macros.extend(Parser::new(&name, toks).file()?.macros);
+                            }
                             if name == "util/history" {
                                 // W15: util/history[Tick] automatically orders `Tick`.
                                 f.orderings.push((format!("{alias}_ord"), args[0].clone()));
@@ -1798,6 +1811,7 @@ impl<'f> Parser<'f> {
 }
 
 /// A macro: `let name[params] { body }` at the top of a file.
+#[derive(Clone, Debug)]
 pub struct Macro {
     name: String,
     pos: Pos,
@@ -1996,17 +2010,30 @@ impl<'m> Expander<'m> {
         self.depth -= 1;
         self.bound = outer;
         out?;
+        // LOGIC.md 15.1: a name passed to a macro stands for itself, so a
+        // predicate or function passed by name can be applied in the body
+        // (util/time's `then`). It is put in place of its parameter where
+        // the body binds no name like it; any other argument is bound to a
+        // fresh name, so the body's own names cannot capture it.
+        let mut direct: Vec<(String, Node)> = Vec::new();
         let mut binds = Vec::new();
         let mut fresh = Vec::new();
-        for a in args {
+        for (p, a) in params.iter().zip(args) {
+            if let Term::Name(arg) = &a.term
+                && !binds_name(&body, arg)
+            {
+                direct.push((p.clone(), a));
+                continue;
+            }
             let v = format!("$macro{}", self.fresh);
             self.fresh += 1;
-            fresh.push(v.clone());
+            fresh.push((p.clone(), v.clone()));
             binds.push((v, a));
         }
-        for (p, v) in params.iter().zip(fresh) {
+        substitute(&mut body, &direct);
+        for (p, v) in fresh {
             binds.push((
-                p.clone(),
+                p,
                 Node {
                     term: Term::Name(v),
                     pos: n.pos,
@@ -2019,6 +2046,90 @@ impl<'m> Expander<'m> {
             Term::Let(binds, Box::new(body))
         };
         Ok(())
+    }
+}
+
+/// Whether `n` binds `name` anywhere: a quantifier's, a comprehension's,
+/// or a `let`'s.
+fn binds_name(n: &Node, name: &str) -> bool {
+    match &n.term {
+        Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => false,
+        Term::Prefix(_, a) | Term::Prime(a) => binds_name(a, name),
+        Term::Infix(_, a, b) => binds_name(a, name) || binds_name(b, name),
+        Term::Chain(_, items) | Term::Block(items) => items.iter().any(|i| binds_name(i, name)),
+        Term::IfElse(a, b, c) => [a, b, c].iter().any(|x| binds_name(x, name)),
+        Term::Box(a, args) => binds_name(a, name) || args.iter().any(|i| binds_name(i, name)),
+        Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+            decls
+                .iter()
+                .any(|d| d.names.iter().any(|(x, _)| x == name) || binds_name(&d.expr, name))
+                || binds_name(body, name)
+        }
+        Term::Let(binds, body) => {
+            binds.iter().any(|(x, e)| x == name || binds_name(e, name)) || binds_name(body, name)
+        }
+    }
+}
+
+/// Puts each argument in place of its parameter in `n`, at once, except
+/// where a binding of the body hides the parameter.
+fn substitute(n: &mut Node, by: &[(String, Node)]) {
+    if by.is_empty() {
+        return;
+    }
+    if let Term::Name(x) = &n.term {
+        if let Some((_, a)) = by.iter().find(|(p, _)| p == x) {
+            n.term = a.term.clone();
+        }
+        return;
+    }
+    let hiding = |names: &mut dyn Iterator<Item = &String>| -> Vec<(String, Node)> {
+        let names: Vec<&String> = names.collect();
+        by.iter()
+            .filter(|(p, _)| !names.contains(&p))
+            .cloned()
+            .collect()
+    };
+    match &mut n.term {
+        Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+        Term::Prefix(_, a) | Term::Prime(a) => substitute(a, by),
+        Term::Infix(_, a, b) => {
+            substitute(a, by);
+            substitute(b, by);
+        }
+        Term::Chain(_, items) | Term::Block(items) => {
+            for i in items {
+                substitute(i, by);
+            }
+        }
+        Term::IfElse(a, b, c) => {
+            substitute(a, by);
+            substitute(b, by);
+            substitute(c, by);
+        }
+        Term::Box(a, args) => {
+            substitute(a, by);
+            for i in args {
+                substitute(i, by);
+            }
+        }
+        Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+            // A declaration sees the names declared before it.
+            let mut seen: Vec<String> = Vec::new();
+            for d in decls.iter_mut() {
+                substitute(&mut d.expr, &hiding(&mut seen.iter()));
+                seen.extend(d.names.iter().map(|(x, _)| x.clone()));
+            }
+            substitute(body, &hiding(&mut seen.iter()));
+        }
+        Term::Let(binds, body) => {
+            let mut seen: Vec<String> = Vec::new();
+            for (x, e) in binds.iter_mut() {
+                substitute(e, &hiding(&mut seen.iter()));
+                seen.push(x.clone());
+            }
+            substitute(body, &hiding(&mut seen.iter()));
+        }
     }
 }
 

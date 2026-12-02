@@ -28,6 +28,11 @@ corpus/language/literals.als	2	Binary	SAT	292
 corpus/language/literals.als	3	BinaryTooMany	UNSAT	275
 corpus/language/literals.als	4	BinaryUnderscore	SAT	287
 corpus/language/literals.als	5	HexUnderscore	SAT	279
+corpus/language/macro_names.als	0	Capture	SAT	355
+corpus/language/macro_names.als	1	NoCapture	UNSAT	349
+corpus/language/macro_names.als	2	Swap	UNSAT	355
+corpus/language/macro_names.als	3	SwapSat	SAT	369
+corpus/language/macro_names.als	4	Pass	UNSAT	355
 corpus/language/macros.als	0	Swap	UNSAT	345
 corpus/language/macros.als	1	Capture	UNSAT	348
 corpus/language/macros.als	2	Receiver	SAT	306
@@ -106,6 +111,14 @@ corpus/language/ternary.als	4	Flip	UNSAT	332
 corpus/language/ternary.als	5	Swap	UNSAT	343
 corpus/language/ternary.als	6	Swap23	UNSAT	327
 corpus/language/ternary.als	7	NotSo	SAT	322
+corpus/language/time.als	0	Then	SAT	471
+corpus/language/time.als	1	Loop	SAT	434
+corpus/language/time.als	2	Twice	UNSAT	413
+corpus/language/time.als	3	Stops	UNSAT	432
+corpus/language/time.als	4	NotSo	SAT	406
+corpus/language/time.als	5	Sets	SAT	416
+corpus/language/time.als	6	Nine	SAT	428
+corpus/language/time.als	7	Zero	SAT	415
 corpus/language/union_subset.als	0	Both	SAT	306
 corpus/language/union_subset.als	1	OnlyA	SAT	318
 corpus/language/union_subset.als	2	Field	SAT	315
