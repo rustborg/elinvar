@@ -24,11 +24,6 @@ completed and cleared.
 
 Decisions for the user (AGENTS.md law 36):
 
-- [ ] Shrinking runs under a fresh time deadline (`report.rs`, `shrink_with`),
-  so `--timeout` can change which instance is returned, against LOGIC.md
-  14.3 and law 17. Either make shrinking conflict-bounded only (a 3 s
-  `--timeout` at scope 30 then shrinks for minutes), or record a dated
-  exception in DESIGN.md section 13.
 - [ ] Shift operators `<<`, `>>`, `>>>` need new `IntOp` variants, and
   `IntOp` is not `#[non_exhaustive]`: a public signature change. Kodkod's
   barrel shifter (`TwosComplementInt.shl`/`shr`/`sha` at `6e80244`) reads

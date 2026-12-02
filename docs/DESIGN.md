@@ -456,7 +456,11 @@ both. A time limit can only turn an answer into `unknown` (AGENTS.md law 17).
 There is always a budget: the default is generous and finite (AGENTS.md
 law 22). Both apply to each solve. A command makes several, the check, the
 solve for `vacuous`, and shrinking among them, so it can take a few times
-its time limit, but each part ends.
+its time limit, but each part ends. Shrinking takes no time limit, only its
+own conflict budget ([LOGIC.md section 14.3](LOGIC.md#143-shrinking)):
+stopping it on time would return a less shrunk instance on a slower
+machine. A command with a short time limit and a large scope can therefore
+spend longer shrinking than solving (decided 2026-12-02, section 13).
 
 What comes before the first solve is bounded by size, not by time: each
 possible tuple of a relation is a solver variable, so a command whose
@@ -1085,6 +1089,15 @@ Decided on 2026-11-28, by the user:
   stays single-threaded (AGENTS.md law 23), and one solve is never split,
   since which thread finished first would then choose the answer
   ([section 7.8](#78-determinism)).
+- Shrinking is bounded by its conflict budget only, never by the time
+  limit, so `--timeout` cannot change which instance is returned (AGENTS.md
+  law 17, [LOGIC.md section 14.3](LOGIC.md#143-shrinking)). The cost: a short time limit at a large
+  scope can be followed by a long shrink. Decided by the user on
+  2026-12-02.
+- The integer shifts `<<`, `>>`, and `>>>` join `IntOp`, which becomes
+  `#[non_exhaustive]` in the same change: the public signature breaks once,
+  before the first release, and not again ([LOGIC.md section 16](LOGIC.md#16-integers)). Decided
+  by the user on 2026-12-02.
 
 Assumed on 2026-11-28 while the user's answers are pending, each the
 recommended option of a question put to them; each is easy to reverse:

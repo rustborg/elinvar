@@ -816,7 +816,6 @@ pub(crate) fn shrink_tuples(
     states: usize,
     loop_to: usize,
     budget: u64,
-    deadline: Option<std::time::Instant>,
     solver: Box<dyn Solver>,
 ) -> Option<(Next, u64, bool)> {
     let sk = skolemize(shrink_formula, shrink_bounds);
@@ -841,15 +840,10 @@ pub(crate) fn shrink_tuples(
         }
     };
     let spent = |s: &Search| s.solver.conflicts();
-    let left = |s: &Search| -> Option<Budget> {
-        let mut b = Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
-        if let Some(d) = deadline {
-            let rem = d.checked_duration_since(std::time::Instant::now())?;
-            b = b.with_time(rem);
-        }
-        Some(b)
-    };
-    let first_budget = left(&search)?;
+    // LOGIC.md 14.3: conflicts only, so the instance returned never depends
+    // on time (AGENTS.md law 17).
+    let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
+    let first_budget = left(&search);
     let Ok(Some(mut current)) = search.solve_assuming(&[], &first_budget) else {
         return None;
     };
@@ -874,10 +868,7 @@ pub(crate) fn shrink_tuples(
             finished = false;
             break;
         }
-        let Some(step_budget) = left(&search) else {
-            finished = false;
-            break;
-        };
+        let step_budget = left(&search);
         // Try without this tuple, keeping it out if a model remains.
         forced.push(!search.circuit.lit(p.value));
         match search.solve_assuming(&forced, &step_budget) {
@@ -1803,7 +1794,6 @@ mod tests {
                     3,
                     1,
                     1_000_000,
-                    None,
                     Box::new(Cdcl::new()),
                 );
                 assert_eq!(found.is_some(), holds, "{g}");

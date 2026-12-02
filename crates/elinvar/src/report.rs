@@ -618,19 +618,10 @@ impl Command<'_> {
         let mut cmd = self.clone();
         let mut spent = 0u64;
         let mut fully = true;
-        let deadline = self
-            .options
-            .budget
-            .time
-            .map(|t| std::time::Instant::now() + t);
-        let left = |spent: u64| -> Option<Budget> {
-            let mut b = Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
-            if let Some(d) = deadline {
-                let rem = d.checked_duration_since(std::time::Instant::now())?;
-                b = b.with_time(rem);
-            }
-            Some(b)
-        };
+        // LOGIC.md 14.3: shrinking is bounded by conflicts only, never by
+        // the command's time budget, so the same model and scope give the
+        // same instance however fast the machine (AGENTS.md law 17).
+        let left = |spent: u64| Budget::conflicts(SHRINK_CONFLICTS.saturating_sub(spent).max(1));
         let target_verdict = if self.is_check {
             Verdict::Counterexample
         } else {
@@ -654,10 +645,7 @@ impl Command<'_> {
                 continue 'sets;
             }
             while k > 0 {
-                let Some(budget) = left(spent) else {
-                    fully = false;
-                    break 'sets;
-                };
+                let budget = left(spent);
                 let mut trial = cmd.with_scope(&set, k - 1);
                 trial.options = trial.options.budget(budget);
                 match trial.solve_with(&mut *make_solver) {
@@ -719,7 +707,6 @@ impl Command<'_> {
                 states,
                 loop_to,
                 budget,
-                deadline,
                 Box::new(make_solver()),
             ) {
                 Some((next, used, finished)) => {

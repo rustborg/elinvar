@@ -140,6 +140,9 @@ All notable changes to Elinvar are documented in this file.
   script when shrinking failed. Time now only stops the work: planning is
   whole or the run is `unknown`, and a disagreement is shrunk fully or
   reported unshrunk with `shrunk: false` and the reason.
+- Shrinking stopped when the command's time limit ran out, so a slower
+  machine could return a less shrunk instance. It is bounded by its own
+  conflict budget only, as LOGIC.md 14.3 says.
 
 ### Added
 
