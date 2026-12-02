@@ -4735,6 +4735,41 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SQL.md section 4.6: a CASCADE delete reaches rows two tables away, as
+/// SQLite's does (`PRAGMA foreign_keys=ON` deletes `b`'s and `c`'s rows).
+#[test]
+fn a_cascade_reaches_every_depth() {
+    let dir = std::env::temp_dir().join(format!("elinvar_cascade_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("s.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE a (id INTEGER PRIMARY KEY);
+CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER NOT NULL REFERENCES a(id) ON DELETE CASCADE);
+CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER NOT NULL REFERENCES b(id) ON DELETE CASCADE);
+",
+    )
+    .unwrap();
+    let script = dir.join("t.sql");
+    std::fs::write(
+        &script,
+        "INSERT INTO a (id) VALUES (1);
+INSERT INTO b (id, a_id) VALUES (1, 1);
+INSERT INTO c (id, b_id) VALUES (1, 1);
+DELETE FROM a WHERE id = 1;
+",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&[
+        "accepts",
+        schema.to_str().unwrap(),
+        script.to_str().unwrap(),
+    ]);
+    assert_eq!(c, 0, "{out}");
+    assert!(out.contains("ALLOWED"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AGENTS.md law 21: a command name the file lacks, and a database command
 /// that cannot be run, are coded errors with exit 3.
 #[test]

@@ -12819,6 +12819,127 @@ fn extract_table_shape_samples(
     }
 }
 
+/// `x.c = r` when the deleted rows are the row `r` itself, and `x.c in D`
+/// for a set `D` of rows a CASCADE deletes.
+fn refers_to_deleted(col: &str, is_r: bool, deleted: &str) -> String {
+    if is_r {
+        format!("x.{col} = r")
+    } else {
+        format!("x.{col} in {deleted}")
+    }
+}
+
+/// A composite foreign key of `s` matching the deleted rows of `target`:
+/// `x.a = r.c and x.b = r.d` for `r` itself, `(some y: D | ...)` for a set.
+fn composite_refers(
+    s: &ResolvedTable,
+    target: &ResolvedTable,
+    cfk: &ResolvedCompositeFk,
+    is_r: bool,
+    deleted: &str,
+) -> String {
+    let row = if is_r { "r" } else { "y" };
+    let parts: Vec<String> = cfk
+        .cols
+        .iter()
+        .zip(&cfk.target_cols)
+        .map(|(&sc, &tc)| {
+            format!(
+                "x.{} = {row}.{}",
+                s.columns[sc].alloy_name, target.columns[tc].alloy_name
+            )
+        })
+        .collect();
+    if is_r {
+        parts.join(" and ")
+    } else {
+        format!("(some y: {deleted} | {})", parts.join(" and "))
+    }
+}
+
+/// The rows a delete of the row `r` of table `ti` removes, per table, as
+/// Alloy set expressions, parents before children: `r` for `ti`, then
+/// `{ x: T | ... }` for each table `T` a CASCADE foreign key ties to a table
+/// already listed. Only `ti` when the CASCADE edges reached from it form a
+/// cycle (SQL.md section 4.6).
+fn cascade_deleted_sets(tables: &[ResolvedTable], ti: usize) -> Vec<(usize, String)> {
+    // CASCADE edges, from child to parent, self-references left out.
+    let parents: Vec<BTreeSet<usize>> = tables
+        .iter()
+        .enumerate()
+        .map(|(si, s)| {
+            let mut out = BTreeSet::new();
+            for (sci, scol) in s.columns.iter().enumerate() {
+                if let ResolvedKind::Ref { target_table, .. } = scol.kind
+                    && target_table != si
+                    && matches!(s.single_fk_actions.get(&sci), Some(FkDeleteAction::Cascade))
+                {
+                    out.insert(target_table);
+                }
+            }
+            for cfk in &s.composite_fks {
+                if cfk.target_table != si && matches!(cfk.on_delete, FkDeleteAction::Cascade) {
+                    out.insert(cfk.target_table);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut reached = BTreeSet::from([ti]);
+    loop {
+        let more: Vec<usize> = (0..tables.len())
+            .filter(|si| !reached.contains(si) && parents[*si].iter().any(|p| reached.contains(p)))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        reached.extend(more);
+    }
+    // Parents first: a table waits until every reached parent is listed. A
+    // cycle leaves some table waiting forever, and so does one through `ti`.
+    let mut order = vec![ti];
+    loop {
+        let next = reached.iter().copied().find(|si| {
+            !order.contains(si)
+                && parents[*si]
+                    .iter()
+                    .filter(|p| reached.contains(p))
+                    .all(|p| order.contains(p))
+        });
+        let Some(si) = next else { break };
+        order.push(si);
+    }
+    let through_ti = parents[ti].iter().any(|p| reached.contains(p));
+    if order.len() < reached.len() || through_ti {
+        return vec![(ti, "r".to_string())];
+    }
+    let mut sets: Vec<(usize, String)> = vec![(ti, "r".to_string())];
+    for &si in &order[1..] {
+        let s = &tables[si];
+        let mut preds = Vec::new();
+        for (pi, d) in &sets {
+            for (sci, scol) in s.columns.iter().enumerate() {
+                if let ResolvedKind::Ref { target_table, .. } = scol.kind
+                    && target_table == *pi
+                    && matches!(s.single_fk_actions.get(&sci), Some(FkDeleteAction::Cascade))
+                {
+                    preds.push(refers_to_deleted(&scol.alloy_name, *pi == ti, d));
+                }
+            }
+            for cfk in &s.composite_fks {
+                if cfk.target_table == *pi && matches!(cfk.on_delete, FkDeleteAction::Cascade) {
+                    preds.push(composite_refers(s, &tables[*pi], cfk, *pi == ti, d));
+                }
+            }
+        }
+        sets.push((
+            si,
+            format!("{{ x: {} | {} }}", s.alloy_name, preds.join(" or ")),
+        ));
+    }
+    sets
+}
+
 fn parse_leading_usize(s: &str) -> Option<usize> {
     let digits: String = s
         .trim_start()
@@ -13280,83 +13401,76 @@ fn emit_temporal_steps(
                     if let Some(f) = frame_other_rows(t, "r") {
                         lines.push(f);
                     }
-                    // Foreign-key delete effects on tables referencing `ti`.
+                    // Foreign-key delete effects. SQL.md section 4.6: a CASCADE
+                    // reaches every row that depends on a deleted one, through
+                    // any number of tables, so each table's deleted rows are a
+                    // set computed from its parents' (`deleted`), parents
+                    // first. When the CASCADE edges reached from `ti` form a
+                    // cycle, only rows referencing `r` itself are reached.
+                    let deleted = cascade_deleted_sets(tables, ti);
                     for (si, s) in tables.iter().enumerate() {
                         let mut cascade_preds: Vec<String> = Vec::new();
                         let mut set_null_preds: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-                        for (sci, scol) in s.columns.iter().enumerate() {
-                            if let ResolvedKind::Ref { target_table, .. } = scol.kind
-                                && target_table == ti
-                            {
-                                let act = s
-                                    .single_fk_actions
-                                    .get(&sci)
-                                    .cloned()
-                                    .unwrap_or(FkDeleteAction::Restrict);
-                                match act {
+                        for (pi, d) in &deleted {
+                            let pi = *pi;
+                            for (sci, scol) in s.columns.iter().enumerate() {
+                                if let ResolvedKind::Ref { target_table, .. } = scol.kind
+                                    && target_table == pi
+                                {
+                                    let act = s
+                                        .single_fk_actions
+                                        .get(&sci)
+                                        .cloned()
+                                        .unwrap_or(FkDeleteAction::Restrict);
+                                    let refers = refers_to_deleted(&scol.alloy_name, pi == ti, d);
+                                    match act {
+                                        FkDeleteAction::Restrict => {
+                                            let dom = if si == pi {
+                                                format!("{} - {d}", s.alloy_name)
+                                            } else {
+                                                s.alloy_name.clone()
+                                            };
+                                            lines.push(format!("no x: {dom} | {refers}"));
+                                        }
+                                        FkDeleteAction::Cascade if si != pi => {
+                                            cascade_preds.push(refers);
+                                        }
+                                        FkDeleteAction::SetNull if si != pi => {
+                                            set_null_preds.entry(sci).or_default().push(refers);
+                                        }
+                                        _ => {
+                                            // Self-referencing CASCADE/SET NULL falls back to table invariant.
+                                        }
+                                    }
+                                }
+                            }
+                            for cfk in &s.composite_fks {
+                                if cfk.target_table != pi {
+                                    continue;
+                                }
+                                let mexpr = composite_refers(s, &tables[pi], cfk, pi == ti, d);
+                                match cfk.on_delete {
                                     FkDeleteAction::Restrict => {
-                                        let dom = if si == ti {
-                                            format!("{} - r", s.alloy_name)
+                                        let dom = if si == pi {
+                                            format!("{} - {d}", s.alloy_name)
                                         } else {
                                             s.alloy_name.clone()
                                         };
-                                        lines.push(format!(
-                                            "no x: {dom} | x.{} = r",
-                                            scol.alloy_name
-                                        ));
+                                        lines.push(format!("no x: {dom} | {mexpr}"));
                                     }
-                                    FkDeleteAction::Cascade if si != ti => {
-                                        cascade_preds.push(format!("x.{} = r", scol.alloy_name));
+                                    FkDeleteAction::Cascade if si != pi => {
+                                        cascade_preds.push(mexpr);
                                     }
-                                    FkDeleteAction::SetNull if si != ti => {
-                                        set_null_preds
-                                            .entry(sci)
-                                            .or_default()
-                                            .push(format!("x.{} = r", scol.alloy_name));
+                                    FkDeleteAction::SetNull if si != pi => {
+                                        for &sc in &cfk.cols {
+                                            set_null_preds
+                                                .entry(sc)
+                                                .or_default()
+                                                .push(format!("({mexpr})"));
+                                        }
                                     }
-                                    _ => {
-                                        // Self-referencing CASCADE/SET NULL falls back to table invariant.
-                                    }
+                                    _ => {}
                                 }
-                            }
-                        }
-                        for cfk in &s.composite_fks {
-                            if cfk.target_table != ti {
-                                continue;
-                            }
-                            let match_parts: Vec<String> = cfk
-                                .cols
-                                .iter()
-                                .zip(&cfk.target_cols)
-                                .map(|(&sc, &tc)| {
-                                    format!(
-                                        "x.{} = r.{}",
-                                        s.columns[sc].alloy_name, t.columns[tc].alloy_name
-                                    )
-                                })
-                                .collect();
-                            let mexpr = match_parts.join(" and ");
-                            match cfk.on_delete {
-                                FkDeleteAction::Restrict => {
-                                    let dom = if si == ti {
-                                        format!("{} - r", s.alloy_name)
-                                    } else {
-                                        s.alloy_name.clone()
-                                    };
-                                    lines.push(format!("no x: {dom} | {mexpr}"));
-                                }
-                                FkDeleteAction::Cascade if si != ti => {
-                                    cascade_preds.push(mexpr);
-                                }
-                                FkDeleteAction::SetNull if si != ti => {
-                                    for &sc in &cfk.cols {
-                                        set_null_preds
-                                            .entry(sc)
-                                            .or_default()
-                                            .push(format!("({mexpr})"));
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                         if !cascade_preds.is_empty() && !set_null_preds.is_empty() {

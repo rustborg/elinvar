@@ -329,7 +329,14 @@ In the temporal shape each table `t` has these predicates, on a row atom
 The effect of a foreign key from `s` into `t` on `delete_t[r]`:
 `RESTRICT`, `NO ACTION`, or no action add the guard
 `no x: s | x.fk = r`; `CASCADE` deletes the rows of `s` that reference `r`
-in the same step; `SET NULL` clears their reference.
+in the same step; `SET NULL` clears their reference. A `CASCADE` reaches
+every depth, as SQLite's and Postgres's do: the rows of `s` it deletes are
+a set `D_s`, and a foreign key from `u` into `s` acts on `D_s` as one into
+`t` acts on `r` (`x.fk in D_s` in place of `x.fk = r`). The sets are
+built parents first. When the `CASCADE` keys reached from `t` form a cycle,
+or a table's `CASCADE` key refers to itself, only the rows that reference
+`r` directly are reached, and a delete the cycle would carry further is
+refused.
 
 `fact trace { always (nothing or (some r: t_row | insert_t[r]) or ...) }`
 makes every step one of these. A trigger's guard is a conjunct of its
