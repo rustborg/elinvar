@@ -366,6 +366,9 @@ struct Reader<'t> {
     parents: Vec<(String, String)>,
     /// Signatures declared `in` another: a scope cannot be given to them.
     subset_sigs: Vec<String>,
+    /// Subsets of a union, `sig C in A + B`, and of those: relations, not
+    /// sets of the builder, with the sets their atoms come from.
+    union_subsets: Vec<(String, Vec<Expr>)>,
     preds: Vec<&'t ParamsT>,
     funs: Vec<&'t ParamsT>,
     asserts: Vec<(&'t str, &'t Node)>,
@@ -440,6 +443,7 @@ pub fn read_with_function_loader(
         sigs: Vec::new(),
         fields: Vec::new(),
         var_types: Vec::new(),
+        union_subsets: Vec::new(),
         subset_sigs: tree
             .sigs
             .iter()
@@ -880,6 +884,7 @@ fn main_module_params(tree: &mut FileT) {
                 var: false,
                 extends: None,
                 inside: None,
+                also_in: Vec::new(),
                 fields: Vec::new(),
                 fact: None,
             });
@@ -1009,6 +1014,7 @@ fn read_inner(
         sigs: Vec::new(),
         fields: Vec::new(),
         var_types: Vec::new(),
+        union_subsets: Vec::new(),
         subset_sigs: tree
             .sigs
             .iter()
@@ -1348,6 +1354,56 @@ impl<'t> Reader<'t> {
             let before = pending.len();
             let mut rest = Vec::new();
             for (s, (name, pos)) in pending {
+                // LOGIC.md 15.1: a subset of a union, or of such a subset,
+                // is a relation over its parents' sets, inside their union.
+                if let Some((first, _)) = &s.inside
+                    && (!s.also_in.is_empty() || self.union_cols(first).is_some())
+                {
+                    let parents: Vec<&String> = std::iter::once(first)
+                        .chain(s.also_in.iter().map(|(p, _)| p))
+                        .collect();
+                    let exprs: Option<Vec<Expr>> = parents.iter().map(|p| self.sig(p)).collect();
+                    let Some(exprs) = exprs else {
+                        rest.push((
+                            s,
+                            &s.names[s.names.iter().position(|x| &x.0 == name).unwrap_or(0)],
+                        ));
+                        continue;
+                    };
+                    let mut cols: Vec<Expr> = Vec::new();
+                    for (p, e) in parents.iter().zip(&exprs) {
+                        for c in self.union_cols(p).unwrap_or_else(|| vec![e.clone()]) {
+                            if !cols.iter().any(|x| x.to_string() == c.to_string()) {
+                                cols.push(c);
+                            }
+                        }
+                    }
+                    let col_refs: Vec<&Expr> = cols.iter().collect();
+                    let e = self.m.relation_over_unions(name, &[col_refs], s.var);
+                    let union = exprs[1..].iter().fold(exprs[0].clone(), |a, b| a.union(b));
+                    let mut f = e.is_in(&union);
+                    if let Some(m) = s.mult {
+                        f = f.and(&e.apply_multiplicity(mult(m)));
+                    }
+                    self.m
+                        .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
+                    self.m.set_place(&e, self.place(*pos));
+                    self.sigs.push((name.clone(), e));
+                    self.union_subsets.push((name.clone(), cols));
+                    continue;
+                }
+                // CompModule.java at 59ba203: only a top-level signature or
+                // an extension can be extended.
+                if let Some((p, ppos)) = &s.extends
+                    && self.subset_sigs.contains(&self.resolve(p))
+                {
+                    self.err(
+                        "als.syntax",
+                        format!("cannot extend the subset signature `{p}`: a signature can only extend a top-level signature or an extension"),
+                        *ppos,
+                    );
+                    continue;
+                }
                 let parent = s.extends.as_ref().or(s.inside.as_ref());
                 let parent_expr = match parent {
                     None => None,
@@ -1465,6 +1521,33 @@ impl<'t> Reader<'t> {
     }
 
     /// The name of the top-level set a set of the model is inside.
+    /// The sets a subset of a union ranges over (`union_subsets`).
+    fn union_cols(&self, name: &str) -> Option<Vec<Expr>> {
+        let name = self.resolve(name);
+        self.union_subsets
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.clone())
+    }
+
+    /// A signature's own column: its set and top-level set, or, for a
+    /// subset of a union, the sets and top-level sets it ranges over.
+    fn owner_column(&self, name: &str, owner: &Expr) -> Option<(Vec<Expr>, Vec<String>)> {
+        match self.union_cols(name) {
+            Some(cols) => {
+                let mut tops = Vec::new();
+                for c in &cols {
+                    let t = self.top_name(c)?;
+                    if !tops.contains(&t) {
+                        tops.push(t);
+                    }
+                }
+                Some((cols, tops))
+            }
+            None => Some((vec![owner.clone()], vec![self.top_name(owner)?])),
+        }
+    }
+
     fn top_name(&self, set: &Expr) -> Option<String> {
         self.m.top_of(set).map(|e| e.to_string())
     }
@@ -1635,7 +1718,7 @@ impl<'t> Reader<'t> {
                 let Some(owner) = self.sig(sig_name) else {
                     continue;
                 };
-                let Some(owner_top) = self.top_name(&owner) else {
+                let Some((owner_cols, owner_tops)) = self.owner_column(sig_name, &owner) else {
                     continue;
                 };
                 for d in &s.fields {
@@ -1643,7 +1726,7 @@ impl<'t> Reader<'t> {
                     for (fname, fpos) in &d.names {
                         let this = Variable::new("this");
                         self.var_types
-                            .push((this.clone(), vec![vec![owner_top.clone()]]));
+                            .push((this.clone(), vec![owner_tops.clone()]));
                         let te = Expr::variable(&this);
                         let env = Env {
                             vars: vec![("this".to_string(), Val::E(te.clone()))],
@@ -1662,7 +1745,7 @@ impl<'t> Reader<'t> {
                         };
                         // Each column over the signatures of its type; a union
                         // of signatures has several.
-                        let mut cols: Vec<Vec<Expr>> = vec![vec![owner.clone()]];
+                        let mut cols: Vec<Vec<Expr>> = vec![owner_cols.clone()];
                         if d.mult == Some("seq") {
                             if ty.arity() != Some(1) {
                                 self.err(
@@ -1941,8 +2024,8 @@ impl<'t> Reader<'t> {
                     continue;
                 };
                 let this = Variable::new("this");
-                if let Some(t) = self.top_name(&owner) {
-                    self.var_types.push((this.clone(), vec![vec![t]]));
+                if let Some((_, tops)) = self.owner_column(name, &owner) {
+                    self.var_types.push((this.clone(), vec![tops]));
                 }
                 // A signature's fields, and its ancestors': in its fact each
                 // is read as `this.f`, as Alloy reads it.

@@ -145,6 +145,8 @@ All notable changes to Elinvar are documented in this file.
   conflict budget only, as LOGIC.md 14.3 says.
 - A place in a migrations directory named the directory and a line of the
   joined text; it names the migration file and its own line.
+- A signature that extends a subset signature was read; Alloy refuses it,
+  and so does Elinvar now (`als.syntax`).
 
 ### Added
 
@@ -162,6 +164,7 @@ All notable changes to Elinvar are documented in this file.
   `IntExpr::shift_left` and the others) and in Alloy text, with Alloy
   6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
 - `open util/sequniv`, with or without `as`.
+- `sig C in A + B`, a subset of a union of signatures.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,

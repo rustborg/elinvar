@@ -324,6 +324,8 @@ pub struct SigT {
     pub var: bool,
     pub extends: Option<(String, Pos)>,
     pub inside: Option<(String, Pos)>,
+    /// The parents after the first of `sig C in A + B`.
+    pub also_in: Vec<(String, Pos)>,
     pub fields: Vec<DeclT>,
     pub fact: Option<Node>,
 }
@@ -753,6 +755,7 @@ impl<'f> Parser<'f> {
                             var: false,
                             extends: None,
                             inside: None,
+                            also_in: Vec::new(),
                             fields: Vec::new(),
                             fact: None,
                         });
@@ -764,6 +767,7 @@ impl<'f> Parser<'f> {
                                 var: false,
                                 extends: Some((name.clone(), npos)),
                                 inside: None,
+                                also_in: Vec::new(),
                                 fields: Vec::new(),
                                 fact: None,
                             });
@@ -811,6 +815,7 @@ impl<'f> Parser<'f> {
             var: false,
             extends: None,
             inside: None,
+            also_in: Vec::new(),
             fields: Vec::new(),
             fact: None,
         };
@@ -843,14 +848,9 @@ impl<'f> Parser<'f> {
             s.extends = Some(self.name()?);
         } else if self.eat_word("in") {
             s.inside = Some(self.name()?);
-            if self.eat_sym("+") {
-                let (n, p) = self.name()?;
-                return Err(Error::with_fix(
-                    "als.unsupported",
-                    format!("a subset of a union of signatures (`+ {n}`)"),
-                    "declare the subset of one signature",
-                )
-                .at(Place::new(self.file, p.line, p.column)));
+            // `sig C in A + B`: a subset of a union (LOGIC.md 15.1).
+            while self.eat_sym("+") {
+                s.also_in.push(self.name()?);
             }
         }
         self.expect_sym("{")?;

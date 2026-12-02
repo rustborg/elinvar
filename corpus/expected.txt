@@ -67,6 +67,13 @@ corpus/language/shifts.als	16	NotSo	SAT	384
 corpus/language/sums.als	0	Pairs	UNSAT	329
 corpus/language/sums.als	1	NotSix	UNSAT	315
 corpus/language/sums.als	2	Single	UNSAT	308
+corpus/language/union_subset.als	0	Both	SAT	306
+corpus/language/union_subset.als	1	OnlyA	SAT	318
+corpus/language/union_subset.als	2	Field	SAT	315
+corpus/language/union_subset.als	3	Inside	UNSAT	283
+corpus/language/union_subset.als	4	Tag	UNSAT	305
+corpus/language/union_subset.als	5	NotAll	SAT	294
+corpus/language/union_subset.als	6	Joined	SAT	299
 book/appendixA/addressBook1.als	0	show	SAT	354
 book/appendixA/addressBook2.als	0	Default	SAT	412
 book/appendixA/barbers.als	0	Default	UNSAT	359
