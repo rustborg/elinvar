@@ -58,8 +58,8 @@ pub const MODEL_CODES: &[Code] = &[
     ),
     Code::new(
         "model.scope_too_large",
-        "a command asks for more atoms in its scope than the bounded checker supports",
-        "lower the command's scope (maximum 4096 non-integer atoms in total)",
+        "a command asks for more atoms, or more possible tuples, than the bounded checker supports",
+        "lower the command's scope (at most 4096 non-integer atoms, and 16777216 possible tuples over all relations)",
     ),
 ];
 
@@ -1731,6 +1731,40 @@ impl<'m> Command<'m> {
                 .map_err(at_place(&s.place))?;
         }
         let n = u.size() as u64;
+        // Each possible tuple of a relation is a solver variable, so a
+        // relation of high arity at a large scope would exhaust memory before
+        // any budget is consulted (AGENTS.md law 22). Count them first.
+        const MAX_UPPER_TUPLES: u64 = 1 << 24;
+        let column_atoms = |c: &[usize]| -> u64 {
+            let mut atoms: Vec<u64> = c
+                .iter()
+                .flat_map(|&i| set_upper[i].iter().copied())
+                .collect();
+            atoms.sort_unstable();
+            atoms.dedup();
+            atoms.len() as u64
+        };
+        let mut total: u64 = 0;
+        for r in &m.relations {
+            let tuples = r
+                .columns
+                .iter()
+                .fold(1u64, |acc, c| acc.saturating_mul(column_atoms(c)));
+            total = total.saturating_add(tuples);
+            if total > MAX_UPPER_TUPLES {
+                let mut e = model_error(
+                    "model.scope_too_large",
+                    format!(
+                        "the scope gives {} possible tuples over the relations up to `{}`, \
+                         which has {tuples} (maximum is {MAX_UPPER_TUPLES})",
+                        total,
+                        r.relation.name()
+                    ),
+                );
+                e.place = r.place.clone();
+                return Err(vec![e]);
+            }
+        }
         for r in &m.relations {
             let mut upper = TupleSet::empty(&u, r.columns.len()).map_err(at_place(&r.place))?;
             let mut indices = vec![0u64];

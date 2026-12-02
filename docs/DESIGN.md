@@ -454,7 +454,15 @@ Every verdict carries the scope it was computed for. A budget is a count of
 solver conflicts, which is deterministic, or a time limit, which is not, or
 both. A time limit can only turn an answer into `unknown` (AGENTS.md law 17).
 There is always a budget: the default is generous and finite (AGENTS.md
-law 22).
+law 22). Both apply to each solve. A command makes several, the check, the
+solve for `vacuous`, and shrinking among them, so it can take a few times
+its time limit, but each part ends.
+
+What comes before the first solve is bounded by size, not by time: each
+possible tuple of a relation is a solver variable, so a command whose
+relations have more than 2^24 possible tuples in all, such as one of arity 6
+at a scope of 30, is refused with `model.scope_too_large` before any bound
+is built, as one with more than 4096 atoms is.
 
 ### 7.7 More instances
 

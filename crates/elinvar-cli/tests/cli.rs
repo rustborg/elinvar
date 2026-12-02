@@ -2826,6 +2826,24 @@ fn parser_limits_scope_cap_run_all_dedup_eval_int_and_guide_examples_b34_b35_b37
     let hv: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(hv["errors"][0]["code"], "model.scope_too_large", "{out}");
 
+    // A modest scope with a relation of high arity: 30^6 possible tuples,
+    // each a solver variable, once exhausted memory before any budget was
+    // consulted. It is refused before a bound is built, naming the relation.
+    let wide_p = dir.join("wide.als");
+    std::fs::write(
+        &wide_p,
+        "sig A { f: A -> A -> A -> A -> A }
+run {} for 30
+",
+    )
+    .unwrap();
+    let (c, out) = elinvar(&["run", wide_p.to_str().unwrap(), "--json", "--timeout", "1s"]);
+    assert_eq!(c, 3, "{out}");
+    let wv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(wv["errors"][0]["code"], "model.scope_too_large", "{out}");
+    assert!(out.contains("729000000 possible tuples"), "{out}");
+    assert!(out.contains("`f`"), "{out}");
+
     // B37: `run --all` counts exact non-isomorphic structures without duplicates.
     let tot_p = dir.join("total_order.als");
     std::fs::write(
