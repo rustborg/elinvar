@@ -332,7 +332,8 @@ fn mcp_session() {
             "elinvar://schema/fuzz-v1.json",
             "elinvar://schema/discover-v1.json",
             "elinvar://schema/ci-v1.json",
-            "elinvar://schema/audit-v1.json"
+            "elinvar://schema/audit-v1.json",
+            "elinvar://schema/usage-v1.json"
         ]
     );
     let skill_text = lines[4]["result"]["contents"][0]["text"].as_str().unwrap();
@@ -663,18 +664,62 @@ fn stdin_version_explain_skill_and_json_cli_errors() {
     assert_eq!(v["elinvar"], 1);
     assert!(v["version"].as_str().is_some());
 
-    // 4. Structured JSON errors on bad flags, unknown verbs, and missing files.
-    for args in [
-        &["check", "--json", "--bogus"][..],
-        &["check", "/nonexistent-elinvar-model.als", "--json"][..],
-        &["nosuchverb", "--json"][..],
+    // 4. Structured JSON errors on bad flags, unknown verbs, and missing
+    // files, each with a stable code that `explain` knows (schema:usage).
+    for (args, want) in [
+        (&["check", "--json", "--bogus"][..], "cli.usage"),
+        (&["nosuchverb", "--json"][..], "cli.usage"),
+        (
+            &["check", "/nonexistent-elinvar-model.als", "--json"][..],
+            "cli.input",
+        ),
+        (
+            &["import", "/nonexistent-elinvar-dir/", "--json"][..],
+            "cli.input",
+        ),
+        (
+            &[
+                "eval",
+                "/nonexistent-elinvar-model.als",
+                "/x.json",
+                "A",
+                "--json",
+            ][..],
+            "cli.input",
+        ),
     ] {
         let (code, out) = elinvar(args);
         assert_eq!(code, 3, "{args:?}: {out}");
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["elinvar"], 1);
+        assert_eq!(v["code"], want, "{args:?}: {out}");
         assert!(v["error"].as_str().is_some());
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["code", "elinvar", "error", "help"], "{out}");
+        let (c, explained) = elinvar(&["explain", want]);
+        assert_eq!(c, 0, "{explained}");
     }
+    // The same refusal in text, on stderr, names its code.
+    let text = Command::new(BIN)
+        .args(["check", "/nonexistent-elinvar-model.als"])
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(3));
+    let text = String::from_utf8(text.stderr).unwrap();
+    assert!(text.contains("error[cli.input]: cannot read"), "{text}");
+    // A result that is not JSON is an input refusal too.
+    let not_json =
+        std::env::temp_dir().join(format!("elinvar_notjson_{}.json", std::process::id()));
+    std::fs::write(&not_json, "not json").unwrap();
+    let (code, out) = elinvar_stdin(
+        &["eval", "-", not_json.to_str().unwrap(), "A", "--json"],
+        "sig A {}\nrun {}\n",
+    );
+    let _ = std::fs::remove_file(&not_json);
+    assert_eq!(code, 3, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["code"], "cli.input", "{out}");
+    assert!(out.contains("is not JSON"), "{out}");
 }
 
 #[test]
@@ -2127,12 +2172,12 @@ fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> 
 /// responses (success and error) validate against their schemas.
 #[test]
 fn all_verb_schemas_validate_real_outputs() {
-    // 1. `explain schema` lists all 11 schemas, each `schema:<name>` is valid JSON,
+    // 1. `explain schema` lists all 12 schemas, each `schema:<name>` is valid JSON,
     //    and unknown `schema:nope` returns exit 3.
     let (c_list, out_list) = elinvar(&["explain", "schema", "--json"]);
     assert_eq!(c_list, 0, "{out_list}");
     let v_list: Value = serde_json::from_str(&out_list).unwrap();
-    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 11);
+    assert_eq!(v_list["schemas"].as_array().unwrap().len(), 12);
 
     let (c_bad, _) = elinvar(&["explain", "schema:nope"]);
     assert_eq!(c_bad, 3);
@@ -2152,6 +2197,7 @@ fn all_verb_schemas_validate_real_outputs() {
     let s_discover = load_schema("schema:discover");
     let s_ci = load_schema("schema:ci");
     let s_audit = load_schema("schema:audit");
+    let s_usage = load_schema("schema:usage");
     let _ = load_schema("schema:result");
 
     let check = |name: &str, schema: &Value, raw: &str| {
@@ -2340,8 +2386,12 @@ fn all_verb_schemas_validate_real_outputs() {
         "--json",
     ]);
     check("audit err", &s_audit, &audit_err);
+    let (_, usage_err) = elinvar(&["check", "--bogus", "--json"]);
+    check("usage err", &s_usage, &usage_err);
+    let (_, input_err) = elinvar(&["run", "/nonexistent-elinvar-model.als", "--json"]);
+    check("input err", &s_usage, &input_err);
 
-    // 8. MCP `resources/list` exposes skill + all 11 schemas, and `resources/read` serves them.
+    // 8. MCP `resources/list` exposes skill + all 12 schemas, and `resources/read` serves them.
     let mcp_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"elinvar://schema/diff-v1.json\"}}\n",
@@ -2355,8 +2405,8 @@ fn all_verb_schemas_validate_real_outputs() {
     let res_arr = mcp_resps[0]["result"]["resources"].as_array().unwrap();
     assert_eq!(
         res_arr.len(),
-        12,
-        "expected skill + 11 schemas: {res_arr:?}"
+        13,
+        "expected skill + 12 schemas: {res_arr:?}"
     );
     let diff_text = mcp_resps[1]["result"]["contents"][0]["text"]
         .as_str()

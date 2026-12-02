@@ -61,7 +61,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `0` | Every promise holds (`check`), instance found (`run`), models are `equivalent` (`diff`), or utility command succeeded |
 | `1` | Counterexample found (`check`), no instance (`run`), or models differ (`diff`: `tightened`, `loosened`, `diverged`) |
 | `2` | Verdict is `vacuous` (contradictory rules, also `diff --of`) or `unknown` (solver budget reached) |
-| `3` | Model error (syntax, unknown name, arity mismatch), bad flag, or unreadable input |
+| `3` | Model error (syntax, unknown name, arity mismatch), bad flag (`cli.usage`), or unreadable input (`cli.input`); with `--json`, a refusal before the verb starts has `code`, `error`, and `help` (`schema:usage`) |
 
 ## Names in imported SQL models
 
@@ -92,6 +92,6 @@ elinvar explain                   # list every error code
 elinvar explain arity.mismatch    # when a code triggers and how to fix it
 elinvar explain schema            # list every verb's JSON Schema
 elinvar explain schema:result     # print the JSON Schema (v1) for check/run results
-elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit
+elinvar explain schema:diff       # also: schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, schema:usage
 elinvar explain skill             # print the embedded agent skill guide
 ```

@@ -5495,8 +5495,19 @@ pub fn render_model_text(
     }
 }
 
-/// Error codes emitted by CLI-only verbs (`audit`, `ci`).
+/// Error codes emitted by the command line itself and by CLI-only verbs
+/// (`audit`, `ci`).
 pub const CLI_CODES: &[elinvar::logic::Code] = &[
+    elinvar::logic::Code::new(
+        "cli.usage",
+        "a verb was given a flag, argument, or value it does not take, or a verb that does not exist",
+        "read the verb's `--help` (or `elinvar --help` for the verbs), and pass what it lists",
+    ),
+    elinvar::logic::Code::new(
+        "cli.input",
+        "an input named on the command line cannot be read: a missing or unreadable file, a directory with no `.sql` files, stdin that fails, or a result that is not JSON",
+        "check the path and its permissions; `-` reads stdin, and a directory is read as its `.sql` files in name order",
+    ),
     elinvar::logic::Code::new(
         "audit.parse",
         "a SQL data dump passed to `elinvar audit --data` has an unreadable INSERT statement or value",

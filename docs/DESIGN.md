@@ -728,6 +728,10 @@ elinvar serve --mcp                          the same verbs as MCP tools
   a counterexample was found or no instance exists; 2 when a verdict is
   `unknown` or `vacuous`; 3 when the model has errors. The JSON says the
   same in full.
+- A verb that cannot start, for a flag, argument, or verb it does not take
+  (`cli.usage`) or an input it cannot read (`cli.input`), exits 3 too. With
+  `--json` it prints `code`, `error`, and the verb's `help`
+  (`schema:usage`); without, `elinvar: error[CODE]: ...` on stderr.
 - `--help` on every verb is complete enough to use the verb with nothing
   else, and `elinvar explain` covers every code and schema (AGENTS.md
   law 18).

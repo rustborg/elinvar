@@ -1053,6 +1053,25 @@ pub const AUDIT_SCHEMA: &str = r##"{
 }
 "##;
 
+/// JSON Schema for a refusal before any verb runs (version 1): a usage error
+/// or an unreadable input, printed with `--json` in place of the verb's result.
+pub const USAGE_SCHEMA: &str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/antimora/elinvar/docs/schema/usage-v1.json",
+  "title": "Elinvar usage refusal, version 1",
+  "description": "What `--json` prints, with exit status 3, when a verb cannot start: a flag, argument, or verb it does not take (`cli.usage`), or an input it cannot read (`cli.input`). Errors found in a model or schema that was read use the verb's own result instead.",
+  "type": "object",
+  "required": ["elinvar", "code", "error", "help"],
+  "additionalProperties": false,
+  "properties": {
+    "elinvar": { "const": 1 },
+    "code": { "enum": ["cli.usage", "cli.input"] },
+    "error": { "type": "string", "description": "what was refused, naming the flag, argument, or path" },
+    "help": { "type": "string", "description": "the help text of the verb, or of `elinvar` for an unknown verb" }
+  }
+}
+"##;
+
 /// All versioned JSON Schemas exposed by `elinvar explain schema:<name>`,
 /// MCP `resources/list`, and `cargo x generate`.
 pub const SCHEMAS: &[SchemaSpec] = &[
@@ -1154,6 +1173,15 @@ pub const SCHEMAS: &[SchemaSpec] = &[
         title: "Elinvar Audit JSON Schema (v1)",
         description: "JSON Schema (draft 2020-12) for direct SQL dump audit responses.",
         text: AUDIT_SCHEMA,
+    },
+    SchemaSpec {
+        name: "usage",
+        subject: "schema:usage",
+        file: "docs/schema/usage-v1.json",
+        uri: "elinvar://schema/usage-v1.json",
+        title: "Elinvar Usage Refusal JSON Schema (v1)",
+        description: "JSON Schema (draft 2020-12) for a verb that cannot start: a usage error or an unreadable input.",
+        text: USAGE_SCHEMA,
     },
 ];
 

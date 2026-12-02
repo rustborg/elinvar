@@ -762,7 +762,7 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
 
 fn parse_sample_values(
     specs: &[String],
-) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, Refusal> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     let mut parse_line = |raw: &str| -> Result<(), String> {
@@ -814,20 +814,21 @@ fn sql_display_path(path: &str) -> String {
     }
 }
 
-fn read(path: &str) -> Result<String, String> {
+fn read(path: &str) -> Result<String, Refusal> {
     if path == "-" {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
-            .map_err(|e| format!("cannot read stdin: {e}"))?;
+            .map_err(|e| Refusal::input(format!("cannot read stdin: {e}")))?;
         Ok(buf)
     } else if std::path::Path::new(path).is_dir() {
         // N28: reading a migrations directory concatenates `*.sql` files in sorted filename order.
-        let entries =
-            std::fs::read_dir(path).map_err(|e| format!("cannot read directory `{path}`: {e}"))?;
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| Refusal::input(format!("cannot read directory `{path}`: {e}")))?;
         let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
         for ent in entries {
-            let ent = ent.map_err(|e| format!("cannot read entry in `{path}`: {e}"))?;
+            let ent =
+                ent.map_err(|e| Refusal::input(format!("cannot read entry in `{path}`: {e}")))?;
             let p = ent.path();
             if p.is_file()
                 && p.extension()
@@ -840,12 +841,14 @@ fn read(path: &str) -> Result<String, String> {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         if files.is_empty() {
-            return Err(format!("directory `{path}` contains no `.sql` files"));
+            return Err(Refusal::input(format!(
+                "directory `{path}` contains no `.sql` files"
+            )));
         }
         let mut out = String::new();
         for (fname, fpath) in files {
             let body = std::fs::read_to_string(&fpath)
-                .map_err(|e| format!("cannot read `{}`: {e}", fpath.display()))?;
+                .map_err(|e| Refusal::input(format!("cannot read `{}`: {e}", fpath.display())))?;
             out.push_str(&format!("-- migration: {fname}\n"));
             out.push_str(&body);
             if !body.ends_with('\n') {
@@ -855,13 +858,15 @@ fn read(path: &str) -> Result<String, String> {
         }
         Ok(out)
     } else {
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))
+        std::fs::read_to_string(path)
+            .map_err(|e| Refusal::input(format!("cannot read `{path}`: {e}")))
     }
 }
 
 /// `text`, read from `path`, parsed as JSON; an error names `path`.
-fn parse_json(text: &str, path: &str) -> Result<serde_json::Value, String> {
-    serde_json::from_str(text).map_err(|e| format!("`{}` is not JSON: {e}", display_path(path)))
+fn parse_json(text: &str, path: &str) -> Result<serde_json::Value, Refusal> {
+    serde_json::from_str(text)
+        .map_err(|e| Refusal::input(format!("`{}` is not JSON: {e}", display_path(path))))
 }
 
 /// The help of a verb, or `None` for one that has none of its own.
@@ -891,7 +896,7 @@ fn display_path(path: &str) -> &str {
 
 /// Loads `--with FILE` sidecars, separating `.sql` query/view files from `.als`
 /// promise/predicate files (N23).
-fn load_sidecars(paths: &[String]) -> Result<(String, Option<String>), String> {
+fn load_sidecars(paths: &[String]) -> Result<(String, Option<String>), Refusal> {
     let mut extra_sql = String::new();
     let mut extra_als = String::new();
     for path in paths {
@@ -914,9 +919,9 @@ fn load_sidecars(paths: &[String]) -> Result<(String, Option<String>), String> {
     Ok((extra_sql, als))
 }
 
-fn read_pair(a: &str, b: &str) -> Result<(String, String), String> {
+fn read_pair(a: &str, b: &str) -> Result<(String, String), Refusal> {
     if a == "-" && b == "-" {
-        return Err("cannot read both inputs from stdin (`-`)".to_string());
+        return Err(Refusal::from("cannot read both inputs from stdin (`-`)"));
     }
     Ok((read(a)?, read(b)?))
 }
@@ -1000,10 +1005,61 @@ impl Drop for ProgressReporter {
     }
 }
 
-fn usage(message: &str, help: &str, json: bool) -> ExitCode {
+/// Why a verb stopped before it ran: a flag or argument it cannot use
+/// (`cli.usage`), or an input it cannot read (`cli.input`). Both are
+/// listed by `elinvar explain` (AGENTS.md law 21).
+struct Refusal {
+    code: &'static str,
+    message: String,
+}
+
+impl Refusal {
+    fn input(message: String) -> Refusal {
+        Refusal {
+            code: "cli.input",
+            message,
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Refusal {
+        Refusal {
+            code: "cli.usage",
+            message,
+        }
+    }
+}
+
+impl From<&String> for Refusal {
+    fn from(message: &String) -> Refusal {
+        Refusal::from(message.clone())
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Refusal {
+        Refusal::from(message.to_string())
+    }
+}
+
+impl From<&Refusal> for Refusal {
+    fn from(r: &Refusal) -> Refusal {
+        Refusal {
+            code: r.code,
+            message: r.message.clone(),
+        }
+    }
+}
+
+fn usage(refusal: impl Into<Refusal>, help: &str, json: bool) -> ExitCode {
+    let Refusal { code, message } = refusal.into();
     if json {
+        // `error` and `help` keep their first shape; `code` was added
+        // beside them (schema:usage).
         let body = serde_json::json!({
             "elinvar": 1,
+            "code": code,
             "error": message,
             "help": help,
         });
@@ -1014,7 +1070,7 @@ fn usage(message: &str, help: &str, json: bool) -> ExitCode {
             serde_json::to_string_pretty(&body).unwrap_or_default()
         );
     } else {
-        eprintln!("elinvar: {message}\n\n{help}");
+        eprintln!("elinvar: error[{code}]: {message}\n\n{help}");
     }
     ExitCode::from(3)
 }
@@ -1588,6 +1644,6 @@ fn run() -> ExitCode {
             mcp::serve();
             ExitCode::SUCCESS
         }
-        other => usage(&format!("unknown verb `{other}`"), HELP, a.json),
+        other => usage(format!("unknown verb `{other}`"), HELP, a.json),
     }
 }

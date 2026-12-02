@@ -96,7 +96,8 @@ schemas and migration directories with `--with` and `--tables`).
 `elinvar explain CODE` explains any error code; `elinvar explain schema` lists the
 versioned JSON Schemas for every verb (`schema:result`, `schema:diff`, `schema:import`,
 `schema:render`, `schema:eval`, `schema:tests`, `schema:accepts`, `schema:fuzz`,
-`schema:discover`, `schema:ci`, `schema:audit`); `elinvar explain skill` prints this
+`schema:discover`, `schema:ci`, `schema:audit`, and `schema:usage` for a bad flag
+or unreadable input); `elinvar explain skill` prints this
 guide directly from the binary.
 
 ## Writing a model
