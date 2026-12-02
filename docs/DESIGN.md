@@ -507,6 +507,14 @@ relation unchanged, so what a step leaves unchanged is read exactly:
 A frame read as fixing more than it does once gave a wrong `holds`; each
 such model is a planted hole ([CORPUS.md section 5](CORPUS.md#5-planted-holes)).
 
+Slicing can be switched off (`Options::slicing`, `--no-slicing` on `check`
+and `diff`). Off, every check is solved whole, and so are `diff`'s
+reductions of a transition fact. That is the reference answer: a test
+draws small temporal models from a seeded generator over these frame
+shapes and requires the same verdict with slicing on and off, and no
+`proved` where the whole problem has a counterexample
+(`crates/elinvar-als/tests/slicing.rs`).
+
 ## 8. Time
 
 Phase 3, R19 to R22. Specified in LOGIC.md before it is coded

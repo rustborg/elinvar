@@ -285,8 +285,8 @@ pub fn diff_models_with_bitwidth(
     let has_changing = old.relations().iter().any(Relation::is_changing)
         || new.relations().iter().any(Relation::is_changing);
     let searched_steps = has_changing.then_some(options.steps);
-    let new_in_old = diff_facts_assertion(old, new, &old_map);
-    let old_in_new = diff_facts_assertion(new, old, &new_map);
+    let new_in_old = diff_facts_assertion(old, new, &old_map, options.slicing);
+    let old_in_new = diff_facts_assertion(new, old, &new_map, options.slicing);
 
     // W25: both sides are independent read-only checks; run in parallel and
     // combine in deterministic `(OnlyInOld, OnlyInNew)` order (AGENTS.md law 16).
@@ -548,7 +548,11 @@ fn check_diff_side(
     bitwidth: u32,
     options: &Options,
 ) -> Report {
-    let reduced = reduce_assumed_for_any_state_diff(assumed, target, assumed_map, options.steps);
+    let reduced = if options.slicing {
+        reduce_assumed_for_any_state_diff(assumed, target, assumed_map, options.steps)
+    } else {
+        None
+    };
 
     let run_at_scope = |try_scope: usize| -> Report {
         if matches!(assertion.kind(), FormulaKind::Constant(true)) && options.steps > 1 {
@@ -918,6 +922,7 @@ fn diff_facts_assertion(
     assumed: &Model,
     target: &Model,
     assumed_map: &BTreeMap<String, Relation>,
+    reduce: bool,
 ) -> Formula {
     let mut assumed_conjuncts = Vec::new();
     split_and_diff(&assumed.all_facts(), &mut assumed_conjuncts);
@@ -941,7 +946,8 @@ fn diff_facts_assertion(
         {
             continue;
         }
-        if let Some(target_arms) = extract_always_or_arms(&tc)
+        if reduce
+            && let Some(target_arms) = extract_always_or_arms(&tc)
             && let Some(reduced) = reduce_transition_diff(&assumed_transitions, &target_arms)
         {
             if !matches!(reduced.kind(), FormulaKind::Constant(true)) {

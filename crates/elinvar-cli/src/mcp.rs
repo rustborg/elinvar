@@ -72,6 +72,7 @@ fn model_props() -> Value {
         "brief": { "type": "boolean", "description": "omit empty relations and ordering helpers from text output" },
         "induction": { "type": "integer", "minimum": 1, "description": "prove `always P` for any number of steps by k-induction" },
         "climb": { "type": "boolean", "description": "climb scopes automatically under budget until a hole is found or budget runs out" },
+        "no_slicing": { "type": "boolean", "description": "on check, solve every check whole instead of slicing it first: slower, and the reference answer" },
         "summary": { "type": "boolean", "description": "return a compact summary table across all checks" },
         "shrink": { "type": "boolean", "description": "on run, shrink the found instance to the fewest atoms and tuples" },
         "all": { "type": "boolean", "description": "on run, enumerate all non-isomorphic instances up to scope" },
@@ -110,7 +111,8 @@ fn tools() -> Value {
                     "scope": { "type": "integer", "minimum": 0, "description": "scope per top-level signature (default 3)" },
                     "steps": { "type": "integer", "minimum": 1, "description": "at most this many states in a trace" },
                     "budget": { "type": "integer", "minimum": 1, "description": "at most this many solver conflicts per solve" },
-                    "timeout": { "type": "string", "description": "wall-clock time limit per solve (e.g. `30s`, `500ms`, `2m`)" }
+                    "timeout": { "type": "string", "description": "wall-clock time limit per solve (e.g. `30s`, `500ms`, `2m`)" },
+                    "no_slicing": { "type": "boolean", "description": "solve each side whole instead of slicing it first: slower, and the reference answer" }
                 },
                 "required": ["old_model", "new_model"]
             }
@@ -311,6 +313,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         ignore_unread: opt_bool(args, "ignore_unread")?,
         from_any: opt_bool(args, "from_any")?,
         from_empty: opt_bool(args, "from_empty")?,
+        no_slicing: opt_bool(args, "no_slicing")?,
         default_bitwidth: None,
     };
     match name {

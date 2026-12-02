@@ -41,7 +41,7 @@ found, or no instance exists; 2 a verdict is unknown or vacuous; 3 the model or 
 arguments have errors.";
 
 const CHECK_HELP: &str =
-    "elinvar check FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar check FILE [NAME] [--with FILE] [--from-any] [--tables A,B [--with-referencing]] [--json] [--explain] [--brief] [--summary] [--climb] [--induction [K]] [--no-slicing] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 
 Runs every `check` command of FILE (an Alloy 6 model, or a `.sql` schema paired
 with `--with promises.als`), or only the one named NAME (its label, or the
@@ -75,6 +75,8 @@ flags:
                        found or the budget runs out
   --induction [K]      prove `always P` for any number of steps by k-induction (default K=1);
                        falls back to bounded traces if the inductive step does not close
+  --no-slicing         solve every check whole, without first slicing away what the
+                       assertion cannot see: slower, and the reference answer
   --scope N            the scope of every top-level signature the command does not name
   --steps N            at most N states in a trace
   --budget N           at most N solver conflicts per solve (default 10000000)
@@ -184,7 +186,7 @@ flags:
 exit status: 0 all candidates finished; 2 some candidates did not finish within budget/timeout; 3 errors.";
 
 const DIFF_HELP: &str =
-    "elinvar diff OLD NEW [--with FILE] [--from-any | --from-empty] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
+    "elinvar diff OLD NEW [--with FILE] [--from-any | --from-empty] [--of FUN] [--tables A,B [--with-referencing]] [--ignore-unread] [--no-slicing] [--json] [--scope N] [--steps N] [--budget N] [--timeout DUR]
 elinvar diff BASE --migration MIG.sql [...]
 
 Compares two Alloy 6 models sharing the same signatures and fields, or two
@@ -216,6 +218,8 @@ flags:
   --with-referencing   with `--tables`, also include tables pointing into the slice
   --ignore-unread      for `.sql` schemas, compare what is read and list differing unread
                        rules under `not_compared` (exits 2 so unread changes are never silent)
+  --no-slicing         solve each side whole, without slicing or reductions: slower,
+                       and the reference answer
   --json               print the diff report as JSON
   --scope N            the scope of every top-level signature (default 3)
   --steps N            at most N states in a trace
@@ -426,6 +430,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--explain" => a.over.explain = true,
             "--brief" => a.over.brief = true,
             "--climb" => a.over.climb = true,
+            "--no-slicing" => a.over.no_slicing = true,
             "--summary" => a.over.summary = true,
             "--shrink" => a.over.shrink = true,
             "--all" => a.all = true,
@@ -572,6 +577,11 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     }
     if a.over.climb && verb != "check" {
         return Err(format!("`--climb` is only valid for `check`, not `{verb}`"));
+    }
+    if a.over.no_slicing && !matches!(verb, "check" | "diff") {
+        return Err(format!(
+            "`--no-slicing` is only valid for `check` and `diff`, not `{verb}`"
+        ));
     }
     if a.over.summary && verb != "check" {
         return Err(format!(

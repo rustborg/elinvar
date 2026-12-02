@@ -27,6 +27,10 @@ pub struct Options {
     /// The most entries the symmetry predicate compares per pair of atoms
     /// (LOGIC.md 12.5).
     pub predicate_length: usize,
+    /// Try a smaller problem with the same verdict before the whole one
+    /// (DESIGN.md section 7.9). On by default; off, every check is solved
+    /// whole, which gives the reference answer slicing is compared with.
+    pub slicing: bool,
 }
 
 /// Alloy's default limit on steps (`ScopeComputer.java`, `maxtrace`).
@@ -42,6 +46,7 @@ impl Default for Options {
             budget: Budget::conflicts(DEFAULT_CONFLICTS),
             steps: DEFAULT_STEPS,
             predicate_length: symmetry::PREDICATE_LENGTH,
+            slicing: true,
         }
     }
 }
@@ -58,6 +63,13 @@ impl Options {
     #[must_use]
     pub fn predicate_length(mut self, length: usize) -> Options {
         self.predicate_length = length;
+        self
+    }
+
+    /// The same options with slicing on or off (DESIGN.md section 7.9).
+    #[must_use]
+    pub fn slicing(mut self, on: bool) -> Options {
+        self.slicing = on;
         self
     }
 

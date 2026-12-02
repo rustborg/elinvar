@@ -1548,6 +1548,12 @@ impl<'m> Command<'m> {
         self
     }
 
+    /// Slicing on or off (DESIGN.md section 7.9); on by default.
+    pub fn slicing(mut self, on: bool) -> Command<'m> {
+        self.options.slicing = on;
+        self
+    }
+
     /// Search options: symmetry breaking and the budget.
     pub fn options(mut self, options: Options) -> Command<'m> {
         self.options = options;
@@ -2073,7 +2079,7 @@ impl<'m> Command<'m> {
             coi_seed_parts.push(ei.clone());
         }
         let coi_seed = Formula::and_all(coi_seed_parts);
-        let coi_part = crate::coi::partition_coi(bounds, facts, &coi_seed);
+        let coi_part = crate::coi::partition_coi(bounds, facts, &coi_seed, opts);
         let eff_bounds = coi_part.as_ref().map_or(bounds, |p| &p.coi_bounds);
         let eff_facts = coi_part.as_ref().map_or(facts, |p| &p.coi_facts);
 
@@ -2410,7 +2416,7 @@ impl<'m> Command<'m> {
         // W25: when COI drops unrelated tables and the dropped component has a
         // 1-state stuttering witness, both vacuity and assertion core extraction
         // run strictly on the smaller COI slice.
-        if let Some(part) = crate::coi::partition_coi(&bounds, &facts, &self.formula)
+        if let Some(part) = crate::coi::partition_coi(&bounds, &facts, &self.formula, &opts)
             && part
                 .find_dropped_stutter_witness(&bounds, &opts, &mut make_solver)?
                 .is_some()
@@ -2491,7 +2497,7 @@ impl<'m> Command<'m> {
         rules.extend(self.extra_facts.iter().cloned());
         let facts = self.facts_for(Some(&bounds));
         let opts = self.effective_options(&facts);
-        let coi_part = crate::coi::partition_coi(&bounds, &facts, &self.formula);
+        let coi_part = crate::coi::partition_coi(&bounds, &facts, &self.formula, &opts);
         let (eff_bounds, eff_rules, eff_part) = if let Some(part) = &coi_part {
             (
                 &part.coi_bounds,
@@ -2809,7 +2815,8 @@ impl<'m> Command<'m> {
             ) {
                 Ok(Some(res)) => res.verdict == crate::solve::Verdict::Holds,
                 _ => {
-                    let prem_part = crate::coi::partition_coi(&bounds, &facts, &witness);
+                    let prem_part =
+                        crate::coi::partition_coi(&bounds, &facts, &witness, &prem_opts);
                     let (p_bounds, p_facts) = prem_part
                         .as_ref()
                         .map_or((&bounds, &facts), |p| (&p.coi_bounds, &p.coi_facts));

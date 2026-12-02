@@ -52,7 +52,11 @@ pub(crate) fn partition_coi(
     full_bounds: &Bounds,
     full_facts: &Formula,
     seed: &Formula,
+    opts: &Options,
 ) -> Option<CoiPartition> {
+    if !opts.slicing {
+        return None;
+    }
     let all_rels: Vec<Relation> = full_bounds.relations().cloned().collect();
     // Skip tiny models where COI overhead is not worthwhile.
     if all_rels.len() < 4 {
@@ -723,6 +727,9 @@ where
     S: crate::sat::Solver + 'static,
     F: FnMut() -> S,
 {
+    if !opts.slicing {
+        return Ok(None);
+    }
     // W27: for single-state or `always P` (non-temporal P) checks, drop unread
     // tables, unread columns of kept tables, and stutter-admitting transition
     // arms first, verifying non-vacuity for `Holds` and full extension + Law 13
@@ -733,7 +740,7 @@ where
         return Ok(Some(relaxed_out));
     }
 
-    let Some(part) = partition_coi(full_bounds, full_facts, assertion) else {
+    let Some(part) = partition_coi(full_bounds, full_facts, assertion, opts) else {
         return Ok(None);
     };
 

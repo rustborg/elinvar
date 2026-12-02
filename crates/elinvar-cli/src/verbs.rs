@@ -48,6 +48,9 @@ pub struct Overrides {
     /// On SQL `check`, `run`, or `diff`, explicitly require tables to start
     /// empty (N33, B49).
     pub from_empty: bool,
+    /// Solve every check whole, with no slicing (`--no-slicing`, DESIGN.md
+    /// section 7.9): slower, and the reference answer slicing must match.
+    pub no_slicing: bool,
     /// Minimum default `Int` bitwidth inferred from a `.sql` schema so
     /// commands without an explicit `N Int` scope do not wrap schema literals (B53).
     pub default_bitwidth: Option<u32>,
@@ -297,6 +300,9 @@ fn solve_with_modules(
             if let Some(b) = budget_from_overrides(over, 10_000_000) {
                 cmd = cmd.budget(b);
             }
+            if over.no_slicing {
+                cmd = cmd.slicing(false);
+            }
             if let Some(k) = over.inductive
                 && check
             {
@@ -378,11 +384,20 @@ fn climb_check(
                     return best;
                 }
                 budget = budget.with_time(std::time::Duration::ZERO);
-                return model.command(spec).scope(s).budget(budget).report();
+                return model
+                    .command(spec)
+                    .scope(s)
+                    .budget(budget)
+                    .slicing(!over.no_slicing)
+                    .report();
             };
             budget = budget.with_time(rem);
         }
-        let mut cmd = model.command(spec).scope(s).budget(budget);
+        let mut cmd = model
+            .command(spec)
+            .scope(s)
+            .budget(budget)
+            .slicing(!over.no_slicing);
         if let Some(n) = over.steps {
             cmd = cmd.steps(n);
         }
@@ -4832,7 +4847,7 @@ pub fn diff_with_options_and_extra(
         )
     };
     let scope = over.scope.unwrap_or(3);
-    let mut opts = Options::default();
+    let mut opts = Options::default().slicing(!over.no_slicing);
     let has_changing = old_model
         .model
         .relations()
@@ -5101,7 +5116,7 @@ pub fn diff_of_with_extra(
         (om, oe, nm, ne)
     };
     let scope = over.scope.unwrap_or(3);
-    let mut opts = Options::default();
+    let mut opts = Options::default().slicing(!over.no_slicing);
     if let Some(n) = over.steps {
         opts = opts.steps(n);
     } else if sql_mode
