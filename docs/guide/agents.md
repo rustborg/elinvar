@@ -2,8 +2,8 @@
 
 Elinvar is designed so coding agents (Claude Code, Codex, Cursor, Windsurf, or custom
 agent loops) can verify a design before writing code. Agents can use Elinvar either
-through the **CLI** or through **MCP**; both expose the same capabilities and return the
-same JSON.
+through the **CLI** or through **MCP**. Both return the same JSON; MCP offers every verb but
+`fuzz`, which runs a database command, and `ci`, which reads files from disk.
 
 ## Option A: Connect via MCP (`elinvar serve --mcp`)
 
@@ -34,15 +34,25 @@ When an MCP client connects to `elinvar serve --mcp`, it automatically receives:
   conditions.
 - **Embedded MCP resources** (`resources/list` and `resources/read`):
   - `skill://elinvar/SKILL.md`: the full agent guide and supported Alloy 6 subset.
-  - `elinvar://schema/<verb>-v1.json`: versioned JSON Schemas for `result`, `diff`, `import`, `render`, `eval`, `tests`, and `accepts`.
-- **Seven stateless tools** (`tools/list` and `tools/call`):
+  - `elinvar://schema/<name>-v1.json`: the twelve versioned JSON Schemas of
+    `elinvar explain schema`: `result`, `diff`, `import`, `render`, `eval`, `tests`,
+    `accepts`, `fuzz`, `discover`, `ci`, `audit`, and `usage`.
+- **Eleven stateless tools** (`tools/list` and `tools/call`):
   - `check`: check assertions (supports `explain: true` for minimal unsat cores).
   - `run`: find an example instance of a predicate.
-  - `diff`: compare `old_model` and `new_model`.
+  - `diff`: compare `old_model` and `new_model`, or a function between them (`of`).
   - `import_sql`: turn SQL DDL into a starter Alloy 6 model.
-  - `render`: render a result's instance or trace as `dot` or `mermaid`.
+  - `render`: render a result's instance or trace as `dot`, `mermaid`, or `sql`.
   - `eval`: evaluate an expression on a result at any state without re-solving.
-  - `explain`: explain an error code, `schema` / `schema:<verb>`, or `skill`.
+  - `tests`: generate step reachability and refusal tests.
+  - `accepts`: check whether a trace or SQL DML script is allowed.
+  - `discover`: find and prove invariants of a SQL schema.
+  - `audit`: check a SQL dump's rows against a schema without the solver.
+  - `explain`: explain an error code, `schema` / `schema:<name>`, or `skill`.
+
+  `check`, `run`, `eval`, and `accepts` take SQL DDL as `model` with `is_sql: true`, and
+  the command line's `--with` sidecars as `promises` (Alloy) and `views` (SQL). An
+  argument a tool does not list is refused with the list of those it takes.
 
 ## Option B: Use the CLI directly (shell-capable agents)
 

@@ -894,13 +894,35 @@ shrunk to.
 
 ### 9.7 MCP
 
-`elinvar serve --mcp` offers the verbs of [section 9.3](#93-the-command-line) as tools over stdio:
-`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `tests`, `accepts`, `explain`. On `initialize`, it returns
-concise `instructions` and advertises `resources` (`skill://elinvar/SKILL.md` and
-`elinvar://schema/result-v1.json`) served via `resources/list` and `resources/read` from the
-embedded copies in the binary. Each tool takes model text or result JSON and options and returns
-the result JSON. It is an adapter: it holds no state, and it can do nothing the command line
-cannot. If another agent protocol replaces MCP, the adapter is replaced and nothing else changes.
+`elinvar serve --mcp` offers the verbs of [section 9.3](#93-the-command-line) as tools over stdio,
+one JSON-RPC 2.0 message per line, under MCP 2025-06-18: `check`, `run`,
+`diff`, `import_sql`, `render`, `eval`, `tests`, `accepts`, `discover`,
+`audit`, and `explain`. On `initialize`, it returns concise `instructions`
+and advertises `resources`: `skill://elinvar/SKILL.md` and every schema of
+`elinvar explain schema`, served from the copies embedded in the binary.
+Each tool takes model text or result JSON and options and returns the
+result JSON, with `isError` when the result is the verb's errors.
+
+Where the command line names a file, a tool takes its text. A `.sql` file
+is `is_sql` with the DDL as `model`, and `--with` sidecars are `promises`
+(Alloy) and `views` (SQL), on `check`, `run`, `eval`, and `accepts` as on
+the command line.
+
+It is an adapter: it holds no state, and it can do nothing the command line
+cannot. Two verbs are left out because a tool call would make them do what
+an agent's text should not: `fuzz` runs a database command (`--against`),
+and `ci` reads a manifest and the files it names from disk. An agent with a
+shell runs both from the command line.
+
+Nothing sent is dropped without an answer (AGENTS.md law 20). An argument a
+tool's `inputSchema` does not list is a tool error that names the arguments
+it takes, as a wrongly typed one is, so the agent can correct the call. A
+message that is not a request object, a JSON array (MCP 2025-06-18 has no
+batches) included, is answered with -32600 and `id` null; a request with no
+string `method` or no `"jsonrpc": "2.0"` with -32600; `params` that are not
+an object, an unknown tool, or a missing resource `uri` with -32602. A
+message with no `id` is a notification and gets no reply. If another agent
+protocol replaces MCP, the adapter is replaced and nothing else changes.
 
 A guide for agents, `skills/elinvar/SKILL.md`, ships in the release archive:
 when to reach for Elinvar, how to turn a design into rules and a promise,

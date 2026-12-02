@@ -936,12 +936,120 @@ fn mcp_all_tools_ping_unknown_method_and_replay() {
         "arity.mismatch"
     );
 
+    // MCP 2025-06-18, server/tools, "Error Handling": an unknown tool is a
+    // protocol error, -32602.
     let unknown_tool = elinvar_cli::mcp::handle(&serde_json::json!({
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": { "name": "nope", "arguments": {} }
     }))
     .unwrap();
-    assert_eq!(unknown_tool["result"]["isError"], true);
+    assert_eq!(unknown_tool["error"]["code"], -32602, "{unknown_tool}");
+
+    // AGENTS.md law 20: an argument the tool's inputSchema does not list is
+    // refused as a tool error the agent can correct, naming what it takes.
+    let unknown_arg = elinvar_cli::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": { "name": "check", "arguments": { "model": model, "scopee": 3 } }
+    }))
+    .unwrap();
+    assert_eq!(unknown_arg["result"]["isError"], true, "{unknown_arg}");
+    let text = unknown_arg["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("`scopee`") && text.contains("scope"),
+        "{text}"
+    );
+
+    // JSON-RPC 2.0 section 5 and MCP 2025-06-18: malformed requests and
+    // batches are answered with -32600, never dropped.
+    for (msg, code) in [
+        (
+            serde_json::json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]),
+            -32600,
+        ),
+        (serde_json::json!([]), -32600),
+        (serde_json::json!("ping"), -32600),
+        (serde_json::json!({ "jsonrpc": "2.0", "id": 11 }), -32600),
+        (serde_json::json!({ "id": 12, "method": "ping" }), -32600),
+        (
+            serde_json::json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": 7 }),
+            -32602,
+        ),
+        (
+            serde_json::json!({ "jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {} }),
+            -32602,
+        ),
+    ] {
+        let reply = elinvar_cli::mcp::handle(&msg).unwrap();
+        assert_eq!(reply["error"]["code"], code, "{msg}: {reply}");
+    }
+    // A notification, with no id, still gets no reply.
+    assert!(
+        elinvar_cli::mcp::handle(
+            &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .is_none()
+    );
+
+    // SQL on check, eval, and accepts, as the command line takes a `.sql`
+    // file and `--with` sidecars.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n > 0));";
+    let call = |id: u64, name: &str, args: serde_json::Value| -> Value {
+        elinvar_cli::mcp::handle(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+        .unwrap()
+    };
+    let r = call(
+        20,
+        "check",
+        serde_json::json!({
+            "model": ddl, "is_sql": true,
+            "promises": "assert Pos { always all r: t | int[r.n] > 0 }\ncheck Pos for 3 but 3 steps"
+        }),
+    );
+    assert_eq!(r["result"]["structuredContent"]["verdict"], "holds", "{r}");
+    let r = call(
+        21,
+        "check",
+        serde_json::json!({
+            "model": ddl, "is_sql": true,
+            "promises": "assert Small { always all r: t | int[r.n] < 3 }\ncheck Small for 3 but 3 steps"
+        }),
+    );
+    assert_eq!(
+        r["result"]["structuredContent"]["verdict"], "counterexample",
+        "{r}"
+    );
+    let result = r["result"]["structuredContent"].clone();
+    let r = call(
+        22,
+        "eval",
+        serde_json::json!({
+            "model": ddl, "is_sql": true, "result": result, "expression": "some t", "state": 1
+        }),
+    );
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(
+        23,
+        "accepts",
+        serde_json::json!({
+            "model": ddl, "is_sql": true, "trace": "INSERT INTO t (id, n) VALUES (1, 0);"
+        }),
+    );
+    assert_eq!(r["result"]["structuredContent"]["allowed"], false, "{r}");
+    assert_eq!(
+        r["result"]["structuredContent"]["failed_rules"][0], "fact t_checks",
+        "{r}"
+    );
+    let r = call(
+        24,
+        "check",
+        serde_json::json!({ "model": model, "views": "CREATE VIEW v AS SELECT 1;" }),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
 
     // 4. `verbs::replay` verifies a matching counterexample and rejects non-witnesses.
     assert_eq!(

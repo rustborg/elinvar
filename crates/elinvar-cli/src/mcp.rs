@@ -77,8 +77,31 @@ fn model_props() -> Value {
         "shrink": { "type": "boolean", "description": "on run, shrink the found instance to the fewest atoms and tuples" },
         "all": { "type": "boolean", "description": "on run, enumerate all non-isomorphic instances up to scope" },
         "limit": { "type": "integer", "minimum": 1, "description": "maximum instances to return with `all`" },
-        "sql": { "type": "boolean", "description": "on run with `all`, also render each instance as SQL inserts" }
+        "sql": { "type": "boolean", "description": "on run with `all`, also render each instance as SQL inserts" },
+        "is_sql": { "type": "boolean", "description": "treat `model` as SQL DDL, as the command line treats a `.sql` file" },
+        "promises": { "type": "string", "description": "Alloy promises and predicates appended to the model, as `--with FILE.als`" },
+        "views": { "type": "string", "description": "with `is_sql`, SQL views and queries appended to the schema, as `--with FILE.sql`" },
+        "tables": { "type": "array", "items": { "type": "string" }, "description": "with `is_sql`, only these tables and their FK targets" },
+        "with_referencing": { "type": "boolean", "description": "with `tables`, also include tables pointing into the slice" },
+        "from_any": { "type": "boolean", "description": "with `is_sql`, start traces from any allowed state, not from empty tables" }
     })
+}
+
+/// The SQL options `accepts` and `eval` share with the command line.
+fn sql_props(mut props: Value) -> Value {
+    let extra = json!({
+        "is_sql": { "type": "boolean", "description": "treat `model` as SQL DDL, as the command line treats a `.sql` file" },
+        "promises": { "type": "string", "description": "Alloy promises appended to the model, as `--with FILE.als`" },
+        "views": { "type": "string", "description": "with `is_sql`, SQL views and queries appended to the schema, as `--with FILE.sql`" },
+        "tables": { "type": "array", "items": { "type": "string" }, "description": "with `is_sql`, only these tables and their FK targets" },
+        "with_referencing": { "type": "boolean", "description": "with `tables`, also include tables pointing into the slice" }
+    });
+    if let (Some(p), Some(e)) = (props.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            p.insert(k.clone(), v.clone());
+        }
+    }
+    props
 }
 
 fn tools() -> Value {
@@ -152,12 +175,12 @@ fn tools() -> Value {
             "description": "Evaluate an expression or formula on the instance or trace of a result from check or run, at a state, without solving again.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
+                "properties": sql_props(json!({
                     "model": { "type": "string", "description": "the model text the result came from" },
                     "result": { "type": "object", "description": "one result object from check or run" },
                     "expression": { "type": "string", "description": "an expression or formula in the model" },
                     "state": { "type": "integer", "minimum": 0, "description": "the state, from 0" }
-                },
+                })),
                 "required": ["model", "result", "expression"]
             }
         },
@@ -186,10 +209,10 @@ fn tools() -> Value {
             "description": "Check whether a trace JSON or SQL DML script is allowed by a model and whether every check holds along it.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "model": { "type": "string", "description": "the Alloy model text" },
+                "properties": sql_props(json!({
+                    "model": { "type": "string", "description": "the Alloy model text, or SQL DDL with `is_sql`" },
                     "trace": { "type": "string", "description": "a trace/result JSON string or SQL DML script" }
-                },
+                })),
                 "required": ["model", "trace"]
             }
         },
@@ -227,7 +250,7 @@ fn tools() -> Value {
         },
         {
             "name": "explain",
-            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
+            "description": "Explain an error code, print a verb's JSON Schema (schema:result, schema:diff, schema:import, schema:render, schema:eval, schema:tests, schema:accepts, schema:fuzz, schema:discover, schema:ci, schema:audit, schema:usage, or `schema` to list them), print the embedded agent guide (skill), or list every code.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "code": { "type": "string" } }
@@ -316,13 +339,54 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         no_slicing: opt_bool(args, "no_slicing")?,
         default_bitwidth: None,
     };
+    // `is_sql`, `promises`, and `views` stand for a `.sql` file and its
+    // `--with` sidecars on the command line.
+    let is_sql = opt_bool(args, "is_sql")?;
+    let promises = opt_str(args, "promises")?;
+    let views = opt_str(args, "views")?;
+    if views.is_some() && !is_sql {
+        return Err("`views` is SQL, and needs `is_sql`".to_string());
+    }
+    let fname = if is_sql { "schema.sql" } else { "model.als" };
+    let text = || -> Result<String, String> {
+        let m = model()?;
+        Ok(match (is_sql, views, promises) {
+            (true, Some(v), _) => format!("{m}\n{v}\n"),
+            (true, None, _) => m.to_string(),
+            (false, _, Some(p)) => format!("{m}\n{p}\n"),
+            (false, _, None) => m.to_string(),
+        })
+    };
+    let tables = opt_str_list(args, "tables")?;
+    let with_referencing = opt_bool(args, "with_referencing")?;
+    let sql_promises = if is_sql { promises } else { None };
     match name {
         "check" | "run" => {
             let verb = if name == "check" { "check" } else { "run" };
+            let mut over = over;
+            let text = if is_sql {
+                match verbs::compose_sql_model_with_bitwidth(
+                    verb,
+                    fname,
+                    &text()?,
+                    promises,
+                    &tables,
+                    with_referencing,
+                    !over.from_any,
+                ) {
+                    Ok((m, bw)) => {
+                        over.default_bitwidth = Some(bw);
+                        m
+                    }
+                    Err(out) => return Ok(out),
+                }
+            } else {
+                text()?
+            };
             if verb == "run" && opt_bool(args, "all")? {
                 Ok(verbs::run_all(
-                    "model.als",
-                    model()?,
+                    fname,
+                    &text,
                     opt_str(args, "command")?,
                     over,
                     opt_bool(args, "sql")?,
@@ -332,25 +396,19 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             } else {
                 Ok(verbs::solve_inline(
                     verb,
-                    "model.als",
-                    model()?,
+                    fname,
+                    &text,
                     opt_str(args, "command")?,
                     over,
                 ))
             }
         }
         "tests" => {
-            let fname = if opt_bool(args, "is_sql")? {
-                "schema.sql"
-            } else {
-                "model.als"
-            };
-            let tables = opt_str_list(args, "tables")?;
             let allow_dead = opt_str_list(args, "allow_dead")?;
             let opts = verbs::TestsOptions {
                 as_sql: opt_bool(args, "sql")?,
                 tables,
-                with_referencing: opt_bool(args, "with_referencing")?,
+                with_referencing,
                 sample_values: std::collections::BTreeMap::new(),
                 allow_dead,
                 extra_als: None,
@@ -368,15 +426,23 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let trace = args["trace"]
                 .as_str()
                 .ok_or("`trace` must be a JSON string or SQL DML script")?;
-            Ok(verbs::accepts_inline("model.als", model()?, trace))
+            Ok(verbs::accepts_with_options(
+                fname,
+                &text()?,
+                trace,
+                false,
+                sql_promises,
+                &tables,
+                with_referencing,
+            ))
         }
         "discover" => {
             let sql = args["sql"]
                 .as_str()
                 .ok_or("`sql` must be the SQL DDL text")?;
             let opts = crate::discover::DiscoverOptions {
-                tables: opt_str_list(args, "tables")?,
-                with_referencing: opt_bool(args, "with_referencing")?,
+                tables,
+                with_referencing,
                 extra_als: None,
                 scope: over.scope.unwrap_or(3),
                 budget: over.budget,
@@ -393,9 +459,9 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 .as_str()
                 .ok_or("`data` must be SQL dump text containing INSERT statements")?;
             let opts = crate::audit::AuditOptions {
-                tables: opt_str_list(args, "tables")?,
-                with_referencing: opt_bool(args, "with_referencing")?,
-                extra_als: opt_str(args, "promises")?.map(str::to_string),
+                tables,
+                with_referencing,
+                extra_als: promises.map(str::to_string),
             };
             Ok(crate::audit::audit(
                 "schema.sql",
@@ -422,8 +488,6 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             } else {
                 ("old.als", "new.als")
             };
-            let tables = opt_str_list(args, "tables")?;
-            let with_referencing = opt_bool(args, "with_referencing")?;
             Ok(verbs::diff_with_options(
                 old_name,
                 old,
@@ -441,20 +505,7 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
             let strict = opt_bool(args, "strict")?;
             let temporal = opt_bool(args, "temporal")?;
             let from_empty = opt_bool(args, "from_empty")?;
-            let with_referencing = opt_bool(args, "with_referencing")?;
             let only_ruled = opt_bool(args, "only_ruled")?;
-            let tables = match args.get("tables") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .ok_or("`tables` must be an array of table names")
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                Some(_) => return Err("`tables` must be an array of table names".to_string()),
-            };
             let opts = elinvar_als::SqlImportOptions::new()
                 .temporal(temporal)
                 .from_empty(from_empty)
@@ -486,12 +537,16 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
                 .as_str()
                 .ok_or("`expression` must be text")?;
             let state = opt_usize(args, "state")?.unwrap_or(0);
-            Ok(verbs::eval_inline(
-                "model.als",
-                model()?,
+            Ok(verbs::eval_with_options(
+                fname,
+                &text()?,
                 &args["result"],
                 expr,
                 state,
+                sql_promises,
+                &tables,
+                with_referencing,
+                false,
             ))
         }
         "explain" => Ok(verbs::explain(opt_str(args, "code")?)),
@@ -508,10 +563,73 @@ fn respond(id: &Value, result: Result<Value, (i64, String)>) -> Value {
     }
 }
 
+/// The arguments a tool's `inputSchema` does not list, which are refused
+/// rather than ignored (AGENTS.md law 20).
+fn unknown_arguments(tool: &Value, args: &Value) -> Result<(), String> {
+    let Some(args) = args.as_object() else {
+        return Err("`arguments` must be an object".to_string());
+    };
+    let props = &tool["inputSchema"]["properties"];
+    let unknown: Vec<&str> = args
+        .keys()
+        .filter(|k| props.get(k.as_str()).is_none())
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut known: Vec<&str> = props
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    known.sort_unstable();
+    Err(format!(
+        "unknown argument(s) {} for `{}`; it takes: {}",
+        unknown
+            .iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        tool["name"].as_str().unwrap_or(""),
+        known.join(", ")
+    ))
+}
+
 /// Answers one message; `None` for a notification.
 pub fn handle(msg: &Value) -> Option<Value> {
-    let id = msg.get("id")?.clone();
-    let method = msg["method"].as_str().unwrap_or("");
+    // JSON-RPC 2.0 section 5: an invalid request is answered with id null.
+    // MCP 2025-06-18 has no batches, so one is refused rather than ignored.
+    let Some(obj) = msg.as_object() else {
+        let why = if msg.is_array() {
+            "a batch (a JSON array) is not part of MCP 2025-06-18; send one request per line"
+        } else {
+            "a request must be a JSON object"
+        };
+        return Some(respond(&Value::Null, Err((-32600, why.to_string()))));
+    };
+    let id = obj.get("id")?.clone();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(respond(
+            &id,
+            Err((-32600, "a request needs a string `method`".to_string())),
+        ));
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(respond(
+            &id,
+            Err((-32600, "a request needs `\"jsonrpc\": \"2.0\"`".to_string())),
+        ));
+    }
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => {
+            return Some(respond(
+                &id,
+                Err((-32602, "`params` must be an object".to_string())),
+            ));
+        }
+    };
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL,
@@ -521,14 +639,27 @@ pub fn handle(msg: &Value) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "resources/list" => Ok(json!({ "resources": resources() })),
-        "resources/read" => {
-            let uri = msg["params"]["uri"].as_str().unwrap_or("");
-            read_resource(uri)
-        }
+        "resources/read" => match params["uri"].as_str() {
+            Some(uri) => read_resource(uri),
+            None => Err((-32602, "`uri` must be a string".to_string())),
+        },
         "tools/list" => Ok(json!({ "tools": tools() })),
         "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
-            match call(name, &msg["params"]["arguments"]) {
+            let name = params["name"].as_str().unwrap_or("");
+            let tools = tools();
+            let tool = tools
+                .as_array()
+                .and_then(|t| t.iter().find(|t| t["name"] == name));
+            let args = match &params["arguments"] {
+                Value::Null => json!({}),
+                a => a.clone(),
+            };
+            let called = match tool {
+                // MCP 2025-06-18, tools: an unknown tool is a protocol error.
+                None => return Some(respond(&id, Err((-32602, format!("no tool `{name}`"))))),
+                Some(tool) => unknown_arguments(tool, &args).and_then(|()| call(name, &args)),
+            };
+            match called {
                 Ok(out) => Ok(json!({
                     "content": [{ "type": "text", "text": out.json.to_string() }],
                     "structuredContent": if out.json.is_object() { out.json.clone() } else { json!({ "results": out.json }) },

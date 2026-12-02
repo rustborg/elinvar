@@ -1401,11 +1401,6 @@ pub fn accepts(file: &str, text: &str, trace_text: &str) -> Output {
     accepts_with_modules(file, text, trace_text, true, None, &[], false)
 }
 
-/// `accepts` on inline model text (stdin or MCP), without reading local modules.
-pub fn accepts_inline(file: &str, text: &str, trace_text: &str) -> Output {
-    accepts_with_modules(file, text, trace_text, false, None, &[], false)
-}
-
 /// `accepts` with optional sidecar Alloy promises (`--with`) and SQL `--tables`
 /// slicing (N23).
 pub fn accepts_with_options(
@@ -4253,28 +4248,6 @@ pub fn eval(file: &str, text: &str, result: &Value, expression: &str, state: usi
         &[],
         false,
         true,
-    )
-}
-
-/// `eval` on inline model text (stdin or MCP), without reading local `.als`
-/// modules from disk.
-pub fn eval_inline(
-    file: &str,
-    text: &str,
-    result: &Value,
-    expression: &str,
-    state: usize,
-) -> Output {
-    eval_with_options(
-        file,
-        text,
-        result,
-        expression,
-        state,
-        None,
-        &[],
-        false,
-        false,
     )
 }
 
