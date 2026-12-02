@@ -137,8 +137,11 @@ fn alloy_models_unmodified() {
 fn errors_have_codes_and_places_in_the_text() {
     let cases = [
         ("sig A { f: set A }\nfact { no B }", "als.unknown_name", 2),
+        // LOGIC.md 15.1: `disj[...]` needs two arguments, and a macro may
+        // not call itself.
+        ("sig A {}\nfact { disj[A] }", "als.arguments", 2),
         (
-            "sig A {}\nfact { (sum disj x, y: A | 1) = 2 }",
+            "sig A {}\nlet loop[x] { loop[x] }\nfact { loop[A] }",
             "als.unsupported",
             2,
         ),

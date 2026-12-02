@@ -917,16 +917,22 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | a field `f: m e` or `f: e` with arrows | a relation of the signature and the columns of `e`, each the top-level signature its column ranges over; and the fact, for each `this` of the signature, that `this.f` is inside `e`, with `m` (`one` by default for a set, `lone`, `some`, or `set`) and the multiplicities of `e`'s arrows. `e` may name the signature's own fields, read as `this.g`, as in `addr: names -> some Target` |
 | fields of one name in several signatures | each its own relation; `x.f` picks the one whose signature is the type of `x`'s last column, and a use whose type cannot tell is `als.unsupported` |
 | `var` field | a changing relation |
+| a defined field, `g = e` | a relation of the signature and the columns of `e`, with the fact, for each `this`, that `this.g = e` (`isIn` in `TranslateAlloyToKodkod.java` at `59ba203`). As in any field, a field name in `e` is read on `this`, so `f.@f` is `this.f.f`, and `f.f` joins `this.f` with `this.f` (Alloy's name resolution 1, `CompModule.java` at `59ba203`). It cannot be `var` or `disj`, as in Alloy |
 | `sig A { ... } { F }` | the fact `all this: A | F`, with each field `f` of `A` or of a signature it extends or is in read as `this.f` |
-| `fact`, `fact name` | a fact |
+| `fact`, `fact name`, `fact "name"` | a fact; a string literal is read only here and as the name of an assertion |
+| `private` before `open`, `pred`, `fun`, `let`, `sig`, or a field | nothing: in Alloy it hides the declaration from a module that opens this one (`Vis` in `Alloy.cup` at `59ba203`), and a model's own declarations are all visible to it |
+| a number written `12`, `0x0F`, `0x_0F`, or `0b1_01` | its value, as `Alloy.lex` at `59ba203` reads it: hex digits come in pairs, `_` is passed over after `0x` and `0b`, and digits followed by a letter or `_` (`1_000`), or a value above `2^31 - 1`, is `als.syntax` |
 | `pred`, `fun`, with parameters | inlined at each use: `p[a, b]`, `a.p[b]`, and `p` with no parameters |
-| `assert name { F }` | an assertion for `check` |
+| a macro, `let m[a, b] { F }`, `let m[a, b] = e`, `let m { F }`, or `let m = e`, at the top of a file | each call, `m[x, y]`, `x.m[y]`, `x.m` with one parameter, or `m` with none, replaced by the body with each parameter bound to its argument, the arguments read where the call is: a variable of the body never captures one of an argument's, and a variable bound around a call hides a macro of its name. Its parameters have no type, so an argument may be a formula. A call with the wrong number of arguments is `als.arguments`, and a macro that calls itself is `als.unsupported` |
+| `assert name { F }`, `assert "name" { F }` | an assertion for `check` |
 | `run`, `check`, with a name, a predicate or assertion, or a block | a command |
 | `for N`, `for N but k A, exactly j B`, `for k A, j B` | scopes of top-level sets; a set the command does not name gets `N`, or 3 when there is no `N`, as in Alloy |
 | `n steps`, `m..n steps` | at most `n` states |
 | `expect 0`, `expect 1` | the expected answer, kept for the corpus: 1 is a counterexample or an instance |
 | operators | those of sections 3, 4, and 13, written as in Alloy, with `!` for `not`, `&&` and `\|\|`, `=>` and `<=>`, `!=`, `not in` and `!in`, `a[b]` for `b.a`, and `F => G else H` for formulas and expressions |
 | `let x = e \| F`, `let x = e { F }` | `F` with `x` replaced by `e` |
+| `F ; G` | `F and after G` (`Alloy.cup` at `59ba203`): looser than every other operator, `F ; G ; H` being `F ; (G ; H)`, and looser even than a quantifier's or `let`'s `\|` body, which stops at it: `all x: e \| F ; G` is `(all x: e \| F) ; G`, and `G` cannot name `x`. In a block, `{ F ; G H }` is `(F ; G) and H`. The grammar leaves both to its conflict resolution; Alloy 6.2.0's answers to `corpus/language/sequence.als` settle them |
+| `disj[e1, e2, ...]` | `no (e1 & e2) and no ((e1 + e2) & e3)` and so on, which says no two share a tuple, built as `visit(ExprList)` in `TranslateAlloyToKodkod.java` at `59ba203` builds it; fewer than two arguments is `als.arguments`. `disjoint` is a name like any other, as in Alloy 6.2.0, though `Alloy.lex` lists it as a keyword |
 | an arrow with multiplicities, `A m->n B`, in a field, a declaration, or on the right of `in` | the product, and what it says of the relation `r` it types: each tuple of `A` picks out `n` tuples of `B` in `r`, each tuple of `B` `m` of `A`, and an arrow inside `A` or `B` says the same of the part of `r` each tuple of the other side picks out, as in `(Room -> lone Key) -> Time` |
 | `disj f, g: e` among a signature's fields | for each atom of the signature, `f` and `g` hold no tuple in common |
 | `all disj x, y: e \| F` | `x` and `y` differ |
@@ -952,7 +958,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Strings (`String` and string literals), `sum disj`, the unbounded `1..` steps and a growing scope on a
+Strings (`String`, and string literals other than the name of a fact or assertion), the unbounded `1..` steps and a growing scope on a
 signature (`for 1..3 A`, `for 1..9:2 A`, which Alloy grows from solve to
 solve, carrying each instance into the next: `execute_greedyCommand` in
 `TranslateAlloyToKodkod.java` at `59ba203`), each an error of that command
@@ -962,8 +968,8 @@ not found (model text given without a file, as over MCP, has none), an ordering 
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature, an overloaded field or an ordering's function whose meaning the type
 does not settle, scopes on signatures
-declared `in` another, `;` between formulas, and functions and predicates
-that call themselves. Each is
+declared `in` another (which Alloy refuses too: `ScopeComputer.java` at `59ba203`), and functions, predicates,
+and macros that call themselves. Each is
 `als.unsupported`, with the construct and the line.
 
 ### 15.3 Errors
@@ -1023,7 +1029,7 @@ Every integer expression denotes a wrapped number.
 | `a / 0`, `a % 0` | `a / 0` is -1 when `a` is positive, 1 when it is negative, and 0 when it is 0; `a % 0` is `a`. This is what Kodkod's division circuit gives (`TwosComplementInt.nonRestoringDivision` at `6e80244`), worked out bit by bit at bitwidths 3, 4, and 5 for every pair, which also agree with the row above when `b` is not 0 |
 | `-a` | `0 - a`, wrapped |
 | `F => a else b` | `a` where `F` is true, `b` where it is false |
-| `sum x1: e1, ..., xm: em \| n` | the sum of `n` over the bindings of the declarations, each of one atom (section 5), wrapped; 0 when there are none |
+| `sum x1: e1, ..., xm: em \| n`, and `sum disj x, y: e \| n`, which adds `n` only where the variables differ (`ExprQt.desugar` at `59ba203`) | the sum of `n` over the bindings of the declarations, each of one atom (section 5), wrapped; 0 when there are none |
 
 A sum is wrapped once, at the end, which is the same as wrapping each
 addition. `sum e` of an expression whose arity is not 1 is ill-formed

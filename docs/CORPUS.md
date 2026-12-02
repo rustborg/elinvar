@@ -2,8 +2,8 @@
 
 Status: phases 1 to 5 built, 2026-11-29; counts updated 2026-12-02. Every
 file of Alloy's example corpus is read and all 224 commands Alloy answers
-agree with Alloy 6.2.0, the planted holes among them
-([section 4](#4-expected-answers)); twelve models are also translated in Rust
+agree with Alloy 6.2.0, the planted holes among them, and so do the 30
+commands of the language cases ([section 4](#4-expected-answers)); twelve models are also translated in Rust
 ([section 6](#6-the-first-ten)), two of them temporal; seven planted holes
 are found, the README's sharing example among them.
 
@@ -22,6 +22,7 @@ Contents: 1 Sources · 2 Inventory · 3 Layout · 4 Expected answers ·
 |---|---|---|
 | Alloy | `59ba203` (6.2.0) | `org.alloytools.alloy.extra/extra/models/`: 83 `.als` files |
 | Elinvar | | planted holes ([section 5](#5-planted-holes)) |
+| Elinvar | | language cases: one model per construct of the model text, its commands chosen so that a wrong reading changes an answer ([LOGIC.md section 15](LOGIC.md#15-model-text)) |
 
 `cargo x fetch` checks Alloy out under `target/upstream/alloy/`. The
 repository has 97 `.als` files in all at that commit. The other 14 are the
@@ -114,6 +115,9 @@ corpus/holes/sharing.als               the README's example, a trace
 corpus/holes/frame-*.als               frames over part of a field, one row,
                                        or a changing set, which slicing once
                                        took for whole frames (2026-12-02)
+corpus/language/*.als                  language cases: `;`, macros, defined
+                                       fields, `disj[...]`, number literals,
+                                       `private` and string names, `sum disj`
 crates/elinvar/tests/corpus.rs         Alloy's models in Rust, each citing its
                                        .als file at the pinned commit, with its
                                        expected answers and where they come from
@@ -146,23 +150,28 @@ either way, and is decided when phase 5 specifies the subset
 ## 4. Expected answers
 
 `cargo x oracle` runs Alloy 6.2.0 (its release jar, checked against a
-pinned SHA-256) on every model of `extra/models/` and every planted hole,
+pinned SHA-256) on every model of `extra/models/`, every planted hole, and
+every language case,
 one command at a time, and writes each command's answer to
 `corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
 none. It first ran on 2026-11-28, with a JDK unpacked under
-`target/oracle/`. Its last run, on 2026-12-02, has 228 rows: 224 commands
-answered, and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
+`target/oracle/`. Its last run, on 2026-12-02, has 258 rows: 254 commands
+answered, 30 of them the language cases', and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
 which Alloy does not compile, the file `ins`, which has no commands, and the
 two commands of `temporal/trash` that ask for unbounded steps, `for 1..
 steps`, which REQUIREMENTS.md section 6 leaves out). A command that leaves
 no answer is an `ERROR` row of its own, and the oracle goes on to the next;
 until 2026-12-02 it stopped there instead, and five bounded commands of
 `temporal/trash` that follow the first unbounded one went uncompared.
+When Alloy gives no answer, the oracle prints the first line of its
+message. `cargo x oracle --only FILE` runs one model, named as
+`corpus/expected.txt` names it, and keeps every other row, which is how a
+new language case gets its answers without a full run.
 
 `cargo x corpus` compares every command of every model with those answers
 (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them with
 Alloy's 16 integer atoms in every universe, a model's own modules read
-beside it, and a budget of 2,000,000 conflicts per command: all 224 agree,
+beside it, and a budget of 2,000,000 conflicts per command: all 254 agree,
 none disagrees, and none runs out of budget. A command of a model Elinvar
 reads with no row in `corpus/expected.txt` fails the comparison, so the
 answers cannot fall behind the corpus.

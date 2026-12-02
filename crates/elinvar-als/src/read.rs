@@ -1697,6 +1697,10 @@ impl<'t> Reader<'t> {
                         let tf = te.join(&rel);
                         let facts = if d.mult == Some("seq") {
                             vec![self.is_seq_formula(&tf, &ty)]
+                        } else if d.mult == Some("=") {
+                            // `isIn` in TranslateAlloyToKodkod.java at 59ba203:
+                            // a defined field equals its expression.
+                            vec![tf.equals(&ty)]
                         } else {
                             let mut fs = vec![tf.is_in(&ty)];
                             if ty.arity() == Some(1) {
@@ -4177,11 +4181,14 @@ impl<'t> Reader<'t> {
                 self.ints();
                 let mut inner = env.clone();
                 let (ds, distinct) = self.decls(decls, &mut inner)?;
-                if !distinct.is_empty() {
-                    self.err("als.unsupported", "`sum disj`".to_string(), n.pos);
-                    return None;
-                }
                 let v = self.int(body, &inner)?;
+                // `ExprQt.desugar` at 59ba203: `sum disj x, y: e | n` adds
+                // `n` where the variables differ, and 0 where they do not.
+                let v = if distinct.is_empty() {
+                    v
+                } else {
+                    IntExpr::if_then_else(&Formula::and_all(distinct), &v, &IntExpr::constant(0))
+                };
                 Val::I(IntExpr::sum_over(ds, &v))
             }
             Term::Quant(q, decls, body) => {

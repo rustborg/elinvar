@@ -15,6 +15,8 @@ pub struct Pos {
 pub enum Tok {
     Name(String),
     Number(u64),
+    /// A string literal, read only as the name of a fact or an assertion.
+    Str(String),
     Sym(&'static str),
     End,
 }
@@ -85,6 +87,107 @@ impl<'a> Lexer<'a> {
         self.text[self.at..].starts_with(s.as_bytes())
     }
 
+    /// A number, as Alloy.lex at 59ba203 reads one: decimal digits, `0x`
+    /// and hex digits in pairs, or `0b` and binary digits, `_` passed over
+    /// in the last two, and the value at most `2^31 - 1` (`Integer.parseInt`).
+    /// Digits followed by a letter, `_`, `$`, or `"` are an error: JFlex
+    /// takes the longest match, and its rule "Name cannot start with a
+    /// number" comes before the decimal one, so `1_000` is that error.
+    fn number(&mut self, file: &str) -> Result<Tok, Error> {
+        let pos = self.pos();
+        let start = self.at;
+        let radix = if self.starts("0x") {
+            16
+        } else if self.starts("0b") {
+            2
+        } else {
+            10
+        };
+        if radix != 10 {
+            self.bump();
+            self.bump();
+        }
+        let body = self.at;
+        while self.at < self.text.len()
+            && ((radix != 10 && self.text[self.at] == b'_')
+                || (self.text[self.at] as char).is_digit(radix))
+        {
+            self.bump();
+        }
+        let written = String::from_utf8_lossy(&self.text[start..self.at]).into_owned();
+        let digits: String = String::from_utf8_lossy(&self.text[body..self.at])
+            .chars()
+            .filter(|c| *c != '_')
+            .collect();
+        let followed_by_name = self.at < self.text.len()
+            && (self.text[self.at].is_ascii_alphanumeric()
+                || matches!(self.text[self.at], b'_' | b'$' | b'"'));
+        if followed_by_name {
+            while self.at < self.text.len()
+                && (self.text[self.at].is_ascii_alphanumeric()
+                    || matches!(self.text[self.at], b'_' | b'$' | b'"'))
+            {
+                self.bump();
+            }
+            let all = String::from_utf8_lossy(&self.text[start..self.at]).into_owned();
+            return Err(syntax(
+                file,
+                pos,
+                format!("`{all}`: a name cannot start with a number"),
+            ));
+        }
+        if digits.is_empty() || (radix == 16 && digits.len() % 2 == 1) {
+            return Err(syntax(file, pos, format!("`{written}` is not a number")));
+        }
+        match u64::from_str_radix(&digits, radix) {
+            Ok(n) if n <= i32::MAX as u64 => Ok(Tok::Number(n)),
+            _ => Err(syntax(
+                file,
+                pos,
+                format!("the number {written} is larger than 2147483647"),
+            )),
+        }
+    }
+
+    /// A string literal, with the escapes Alloy.lex at 59ba203 reads:
+    /// `\\`, `\n`, and `\"`.
+    fn string(&mut self, file: &str) -> Result<Tok, Error> {
+        let pos = self.pos();
+        self.bump();
+        let mut out = Vec::new();
+        loop {
+            let Some(&c) = self.text.get(self.at).filter(|c| **c != b'\n') else {
+                return Err(syntax(
+                    file,
+                    pos,
+                    "a string literal without its closing `\"`".to_string(),
+                ));
+            };
+            self.bump();
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let escaped = match self.text.get(self.at) {
+                        Some(b'n') => b'\n',
+                        Some(b'"') => b'"',
+                        Some(b'\\') => b'\\',
+                        _ => {
+                            return Err(syntax(
+                                file,
+                                pos,
+                                "a string escape other than `\\\\`, `\\n`, or `\\\"`".to_string(),
+                            ));
+                        }
+                    };
+                    self.bump();
+                    out.push(escaped);
+                }
+                _ => out.push(c),
+            }
+        }
+        Ok(Tok::Str(String::from_utf8_lossy(&out).into_owned()))
+    }
+
     fn skip_space(&mut self) -> Result<(), Pos> {
         loop {
             while self.at < self.text.len() && self.text[self.at].is_ascii_whitespace() {
@@ -143,27 +246,14 @@ impl<'a> Lexer<'a> {
                 let name = String::from_utf8_lossy(&lx.text[start..lx.at]).into_owned();
                 out.push((Tok::Name(name), pos));
             } else if c.is_ascii_digit() {
-                let start = lx.at;
-                while lx.at < lx.text.len() && lx.text[lx.at].is_ascii_digit() {
-                    lx.bump();
-                }
-                let digits = String::from_utf8_lossy(&lx.text[start..lx.at]).into_owned();
-                let n = digits
-                    .parse()
-                    .map_err(|_| syntax(file, pos, format!("the number {digits} is too large")))?;
-                out.push((Tok::Number(n), pos));
+                out.push((lx.number(file)?, pos));
             } else if let Some(s) = SYMBOLS.iter().chain(&MORE_SYMBOLS).find(|s| lx.starts(s)) {
                 for _ in 0..s.len() {
                     lx.bump();
                 }
                 out.push((Tok::Sym(s), pos));
             } else if c == b'"' {
-                // LOGIC.md 15.2: strings are not read.
-                return Err(crate::read::als_error(
-                    "als.unsupported",
-                    "a string literal is not read (LOGIC.md 15.2)".to_string(),
-                    Place::new(file, pos.line, pos.column),
-                ));
+                out.push((lx.string(file)?, pos));
             } else {
                 return Err(syntax(
                     file,
@@ -218,7 +308,8 @@ pub struct Node {
 pub struct DeclT {
     pub disj: bool,
     pub names: Vec<(String, Pos)>,
-    /// `one`, `lone`, `some`, `set`, or `None` for the default.
+    /// `one`, `lone`, `some`, `set`, `seq`, `=` for a defined field, or
+    /// `None` for the default.
     pub mult: Option<&'static str>,
     pub expr: Node,
     pub var: bool,
@@ -454,6 +545,7 @@ impl<'f> Parser<'f> {
         match self.peek() {
             Tok::Name(n) => format!("`{n}`"),
             Tok::Number(n) => format!("`{n}`"),
+            Tok::Str(t) => format!("the string `{t:?}`"),
             Tok::Sym(s) => format!("`{s}`"),
             Tok::End => "the end of the file".to_string(),
         }
@@ -509,10 +601,14 @@ impl<'f> Parser<'f> {
     /// The whole file.
     pub fn file(&mut self) -> P<FileT> {
         let mut f = FileT::default();
+        let mut macros = Vec::new();
         loop {
             let pos = self.pos();
             match self.peek().clone() {
-                Tok::End => return Ok(f),
+                Tok::End => {
+                    expand_macros(&mut f, &macros, self.file)?;
+                    return Ok(f);
+                }
                 Tok::Name(w) => match w.as_str() {
                     "module" => {
                         self.next();
@@ -590,7 +686,11 @@ impl<'f> Parser<'f> {
                     }
                     "fact" => {
                         self.next();
-                        let name = if !self.is_sym("{") {
+                        let name = if let Tok::Str(t) = self.peek().clone() {
+                            // Alloy.cup at 59ba203: `fact "name" { ... }`.
+                            self.next();
+                            Some(t)
+                        } else if !self.is_sym("{") {
                             Some(self.name()?.0)
                         } else {
                             None
@@ -599,7 +699,13 @@ impl<'f> Parser<'f> {
                     }
                     "assert" => {
                         self.next();
-                        let (name, npos) = self.name()?;
+                        let (name, npos) = if let Tok::Str(t) = self.peek().clone() {
+                            let npos = self.pos();
+                            self.next();
+                            (t, npos)
+                        } else {
+                            self.name()?
+                        };
                         f.asserts.push((name, npos, self.block()?));
                     }
                     "pred" | "fun" => {
@@ -612,6 +718,10 @@ impl<'f> Parser<'f> {
                         }
                     }
                     "run" | "check" => f.commands.push(self.command(None)?),
+                    "let" => {
+                        self.next();
+                        macros.push(self.macro_decl()?);
+                    }
                     "enum" => {
                         self.next();
                         let (name, npos) = self.name()?;
@@ -649,6 +759,15 @@ impl<'f> Parser<'f> {
                         // CompModule.java (`addEnum`): every `enum` opens
                         // `util/ordering` on itself in declaration order (B27).
                         f.enum_orderings.push((name, npos));
+                    }
+                    // Alloy.cup at 59ba203 (`Vis`): `private` limits what a
+                    // module that opens this one sees. A model is read as
+                    // one module, so it changes nothing here (LOGIC.md 15.1).
+                    "private"
+                        if matches!(self.peek_at(1), Tok::Name(x)
+                            if matches!(x.as_str(), "open" | "pred" | "fun" | "let")) =>
+                    {
+                        self.next();
                     }
                     "sig" | "abstract" | "one" | "lone" | "some" | "var" | "private" => {
                         f.sigs.push(self.sig()?);
@@ -739,6 +858,8 @@ impl<'f> Parser<'f> {
     /// `[var] [disj] x, y: [m] e`
     fn decl(&mut self, field: bool) -> P<DeclT> {
         let var = field && self.eat_word("var");
+        // A private field is read as any other (LOGIC.md 15.1).
+        let _ = field && self.eat_word("private");
         let disj = self.eat_word("disj");
         let mut names = Vec::new();
         loop {
@@ -746,6 +867,30 @@ impl<'f> Parser<'f> {
             if !self.eat_sym(",") {
                 break;
             }
+        }
+        // A defined field, `g = e` (`Declb` in Alloy.cup at 59ba203): `=`
+        // stands for its multiplicity.
+        if field && self.is_sym("=") {
+            let pos = self.pos();
+            if disj || var {
+                return Err(syntax(
+                    self.file,
+                    pos,
+                    format!(
+                        "a defined field cannot be {}",
+                        if disj { "disjoint" } else { "`var`" }
+                    ),
+                ));
+            }
+            self.next();
+            let expr = self.expr(0)?;
+            return Ok(DeclT {
+                disj,
+                names,
+                mult: Some("="),
+                expr,
+                var,
+            });
         }
         self.expect_sym(":")?;
         if self.is_word("disj") {
@@ -770,6 +915,35 @@ impl<'f> Parser<'f> {
             mult,
             expr,
             var,
+        })
+    }
+
+    /// `let m[a, b] { F }`, `let m[a, b] = e`, `let m { F }`, or
+    /// `let m = e` (`Macro` in Alloy.cup at 59ba203).
+    fn macro_decl(&mut self) -> P<Macro> {
+        let (name, pos) = self.name()?;
+        let mut params = Vec::new();
+        if self.eat_sym("[") || self.eat_sym("(") {
+            while !(self.eat_sym("]") || self.eat_sym(")")) {
+                params.push(self.name()?.0);
+                if !self.eat_sym(",") {
+                    if self.eat_sym("]") || self.eat_sym(")") {
+                        break;
+                    }
+                    return self.error("`,` or `]`");
+                }
+            }
+        }
+        let body = if self.eat_sym("=") {
+            self.expr(0)?
+        } else {
+            self.block()?
+        };
+        Ok(Macro {
+            name,
+            pos,
+            params,
+            body,
         })
     }
 
@@ -1003,15 +1177,9 @@ impl<'f> Parser<'f> {
                 if matches!(p.peek(), Tok::End) {
                     return p.error("`}`");
                 }
+                // `{ F ; G H }` is `(F ; G) and H`, as Alloy 6.2.0 reads it
+                // (`corpus/language/sequence.als`, `Block` and `Block2`).
                 items.push(p.expr(0)?);
-                if p.eat_sym(";") {
-                    return Err(Error::with_fix(
-                        "als.unsupported",
-                        "`;` between formulas",
-                        "write the formulas on their own lines, or join them with `and`",
-                    )
-                    .at(Place::new(p.file, pos.line, pos.column)));
-                }
             }
             Ok(Node {
                 term: Term::Block(items),
@@ -1042,7 +1210,9 @@ impl<'f> Parser<'f> {
     /// The body of a quantifier or `let`: `| F` or a block.
     fn body(&mut self) -> P<Node> {
         if self.eat_sym("|") {
-            self.expr(0)
+            // A `|` body stops at `;`: Alloy 6.2.0 reads `all x: e | F ; G`
+            // as `(all x: e | F) ; G` (`corpus/language/sequence.als`).
+            self.expr_no_seq(0)
         } else if self.is_sym("{") {
             self.block()
         } else {
@@ -1054,6 +1224,20 @@ impl<'f> Parser<'f> {
     /// (`level` 0) to tightest, using iterative precedence climbing so nested
     /// expressions use minimal stack depth (B34).
     pub fn expr(&mut self, level: u8) -> P<Node> {
+        let first = self.expr_no_seq(level)?;
+        if level > 0 || !self.is_sym(";") {
+            return Ok(first);
+        }
+        // Alloy.cup at 59ba203: `a ; b` is `a and after b`, the loosest of
+        // all, and `a ; b ; c` is `a ; (b ; c)` (LOGIC.md 15.1).
+        let at = self.pos();
+        self.next();
+        let later = self.nested(at, |p| p.expr(0))?;
+        Ok(then_after(first, later, at))
+    }
+
+    /// An expression with no `;` at its top.
+    fn expr_no_seq(&mut self, level: u8) -> P<Node> {
         // The links of this expression's chains end with it.
         let links = self.links;
         let out = self.expr_chained(level);
@@ -1525,6 +1709,47 @@ impl<'f> Parser<'f> {
                     self.next();
                     Term::Iden
                 }
+                // Alloy.cup at 59ba203 (`BracketExprB`) and
+                // TranslateAlloyToKodkod.java (`visit(ExprList)`):
+                // `disj[a, b, c]` is `no (a & b) and no ((a + b) & c)`.
+                // `disjoint` is a name like any other in Alloy 6.2.0.
+                "disj" if matches!(self.peek_at(1), Tok::Sym("[")) => {
+                    self.next();
+                    self.next();
+                    let mut args = Vec::new();
+                    while !self.eat_sym("]") {
+                        args.push(self.expr(0)?);
+                        if !self.eat_sym(",") {
+                            self.expect_sym("]")?;
+                            break;
+                        }
+                    }
+                    if args.len() < 2 {
+                        return Err(Error::with_fix(
+                            "als.arguments",
+                            format!(
+                                "`disj` given {} argument(s); it needs at least 2",
+                                args.len()
+                            ),
+                            "give `disj[...]` two or more expressions of one arity",
+                        )
+                        .at(Place::new(self.file, pos.line, pos.column)));
+                    }
+                    let node = |term| Node { term, pos };
+                    let mut args = args.into_iter();
+                    let mut seen = args.next().expect("two or more arguments");
+                    let mut parts = Vec::new();
+                    for b in args {
+                        let meet = node(Term::Infix(
+                            "&",
+                            Box::new(seen.clone()),
+                            Box::new(b.clone()),
+                        ));
+                        parts.push(node(Term::Prefix("no", Box::new(meet))));
+                        seen = node(Term::Infix("+", Box::new(seen), Box::new(b)));
+                    }
+                    Term::Chain("&&", parts)
+                }
                 // `this/next`: the model's own declaration of the name.
                 "this" if matches!(self.peek_at(1), Tok::Sym("/")) => Term::Name(self.name()?.0),
                 "this" => {
@@ -1533,9 +1758,253 @@ impl<'f> Parser<'f> {
                 }
                 _ => Term::Name(self.name()?.0),
             },
+            Tok::Str(_) => {
+                return Err(crate::read::als_error(
+                    "als.unsupported",
+                    "a string literal is not read (LOGIC.md 15.2)".to_string(),
+                    Place::new(self.file, pos.line, pos.column),
+                ));
+            }
             _ => return self.error("an expression or a formula"),
         };
         Ok(Node { term, pos })
+    }
+}
+
+/// A macro: `let name[params] { body }` at the top of a file.
+pub struct Macro {
+    name: String,
+    pos: Pos,
+    params: Vec<String>,
+    body: Node,
+}
+
+/// How deep macros may call macros before the expansion is taken for one
+/// that calls itself.
+const MAX_MACRO_DEPTH: usize = 32;
+
+/// Replaces every call of a macro by its body (LOGIC.md 15.1). A call
+/// `m[a, b]`, `a.m[b]`, `a.m`, or `m` becomes `let $0 = a, $1 = b, p = $0,
+/// q = $1 | body`: the arguments are read where the call is, so the body's
+/// own variables cannot capture theirs, and a name bound around the call
+/// hides a macro of that name.
+fn expand_macros(f: &mut FileT, macros: &[Macro], file: &str) -> P<()> {
+    if macros.is_empty() {
+        return Ok(());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for m in macros {
+        if seen.contains(&m.name.as_str()) {
+            return Err(crate::read::als_error(
+                "als.duplicate",
+                format!("`{}` is declared twice", m.name),
+                Place::new(file, m.pos.line, m.pos.column),
+            ));
+        }
+        seen.push(&m.name);
+    }
+    let mut x = Expander {
+        macros,
+        file,
+        bound: Vec::new(),
+        depth: 0,
+        fresh: 0,
+    };
+    for s in &mut f.sigs {
+        for d in &mut s.fields {
+            x.node(&mut d.expr)?;
+        }
+        if let Some(fact) = &mut s.fact {
+            x.node(fact)?;
+        }
+    }
+    for (_, n) in &mut f.facts {
+        x.node(n)?;
+    }
+    for p in f.preds.iter_mut().chain(f.funs.iter_mut()) {
+        let names: Vec<String> = p
+            .params
+            .iter()
+            .flat_map(|d| d.names.iter().map(|(n, _)| n.clone()))
+            .collect();
+        for d in &mut p.params {
+            x.node(&mut d.expr)?;
+        }
+        let mark = x.bound.len();
+        x.bound.extend(names);
+        x.node(&mut p.body)?;
+        x.bound.truncate(mark);
+    }
+    for (_, _, n) in &mut f.asserts {
+        x.node(n)?;
+    }
+    for c in &mut f.commands {
+        if let Err(n) = &mut c.target {
+            x.node(n)?;
+        }
+    }
+    Ok(())
+}
+
+struct Expander<'m> {
+    macros: &'m [Macro],
+    file: &'m str,
+    /// Names bound around the node being expanded.
+    bound: Vec<String>,
+    depth: usize,
+    fresh: usize,
+}
+
+impl<'m> Expander<'m> {
+    fn find(&self, name: &str) -> Option<&'m Macro> {
+        if self.bound.iter().any(|b| b == name) {
+            return None;
+        }
+        self.macros.iter().find(|m| m.name == name)
+    }
+
+    fn node(&mut self, n: &mut Node) -> P<()> {
+        // The call this node makes, if any: the macro and its arguments.
+        let call = match &mut n.term {
+            Term::Name(m) => self
+                .find(m)
+                .filter(|d| d.params.is_empty())
+                .map(|_| (m.clone(), Vec::new())),
+            Term::Infix(".", a, b) => match &b.term {
+                Term::Name(m) if self.find(m).is_some_and(|d| d.params.len() == 1) => {
+                    Some((m.clone(), vec![(**a).clone()]))
+                }
+                _ => None,
+            },
+            Term::Box(callee, args) => match &callee.term {
+                Term::Name(m) if self.find(m).is_some() => Some((m.clone(), args.clone())),
+                Term::Infix(".", a, b) => match &b.term {
+                    Term::Name(m) if self.find(m).is_some() => {
+                        let mut all = vec![(**a).clone()];
+                        all.extend(args.iter().cloned());
+                        Some((m.clone(), all))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((name, args)) = call {
+            return self.call(n, &name, args);
+        }
+        let mark = self.bound.len();
+        match &mut n.term {
+            Term::Name(_) | Term::Number(_) | Term::None | Term::Univ | Term::Iden => {}
+            Term::Prefix(_, a) | Term::Prime(a) => self.node(a)?,
+            Term::Infix(_, a, b) => {
+                self.node(a)?;
+                self.node(b)?;
+            }
+            Term::Chain(_, items) | Term::Block(items) => {
+                for i in items {
+                    self.node(i)?;
+                }
+            }
+            Term::IfElse(a, b, c) => {
+                self.node(a)?;
+                self.node(b)?;
+                self.node(c)?;
+            }
+            Term::Box(a, args) => {
+                self.node(a)?;
+                for i in args {
+                    self.node(i)?;
+                }
+            }
+            Term::Quant(_, decls, body) | Term::Comprehension(decls, body) => {
+                for d in decls.iter_mut() {
+                    self.node(&mut d.expr)?;
+                    self.bound.extend(d.names.iter().map(|(n, _)| n.clone()));
+                }
+                self.node(body)?;
+            }
+            Term::Let(binds, body) => {
+                for (name, e) in binds.iter_mut() {
+                    self.node(e)?;
+                    self.bound.push(name.clone());
+                }
+                self.node(body)?;
+            }
+        }
+        self.bound.truncate(mark);
+        Ok(())
+    }
+
+    fn call(&mut self, n: &mut Node, name: &str, mut args: Vec<Node>) -> P<()> {
+        let m = self.find(name).expect("the call names a macro");
+        let place = Place::new(self.file, n.pos.line, n.pos.column);
+        if args.len() != m.params.len() {
+            return Err(crate::read::als_error(
+                "als.arguments",
+                format!(
+                    "`{name}` takes {} argument(s), and is given {}",
+                    m.params.len(),
+                    args.len()
+                ),
+                place,
+            ));
+        }
+        if self.depth >= MAX_MACRO_DEPTH {
+            return Err(crate::read::als_error(
+                "als.unsupported",
+                format!("the macro `{name}` calls itself, directly or through others"),
+                place,
+            ));
+        }
+        for a in &mut args {
+            self.node(a)?;
+        }
+        let (params, mut body) = (m.params.clone(), m.body.clone());
+        // The body sees the parameters and the file's declarations, not the
+        // names bound where it is called.
+        let outer = std::mem::take(&mut self.bound);
+        self.bound.extend(params.iter().cloned());
+        self.depth += 1;
+        let out = self.node(&mut body);
+        self.depth -= 1;
+        self.bound = outer;
+        out?;
+        let mut binds = Vec::new();
+        let mut fresh = Vec::new();
+        for a in args {
+            let v = format!("$macro{}", self.fresh);
+            self.fresh += 1;
+            fresh.push(v.clone());
+            binds.push((v, a));
+        }
+        for (p, v) in params.iter().zip(fresh) {
+            binds.push((
+                p.clone(),
+                Node {
+                    term: Term::Name(v),
+                    pos: n.pos,
+                },
+            ));
+        }
+        n.term = if binds.is_empty() {
+            body.term
+        } else {
+            Term::Let(binds, Box::new(body))
+        };
+        Ok(())
+    }
+}
+
+/// `a and after b`, which `a ; b` means.
+fn then_after(first: Node, later: Node, pos: Pos) -> Node {
+    let after = Node {
+        term: Term::Prefix("after", Box::new(later)),
+        pos,
+    };
+    Node {
+        term: Term::Infix("&&", Box::new(first), Box::new(after)),
+        pos,
     }
 }
 
