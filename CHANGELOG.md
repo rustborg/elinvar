@@ -100,3 +100,36 @@ All notable changes to Elinvar are documented in this file.
   `schema:audit` under `docs/schema/`, and embedded `skill`), stdin (`-`)
   support, `--json`, and stateless MCP server (`elinvar serve --mcp`, exposing
   `discover`, `audit`, and all schemas as MCP resources).
+
+### Fixed
+
+- Slicing (cone of influence) took some frames for frames of a whole field:
+  one over part of a field's domain, one row (`p.f' = p.f`), or one over a
+  set that itself changes. Each could make a broken promise `holds`, and
+  the last could make one `proved`. Four planted holes keep them found, and
+  `--no-slicing` (MCP `no_slicing`) gives the reference answer
+  (DESIGN.md section 7.9).
+- `diff` missed the `one` sets a model declares through its bounds, and
+  `diff --of` over two models that allow no case now says `vacuous`.
+- A growing scope (`for 1..3 A`) was read as its first number; it is now
+  `als.unsupported`.
+- `cargo x oracle` stopped at the first command Alloy left unanswered, so
+  five commands of `temporal/trash` were never compared; all 224 answered
+  commands now agree.
+- SQL tables and columns named like a variable the generated model binds
+  (`r`, `x`, `a`, ...) were captured by it; they are renamed with `_sql`.
+- A scope whose relations have more than 2^24 possible tuples exhausted
+  memory before any budget applied; it is `model.scope_too_large`.
+- The MCP server dropped batches and unknown arguments without a word, and
+  gave the wrong JSON-RPC codes for malformed requests.
+
+### Added
+
+- Coded refusals before a verb starts (`cli.usage`, `cli.input`) and
+  `schema:usage`; `schema:results` for every shape `check` and `run` print.
+- Warnings for what was not used or not settled: `audit.dropped_rows`,
+  `audit.ignored_statement`, `audit.no_rows`, `als.default_command`,
+  `cli.steps_ignored`, `cli.state_past_end`, and `model.premise_unknown`.
+- `int2elem` and `elem2int` of `util/integer`.
+- SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,
+  `promises`, `views`, `tables`).
