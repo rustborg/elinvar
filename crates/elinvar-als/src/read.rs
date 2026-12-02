@@ -2651,6 +2651,19 @@ impl<'t> Reader<'t> {
                                 self.place(p),
                             )
                         })
+                        .or_else(|| {
+                            c.scope.growing.as_ref().map(|(p, sig)| {
+                                als_error(
+                                    "als.unsupported",
+                                    format!(
+                                        "a growing scope on `{sig}`, which Alloy grows \
+                                         greedily from solve to solve; give one number, \
+                                         the largest scope to search"
+                                    ),
+                                    self.place(*p),
+                                )
+                            })
+                        })
                         .or(unsupported),
                 });
             }

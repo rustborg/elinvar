@@ -951,8 +951,11 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 
 ### 15.2 What is not read
 
-Strings, `int2elem` and `elem2int` of `util/integer`, `sum disj`, the unbounded `1..` steps (an error of that command
-alone, when it runs; the file's other commands run), `open` of a library module other than `util/ordering`, `util/relation`,
+Strings, `int2elem` and `elem2int` of `util/integer`, `sum disj`, the unbounded `1..` steps and a growing scope on a
+signature (`for 1..3 A`, `for 1..9:2 A`, which Alloy grows from solve to
+solve, carrying each instance into the next: `execute_greedyCommand` in
+`TranslateAlloyToKodkod.java` at `59ba203`), each an error of that command
+alone, when it runs, while the file's other commands run, `open` of a library module other than `util/ordering`, `util/relation`,
 `util/graph`, `util/boolean`, and `util/history`, or of a model's own module whose file is
 not found (model text given without a file, as over MCP, has none), an ordering on a set that is not top-level, a declaration
 over sets or relations that skolemization cannot remove (an error of the

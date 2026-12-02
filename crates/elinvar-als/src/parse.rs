@@ -241,6 +241,11 @@ pub struct ParamsT {
 pub struct ScopeT {
     /// Where a `1..` without a limit on steps is written.
     pub unbounded: Option<Pos>,
+    /// Where a growing scope on a signature, `for 1..3 A`, is written, and
+    /// the signature. Alloy grows it greedily from solve to solve, carrying
+    /// each instance into the next (`TranslateAlloyToKodkod.java`,
+    /// `execute_greedyCommand`, at `59ba203`); Elinvar does not read it.
+    pub growing: Option<(Pos, String)>,
     pub default: Option<u64>,
     pub sets: Vec<(String, u64, bool, Pos)>,
     pub steps: Option<u64>,
@@ -829,6 +834,7 @@ impl<'f> Parser<'f> {
         };
         let mut scope = ScopeT {
             unbounded: None,
+            growing: None,
             default: None,
             sets: Vec::new(),
             steps: None,
@@ -930,9 +936,19 @@ impl<'f> Parser<'f> {
                 }
             };
             let mut max = n;
+            let mut stepped = false;
             if self.eat_sym("..") {
                 match self.next() {
-                    Tok::Number(m) => max = m,
+                    Tok::Number(m) => {
+                        max = m;
+                        // `for 1..9:2 A`: Alloy's increment, read and dropped
+                        // with the growing scope it belongs to, which is
+                        // reported.
+                        if self.eat_sym(":") {
+                            self.next();
+                            stepped = true;
+                        }
+                    }
                     _ => {
                         // `1.. steps`: unbounded; this command alone is
                         // reported, when it runs.
@@ -945,6 +961,9 @@ impl<'f> Parser<'f> {
             if what == "steps" {
                 scope.steps = Some(max);
             } else {
+                if stepped || max != n {
+                    scope.growing.get_or_insert((pos, what.clone()));
+                }
                 scope.sets.push((what, n, exact, wpos));
             }
             if !self.eat_sym(",") {
