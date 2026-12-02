@@ -4820,6 +4820,32 @@ const RESERVED: &[&str] = &[
     "var",
 ];
 
+/// The names the generated model binds itself (`all x: T_row | ...`,
+/// `all disj a, b: T | ...`, a trigger's row `r` or `w`, a subquery's `qN`,
+/// a comprehension's `vN`, a query parameter's `pN`). A bound variable hides
+/// a field of its name, as in Alloy (`CompModule.java`, `resolve`, looks up
+/// local names first, at `59ba203`), so a table or column of one of these
+/// names is renamed with `_sql`, as a keyword is. Enum values need no such
+/// care: their atoms carry the table and column as a prefix.
+const BOUND_NAMES: &[&str] = &["a", "b", "d", "r", "w", "x"];
+
+fn is_bound_name(s: &str) -> bool {
+    BOUND_NAMES.contains(&s)
+        || s.strip_prefix(['q', 'v', 'p'])
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A table's or column's name, with `_sql` added when the generated model
+/// binds a variable of that name.
+fn unbound_ident(raw: &str) -> String {
+    let s = sanitize_ident(raw);
+    if is_bound_name(&s) {
+        format!("{s}_sql")
+    } else {
+        s
+    }
+}
+
 fn sanitize_ident(raw: &str) -> String {
     let mut s = String::new();
     for (i, c) in raw.chars().enumerate() {
@@ -9506,7 +9532,7 @@ fn import_sql_with_peer(
 
     let table_alloy_names: Vec<String> = raw_tables
         .iter()
-        .map(|t| alloc_unique(&t.name, &mut used_top))
+        .map(|t| alloc_unique(&unbound_ident(&t.name), &mut used_top))
         .collect();
     let table_row_sig_names: Vec<String> = if opts.temporal {
         table_alloy_names
@@ -9783,10 +9809,11 @@ fn import_sql_with_peer(
         }
         let mut cols = Vec::with_capacity(t.columns.len());
         for (ci, c) in t.columns.iter().enumerate() {
-            let cid = if used_cols.contains(&sanitize_ident(&c.name)) {
-                alloc_unique(&format!("{}_sql", sanitize_ident(&c.name)), &mut used_cols)
+            let base = unbound_ident(&c.name);
+            let cid = if used_cols.contains(&base) {
+                alloc_unique(&format!("{base}_sql"), &mut used_cols)
             } else {
-                alloc_unique(&c.name, &mut used_cols)
+                alloc_unique(&base, &mut used_cols)
             };
             let not_null = c.not_null || table_pks[ti].contains(&ci);
             let unique = c.unique || (table_pks[ti].len() == 1 && table_pks[ti][0] == ci);

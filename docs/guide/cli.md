@@ -63,6 +63,15 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `2` | Verdict is `vacuous` (contradictory rules, also `diff --of`) or `unknown` (solver budget reached) |
 | `3` | Model error (syntax, unknown name, arity mismatch), bad flag, or unreadable input |
 
+## Names in imported SQL models
+
+A table or column whose name is an Alloy keyword (`marks`, `set`, `sig`, ...) or one of
+the names the generated model binds itself (`a`, `b`, `d`, `r`, `w`, `x`, and `q`, `v`,
+or `p` followed by digits) is renamed with `_sql` in the model: a column `x` is the
+field `x_sql`, and a table `r` the signature `r_sql`. Promises written in Alloy use the renamed name; SQL scripts given to
+`accepts`, `fuzz`, and `audit` keep the SQL name, and SQL rendered by `render --sql` and
+`tests --sql` uses it too.
+
 ## Row identity in SQL temporal models
 
 When importing a SQL schema with `--temporal`, each table `T` has a pool `T_row`, a

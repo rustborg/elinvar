@@ -1571,6 +1571,65 @@ fn accepts_maps_sql_renamed_columns_b18() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A column or table named as one of the generated model's own bound
+/// variables (`x` in `all x: T_row | ...`, `a`, `b`, `r`, ...) is renamed with
+/// `_sql`, so the binding does not capture it, and DML still uses its SQL name.
+#[test]
+fn columns_named_like_bound_variables_are_renamed() {
+    let dir = std::env::temp_dir().join(format!("elinvar-cli-bound-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for col in ["a", "b", "d", "r", "w", "x", "q1", "v2", "p3"] {
+        let schema = dir.join(format!("{col}.sql"));
+        let flow = dir.join(format!("{col}.dml"));
+        std::fs::write(
+            &schema,
+            format!(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, {col} INTEGER NOT NULL CHECK ({col} > 0));\n\
+                 CREATE TABLE u (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id), {col} TEXT);\n\
+                 CREATE UNIQUE INDEX ux ON u({col});\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &flow,
+            format!(
+                "INSERT INTO t (id, {col}) VALUES (1, 2);\n\
+                 INSERT INTO u (id, t_id, {col}) VALUES (1, 1, 'k');\n\
+                 INSERT INTO t (id, {col}) VALUES (2, 0);\n"
+            ),
+        )
+        .unwrap();
+        let (code, out) = elinvar(&["accepts", schema.to_str().unwrap(), flow.to_str().unwrap()]);
+        assert_eq!(code, 1, "{col}: {out}");
+        assert!(out.contains("line 3"), "{col}: {out}");
+        assert!(out.contains("t_checks"), "{col}: {out}");
+        let (code, out) = elinvar(&["import", schema.to_str().unwrap()]);
+        assert_eq!(code, 0, "{col}: {out}");
+        assert!(out.contains(&format!("{col}_sql: one Int")), "{col}: {out}");
+    }
+    // A table so named: `delete_r[r: r_row]` once read `r' = r - r`, and
+    // refused deleting the only row, which SQLite allows.
+    let schema = dir.join("tables.sql");
+    let flow = dir.join("tables.dml");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);\n\
+         CREATE TABLE w (id INTEGER PRIMARY KEY, r_id INTEGER NOT NULL REFERENCES r(id) ON DELETE CASCADE);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &flow,
+        "INSERT INTO r (id, n) VALUES (1, 7);\n\
+         INSERT INTO w (id, r_id) VALUES (1, 1);\n\
+         DELETE FROM r WHERE id = 1;\n",
+    )
+    .unwrap();
+    let (code, out) = elinvar(&["accepts", schema.to_str().unwrap(), flow.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("accepts: ALLOWED"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// DESIGN.md section 9.3 / B19: `accepts` rolls back a refused SQL statement
 /// before judging later statements, so one refusal does not cascade onto every
 /// following line.
@@ -8004,7 +8063,11 @@ fn tall_expression_trees_are_read_or_refused_never_overflow() {
     );
     let (c, out) = elinvar(&["import", &p]);
     assert_eq!(c, 0, "{out}");
-    assert!(out.contains("not (some x and int[x] =< 0)"), "{out}");
+    // The column `x` is renamed: the model binds `x` itself.
+    assert!(
+        out.contains("not (some x_sql and int[x_sql] =< 0)"),
+        "{out}"
+    );
 
     // SQL: nesting and NOT chains over the limit are skipped with a reason.
     for (name, check) in [

@@ -108,16 +108,16 @@ CREATE TABLE sub (
     let sql_not = r#"
 CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER CHECK (NOT (x > 0)));
 "#;
-    let (_, rep) = run_extra(sql_not, "run NullAllowed { some r: t | no r.x } for 3");
+    let (_, rep) = run_extra(sql_not, "run NullAllowed { some r: t | no r.x_sql } for 3");
     assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
     let (_, rep) = run_extra(
         sql_not,
-        "run PosRefused { some r: t | some r.x and int[r.x] > 0 } for 3",
+        "run PosRefused { some r: t | some r.x_sql and int[r.x_sql] > 0 } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::None), "{}", rep.story);
     let (_, rep) = run_extra(
         sql_not,
-        "run ZeroAllowed { some r: t | some r.x and int[r.x] = 0 } for 3",
+        "run ZeroAllowed { some r: t | some r.x_sql and int[r.x_sql] = 0 } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
 
@@ -133,13 +133,13 @@ CREATE TABLE p (
     // (NULL, 0) -> UNKNOWN OR FALSE = UNKNOWN -> allowed!
     let (_, rep) = run_extra(
         sql_and_or,
-        "run NullAndZero { some r: p | no r.a and some r.b and int[r.b] = 0 } for 3",
+        "run NullAndZero { some r: p | no r.a_sql and some r.b_sql and int[r.b_sql] = 0 } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
     // (0, 0) -> FALSE OR FALSE = FALSE -> refused!
     let (_, rep) = run_extra(
         sql_and_or,
-        "run BothZero { some r: p | some r.a and int[r.a] = 0 and some r.b and int[r.b] = 0 } for 3",
+        "run BothZero { some r: p | some r.a_sql and int[r.a_sql] = 0 and some r.b_sql and int[r.b_sql] = 0 } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::None), "{}", rep.story);
 
@@ -154,12 +154,12 @@ CREATE TABLE eq_test (
 "#;
     let (_, rep) = run_extra(
         sql_is,
-        "run BothNull { some r: eq_test | no r.a and no r.b } for 3",
+        "run BothNull { some r: eq_test | no r.a_sql and no r.b_sql } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::Found), "{}", rep.story);
     let (_, rep) = run_extra(
         sql_is,
-        "run OneNull { some r: eq_test | some r.a and no r.b } for 3",
+        "run OneNull { some r: eq_test | some r.a_sql and no r.b_sql } for 3",
     );
     assert_eq!(rep.verdict, Some(Verdict::None), "{}", rep.story);
 }
@@ -594,7 +594,7 @@ END;
     let mut full = imp.model.clone();
     full.push_str(
         "\nfact StartEmpty { no accounts and no groups and no memberships and no history and no events }\n\
-         assert EventsHaveOne { always (all e: events | some e.a or some e.b or some e.c) }\n\
+         assert EventsHaveOne { always (all e: events | some e.a_sql or some e.b_sql or some e.c) }\n\
          check EventsHaveOne for 2 but 3 steps\n",
     );
     let r = run_cmd(&full, "EventsHaveOne");
@@ -628,10 +628,22 @@ CREATE TABLE d (id INT PRIMARY KEY, note TEXT);
 "#;
     let opts = elinvar_als::SqlImportOptions::new().temporal(true);
     let imp = elinvar_als::import_sql_with("n15.sql", sql, &opts).unwrap();
-    assert!(imp.model.contains("pred same_a"), "model:\n{}", imp.model);
-    assert!(imp.model.contains("pred same_b"), "model:\n{}", imp.model);
+    assert!(
+        imp.model.contains("pred same_a_sql"),
+        "model:\n{}",
+        imp.model
+    );
+    assert!(
+        imp.model.contains("pred same_b_sql"),
+        "model:\n{}",
+        imp.model
+    );
     assert!(imp.model.contains("pred same_c"), "model:\n{}", imp.model);
-    assert!(imp.model.contains("pred same_d"), "model:\n{}", imp.model);
+    assert!(
+        imp.model.contains("pred same_d_sql"),
+        "model:\n{}",
+        imp.model
+    );
 
     let run_cmd = |src: &str, name: &str| {
         let m = elinvar_als::read("t.als", src).unwrap();
@@ -642,9 +654,9 @@ CREATE TABLE d (id INT PRIMARY KEY, note TEXT);
     // Check a promise touching only table `a` (triggers COI to drop b, c, d).
     let mut holds_model = imp.model.clone();
     holds_model.push_str(
-        "\nassert ANonNeg { always (all x: a | int[x.val] >= 0) }\n\
+        "\nassert ANonNeg { always (all x: a_sql | int[x.val] >= 0) }\n\
          check ANonNeg for 2 but 3 steps\n\
-         assert AAlwaysEmpty { always no a }\n\
+         assert AAlwaysEmpty { always no a_sql }\n\
          check AAlwaysEmpty for 2 but 3 steps\n",
     );
     let r1 = run_cmd(&holds_model, "ANonNeg");
@@ -661,8 +673,8 @@ CREATE TABLE d (id INT PRIMARY KEY, note TEXT);
     // NOT mask `Vacuous` as `Holds`!
     let mut vac_model = imp.model.clone();
     vac_model.push_str(
-        "\nfact BrokenD { some d and no d }\n\
-         assert ANonNeg { always (all x: a | int[x.val] >= 0) }\n\
+        "\nfact BrokenD { some d_sql and no d_sql }\n\
+         assert ANonNeg { always (all x: a_sql | int[x.val] >= 0) }\n\
          check ANonNeg for 2 but 3 steps\n",
     );
     let r3 = run_cmd(&vac_model, "ANonNeg");
@@ -835,10 +847,10 @@ fn long_integer_in_list_imports_in_one_pass() {
     );
     // Every value once, the repeated 0 and 7 dropped, in the order written.
     assert!(
-        imp.model.contains("int[x] = 0 or int[x] = 1 or"),
+        imp.model.contains("int[x_sql] = 0 or int[x_sql] = 1 or"),
         "{}",
         &imp.model[..400]
     );
-    assert!(imp.model.contains("or int[x] = 19999)"));
-    assert_eq!(imp.model.matches("int[x] = 7 ").count(), 1);
+    assert!(imp.model.contains("or int[x_sql] = 19999)"));
+    assert_eq!(imp.model.matches("int[x_sql] = 7 ").count(), 1);
 }
