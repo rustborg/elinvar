@@ -59,7 +59,8 @@ fn alloy_jar(root: &Path) -> Result<PathBuf, String> {
     Ok(jar)
 }
 
-/// Every model: Alloy's examples, then the planted holes, in path order.
+/// Every model: Alloy's examples, the planted holes, and the language
+/// cases, in path order.
 fn models(root: &Path) -> Result<Vec<PathBuf>, String> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -81,6 +82,7 @@ fn models(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     walk(&upstream, &mut out);
     walk(&root.join("corpus/holes"), &mut out);
+    walk(&root.join("corpus/language"), &mut out);
     out.sort();
     Ok(out)
 }
@@ -146,13 +148,22 @@ fn run_alloy(
                 ms,
             ))
         }
-        // No receipt for the first command: the file does not compile.
-        None if index == 0 => Some(("*".to_string(), "ERROR".to_string(), ms)),
-        None => Some(("?".to_string(), "ERROR".to_string(), ms)),
+        // No receipt: Alloy's first words say why, so the author of a
+        // model can see it (AGENTS.md law 20).
+        None => {
+            if let Some(why) = stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+                println!("    alloy: {why}");
+            }
+            // No receipt for the first command: the file does not compile.
+            let label = if index == 0 { "*" } else { "?" };
+            Some((label.to_string(), "ERROR".to_string(), ms))
+        }
     }
 }
 
-pub fn oracle(root: &Path) -> Outcome {
+/// Runs Alloy on every model, or with `only`, on that one model alone,
+/// keeping every other model's answers as `corpus/expected.txt` has them.
+pub fn oracle(root: &Path, only: Option<&str>) -> Outcome {
     let Some(java) = java(root) else {
         eprintln!(
             "oracle: needs Java: set JAVA, put a JDK in target/oracle/jdk, or put java on PATH"
@@ -167,6 +178,9 @@ pub fn oracle(root: &Path) -> Outcome {
             .to_string(),
         "# (AGENTS.md law 30).".to_string(),
     ];
+    let path = root.join("corpus/expected.txt");
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
     for model in models(root)? {
         let rel = model
             .strip_prefix(root.join(MODELS))
@@ -174,6 +188,17 @@ pub fn oracle(root: &Path) -> Outcome {
             .unwrap_or(&model)
             .to_string_lossy()
             .replace('\\', "/");
+        if only.is_some_and(|o| o != rel) {
+            let prefix = format!("{rel}\t");
+            lines.extend(
+                before
+                    .lines()
+                    .filter(|l| l.starts_with(&prefix))
+                    .map(String::from),
+            );
+            continue;
+        }
+        found = true;
         let out = root.join("target/oracle/out");
         println!("$ java -jar alloy-6.2.0.jar exec -c N {rel}");
         let mut index = 0;
@@ -187,7 +212,10 @@ pub fn oracle(root: &Path) -> Outcome {
             index += 1;
         }
     }
-    let path = root.join("corpus/expected.txt");
+    if let (Some(o), false) = (only, found) {
+        eprintln!("oracle: `{o}` is not a corpus model; name it as corpus/expected.txt does");
+        return Err("oracle".to_string());
+    }
     std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("oracle: {e}"))?;
     println!("wrote {}", path.display());
     Ok(())

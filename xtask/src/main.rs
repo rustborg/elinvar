@@ -33,7 +33,9 @@ verbs:
   bench corpus [--save] | micro [--save] | profile FILE
            the corpus's times beside Alloy and baseline, microbenchmarks, or
            per-command profiling; --save stores the baseline in target/bench/
-  oracle   run Alloy 6.2.0 on every corpus model and write corpus/expected.txt
+  oracle [--only FILE]
+           run Alloy 6.2.0 on every corpus model and write corpus/expected.txt;
+           with --only, on that model alone, keeping the other answers
            (needs Java: $JAVA, a JDK in target/oracle/jdk, or java on PATH)
   generate [--check]
            write the generated files: the result's JSON Schema, the table
@@ -84,6 +86,7 @@ fn main() -> ExitCode {
             | "crap"
             | "mutants"
             | "dist"
+            | "oracle"
     ) && !rest.is_empty()
     {
         eprintln!("cargo x {verb}: unexpected arguments {rest:?}\n\n{USAGE}");
@@ -160,7 +163,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        "oracle" => oracle::oracle(&root),
+        "oracle" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => oracle::oracle(&root, None),
+            ["--only", file] => oracle::oracle(&root, Some(file)),
+            _ => {
+                eprintln!("cargo x oracle: expected no arguments or `--only FILE`\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         "bench" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["corpus"] => bench::bench_corpus(&root, false),
             ["corpus", "--save"] => bench::bench_corpus(&root, true),
