@@ -4735,6 +4735,37 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// AGENTS.md law 21: a command name the file lacks, and a database command
+/// that cannot be run, are coded errors with exit 3.
+#[test]
+fn a_missing_command_and_a_missing_database_are_coded() {
+    let dir = std::env::temp_dir().join(format!("elinvar_codes_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.als");
+    std::fs::write(&model, "sig A {}\nrun Show {}\n").unwrap();
+    let (c, out) = elinvar(&["run", model.to_str().unwrap(), "Nope", "--json"]);
+    assert_eq!(c, 3, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["errors"][0]["code"], "als.no_command", "{out}");
+    assert!(out.contains("`Nope`"), "{out}");
+
+    let schema = dir.join("s.sql");
+    std::fs::write(&schema, "CREATE TABLE t (id INTEGER PRIMARY KEY);\n").unwrap();
+    let (c, out) = elinvar(&[
+        "fuzz",
+        schema.to_str().unwrap(),
+        "--against",
+        "/nonexistent-elinvar-database",
+        "--scripts",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(c, 3, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["errors"][0]["code"], "sql.database", "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AGENTS.md law 20: an input that is not used, or an answer that rests on
 /// something unsettled or assumed, is said with a warning code.
 #[test]

@@ -623,3 +623,40 @@ fn audit_batch1_coi_and_induction_soundness() {
         rep3.story
     );
 }
+
+/// LOGIC.md 12.9 and 13.5: mistakes in building a model are collected with
+/// their codes, never panics, and the command reports them.
+#[test]
+fn model_building_mistakes_have_codes() {
+    use elinvar::Model;
+    let codes = |m: &Model, scope_set: Option<&Expr>| -> Vec<&'static str> {
+        let mut cmd = m.run(&Formula::truth()).scope(2);
+        if let Some(s) = scope_set {
+            cmd = cmd.scope_of(s, 2);
+        }
+        cmd.report().errors.iter().map(|e| e.code).collect()
+    };
+
+    // A changing relation declared after an action: the action's frame,
+    // built when it was declared, would miss it.
+    let mut m = Model::new();
+    let a = m.changing_set("A");
+    m.action("grow", [&a], |s, [x]| s.add(&a, x));
+    m.changing_set("B");
+    assert_eq!(codes(&m, None), ["model.changing_after_action"]);
+
+    // An action that changes a fixed set.
+    let mut m = Model::new();
+    let fixed = m.set("F");
+    m.changing_set("C");
+    m.action("bad", [&fixed], |s, [x]| s.add(&fixed, x));
+    assert_eq!(codes(&m, None), ["model.not_changing"]);
+
+    // A scope on a set declared `in` another, and an ordering on one.
+    let mut m = Model::new();
+    let top = m.set("T");
+    let inner = m.subset("S", &top);
+    assert_eq!(codes(&m, Some(&inner)), ["model.not_a_set"]);
+    m.ordering(&inner);
+    assert_eq!(codes(&m, None), ["model.not_a_set"]);
+}

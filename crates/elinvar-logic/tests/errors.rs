@@ -23,6 +23,15 @@ fn universe_errors() {
 }
 
 #[test]
+fn a_tuple_index_past_the_last_tuple_is_refused() {
+    // LOGIC.md 1: the tuples of arity k over n atoms have indices 0 to n^k - 1.
+    let u = Universe::new(["A", "B"]).unwrap();
+    let mut t = TupleSet::empty(&u, 2).unwrap();
+    assert_eq!(t.insert_index(3), Ok(true));
+    assert_eq!(code(t.insert_index(4)), "tuples.index");
+}
+
+#[test]
 fn capacity_is_n_to_the_k_at_most_2_to_the_64_minus_1() {
     // LOGIC.md 1: n^k <= 2^64 - 1. With n = 2, k = 63 fits and k = 64 does not.
     let two = Universe::new(["A", "B"]).unwrap();
