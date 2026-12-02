@@ -22,14 +22,6 @@ completed and cleared.
 
 ## 1a. Open from the 2026-12-02 release audit
 
-Decisions for the user (AGENTS.md law 36):
-
-- [ ] Shift operators `<<`, `>>`, `>>>` need new `IntOp` variants, and
-  `IntOp` is not `#[non_exhaustive]`: a public signature change. Kodkod's
-  barrel shifter (`TwosComplementInt.shl`/`shr`/`sha` at `6e80244`) reads
-  the shift amount as unsigned, so any amount at least the bitwidth
-  shifts out every bit.
-
 Work not yet done:
 
 - [ ] A migrations directory's places name the directory, with lines
@@ -38,7 +30,7 @@ Work not yet done:
   ordering on a signature that extends or is `in` another, predicates
   overloaded by receiver type, `util/natural`, `util/ternary`,
   `util/time`, `util/sequence`, `util/seqrel`, an explicit
-  `open util/sequniv`, `String`, and the shifts above. Each new construct
+  `open util/sequniv`, and `String`. Each new construct
   gets a model in `corpus/language/` and its answers from
   `cargo x oracle --only`.
 - [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, an

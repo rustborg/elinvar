@@ -889,6 +889,12 @@ impl<'c> Translator<'c> {
                     IntOp::Times => self.multiply(&x, &y),
                     IntOp::Divide => self.divide(&x, &y).0,
                     IntOp::Remainder => self.divide(&x, &y).1,
+                    IntOp::ShiftLeft | IntOp::ShiftRight | IntOp::UnsignedShiftRight => {
+                        self.shift(*op, &x, &y)
+                    }
+                    // `IntOp` is `#[non_exhaustive]` for other crates; every
+                    // operator of this version has its arm above.
+                    _ => unreachable!("IntOp {op:?} has no circuit in this version of elinvar"),
                 }
             }
             IntExprKind::Negate(a) => {
@@ -982,6 +988,36 @@ impl<'c> Translator<'c> {
             .zip(y)
             .map(|(&a, &b)| self.circuit.ite(c, a, b))
             .collect()
+    }
+
+    /// LOGIC.md 16.4: Pardinus's barrel shifter (`TwosComplementInt.shl`
+    /// and `shr` at `d3e7aea`): for each of the `m` low bits `i` of `y`, `m`
+    /// the bits of `w - 1`, the value becomes itself moved by `2^i` where
+    /// that bit is true. `>>` fills with the sign bit of `x`, the others
+    /// with false.
+    fn shift(&mut self, op: IntOp, x: &[Bool], y: &[Bool]) -> Vec<Bool> {
+        let w = x.len();
+        let fill = if op == IntOp::ShiftRight {
+            x[w - 1]
+        } else {
+            Bool::FALSE
+        };
+        let m = (usize::BITS - (w - 1).leading_zeros()) as usize;
+        let mut v = x.to_vec();
+        for (i, &bit) in y.iter().take(m).enumerate() {
+            let by = 1usize.checked_shl(i as u32).unwrap_or(usize::MAX);
+            let moved: Vec<Bool> = (0..w)
+                .map(|j| {
+                    if op == IntOp::ShiftLeft {
+                        j.checked_sub(by).map_or(Bool::FALSE, |k| v[k])
+                    } else {
+                        j.checked_add(by).filter(|&k| k < w).map_or(fill, |k| v[k])
+                    }
+                })
+                .collect();
+            v = self.ite_bits(bit, &moved, &v);
+        }
+        v
     }
 
     /// `x + y + carry`, on as many bits as `x` has, from bit 0.

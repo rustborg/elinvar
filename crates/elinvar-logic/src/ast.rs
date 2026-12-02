@@ -334,6 +334,7 @@ pub enum FormulaKind {
 
 /// An operator on two integers (LOGIC.md 16.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum IntOp {
     /// `a + b`
     Plus,
@@ -345,6 +346,12 @@ pub enum IntOp {
     Divide,
     /// `a % b`, with the sign of `a`
     Remainder,
+    /// `a << b`
+    ShiftLeft,
+    /// `a >> b`, filling with the sign of `a`
+    ShiftRight,
+    /// `a >>> b`, filling with zeros
+    UnsignedShiftRight,
 }
 
 impl IntOp {
@@ -356,6 +363,9 @@ impl IntOp {
             IntOp::Times => "*",
             IntOp::Divide => "/",
             IntOp::Remainder => "%",
+            IntOp::ShiftLeft => "<<",
+            IntOp::ShiftRight => ">>",
+            IntOp::UnsignedShiftRight => ">>>",
         }
     }
 }
@@ -524,6 +534,24 @@ impl IntExpr {
     #[track_caller]
     pub fn remainder(&self, other: &IntExpr) -> IntExpr {
         self.binary(IntOp::Remainder, other)
+    }
+
+    /// `self << other`
+    #[track_caller]
+    pub fn shift_left(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::ShiftLeft, other)
+    }
+
+    /// `self >> other`, filling with the sign of `self`
+    #[track_caller]
+    pub fn shift_right(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::ShiftRight, other)
+    }
+
+    /// `self >>> other`, filling with zeros
+    #[track_caller]
+    pub fn unsigned_shift_right(&self, other: &IntExpr) -> IntExpr {
+        self.binary(IntOp::UnsignedShiftRight, other)
     }
 
     /// `-self`

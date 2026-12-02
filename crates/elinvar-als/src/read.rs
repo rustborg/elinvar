@@ -3994,6 +3994,17 @@ impl<'t> Reader<'t> {
                     }
                     // LOGIC.md 15.1: integers compare as integers; `=` and `!=`
                     // only when both sides are integers, as in Alloy.
+                    // LOGIC.md 16.2: shifts of integers.
+                    "<<" | ">>" | ">>>" => {
+                        let x = self.int(a, env)?;
+                        let y = self.int(b, env)?;
+                        let o = match *op {
+                            "<<" => IntOp::ShiftLeft,
+                            ">>" => IntOp::ShiftRight,
+                            _ => IntOp::UnsignedShiftRight,
+                        };
+                        Val::I(x.apply(o, &y))
+                    }
                     "<" | ">" | "=<" | ">=" => {
                         let x = self.int(a, env)?;
                         let y = self.int(b, env)?;

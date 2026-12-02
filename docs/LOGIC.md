@@ -948,6 +948,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `a = b`, `a != b` | integer comparison when both sides are integers, and set equality otherwise, an integer side cast to its atom. `+` and `-` are always union and difference, of integers too, as in Alloy (`ExprBinary.java` at `59ba203`: "these are always relational operators now"): `#a = #b + 1` compares the set `Int[#a]` with `Int[#b] + Int[1]` |
 | `for 5 Int`, `for 5 int` | a bitwidth of 5 for the command; 4 without one, as in Alloy |
 | the functions and predicates of `util/integer`, which Alloy opens in every module, so that `open util/integer` adds nothing: `add`, `plus`, `sub`, `minus`, `mul`, `div`, `rem`, `negate`, `signum`, `larger`, `smaller`, `eq`, `gt`, `lt`, `gte`, `lte`, `zero`, `pos`, `neg`, `nonpos`, `nonneg`, `max`, `min`, `next`, `prev`, `prevs`, `nexts`, and `int2elem` and `elem2int`, the element at a place in an order and the place of an element (also qualified as `int/...` or `integer/...`), called as `f[a, b]`, `a.f[b]`, or `a.f` | their meaning in `util/integer.als` at `59ba203`, unless the model declares the name |
+| `a << b`, `a >> b`, `a >>> b` | the shifts of [section 16.2](#162-integer-expressions), each side read as an integer; they bind looser than `+` and `-` and tighter than the comparisons, left to right, as `ShiftExprB` in `Alloy.cup` at `59ba203` has them |
 | sequences: `seq T` in fields (`f: seq T`, `var f: seq T`) and declarations, `seq/Int`, `for N seq` (default 4, capped by bitwidth), and the functions and predicates of `util/sequniv`: `isSeq`, `elems`, `first`, `last`, `rest`, `butlast`, `isEmpty`, `hasDups`, `inds`, `lastIdx`, `afterLastIdx`, `idxOf`, `lastIdxOf`, `indsOf`, `add`, `setAt`, `insert`, `delete`, `append`, `subseq` (also qualified as `seq/...`) | a relation `seq/Int -> lone T` covering a contiguous prefix of `seq/Int` from `0`, with each helper defined as in `util/sequniv.als` at `59ba203` |
 | a scope on a module's signature, as `3 msg/Tick` | the scope of that signature |
 | `open util/graph[A]` and `open util/graph[B]`, a library module opened with two lists of arguments | two modules, as Alloy makes one for each list: each copy's declarations are named `alias/name`. Two opens of `util/ordering` on one set are one ordering |
@@ -1027,6 +1028,7 @@ Every integer expression denotes a wrapped number.
 | `a + b`, `a - b`, `a * b` | the sum, difference, and product, wrapped |
 | `a / b`, `a % b`, `b` not 0 | the quotient rounded toward zero, and the remainder `a - (a / b) * b`, which has the sign of `a`, both wrapped: `-7 / 2` is -3 and `-7 % 2` is -1, and `-8 / -1` is -8 at bitwidth 4 |
 | `a / 0`, `a % 0` | `a / 0` is -1 when `a` is positive, 1 when it is negative, and 0 when it is 0; `a % 0` is `a`. This is what Kodkod's division circuit gives (`TwosComplementInt.nonRestoringDivision` at `6e80244`), worked out bit by bit at bitwidths 3, 4, and 5 for every pair, which also agree with the row above when `b` is not 0 |
+| `a << b`, `a >> b`, `a >>> b` | with `m` the number of bits of `w - 1` (2 at bitwidth 4, 3 at bitwidth 5, 0 at bitwidth 1) and `n` the `m` low bits of `b` read as an unsigned number: `a << b` is `a * 2^n` wrapped; `a >> b` is `a / 2^n` rounded down, keeping the sign; `a >>> b` is the `w` bits of `a` read as an unsigned number, divided by `2^n` and rounded down, then wrapped. When `n` is at least `w`, which happens only when `w` is not a power of two, `a << b` and `a >>> b` are 0, and `a >> b` is -1 when `a` is negative and 0 otherwise. At bitwidth 4: `3 << 2` is -4, `-8 >> 1` is -4, `-8 >>> 1` is 4, `1 << 4` is 1 (`n` is 0), and `1 << -1` is -8 (`n` is 3); at bitwidth 5, `1 << 5` is 0 and `1 << 8` is 1. This is what Pardinus's shifters give (`TwosComplementInt.shl` and `shr` at `d3e7aea`, which Alloy 6.2.0 runs; Kodkod's at `6e80244` use every bit of `b`), and Alloy 6.2.0's answers to `corpus/language/shifts.als` agree; Alloy's `>>` is `sha` and `>>>` is `shr` (`ExprBinary.Op` and `TranslateAlloyToKodkod.visit(ExprBinary)` at `59ba203`) |
 | `-a` | `0 - a`, wrapped |
 | `F => a else b` | `a` where `F` is true, `b` where it is false |
 | `sum x1: e1, ..., xm: em \| n`, and `sum disj x, y: e \| n`, which adds `n` only where the variables differ (`ExprQt.desugar` at `59ba203`) | the sum of `n` over the bindings of the declarations, each of one atom (section 5), wrapped; 0 when there are none |
@@ -1066,6 +1068,12 @@ and `maj` gates ([section 12.3](#123-the-circuit)) and `ite(c, x, y)`, which is
   true. Then `a / b` is `ite(xor(s, t), -q, q)` and `a % b` is
   `ite(s, -r, r)`, both on their `w` low bits; and where every bit of `b`
   is false, `a / b` is -1, 1, or 0 by the sign of `a`, and `a % b` is `a`.
+- `a << b`, `a >>> b`, and `a >> b` shift in stages, as Pardinus's barrel
+  shifter does: starting from `a`, for each bit `i` of `b` from 0 to
+  `m - 1` (section 16.2), the value becomes `ite(bi, shifted, value)`, where `shifted`
+  moves every bit by `2^i`: for `<<` bit `j` takes bit `j - 2^i`, false
+  below; for `>>>` bit `j` takes bit `j + 2^i`, false above; for `>>` the
+  same with the sign bit of `a` above.
 - `#e` sums the entries of `e`'s table, in index order, with a balanced
   binary tree of adders (as Kodkod's `BooleanFactory.sum` does), each
   subtree wide enough for its count up to `w` bits, zero-extended to `w`.

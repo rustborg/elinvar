@@ -21,9 +21,10 @@ pub enum Tok {
     End,
 }
 
-const SYMBOLS: [&str; 33] = [
-    "<=>", "=>", "->", "++", "<:", ":>", "!=", "!in", "&&", "||", "..", "<=", ">=", "=<", "{", "}",
-    "[", "]", "(", ")", ",", ":", "|", ".", "+", "-", "&", "~", "^", "*", "=", "!", "'",
+const SYMBOLS: [&str; 36] = [
+    ">>>", "<=>", "<<", ">>", "=>", "->", "++", "<:", ":>", "!=", "!in", "&&", "||", "..", "<=",
+    ">=", "=<", "{", "}", "[", "]", "(", ")", ",", ":", "|", ".", "+", "-", "&", "~", "^", "*",
+    "=", "!", "'",
 ];
 
 const MORE_SYMBOLS: [&str; 6] = ["#", ";", "<", ">", "@", "/"];
@@ -1382,6 +1383,18 @@ impl<'f> Parser<'f> {
                 let b = self.operand(12)?;
                 a = Node {
                     term: Term::Infix("++", Box::new(a), Box::new(b)),
+                    pos,
+                };
+                continue;
+            }
+            // Level 8: the shifts, looser than `+` and `-` and tighter than
+            // the comparisons, left to right (`ShiftExprB` in Alloy.cup).
+            if level <= 8
+                && let Some(op) = ["<<", ">>>", ">>"].into_iter().find(|s| self.eat_sym(s))
+            {
+                let b = self.operand(9)?;
+                a = Node {
+                    term: Term::Infix(op, Box::new(a), Box::new(b)),
                     pos,
                 };
                 continue;

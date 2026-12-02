@@ -362,6 +362,22 @@ impl<'a> Evaluator<'a> {
                     // By 0, x itself; otherwise with the sign of x.
                     IntOp::Remainder if y == 0 => x,
                     IntOp::Remainder => x.wrapping_rem(y),
+                    // LOGIC.md 16.2: the amount is b's m low bits, unsigned,
+                    // m the bits of w - 1, as Pardinus has it; from w on,
+                    // every bit of a is shifted out.
+                    IntOp::ShiftLeft | IntOp::ShiftRight | IntOp::UnsignedShiftRight => {
+                        let w = i64::from(u.bitwidth());
+                        let mask = (1i64 << w) - 1;
+                        let m = 64 - (w - 1).leading_zeros();
+                        let n = y & ((1i64 << m) - 1);
+                        match op {
+                            IntOp::ShiftLeft if n < w => x << n,
+                            // a is within w bits, so shifting by w leaves its sign.
+                            IntOp::ShiftRight => x >> n.min(w),
+                            IntOp::UnsignedShiftRight if n < w => (x & mask) >> n,
+                            _ => 0,
+                        }
+                    }
                 }
             }
             IntExprKind::Negate(a) => self.int(a).wrapping_neg(),

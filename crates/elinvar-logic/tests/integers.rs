@@ -110,6 +110,26 @@ fn division_by_zero_follows_kodkod() {
 }
 
 #[test]
+fn shifts_read_the_low_bits_of_the_amount() {
+    // LOGIC.md 16.2 at bitwidth 3: m is 2, so the amount is b's 2 low bits.
+    assert_eq!(value(&k(1).shift_left(&k(1))), 2);
+    assert_eq!(value(&k(1).shift_left(&k(2))), -4); // 4 wraps to -4
+    // 3 is at least w: every bit is shifted out.
+    assert_eq!(value(&k(1).shift_left(&k(3))), 0);
+    // -4's low bits are 00: no shift.
+    assert_eq!(value(&k(1).shift_left(&k(-4))), 1);
+    assert_eq!(value(&k(-4).shift_right(&k(1))), -2);
+    assert_eq!(value(&k(-4).shift_right(&k(3))), -1);
+    assert_eq!(value(&k(3).shift_right(&k(3))), 0);
+    // -4 is 100, 4 unsigned: 4 >>> 1 is 2.
+    assert_eq!(value(&k(-4).unsigned_shift_right(&k(1))), 2);
+    assert_eq!(value(&k(-1).unsigned_shift_right(&k(3))), 0);
+    // -1 is 111, 7 unsigned: 7 >>> 2 is 1; and -1 as an amount is 3.
+    assert_eq!(value(&k(-1).unsigned_shift_right(&k(2))), 1);
+    assert_eq!(value(&k(-1).unsigned_shift_right(&k(-1))), 0);
+}
+
+#[test]
 fn negation_conditionals_and_sums_over_bindings() {
     let f = fixture();
     assert_eq!(value_in(&f, &k(2).negate()), -2);

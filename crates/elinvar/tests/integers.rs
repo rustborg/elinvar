@@ -53,6 +53,10 @@ fn arithmetic_agrees_with_the_referee() {
         IntOp::Times,
         IntOp::Divide,
         IntOp::Remainder,
+        // At bitwidth 3 the amount has 2 bits, so 3 shifts every bit out.
+        IntOp::ShiftLeft,
+        IntOp::ShiftRight,
+        IntOp::UnsignedShiftRight,
     ] {
         let (b, s, t, u) = problem();
         let f = Formula::and_all([

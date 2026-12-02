@@ -156,6 +156,9 @@ All notable changes to Elinvar are documented in this file.
   fields (`g = e`), `disj[a, b, ...]`, `sum disj`, hex and binary numbers,
   `private`, and string names of facts and assertions, each checked against
   Alloy 6.2.0 by a new language case in `corpus/language/`.
+- The integer shifts `<<`, `>>`, and `>>>`, in the library (`IntOp`,
+  `IntExpr::shift_left` and the others) and in Alloy text, with Alloy
+  6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,
