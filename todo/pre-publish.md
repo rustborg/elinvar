@@ -37,10 +37,6 @@ Decisions for the user (AGENTS.md law 36):
 
 Work not yet done:
 
-- [ ] `fuzz --timeout` lets wall-clock time decide which row templates,
-  aimed scripts, and shrinks are made (`fuzz.rs`, law 17): plan the
-  scripts without time, and let time only stop running them, as
-  `complete: false`.
 - [ ] A migrations directory's places name the directory, with lines
   counted in the joined text.
 - [ ] Alloy text still refused (LOGIC.md 15.2): `sig C in A + B`, an

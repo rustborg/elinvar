@@ -597,8 +597,10 @@ updates, and deletes rows of populated tables: updates pick rows by
 primary key and try `col + 1`, NULL, and the values of closed sets. Up to
 `min(scripts / 3, 24)` scripts aim at the guards found by `tests`, and
 tables with checks or insert triggers get rows solved to pass them.
-Without `--timeout`, the scripts depend only on the schema, the seed, and
-the counts.
+The scripts depend only on the schema, the seed, and the counts: solves
+are bounded by conflicts, and `--timeout` can stop the planning but not
+shape it. When it runs out while planning, no script runs and the verdict
+is `unknown`.
 
 ### 8.3 Comparing
 
@@ -610,7 +612,9 @@ the model allowed, and the database's error message matches a rule that
 was not read, the case is counted under `explained_by_unread` and the run
 goes on. Otherwise the prefix is shrunk, by removing statements while the
 disagreement remains, and the run stops with verdict `disagreed` and the
-shortest script found.
+shortest script found. When `--timeout` runs out or the database fails
+while shrinking, the script is reported as found, unshrunk, with
+`shrunk: false` and the reason in `note`.
 
 A statement the generator writes that `accepts` cannot read is
 `sql.script` with the message `fuzzer generated an unsupported
@@ -627,8 +631,8 @@ and some table got no row or some read rule never refused a statement.
 `model_allowed`, `model_refused`, `rows_inserted` per table,
 `rule_refusals` per rule, `rules_never_fired`, `unread_rules`,
 `explained_by_unread`, `disagreement` (`script`, `line`, `statement`,
-`database_allowed`, `database_error`, `model_allowed`, `model_rules`, or
-null), `note`, and `story`.
+`database_allowed`, `database_error`, `model_allowed`, `model_rules`,
+`shrunk`, or null), `note`, and `story`.
 
 Exit status: 0 agreed; 1 disagreed; 2 unknown; 3 errors.
 

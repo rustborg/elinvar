@@ -525,12 +525,15 @@ fn enum_atoms_for_col(model: &str, owner_sig: &str, col_alloy: &str) -> Vec<Stri
 /// row templates: one per enum value on the table's primary enum column (e.g.
 /// every `accounts.role`, preferring bootstrap rows with NULL self-FKs first),
 /// plus up to 4 additional blocking rounds (B62).
+///
+/// `None` when `deadline` passed first. Law 17: the templates depend on
+/// conflict budgets only, so time can stop the work but never shape it.
 fn solve_row_templates(
     file: &str,
     sql_text: &str,
     imp: &SqlImport,
     deadline: Option<Instant>,
-) -> BTreeMap<String, Vec<RowTemplate>> {
+) -> Option<BTreeMap<String, Vec<RowTemplate>>> {
     let mut out: BTreeMap<String, Vec<RowTemplate>> = BTreeMap::new();
     for table in &imp.tables {
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -700,13 +703,10 @@ fn solve_row_templates(
                     let mut cmd = als.command(spec);
                     let mut budget =
                         elinvar::sat::Budget::conflicts(if use_temporal { 20_000 } else { 40_000 });
+                    // A solve stopped on time has run to the deadline, and
+                    // the templates are then thrown away whole.
                     if let Some(d) = deadline {
-                        let rem = d.saturating_duration_since(Instant::now());
-                        budget.time = Some(rem.min(Duration::from_millis(if use_temporal {
-                            400
-                        } else {
-                            500
-                        })));
+                        budget.time = Some(d.saturating_duration_since(Instant::now()));
                     }
                     cmd = cmd.options(elinvar::Options::default().budget(budget));
                     let Ok(outcome) = cmd.solve() else {
@@ -953,7 +953,12 @@ fn solve_row_templates(
             out.insert(t_low, found_templates);
         }
     }
-    out
+    // Every early stop above, and every solve stopped on time, leaves the
+    // deadline passed: a partial set of templates is never used.
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    Some(out)
 }
 
 impl FuzzPlan {
@@ -2378,6 +2383,7 @@ fn apply_effect(
     }
 }
 
+#[derive(Clone)]
 struct Disagreement {
     prefix: Vec<String>,
     statement: String,
@@ -2390,6 +2396,10 @@ struct Disagreement {
 /// Greedily shrinks `dis.prefix` by removing every statement whose omission
 /// still keeps all remaining prefix statements accepted by both sides and
 /// preserves the disagreement on `dis.statement`.
+///
+/// `Err` with the reason when the deadline passes or the database fails
+/// first. Law 17: time can stop shrinking, never pick a half-shrunk
+/// script, so the caller then reports the script as found.
 fn shrink_disagreement(
     compiled: &CompiledSqlModel,
     runner: &DbRunner,
@@ -2398,14 +2408,11 @@ fn shrink_disagreement(
 ) -> Result<Disagreement, String> {
     let mut changed = true;
     while changed && !dis.prefix.is_empty() {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            break;
-        }
         changed = false;
         let mut i = 0;
         while i < dis.prefix.len() {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(dis);
+                return Err("the time limit ran out while shrinking".to_string());
             }
             let mut candidate = dis.prefix.clone();
             candidate.remove(i);
@@ -2770,7 +2777,7 @@ fn synthesize_aimed_scripts(
     plan: &FuzzPlan,
     opts: &FuzzOptions,
     deadline: Option<Instant>,
-) -> Vec<Vec<String>> {
+) -> Option<Vec<Vec<String>>> {
     let aimed_limit = (opts.scripts / 3).min(24);
     // Schemas with `SqlDateFn` date shifts have expensive 4-ary shift tables and
     // abstract ordered date atoms that `render_trace_as_sql` cannot turn back
@@ -2779,22 +2786,12 @@ fn synthesize_aimed_scripts(
         || compiled.import.tables.is_empty()
         || compiled.import.date_format.is_some()
     {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    // Law 16/17: only enforce a wall-clock synthesis deadline when `--timeout`
-    // was explicitly requested; otherwise rely strictly on deterministic
-    // conflict budgets so the same `--seed` produces identical scripts.
-    let synth_deadline = match deadline {
-        Some(d) => {
-            let now = Instant::now();
-            let rem = d.saturating_duration_since(now);
-            if rem < Duration::from_millis(500) {
-                return Vec::new();
-            }
-            Some(now + (rem / 4).min(Duration::from_secs(8)))
-        }
-        None => None,
-    };
+    // Law 16/17: the scripts depend on conflict budgets only, so the same
+    // `--seed` gives the same scripts with or without `--timeout`. Time can
+    // stop the synthesis, and then no aimed script is used.
+    let synth_deadline = deadline;
 
     let mut sql_to_alloy: BTreeMap<String, String> = BTreeMap::new();
     for (a, s) in &compiled.import.alloy_to_sql_table {
@@ -2845,9 +2842,6 @@ fn synthesize_aimed_scripts(
 
     let steps = (compiled.import.max_fk_depth + 2).clamp(4, 7);
     let mut per_case_budget = elinvar::sat::Budget::conflicts(15_000);
-    if synth_deadline.is_some() {
-        per_case_budget.time = Some(Duration::from_millis(300));
-    }
 
     let mut scripts: Vec<Vec<String>> = Vec::new();
     let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -2855,6 +2849,9 @@ fn synthesize_aimed_scripts(
     for table in target_tables {
         if scripts.len() >= aimed_limit || synth_deadline.is_some_and(|d| Instant::now() >= d) {
             break;
+        }
+        if let Some(d) = synth_deadline {
+            per_case_budget.time = Some(d.saturating_duration_since(Instant::now()));
         }
         let _ = compiled.model.model.generate_tests_for_tables(
             2,
@@ -2921,8 +2918,11 @@ fn synthesize_aimed_scripts(
             },
         );
     }
-
-    scripts
+    // As for the row templates: a partial set is never used.
+    if synth_deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    Some(scripts)
 }
 
 /// Runs `elinvar fuzz` on a SQL schema against an external database (N25).
@@ -2976,8 +2976,10 @@ pub fn fuzz(
     let mut explained_by_unread: BTreeMap<String, usize> = BTreeMap::new();
     let mut cov = FuzzCoverage::new(&compiled);
     let mut plan = FuzzPlan::build(&compiled, &opts.tables);
-    plan.row_templates = solve_row_templates(file, sql_text, &compiled.import, deadline);
-    let aimed_scripts = synthesize_aimed_scripts(&compiled, &plan, opts, deadline);
+    let planned = solve_row_templates(file, sql_text, &compiled.import, deadline).and_then(|t| {
+        plan.row_templates = t;
+        synthesize_aimed_scripts(&compiled, &plan, opts, deadline)
+    });
 
     let timeout_output = |scripts_run: usize,
                           statements_run: usize,
@@ -3015,6 +3017,11 @@ pub fn fuzz(
             text: story,
             status: 2,
         }
+    };
+
+    // Time ran out while planning: no script runs from a partial plan.
+    let Some(aimed_scripts) = planned else {
+        return timeout_output(0, 0, &cov, &explained_by_unread);
     };
 
     for script_idx in 0..opts.scripts {
@@ -3147,15 +3154,13 @@ pub fn fuzz(
                     model_allowed: model_ok,
                     model_rules,
                 };
-                let shrunk = shrink_disagreement(&compiled, &runner, initial, deadline)
-                    .unwrap_or_else(|_| Disagreement {
-                        prefix: Vec::new(),
-                        statement: String::new(),
-                        db_allowed: db_ok,
-                        db_error: String::new(),
-                        model_allowed: model_ok,
-                        model_rules: Vec::new(),
-                    });
+                // Shrinking that stops reports the script as found, never an
+                // empty or half-shrunk one, and says why (law 20).
+                let (shrunk, not_shrunk) =
+                    match shrink_disagreement(&compiled, &runner, initial.clone(), deadline) {
+                        Ok(d) => (d, None),
+                        Err(why) => (initial, Some(format!("the script is not shrunk: {why}"))),
+                    };
                 let mut script = shrunk.prefix.clone();
                 script.push(shrunk.statement.clone());
                 let line = script.len();
@@ -3170,7 +3175,13 @@ pub fn fuzz(
                 }
                 story.push_str(&cov.format_text());
                 story.push_str(&format_explained(&explained_by_unread));
-                story.push_str(&format!("  minimal script ({line} statement(s)):\n"));
+                match &not_shrunk {
+                    None => story.push_str(&format!("  minimal script ({line} statement(s)):\n")),
+                    Some(why) => {
+                        story
+                            .push_str(&format!("  note: {why}\n  script ({line} statement(s)):\n"));
+                    }
+                }
                 for (idx, s) in script.iter().enumerate() {
                     let marker = if idx + 1 == line {
                         "  <-- disagrees"
@@ -3232,8 +3243,9 @@ pub fn fuzz(
                             "database_error": if shrunk.db_allowed { serde_json::Value::Null } else { json!(first_line(&shrunk.db_error)) },
                             "model_allowed": shrunk.model_allowed,
                             "model_rules": shrunk.model_rules,
+                            "shrunk": not_shrunk.is_none(),
                         },
-                        "note": null,
+                        "note": not_shrunk,
                         "story": story,
                     }),
                     text: story,

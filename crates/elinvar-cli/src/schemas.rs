@@ -744,7 +744,7 @@ pub const FUZZ_SCHEMA: &str = r##"{
             { "type": "null" },
             {
               "type": "object",
-              "required": ["script", "line", "statement", "database_allowed", "database_error", "model_allowed", "model_rules"],
+              "required": ["script", "line", "statement", "database_allowed", "database_error", "model_allowed", "model_rules", "shrunk"],
               "additionalProperties": false,
               "properties": {
                 "script": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
@@ -753,7 +753,8 @@ pub const FUZZ_SCHEMA: &str = r##"{
                 "database_allowed": { "type": "boolean" },
                 "database_error": { "type": ["string", "null"] },
                 "model_allowed": { "type": "boolean" },
-                "model_rules": { "type": "array", "items": { "type": "string" } }
+                "model_rules": { "type": "array", "items": { "type": "string" } },
+                "shrunk": { "type": "boolean", "description": "false when shrinking stopped (time limit or a database failure); `note` says why" }
               }
             }
           ]

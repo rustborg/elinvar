@@ -3699,6 +3699,7 @@ fn fuzz_against_sqlite_agrees_and_shrinks_disagreement_n25() {
     assert_eq!(v2b["verdict"], "disagreed");
     assert_eq!(v2b["disagreement"]["database_allowed"], true);
     assert_eq!(v2b["disagreement"]["model_allowed"], false);
+    assert_eq!(v2b["disagreement"]["shrunk"], true);
     assert!(
         v2b["disagreement"]["line"].as_u64().unwrap() <= 3,
         "expected shrunk minimal script (<= 3 statements): {out2b}"
@@ -5796,6 +5797,54 @@ fn sql_check_run_and_diff_use_schema_bitwidth_b53() {
     assert_eq!(dv["verdict"], "tightened", "{d_out}");
     assert_eq!(dv["only_in_old"]["scope"]["Int"], 64, "{d_out}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SQL.md section 8.2 and AGENTS.md law 17: a `--timeout` that does not run
+/// out changes nothing, so the scripts, the rows solved for the checks, and
+/// the answer are those of the same run without it.
+#[test]
+fn fuzz_with_time_to_spare_matches_fuzz_without_a_timeout() {
+    let dir = std::env::temp_dir().join(format!("elinvar_fuzz_time_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = dir.join("s.sql");
+    std::fs::write(
+        &schema,
+        "CREATE TABLE account (
+           id INTEGER PRIMARY KEY,
+           role TEXT NOT NULL CHECK (role IN ('admin', 'member', 'guest')),
+           quota INTEGER NOT NULL CHECK (quota >= 0),
+           CHECK (role <> 'guest' OR quota = 0)
+         );
+         CREATE TABLE note (
+           id INTEGER PRIMARY KEY,
+           account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+           size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 9)
+         );
+",
+    )
+    .unwrap();
+    let run = |timeout: Option<&str>| {
+        let mut args = vec![
+            "fuzz",
+            schema.to_str().unwrap(),
+            "--against",
+            "sqlite3",
+            "--scripts",
+            "12",
+            "--seed",
+            "7",
+            "--json",
+        ];
+        if let Some(t) = timeout {
+            args.extend(["--timeout", t]);
+        }
+        elinvar(&args)
+    };
+    let (c1, without) = run(None);
+    let (c2, with) = run(Some("10m"));
+    assert_eq!(c1, 0, "{without}");
+    assert_eq!((c2, with), (c1, without));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

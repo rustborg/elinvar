@@ -135,6 +135,11 @@ All notable changes to Elinvar are documented in this file.
   directly, so `accepts` refused a three-table cascade SQLite performs; it
   now reaches every depth. A trigger static import skipped stayed skipped
   after `DROP TRIGGER` removed it.
+- `fuzz --timeout` let the clock decide which rows and aimed scripts were
+  planned and how far a disagreement was shrunk, and reported an empty
+  script when shrinking failed. Time now only stops the work: planning is
+  whole or the run is `unknown`, and a disagreement is shrunk fully or
+  reported unshrunk with `shrunk: false` and the reason.
 
 ### Added
 
