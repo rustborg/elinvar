@@ -1681,13 +1681,13 @@ fn accepts_with_modules(
         out_text.push_str(&format!("  failed rules: {}\n", failed_rules.join(", ")));
     }
     if meta.unread_rules > 0 {
-        let noun = if meta.unread_rules == 1 {
-            "rule"
+        let (noun, verb) = if meta.unread_rules == 1 {
+            ("rule", "is")
         } else {
-            "rules"
+            ("rules", "are")
         };
         out_text.push_str(&format!(
-            "warning: {} {noun} of the schema are not read; a statement they refuse is allowed here\n",
+            "warning: {} {noun} of the schema {verb} not read; a statement they refuse is allowed here\n",
             meta.unread_rules
         ));
     }
@@ -2562,8 +2562,13 @@ fn fire_after_triggers(
         }
         apply_col_defaults(target, &mut row, &meta.col_defaults);
         // Synthesize a fresh integer PK `id` when the trigger INSERT omits `id`
-        // (matching SQLite autoincrement rowid behavior on `id INTEGER PRIMARY KEY`).
-        if !row.contains_key("id") {
+        // (matching SQLite autoincrement rowid behavior on `id INTEGER PRIMARY KEY`),
+        // and only for a table that has an `id` column.
+        let has_id = meta
+            .table_columns
+            .get(&target.to_ascii_lowercase())
+            .is_some_and(|cols| cols.iter().any(|c| c == "id"));
+        if has_id && !row.contains_key("id") {
             let max_id = state
                 .get(target)
                 .map(|rows| {
@@ -3858,7 +3863,7 @@ fn evaluate_sql_script(
             &ordered_int_pairs,
             &int_atom_pairs,
         )
-        .map_err(SqlScriptEvalError::Parse)?;
+        .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
     }
 
     // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic.
@@ -3873,7 +3878,7 @@ fn evaluate_sql_script(
             &meta.ord_shifts,
             &ordered_int_pairs,
         )
-        .map_err(SqlScriptEvalError::Parse)?;
+        .map_err(|e| SqlScriptEvalError::Parse(e.message))?;
     }
 
     // W26: populate text-check subset signatures (`GLOB`, `length`, `lower`,
@@ -4458,17 +4463,7 @@ pub fn compose_sql_model_with_bitwidth(
     with_referencing: bool,
     from_empty: bool,
 ) -> Result<(String, u32), Output> {
-    let als_uses_time = extra_als.is_some_and(|s| {
-        s.contains("always")
-            || s.contains("eventually")
-            || s.contains("after")
-            || s.contains(" steps")
-            || s.contains("induction")
-            || s.contains('\'')
-            || s.contains("insert_")
-            || s.contains("update_")
-            || s.contains("delete_")
-    });
+    let als_uses_time = extra_als.is_some_and(alloy_uses_time);
     let temporal = sql_has_triggers(sql) || als_uses_time;
     let imp = elinvar_als::import_sql_with(
         file,
@@ -4510,13 +4505,97 @@ fn normalize_sql_rule(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The words of a text, each with the character after it and the spaces
+/// that follow, with comments and quoted strings left out, and whether a
+/// `'` is left outside them. `--` and `/* */` comments are SQL's and
+/// Alloy's; `//` is Alloy's alone, so `sql` keeps it.
+fn words_outside_comments(text: &str, sql: bool) -> (Vec<(String, Option<u8>)>, bool) {
+    let b = text.as_bytes();
+    let (mut words, mut quote, mut i) = (Vec::new(), false, 0);
+    let mut word = String::new();
+    while i < b.len() {
+        let rest = &b[i..];
+        let skip_to = |end: &[u8], from: usize| {
+            b[from..]
+                .windows(end.len())
+                .position(|w| w == end)
+                .map_or(b.len(), |k| from + k + end.len())
+        };
+        let next = if rest.starts_with(b"--") || (!sql && rest.starts_with(b"//")) {
+            Some(skip_to(b"\n", i))
+        } else if rest.starts_with(b"/*") {
+            Some(skip_to(b"*/", i + 2))
+        } else if sql && b[i] == b'\'' {
+            Some(skip_to(b"'", i + 1))
+        } else if b[i] == b'"' {
+            Some(skip_to(b"\"", i + 1))
+        } else {
+            None
+        };
+        let c = b[i];
+        if next.is_none() && (c.is_ascii_alphanumeric() || c == b'_') {
+            word.push(c as char);
+            i += 1;
+            continue;
+        }
+        if !word.is_empty() {
+            let after = b[i..].iter().copied().find(|c| !c.is_ascii_whitespace());
+            words.push((std::mem::take(&mut word), after));
+        }
+        match next {
+            Some(n) => i = n.max(i + 1),
+            None => {
+                quote |= c == b'\'';
+                i += 1;
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push((word, None));
+    }
+    (words, quote)
+}
+
+/// Whether a schema creates a trigger: `CREATE [OR REPLACE] [TEMP]
+/// [CONSTRAINT] TRIGGER`, outside comments and strings (SQL.md section 5).
 fn sql_has_triggers(sql: &str) -> bool {
-    sql.lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_ascii_uppercase()
-        .contains("TRIGGER")
+    let (words, _) = words_outside_comments(sql, true);
+    words.iter().enumerate().any(|(i, (w, _))| {
+        w.eq_ignore_ascii_case("CREATE")
+            && words[i + 1..]
+                .iter()
+                .take(4)
+                .any(|(x, _)| x.eq_ignore_ascii_case("TRIGGER"))
+    })
+}
+
+/// Whether Alloy text added to a SQL model speaks of time: a temporal
+/// operator, steps or induction, a primed relation, or a call `insert_t[..]`
+/// of a step predicate of the generated model (SQL.md section 5).
+fn alloy_uses_time(als: &str) -> bool {
+    const TEMPORAL: [&str; 12] = [
+        "always",
+        "eventually",
+        "after",
+        "before",
+        "historically",
+        "once",
+        "until",
+        "releases",
+        "since",
+        "triggered",
+        "steps",
+        "induction",
+    ];
+    let (words, primed) = words_outside_comments(als, false);
+    primed
+        || words.iter().any(|(w, after)| {
+            TEMPORAL.contains(&w.as_str())
+                || (*after == Some(b'[')
+                    && ["insert_", "update_", "delete_"]
+                        .iter()
+                        .any(|p| w.starts_with(p)))
+        })
 }
 
 /// N20: imports two `.sql` schemas for `diff`:
@@ -5670,4 +5749,28 @@ pub fn replay(file: &str, text: &str, name: &str, result: &Value) -> Result<bool
         .command(spec)
         .witnessed_by(&trace)
         .map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{alloy_uses_time, sql_has_triggers};
+
+    /// SQL.md section 5: a schema is temporal when it creates a trigger, and
+    /// a sidecar when it speaks of time; a word inside another word, a
+    /// comment, or a string does not count.
+    #[test]
+    fn temporal_mode_is_decided_by_words() {
+        assert!(sql_has_triggers(
+            "CREATE TABLE t (id INT);\ncreate or replace trigger t_ins after insert on t begin select 1; end;"
+        ));
+        assert!(!sql_has_triggers(
+            "-- CREATE TRIGGER later\nCREATE TABLE trigger_log (note TEXT DEFAULT 'CREATE TRIGGER');"
+        ));
+        assert!(alloy_uses_time("check C { always some t_sql }"));
+        assert!(alloy_uses_time("check C { all r: t_sql | r.v' = r.v }"));
+        assert!(alloy_uses_time("run { some r: t_sql | insert_t[r] }"));
+        assert!(!alloy_uses_time(
+            "// always\ncheck C { all r: t_sql | some r.afterwards and r.update_count = r.update_count }"
+        ));
+    }
 }

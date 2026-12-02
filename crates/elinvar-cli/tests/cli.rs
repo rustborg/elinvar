@@ -2966,7 +2966,7 @@ fn accepts_sql_fidelity_b29_b30_b31_b32_b33() {
     ]);
     assert_eq!(c, 0, "{text_out}");
     assert!(
-        text_out.contains("rule of the schema are not read"),
+        text_out.contains("rule of the schema is not read"),
         "B33 expected unread-rule warning: {text_out}"
     );
     let (c, json_out) = elinvar(&[

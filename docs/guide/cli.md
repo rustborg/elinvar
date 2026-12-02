@@ -95,7 +95,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 
 ## Names in imported SQL models
 
-A table or column whose name is an Alloy keyword (`marks`, `set`, `sig`, ...) or one of
+A table or column whose name is an Alloy keyword (`fact`, `set`, `sig`, ...) or one of
 the names the generated model binds itself (`a`, `b`, `d`, `r`, `w`, `x`, and `q`, `v`,
 or `p` followed by digits) is renamed with `_sql` in the model: a column `x` is the
 field `x_sql`, and a table `r` the signature `r_sql`. Promises written in Alloy use the renamed name; SQL scripts given to

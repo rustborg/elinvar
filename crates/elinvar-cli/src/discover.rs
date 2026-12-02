@@ -524,7 +524,10 @@ pub fn discover(
             {
                 Ok(Some(out)) => Some(out.verdict),
                 Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => Some(Verdict::Unknown),
-                Ok(None) | Err(_) => None,
+                Ok(None) => None,
+                // AGENTS.md law 14: a candidate the solver could not judge is
+                // unsettled, not rejected.
+                Err(_) => Some(Verdict::Unknown),
             };
             (v, None)
         };
@@ -855,7 +858,7 @@ pub fn discover(
     }
     if candidates_unfinished > 0 {
         story.push_str(&format!(
-            "  note: {candidates_unfinished} candidate(s) did not finish within budget/timeout\n"
+            "  note: {candidates_unfinished} candidate(s) did not finish: budget, timeout, or an error\n"
         ));
     }
 

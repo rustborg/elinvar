@@ -2953,7 +2953,13 @@ impl<'a> Parser<'a> {
             if is_delete {
                 match action {
                     Some(a) => on_delete = a,
-                    None => unsupported = Some("unsupported ON DELETE action".to_string()),
+                    None => {
+                        unsupported = Some(
+                            "ON DELETE SET DEFAULT is not read: a delete of a referenced row \
+                             is read as refused"
+                                .to_string(),
+                        )
+                    }
                 }
             }
         }
@@ -3050,6 +3056,9 @@ impl<'a> Parser<'a> {
         let mut primary_key = false;
         let mut inline_fk = None;
         let mut default_val = None;
+        // A default that is not a literal: where it is written, and whether
+        // it draws from a sequence.
+        let mut dropped_default: Option<(usize, usize, bool)> = None;
         let mut pending_cname: Option<String> = None;
         while !self.is_sym(",")
             && !self.is_sym(")")
@@ -3086,8 +3095,16 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                let (on_delete, _unsup) = self.parse_fk_actions();
+                let (on_delete, unread) = self.parse_fk_actions();
                 let sql = self.slice_sql(clause_start, self.pos);
+                // AGENTS.md law 20: the key is read, its action is not.
+                if let Some(reason) = unread {
+                    skipped.push(SqlSkipped {
+                        place: self.place_at(clause_start),
+                        sql: sql.clone(),
+                        reason,
+                    });
+                }
                 inline_fk = Some(ParsedFk {
                     constraint_name: pending_cname.take(),
                     cols: vec![col_name.clone()],
@@ -3125,6 +3142,7 @@ impl<'a> Parser<'a> {
                         default_val = Some(d);
                     } else if self.pos < self.toks.len() {
                         // Skip function/expression default such as `nextval('seq'::regclass)` or `now()`.
+                        let nextval = self.is_kw("NEXTVAL");
                         self.pos += 1;
                         while self.eat_sym(".") {
                             if self.pos < self.toks.len() {
@@ -3135,6 +3153,7 @@ impl<'a> Parser<'a> {
                             self.skip_parens();
                         }
                         self.skip_pg_type_cast();
+                        dropped_default = Some((clause_start, self.pos, nextval));
                     }
                 }
             } else if self.eat_kw("GENERATED") {
@@ -3157,11 +3176,70 @@ impl<'a> Parser<'a> {
                 });
             } else if self.eat_kw("COLLATE") {
                 let _ = self.word();
-            } else if self.is_sym("(") {
-                self.skip_parens();
-            } else {
+            } else if self.eat_kw("STORAGE") || self.eat_kw("COMPRESSION") {
+                // Postgres: how a value is stored, not which values are allowed.
+                let _ = self.word();
+            } else if [
+                "ASC",
+                "DESC",
+                "DEFERRABLE",
+                "INITIALLY",
+                "DEFERRED",
+                "IMMEDIATE",
+            ]
+            .iter()
+            .any(|k| self.is_kw(k))
+            {
                 self.pos += 1;
+            } else {
+                // AGENTS.md law 20: a clause not read is said, up to the
+                // next clause that is.
+                let start = self.pos;
+                while !self.is_sym(",")
+                    && !self.is_sym(")")
+                    && !(stop_at_semi && self.is_sym(";"))
+                    && self.pos < self.toks.len()
+                    && (self.pos == start
+                        || ![
+                            "NOT",
+                            "NULL",
+                            "PRIMARY",
+                            "UNIQUE",
+                            "REFERENCES",
+                            "CHECK",
+                            "DEFAULT",
+                            "GENERATED",
+                            "COLLATE",
+                            "CONSTRAINT",
+                        ]
+                        .iter()
+                        .any(|k| self.is_kw(k)))
+                {
+                    if self.is_sym("(") {
+                        self.skip_parens();
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                skipped.push(SqlSkipped {
+                    place: self.place_at(start),
+                    sql: self.slice_sql(start, self.pos),
+                    reason: "column clause is not read".to_string(),
+                });
             }
+        }
+        // AGENTS.md law 20. A sequence on a primary key gives each new row a
+        // fresh key, which is what `accepts` and `fuzz` do for one.
+        if let Some((start, end, nextval)) = dropped_default
+            && !(nextval && primary_key)
+        {
+            skipped.push(SqlSkipped {
+                place: self.place_at(start),
+                sql: self.slice_sql(start, end),
+                reason: "DEFAULT that is not a literal is not read: an INSERT that leaves the \
+                         column out gives it no value in accepts, fuzz, and audit"
+                    .to_string(),
+            });
         }
         Ok(ParsedCol {
             name: col_name,
@@ -3229,9 +3307,16 @@ impl<'a> Parser<'a> {
                     } else {
                         Vec::new()
                     };
-                    let (on_delete, _unsup) = self.parse_fk_actions();
+                    let (on_delete, unread) = self.parse_fk_actions();
                     self.skip_item_tail();
                     let sql = self.slice_sql(item_start, self.pos);
+                    if let Some(reason) = unread {
+                        skipped.push(SqlSkipped {
+                            place: self.place_at(item_start),
+                            sql: sql.clone(),
+                            reason,
+                        });
+                    }
                     fks.push(ParsedFk {
                         constraint_name: cname,
                         cols,
@@ -3255,6 +3340,19 @@ impl<'a> Parser<'a> {
                     Err(s) => skipped.push(s),
                 }
                 self.skip_item_tail();
+            } else if self.is_kw("EXCLUDE")
+                && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Word(w), .. })
+                    if w.eq_ignore_ascii_case("USING"))
+                    | matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(x), .. }) if x == "(")
+            {
+                // A Postgres exclusion constraint is a rule the model lacks;
+                // a column may still be named `exclude`.
+                self.skip_item_tail();
+                skipped.push(SqlSkipped {
+                    place: self.place_at(item_start),
+                    sql: self.slice_sql(item_start, self.pos),
+                    reason: "EXCLUDE constraint is not read".to_string(),
+                });
             } else {
                 let col = self.parse_column_def(&mut checks, &mut skipped, false)?;
                 columns.push(col);
@@ -4095,9 +4193,16 @@ impl<'a> Parser<'a> {
                         } else {
                             Vec::new()
                         };
-                        let (on_delete, _unsup) = self.parse_fk_actions();
+                        let (on_delete, unread) = self.parse_fk_actions();
                         self.skip_alter_action_tail();
                         let sql = self.slice_sql(action_start, self.pos);
+                        if let Some(reason) = unread {
+                            tables[ti].skipped.push(SqlSkipped {
+                                place: self.place_at(action_start),
+                                sql: sql.clone(),
+                                reason,
+                            });
+                        }
                         tables[ti].fks.push(ParsedFk {
                             constraint_name: cname,
                             cols,
@@ -4430,8 +4535,32 @@ impl<'a> Parser<'a> {
         tables: &mut Vec<ParsedTable>,
         unique_indexes: &mut Vec<ParsedUniqueIndex>,
         triggers: &mut Vec<ParsedTrigger>,
+        views: &mut Vec<ParsedView>,
     ) {
         let place = self.place_at(stmt_start);
+        if self.eat_kw("VIEW") {
+            // `DROP VIEW [IF EXISTS] v, w`: later statements no longer see them.
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            let before = views.len();
+            while let Ok(name) = self.table_name() {
+                views.retain(|v| !v.name.eq_ignore_ascii_case(&name));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.advance_past_stmt();
+            if views.len() == before {
+                let sql = self.slice_sql(stmt_start, self.pos);
+                self.top_ignored.push(SqlSkipped {
+                    place,
+                    sql,
+                    reason: "non-rule statement (nothing to model)".to_string(),
+                });
+            }
+            return;
+        }
         if self.eat_kw("TRIGGER") {
             if self.eat_kw("IF") {
                 let _ = self.eat_kw("EXISTS");
@@ -4605,7 +4734,15 @@ impl<'a> Parser<'a> {
                     if self.temporal {
                         match self.parse_trigger(stmt_start) {
                             Ok(tr) => triggers.push(tr),
-                            Err(s) => self.top_skipped.push(s),
+                            Err(mut s) => {
+                                // The trigger may have stopped inside its body:
+                                // skip it whole, to the `END` of its `BEGIN`, so
+                                // the rest of the body is not read as statements.
+                                self.pos = stmt_start;
+                                self.advance_past_stmt();
+                                s.sql = self.slice_sql(stmt_start, self.pos);
+                                self.top_skipped.push(s);
+                            }
                         }
                     } else {
                         self.advance_past_stmt();
@@ -4661,7 +4798,13 @@ impl<'a> Parser<'a> {
                 }
             }
             if self.eat_kw("DROP") {
-                self.parse_drop_stmt(stmt_start, &mut tables, &mut unique_indexes, &mut triggers);
+                self.parse_drop_stmt(
+                    stmt_start,
+                    &mut tables,
+                    &mut unique_indexes,
+                    &mut triggers,
+                    &mut views,
+                );
                 prev_byte_end = self
                     .toks
                     .get(self.pos.saturating_sub(1))
@@ -4803,6 +4946,7 @@ const RESERVED: &[&str] = &[
     "open",
     "or",
     "pred",
+    "private",
     "releases",
     "run",
     "seq",
@@ -5084,7 +5228,6 @@ struct ResolvedCompositeFk {
     cols: Vec<usize>,
     target_table: usize,
     target_cols: Vec<usize>,
-    #[allow(dead_code)]
     on_delete: FkDeleteAction,
     place: Place,
     sql: String,

@@ -324,7 +324,7 @@ pub(crate) fn populate_sql_date_fn(
     date_atoms: &[String],
     ord_int_values: &BTreeMap<String, Vec<(String, i64)>>,
     int_atom_pairs: &[(String, i64)],
-) -> Result<(), String> {
+) -> Result<(), elinvar::logic::Error> {
     if date_strings.is_empty() || date_atoms.is_empty() {
         return Ok(());
     }
@@ -357,8 +357,8 @@ pub(crate) fn populate_sql_date_fn(
                 .map(|(a, b, c)| [a.as_str(), b.as_str(), c.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-            let ts = u.tuple_set(3, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(3, &refs)?;
+            fixed.set(rel, ts)?;
         } else if (short == "add_pos" || short.starts_with("add_pos_")) && rel.arity() == 3 {
             let (amt, unit) = shift_by_field
                 .get(short)
@@ -381,8 +381,8 @@ pub(crate) fn populate_sql_date_fn(
                 .map(|(a, b, c)| [a.as_str(), b.as_str(), c.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-            let ts = u.tuple_set(3, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(3, &refs)?;
+            fixed.set(rel, ts)?;
         } else if (short == "add_neg" || short.starts_with("add_neg_")) && rel.arity() == 3 {
             let (amt, unit) = shift_by_field
                 .get(short)
@@ -405,8 +405,8 @@ pub(crate) fn populate_sql_date_fn(
                 .map(|(a, b, c)| [a.as_str(), b.as_str(), c.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-            let ts = u.tuple_set(3, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(3, &refs)?;
+            fixed.set(rel, ts)?;
         } else if short == "add_Int" && rel.arity() == 4 {
             let unit = shift_by_field
                 .get(short)
@@ -441,8 +441,8 @@ pub(crate) fn populate_sql_date_fn(
                 .map(|(a, b, c, d)| [a.as_str(), b.as_str(), c.as_str(), d.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-            let ts = u.tuple_set(4, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(4, &refs)?;
+            fixed.set(rel, ts)?;
         } else if let Some(ord_sig) = short.strip_prefix("add_")
             && rel.arity() == 4
         {
@@ -480,8 +480,8 @@ pub(crate) fn populate_sql_date_fn(
                 .map(|(a, b, c, d)| [a.as_str(), b.as_str(), c.as_str(), d.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-            let ts = u.tuple_set(4, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(4, &refs)?;
+            fixed.set(rel, ts)?;
         }
     }
     Ok(())
@@ -496,7 +496,7 @@ pub(crate) fn populate_sql_ord_fn(
     fn_atom: &str,
     ord_shifts: &[elinvar_als::SqlOrdShift],
     ord_int_values: &BTreeMap<String, Vec<(String, i64)>>,
-) -> Result<(), String> {
+) -> Result<(), elinvar::logic::Error> {
     for sh in ord_shifts {
         let Some(rel) = relations.iter().find(|r| {
             !r.is_changing()
@@ -512,8 +512,8 @@ pub(crate) fn populate_sql_ord_fn(
         if pairs.is_empty() {
             // B67: still bind an empty tuple set when the table using this
             // ordered domain has 0 rows so the evaluator never sees an unbound relation.
-            let empty = u.tuple_set(3, &[]).map_err(|e| e.message)?;
-            fixed.set(rel, empty).map_err(|e| e.message)?;
+            let empty = u.tuple_set(3, &[])?;
+            fixed.set(rel, empty)?;
             continue;
         }
         let mut triples: Vec<(String, String, String)> = Vec::with_capacity(pairs.len());
@@ -542,8 +542,8 @@ pub(crate) fn populate_sql_ord_fn(
             .map(|(a, b, c)| [a.as_str(), b.as_str(), c.as_str()])
             .collect();
         let refs: Vec<&[&str]> = slices.iter().map(|t| t.as_slice()).collect();
-        let ts = u.tuple_set(3, &refs).map_err(|e| e.message)?;
-        fixed.set(rel, ts).map_err(|e| e.message)?;
+        let ts = u.tuple_set(3, &refs)?;
+        fixed.set(rel, ts)?;
     }
     Ok(())
 }

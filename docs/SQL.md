@@ -61,7 +61,7 @@ An unterminated string, or an integer that does not fit in 64 bits, is
 | `-- name: q` (or `query:`) on the line before a top-level `SELECT` | a named query, read like a view |
 | `CREATE TRIGGER ...` | with `--temporal`, a guard or an action on a step ([section 4.7](#47-triggers)) |
 | `ALTER TABLE` | changes the table read so far ([section 2.4](#24-changes-to-tables)) |
-| `DROP TABLE`, `DROP INDEX`, `DROP TRIGGER` | removes what was read so far under that name |
+| `DROP TABLE`, `DROP INDEX`, `DROP TRIGGER`, `DROP VIEW` | removes what was read so far under that name |
 
 The rules a schema ends with are those left after every statement has
 been applied in order. A migrations directory therefore gives the schema
@@ -91,7 +91,7 @@ ZONE` after a type are passed over. Columns of `NUMERIC`, `DECIMAL`,
 | `CHECK (expr)` | a check on the row ([section 2.5](#25-expressions)) |
 | `DEFAULT literal` | the value `accepts`, `fuzz`, and `audit` give a column an `INSERT` leaves out; the model itself does not use it |
 | `CONSTRAINT name` | names the constraint, so `ALTER TABLE ... DROP CONSTRAINT` can remove it |
-| `COLLATE x` | passed over |
+| `COLLATE x`, `STORAGE x`, `COMPRESSION x`, `ASC`, `DESC`, `DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` | passed over |
 
 ### 2.3 Table constraints
 
@@ -159,7 +159,7 @@ Every statement falls into one of three groups.
   nothing. These are `CREATE INDEX` (not unique), `CREATE SEQUENCE`,
   `CREATE SCHEMA`, `CREATE EXTENSION`, `ALTER SEQUENCE`, `ALTER TYPE`,
   `ALTER SCHEMA`, `ALTER VIEW`, `ALTER FUNCTION`, `ALTER DATABASE`,
-  `DROP VIEW` and other `DROP` forms, `PRAGMA`, `BEGIN`, `COMMIT`, `END`,
+  other `DROP` forms, `PRAGMA`, `BEGIN`, `COMMIT`, `END`,
   `ANALYZE`, `VACUUM`, `COMMENT`, `SET`, `GRANT`, `REVOKE`, and
   `SELECT set_config(...)`.
 - Skipped: a statement or clause that may hold a rule the model then lacks.
@@ -178,6 +178,10 @@ Skipped items include, with the reasons the importer gives:
 | a check, filter, or condition outside [section 2.5](#25-expressions) | `unsupported CHECK expression (stopped at line L, col C near TOKEN)` and similar |
 | a rule with an integer outside -32768..32767 | `integer literal N exceeds Elinvar's 16-bit Int range (-32768..32767)` |
 | `GENERATED ...` on a column | `GENERATED column expression is not read` |
+| a `DEFAULT` that is not a literal (`now()`), but for `nextval(...)` on a primary key | `DEFAULT that is not a literal is not read: ...` |
+| any other column clause, such as SQLite's `ON CONFLICT REPLACE` | `column clause is not read` |
+| `EXCLUDE USING ...` | `EXCLUDE constraint is not read` |
+| `ON DELETE SET DEFAULT`, read as refusing the delete | `ON DELETE SET DEFAULT is not read: ...` |
 | a foreign key to a table not in the schema, or to columns that cannot be found | `referenced table X is not in the schema`, and similar |
 | a composite foreign key between columns of different kinds | `composite FOREIGN KEY links columns of incompatible types` |
 | a view or named query with `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` (other than `LIMIT 1` on a constant), outer joins, or aggregates | `unsupported SELECT query in CREATE VIEW`, `unsupported named SELECT query` |
@@ -422,9 +426,12 @@ listed in `dropped_triggers` as `NAME (on T, writes outside slice)` or
 
 `check`, `run`, `tests`, `eval`, and `diff` take a `.sql` file or a
 migrations directory wherever they take a model, and import it first.
-The import is temporal when the schema has a `CREATE TRIGGER` or an
-Alloy sidecar uses temporal operators or the step predicates, and static
-otherwise. For `check` and `run`, a temporal import starts from empty
+The import is temporal when the schema creates a trigger (`CREATE`, then
+`TRIGGER` within the next four words), or when an Alloy sidecar has a
+temporal operator (`always`, `after`, `until`, ...), `steps`, `induction`,
+a prime, or a call `insert_t[...]`, `update_...[...]`, or `delete_...[...]`
+of a step predicate; and static otherwise. Words inside comments and quoted
+strings do not count. For `check` and `run`, a temporal import starts from empty
 tables unless `--from-any` is given. The model's bitwidth is the one of
 [section 4.1](#41-two-shapes), unless the command sets one.
 

@@ -854,3 +854,76 @@ fn long_integer_in_list_imports_in_one_pass() {
     assert!(imp.model.contains("or int[x_sql] = 19999)"));
     assert_eq!(imp.model.matches("int[x_sql] = 7 ").count(), 1);
 }
+
+/// SQL.md section 3 and AGENTS.md law 20: what the importer does not read is
+/// listed as skipped, never dropped in silence, and `DROP VIEW` removes the
+/// view (SQL.md section 2.1).
+#[test]
+fn unread_clauses_are_skipped_and_dropped_views_are_gone() {
+    let reasons = |sql: &str| -> Vec<(String, String)> {
+        let imp = elinvar_als::import_sql("schema.sql", sql).unwrap();
+        imp.skipped.into_iter().map(|s| (s.sql, s.reason)).collect()
+    };
+    let r = reasons(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE c (id INTEGER PRIMARY KEY,
+           p INTEGER DEFAULT 1 REFERENCES p(id) ON DELETE SET DEFAULT);",
+    );
+    assert!(
+        r.iter()
+            .any(|(_, why)| why.starts_with("ON DELETE SET DEFAULT is not read")),
+        "{r:?}"
+    );
+
+    let r = reasons(
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, room INTEGER, exclude INTEGER,
+           EXCLUDE USING gist (room WITH =));",
+    );
+    assert_eq!(
+        r,
+        [(
+            "EXCLUDE USING gist (room WITH =)".to_string(),
+            "EXCLUDE constraint is not read".to_string()
+        )]
+    );
+
+    let r = reasons(
+        "CREATE TABLE e (id INTEGER PRIMARY KEY DEFAULT nextval('s'),
+           at TIMESTAMP DEFAULT now() NOT NULL, a TEXT STORAGE PLAIN,
+           b INTEGER ON CONFLICT REPLACE, c INTEGER NOT NULL DEFERRABLE INITIALLY DEFERRED);",
+    );
+    let sqls: Vec<&str> = r.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(sqls, ["DEFAULT now()", "ON CONFLICT REPLACE"], "{r:?}");
+
+    let imp = elinvar_als::import_sql(
+        "schema.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);
+         CREATE VIEW v AS SELECT id FROM t;
+         CREATE VIEW w AS SELECT id FROM t;
+         DROP VIEW IF EXISTS v;",
+    )
+    .unwrap();
+    assert_eq!(imp.views, ["w"]);
+}
+
+/// SQL.md section 3: a trigger the importer does not read is skipped whole,
+/// so the statements of its body are not read as statements of the schema.
+#[test]
+fn an_unread_trigger_is_skipped_whole() {
+    let imp = elinvar_als::import_sql_with(
+        "schema.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+         CREATE TRIGGER t_odd AFTER INSERT ON t FOR EACH ROW WHEN NEW.v > 0 BEGIN
+           UPDATE t SET v = (SELECT max(v) FROM t GROUP BY id) WHERE id = NEW.id;
+           DELETE FROM t WHERE v < 0;
+         END;
+         CREATE TABLE u (id INTEGER PRIMARY KEY);",
+        &elinvar_als::SqlImportOptions::new().temporal(true),
+    )
+    .unwrap();
+    assert_eq!(imp.tables, ["t", "u"]);
+    assert_eq!(imp.skipped.len(), 1, "{:?}", imp.skipped);
+    assert!(imp.skipped[0].sql.starts_with("CREATE TRIGGER t_odd"));
+    assert!(imp.skipped[0].sql.contains("END"), "{}", imp.skipped[0].sql);
+    assert!(imp.ignored.is_empty(), "{:?}", imp.ignored);
+}

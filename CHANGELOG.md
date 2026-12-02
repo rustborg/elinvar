@@ -122,6 +122,15 @@ All notable changes to Elinvar are documented in this file.
   memory before any budget applied; it is `model.scope_too_large`.
 - The MCP server dropped batches and unknown arguments without a word, and
   gave the wrong JSON-RPC codes for malformed requests.
+- SQL import: an `EXCLUDE` constraint was read as a column, `DROP VIEW` left
+  the view, a trigger it could not read had the rest of its body read as
+  statements, and `ON DELETE SET DEFAULT`, a `DEFAULT` that is not a
+  literal, and unknown column clauses were dropped in silence; each is now
+  read or listed as skipped (docs/SQL.md).
+- `audit` reported the model's own errors as `audit.parse`, `discover`
+  counted a candidate the solver could not judge as rejected, and whether a
+  SQL import was temporal was decided by substrings (a table named
+  `trigger_log`, a field `afterwards`).
 
 ### Added
 
@@ -131,5 +140,11 @@ All notable changes to Elinvar are documented in this file.
   `audit.ignored_statement`, `audit.no_rows`, `als.default_command`,
   `cli.steps_ignored`, `cli.state_past_end`, and `model.premise_unknown`.
 - `int2elem` and `elem2int` of `util/integer`.
+- Alloy text: `;` (`F and after G`), macros (`let m[a] { ... }`), defined
+  fields (`g = e`), `disj[a, b, ...]`, `sum disj`, hex and binary numbers,
+  `private`, and string names of facts and assertions, each checked against
+  Alloy 6.2.0 by a new language case in `corpus/language/`.
+- `docs/SQL.md`, the specification of SQL import and the verbs that use it.
+- `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,
   `promises`, `views`, `tables`).

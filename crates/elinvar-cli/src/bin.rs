@@ -245,7 +245,7 @@ Any statement or constraint not carried into the model is noted as a `-- not
 read` comment, listed under `skipped` in `--json`, and summarized on stderr.
 
 flags:
-  --json              print `{ elinvar, tables, skipped, ignored, outside_referencing_tables, dropped_triggers, model }` as JSON
+  --json              print `{ elinvar, tables, skipped, ignored, outside_referencing_tables, dropped_triggers, sample_values, views, model }` as JSON (`views` only when there are some; `elinvar explain schema:import`)
   --strict            fail with exit 3 if any SQL rule was skipped (non-rule statements
                       such as `CREATE INDEX` and `PRAGMA` are listed under `ignored`)
   --temporal          emit stateful `var` tables, insert/update/delete steps, and triggers

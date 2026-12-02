@@ -839,7 +839,7 @@ fn evaluate_dump_on_model(
         Vec<(String, bool)>,
         Vec<(String, String)>,
     ),
-    String,
+    Vec<elinvar::logic::Error>,
 > {
     // W30: pre-select the single-state facts and promises that still need Alloy
     // evaluation (skipping O(N^2)/O(N^3) structural facts already verified in
@@ -956,13 +956,7 @@ fn evaluate_dump_on_model(
         .model
         .run(&elinvar::logic::Formula::truth())
         .scope(2)
-        .bounds()
-        .map_err(|es| {
-            es.into_iter()
-                .map(|e| e.message)
-                .collect::<Vec<_>>()
-                .join("; ")
-        })?;
+        .bounds()?;
     let su = schema_bounds.universe();
     let relations = model.model.relations();
 
@@ -1387,13 +1381,13 @@ fn evaluate_dump_on_model(
         all_atoms.push("_empty".to_string());
     }
 
-    let base_u = Universe::new(all_atoms.iter().map(String::as_str)).map_err(|e| e.message)?;
+    let base_u = Universe::new(all_atoms.iter().map(String::as_str)).map_err(|e| vec![e])?;
     let u = if has_int_rel && !int_atom_pairs.is_empty() {
         let refs: Vec<(&str, i64)> = int_atom_pairs
             .iter()
             .map(|(s, n)| (s.as_str(), *n))
             .collect();
-        base_u.with_ints(32, &refs).map_err(|e| e.message)?
+        base_u.with_ints(32, &refs).map_err(|e| vec![e])?
     } else {
         base_u
     };
@@ -1465,8 +1459,8 @@ fn evaluate_dump_on_model(
             };
             let slices: Vec<[&str; 1]> = atoms.iter().map(|a| [a.as_str()]).collect();
             let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
-            let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(1, &refs).map_err(|e| vec![e])?;
+            fixed.set(rel, ts).map_err(|e| vec![e])?;
         } else if rel.arity() == 2 {
             let pairs: Vec<(String, String)> = if let Some(alias) = rname.strip_suffix("/next") {
                 if let Some((osig, _)) = ordered_aliases.iter().find(|(_, a)| a.as_str() == alias) {
@@ -1506,8 +1500,8 @@ fn evaluate_dump_on_model(
                 .map(|(a, b)| [a.as_str(), b.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|p| p.as_slice()).collect();
-            let ts = u.tuple_set(2, &refs).map_err(|e| e.message)?;
-            fixed.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(2, &refs).map_err(|e| vec![e])?;
+            fixed.set(rel, ts).map_err(|e| vec![e])?;
         } else {
             let short = rname.rsplit('.').next().unwrap_or(rname);
             let is_date_fn_rel = need_date_fn
@@ -1520,8 +1514,8 @@ fn evaluate_dump_on_model(
                 && rel.arity() == 3
                 && imp.ord_shifts.iter().any(|s| s.field == short);
             if !is_date_fn_rel && !is_ord_fn_rel {
-                let ts = u.tuple_set(rel.arity(), &[]).map_err(|e| e.message)?;
-                fixed.set(rel, ts).map_err(|e| e.message)?;
+                let ts = u.tuple_set(rel.arity(), &[]).map_err(|e| vec![e])?;
+                fixed.set(rel, ts).map_err(|e| vec![e])?;
             }
         }
     }
@@ -1551,7 +1545,8 @@ fn evaluate_dump_on_model(
             date_atoms,
             &ordered_int_pairs,
             &int_atom_pairs,
-        )?;
+        )
+        .map_err(|e| vec![e])?;
     }
 
     // B61: populate `SqlOrdFn` constant-offset shifts with exact 64-bit arithmetic
@@ -1567,7 +1562,8 @@ fn evaluate_dump_on_model(
             fn_atom,
             &imp.ord_shifts,
             &ordered_int_pairs,
-        )?;
+        )
+        .map_err(|e| vec![e])?;
     }
 
     // W26: populate text-check subset signatures (`GLOB`, `length`, `lower`,
@@ -1601,8 +1597,8 @@ fn evaluate_dump_on_model(
         matched.dedup();
         let slices: Vec<[&str; 1]> = matched.iter().map(|a| [a.as_str()]).collect();
         let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
-        let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
-        fixed.set(rel, ts).map_err(|e| e.message)?;
+        let ts = u.tuple_set(1, &refs).map_err(|e| vec![e])?;
+        fixed.set(rel, ts).map_err(|e| vec![e])?;
     }
 
     // Populate state 0 (changing table sets `T`, empty `T_retired`, and all 2-ary fields).
@@ -1626,8 +1622,8 @@ fn evaluate_dump_on_model(
             };
             let slices: Vec<[&str; 1]> = atoms.iter().map(|a| [a.as_str()]).collect();
             let refs: Vec<&[&str]> = slices.iter().map(|s| s.as_slice()).collect();
-            let ts = u.tuple_set(1, &refs).map_err(|e| e.message)?;
-            state0.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(1, &refs).map_err(|e| vec![e])?;
+            state0.set(rel, ts).map_err(|e| vec![e])?;
         } else if rel.arity() == 2 {
             let range_sig = field_range_sig.get(rname).map(String::as_str).unwrap_or("");
             let (owner_hint, col_alloy) = match rname_low.rsplit_once('.') {
@@ -1719,12 +1715,12 @@ fn evaluate_dump_on_model(
                 .map(|(a, b)| [a.as_str(), b.as_str()])
                 .collect();
             let refs: Vec<&[&str]> = slices.iter().map(|p| p.as_slice()).collect();
-            let ts = u.tuple_set(2, &refs).map_err(|e| e.message)?;
-            state0.set(rel, ts).map_err(|e| e.message)?;
+            let ts = u.tuple_set(2, &refs).map_err(|e| vec![e])?;
+            state0.set(rel, ts).map_err(|e| vec![e])?;
         }
     }
 
-    let trace = Trace::new(fixed, vec![state0], 0).map_err(|e| e.message)?;
+    let trace = Trace::new(fixed, vec![state0], 0).map_err(|e| vec![e])?;
 
     // Evaluate remaining single-state schema facts (CHECK constraints, composite UNIQUE, etc.).
     let mut fact_violations = Vec::new();
@@ -1739,29 +1735,15 @@ fn evaluate_dump_on_model(
                     line: None,
                 });
             }
-            Err(es) => {
-                return Err(es
-                    .into_iter()
-                    .map(|e| e.message)
-                    .collect::<Vec<_>>()
-                    .join("; "));
-            }
+            Err(es) => return Err(es),
         }
     }
 
     // Evaluate every single-state `check` promise from `--with promises.als`.
     let mut promises = Vec::new();
     for (pname, inner) in &active_promises {
-        match evaluate_trace_at(&trace, inner, 0, &[]) {
-            Ok(holds) => promises.push((pname.clone(), holds)),
-            Err(es) => {
-                return Err(es
-                    .into_iter()
-                    .map(|e| e.message)
-                    .collect::<Vec<_>>()
-                    .join("; "));
-            }
-        }
+        let holds = evaluate_trace_at(&trace, inner, 0, &[])?;
+        promises.push((pname.clone(), holds));
     }
 
     Ok((fact_violations, promises, skipped_promises))
@@ -1818,7 +1800,8 @@ pub fn audit(
     let (fact_violations, promises, skipped_promises) =
         match evaluate_dump_on_model(&model, &imp, &rows_by_table) {
             Ok(res) => res,
-            Err(msg) => return audit_parse_error(msg),
+            // The model's own coded errors, not a fault of the dump.
+            Err(errors) => return error_output("audit", errors),
         };
     // Deduplicate: if a structural check already flagged a broken FK/enum/PK/UNIQUE,
     // still keep Alloy CHECK violations (e.g. `fact items_checks`) that aren't already listed.
