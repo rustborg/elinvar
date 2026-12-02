@@ -110,6 +110,9 @@ skolemization.
 corpus/holes/hierarchy.als             planted holes, Elinvar's own, as Alloy
 corpus/holes/access.als                text with `expect` lines
 corpus/holes/sharing.als               the README's example, a trace
+corpus/holes/frame-*.als               frames over part of a field, one row,
+                                       or a changing set, which slicing once
+                                       took for whole frames (2026-12-02)
 crates/elinvar/tests/corpus.rs         Alloy's models in Rust, each citing its
                                        .als file at the pinned commit, with its
                                        expected answers and where they come from

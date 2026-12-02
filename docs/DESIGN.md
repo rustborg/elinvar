@@ -482,6 +482,31 @@ everywhere (R14). That needs every step to be a function of its input:
 The check: the corpus's first instances and their order are golden files,
 compared on the three CI platforms.
 
+### 7.9 Slicing
+
+Before a check is solved whole, Elinvar tries to solve a smaller problem
+that gives the same verdict: the cone of influence of the assertion
+(`coi.rs`). It starts from the relations the assertion names and adds
+every fact that mentions one of them, and every step of the transition
+fact that can change one of them, until nothing more is added. The rest is
+dropped, and solved apart only to show that it allows some case, so that
+`holds` is never reported where the dropped part is empty.
+
+The argument is that every trace of the whole model projects onto a trace
+of the slice and back. It needs each dropped step to leave every kept
+relation unchanged, so what a step leaves unchanged is read exactly:
+
+- `R' = R` fixes `R`.
+- `all x: D | x.f' = x.f` fixes `f` only when `D` is a fixed relation and a
+  fact types `f` as `f in D -> ...`, so that no row of `f` lies outside
+  `D` in either state. It never fixes `D` itself.
+- Anything else fixes nothing: a frame over part of `f`'s domain, a frame
+  over a changing `D`, and a one-row `p.f' = p.f` inside `some p | ...`
+  each leave the other rows of `f` free, so the step writes `f`.
+
+A frame read as fixing more than it does once gave a wrong `holds`; each
+such model is a planted hole ([CORPUS.md section 5](CORPUS.md#5-planted-holes)).
+
 ## 8. Time
 
 Phase 3, R19 to R22. Specified in LOGIC.md before it is coded

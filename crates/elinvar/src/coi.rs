@@ -30,6 +30,7 @@ fn rel_idx(all_rels: &[Relation], r: &Relation) -> Option<usize> {
 /// dropped (`dropped_*`) components (N15, W25).
 pub(crate) struct CoiPartition {
     pub(crate) all_rels: Vec<Relation>,
+    typed: TypedDomains,
     pub(crate) coi_var_rels: BTreeSet<usize>,
     pub(crate) dropped_var_rels: BTreeSet<usize>,
     pub(crate) fixed_const_rels: BTreeSet<usize>,
@@ -72,6 +73,7 @@ pub(crate) fn partition_coi(
         return None;
     }
 
+    let typed = typed_domains(full_facts, &all_rels);
     let mut raw_conjuncts = Vec::new();
     split_and(full_facts, &mut raw_conjuncts);
 
@@ -126,7 +128,8 @@ pub(crate) fn partition_coi(
                 .iter()
                 .map(|arm| {
                     let is_stutter = is_pure_stutter_arm(arm, &all_rels);
-                    let (written, read, framed, uses_int) = arm_written_and_read(arm, &all_rels);
+                    let (written, read, framed, uses_int) =
+                        arm_written_and_read(arm, &all_rels, &typed);
                     ArmInfo {
                         written,
                         read,
@@ -341,6 +344,7 @@ pub(crate) fn partition_coi(
 
     Some(CoiPartition {
         all_rels,
+        typed,
         coi_var_rels,
         dropped_var_rels,
         fixed_const_rels,
@@ -587,7 +591,7 @@ impl CoiPartition {
                 &self.coi_var_rels,
             ));
         }
-        let (written, _, _, _) = arm_written_and_read(arm, &self.all_rels);
+        let (written, _, _, _) = arm_written_and_read(arm, &self.all_rels, &self.typed);
         if written.iter().any(|r| self.coi_var_rels.contains(r)) {
             Some(strip_frames_outside(
                 arm,
@@ -2809,6 +2813,13 @@ fn frame_relations_of(f: &Formula, all_rels: &[Relation]) -> Option<BTreeSet<usi
     match f.kind() {
         FormulaKind::Constant(true) => Some(BTreeSet::new()),
         FormulaKind::Equal(a, b) => {
+            // Only a closed `R' = R` frames `R`. A one-row `p.f' = p.f` with a
+            // free `p` (inside `some p | ...`) says nothing about other rows.
+            if !matches!(a.kind(), ExprKind::Relation(_) | ExprKind::Prime(_))
+                || !matches!(b.kind(), ExprKind::Relation(_) | ExprKind::Prime(_))
+            {
+                return None;
+            }
             let rel = is_prime_eq_expr(a, b)?;
             let idx = rel_idx(all_rels, &rel)?;
             let mut s = BTreeSet::new();
@@ -2840,13 +2851,89 @@ fn frame_relations_of(f: &Formula, all_rels: &[Relation]) -> Option<BTreeSet<usi
                 }
                 s.insert(rel_idx(all_rels, &rel)?);
             }
-            if let ExprKind::Relation(dom) = decls[0].expr.kind() {
-                s.insert(rel_idx(all_rels, dom)?);
-            }
             Some(s)
         }
         _ => None,
     }
+}
+
+/// `(field, domain)` index pairs for which a top-level fact (or `always`
+/// fact) types the field as `field in domain -> ...` with `domain` a fixed,
+/// non-changing relation: in every state the field's first column lies in
+/// `domain`.
+pub(crate) type TypedDomains = BTreeSet<(usize, usize)>;
+
+pub(crate) fn typed_domains(facts: &Formula, all_rels: &[Relation]) -> TypedDomains {
+    fn leftmost(e: &Expr) -> &Expr {
+        match e.kind() {
+            ExprKind::Binary(BinaryOp::Product, l, _) => leftmost(l),
+            _ => e,
+        }
+    }
+    let mut conjs = Vec::new();
+    split_and(facts, &mut conjs);
+    let mut out = BTreeSet::new();
+    for c in &conjs {
+        let body = match c.kind() {
+            FormulaKind::Temporal(TemporalOp::Always, inner) => inner,
+            _ => c,
+        };
+        if let FormulaKind::Subset(lhs, rhs) = body.kind()
+            && let ExprKind::Relation(f) = lhs.kind()
+            && matches!(rhs.kind(), ExprKind::Binary(BinaryOp::Product, _, _))
+            && let ExprKind::Relation(d) = leftmost(rhs).kind()
+            && !d.is_changing()
+            && let (Some(fi), Some(di)) = (rel_idx(all_rels, f), rel_idx(all_rels, d))
+        {
+            out.insert((fi, di));
+        }
+    }
+    out
+}
+
+/// The relations a frame-shaped formula (one `frame_relations_of` accepts)
+/// fixes completely from one state to the next. `R' = R` fixes `R`;
+/// `all x: D | x.f' = x.f` fixes `f` only when `D` is fixed and a fact types
+/// `f` as `f in D -> ...`, so that no row of `f` lies outside `D` in either
+/// state. A frame over part of `f`'s domain, or over a changing `D`, fixes
+/// nothing: the rows outside `D` may still change.
+fn exact_frames_of(f: &Formula, all_rels: &[Relation], typed: &TypedDomains) -> BTreeSet<usize> {
+    let mut s = BTreeSet::new();
+    match f.kind() {
+        FormulaKind::Equal(a, b) => {
+            if let Some(rel) = is_prime_eq_expr(a, b)
+                && let Some(i) = rel_idx(all_rels, &rel)
+            {
+                s.insert(i);
+            }
+        }
+        FormulaKind::And(fs) => {
+            for sub in fs {
+                s.extend(exact_frames_of(sub, all_rels, typed));
+            }
+        }
+        FormulaKind::Quantified(Quantifier::All, decls, body) => {
+            if let [decl] = decls.as_slice()
+                && let ExprKind::Relation(dom) = decl.expr.kind()
+                && !dom.is_changing()
+                && let Some(di) = rel_idx(all_rels, dom)
+            {
+                let mut parts = Vec::new();
+                split_and(body, &mut parts);
+                for p in &parts {
+                    if let FormulaKind::Equal(a, b) = p.kind()
+                        && let Some(rel) = is_prime_eq_expr(a, b)
+                        && let Some(fi) = rel_idx(all_rels, &rel)
+                        && typed.contains(&(fi, di))
+                    {
+                        s.insert(fi);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    s
 }
 
 fn expr_uses_only_var(e: &Expr, var: &elinvar_logic::Variable) -> bool {
@@ -2871,6 +2958,7 @@ fn is_pure_stutter_arm(arm: &Formula, all_rels: &[Relation]) -> bool {
 fn arm_written_and_read(
     arm: &Formula,
     all_rels: &[Relation],
+    typed: &TypedDomains,
 ) -> (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>, bool) {
     let mut written = BTreeSet::new();
     let mut read = BTreeSet::new();
@@ -2878,30 +2966,46 @@ fn arm_written_and_read(
     let mut uses_int = false;
     let mut dummy_univ = false;
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_arm(
         f: &Formula,
         all_rels: &[Relation],
+        typed: &TypedDomains,
         written: &mut BTreeSet<usize>,
         read: &mut BTreeSet<usize>,
         framed: &mut BTreeSet<usize>,
         uses_int: &mut bool,
         dummy_univ: &mut bool,
     ) {
-        if let Some(frels) = frame_relations_of(f, all_rels) {
-            framed.extend(frels);
+        if frame_relations_of(f, all_rels).is_some() {
+            let exact = exact_frames_of(f, all_rels, typed);
+            let mut primed = BTreeSet::new();
+            collect_primed_formula_rels(f, all_rels, &mut primed);
+            if !primed.is_subset(&exact) {
+                // A partial frame, such as `all x: Sub | x.f' = x.f` with `f`
+                // declared on a larger set, leaves the other rows of `f` free:
+                // `f` is written, not framed.
+                written.extend(primed.difference(&exact).copied());
+                collect_formula_rels(f, all_rels, read, dummy_univ, uses_int);
+            }
+            framed.extend(exact);
             return;
         }
         match f.kind() {
             FormulaKind::And(fs) => {
                 for sub in fs {
-                    visit_arm(sub, all_rels, written, read, framed, uses_int, dummy_univ);
+                    visit_arm(
+                        sub, all_rels, typed, written, read, framed, uses_int, dummy_univ,
+                    );
                 }
             }
             FormulaKind::Quantified(Quantifier::Some, decls, body) => {
                 for d in decls {
                     collect_expr_rels(&d.expr, all_rels, read, dummy_univ, uses_int);
                 }
-                visit_arm(body, all_rels, written, read, framed, uses_int, dummy_univ);
+                visit_arm(
+                    body, all_rels, typed, written, read, framed, uses_int, dummy_univ,
+                );
             }
             _ => {
                 collect_formula_rels(f, all_rels, read, dummy_univ, uses_int);
@@ -2913,6 +3017,7 @@ fn arm_written_and_read(
     visit_arm(
         arm,
         all_rels,
+        typed,
         &mut written,
         &mut read,
         &mut framed,

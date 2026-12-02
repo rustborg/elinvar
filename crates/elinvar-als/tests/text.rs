@@ -50,7 +50,15 @@ fn planted_holes_as_text() {
     if !in_workspace() {
         return;
     }
-    for file in ["hierarchy.als", "access.als", "sharing.als"] {
+    for file in [
+        "hierarchy.als",
+        "access.als",
+        "sharing.als",
+        "frame-subset.als",
+        "frame-row.als",
+        "frame-var.als",
+        "frame-full.als",
+    ] {
         let results = run_all(&root().join("corpus/holes").join(file));
         assert!(!results.is_empty(), "{file}");
         for (name, v, expect) in results {
