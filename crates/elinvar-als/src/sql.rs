@@ -1796,6 +1796,10 @@ struct Parser<'a> {
     enum_types: BTreeMap<String, Vec<String>>,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
+    /// In static mode, each trigger skipped so far: its name, its table, and
+    /// the place of its entry in `top_skipped`, so a later `DROP TRIGGER`
+    /// takes the entry back.
+    static_triggers: Vec<(String, Option<String>, Place)>,
     /// Nesting plus `AND`, `OR`, and `NOT` links on the path being parsed,
     /// bounded by `parse::MAX_HEIGHT` so later passes cannot overflow the
     /// stack.
@@ -4579,6 +4583,27 @@ impl<'a> Parser<'a> {
                         .is_none_or(|t| tr.table.eq_ignore_ascii_case(t));
                     !(name_eq && tbl_ok)
                 });
+                // A trigger static mode skipped is gone too: it is no longer
+                // a rule the model lacks.
+                let dropped: Vec<Place> = self
+                    .static_triggers
+                    .iter()
+                    .filter(|(n, t, _)| {
+                        n.eq_ignore_ascii_case(&tr_name)
+                            && match (&on_table, t) {
+                                (Some(on), Some(t)) => on.eq_ignore_ascii_case(t),
+                                _ => true,
+                            }
+                    })
+                    .map(|(_, _, p)| p.clone())
+                    .collect();
+                if !dropped.is_empty() {
+                    self.static_triggers
+                        .retain(|(_, _, p)| !dropped.contains(p));
+                    self.top_skipped.retain(|sk| !dropped.contains(&sk.place));
+                    self.advance_past_stmt();
+                    return;
+                }
             }
             self.advance_past_stmt();
             if triggers.len() == before {
@@ -4745,6 +4770,29 @@ impl<'a> Parser<'a> {
                             }
                         }
                     } else {
+                        let header = self.pos;
+                        if self.eat_kw("IF") {
+                            let _ = self.eat_kw("NOT");
+                            let _ = self.eat_kw("EXISTS");
+                        }
+                        let name = self.table_name().ok();
+                        // The header's first `ON` names the table.
+                        while self.pos < self.toks.len()
+                            && !self.is_kw("ON")
+                            && !self.is_kw("BEGIN")
+                            && !self.is_sym(";")
+                        {
+                            self.pos += 1;
+                        }
+                        let table = if self.eat_kw("ON") {
+                            self.table_name().ok()
+                        } else {
+                            None
+                        };
+                        if let Some(name) = name {
+                            self.static_triggers.push((name, table, place.clone()));
+                        }
+                        self.pos = header;
                         self.advance_past_stmt();
                         let sql = self.slice_sql(stmt_start, self.pos);
                         self.top_skipped.push(SqlSkipped {
@@ -8935,6 +8983,7 @@ fn import_sql_with_peer(
         enum_types: BTreeMap::new(),
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
+        static_triggers: Vec::new(),
         height: 0,
         too_tall: false,
     };
@@ -9530,6 +9579,7 @@ fn import_sql_with_peer(
                 enum_types: BTreeMap::new(),
                 top_skipped: Vec::new(),
                 top_ignored: Vec::new(),
+                static_triggers: Vec::new(),
                 height: 0,
                 too_tall: false,
             };
@@ -12358,6 +12408,7 @@ pub fn diff_sql_plan(
             enum_types: BTreeMap::new(),
             top_skipped: Vec::new(),
             top_ignored: Vec::new(),
+            static_triggers: Vec::new(),
             height: 0,
             too_tall: false,
         };

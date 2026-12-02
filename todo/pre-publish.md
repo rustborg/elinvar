@@ -41,9 +41,8 @@ Work not yet done:
   aimed scripts, and shrinks are made (`fuzz.rs`, law 17): plan the
   scripts without time, and let time only stop running them, as
   `complete: false`.
-- [ ] Static SQL import counts a trigger as skipped even when a later
-  `DROP TRIGGER` removes it; a migrations directory's places name the
-  directory, with lines counted in the joined text.
+- [ ] A migrations directory's places name the directory, with lines
+  counted in the joined text.
 - [ ] Alloy text still refused (LOGIC.md 15.2): `sig C in A + B`, an
   ordering on a signature that extends or is `in` another, predicates
   overloaded by receiver type, `util/natural`, `util/ternary`,

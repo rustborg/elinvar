@@ -61,7 +61,7 @@ An unterminated string, or an integer that does not fit in 64 bits, is
 | `-- name: q` (or `query:`) on the line before a top-level `SELECT` | a named query, read like a view |
 | `CREATE TRIGGER ...` | with `--temporal`, a guard or an action on a step ([section 4.7](#47-triggers)) |
 | `ALTER TABLE` | changes the table read so far ([section 2.4](#24-changes-to-tables)) |
-| `DROP TABLE`, `DROP INDEX`, `DROP TRIGGER`, `DROP VIEW` | removes what was read so far under that name |
+| `DROP TABLE`, `DROP INDEX`, `DROP TRIGGER`, `DROP VIEW` | removes what was read so far under that name; a trigger the static shape skipped leaves the skipped list |
 
 The rules a schema ends with are those left after every statement has
 been applied in order. A migrations directory therefore gives the schema

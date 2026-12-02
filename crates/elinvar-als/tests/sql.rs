@@ -927,3 +927,23 @@ fn an_unread_trigger_is_skipped_whole() {
     assert!(imp.skipped[0].sql.contains("END"), "{}", imp.skipped[0].sql);
     assert!(imp.ignored.is_empty(), "{:?}", imp.ignored);
 }
+
+/// SQL.md section 3: in static mode a trigger is skipped, and a later
+/// `DROP TRIGGER` takes the skip back, since the schema no longer has it.
+#[test]
+fn a_dropped_trigger_is_not_skipped_in_static_mode() {
+    let imp = elinvar_als::import_sql_with(
+        "schema.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS t_pos BEFORE INSERT ON t
+           WHEN NEW.v < 0 BEGIN SELECT RAISE(ABORT, 'neg'); END;
+         CREATE TRIGGER t_keep BEFORE UPDATE OF v ON t
+           WHEN NEW.v < 0 BEGIN SELECT RAISE(ABORT, 'neg'); END;
+         DROP TRIGGER t_pos;",
+        &elinvar_als::SqlImportOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(imp.skipped.len(), 1, "{:?}", imp.skipped);
+    assert!(imp.skipped[0].sql.contains("t_keep"), "{:?}", imp.skipped);
+    assert!(imp.ignored.is_empty(), "{:?}", imp.ignored);
+}
