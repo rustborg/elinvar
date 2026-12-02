@@ -131,6 +131,10 @@ All notable changes to Elinvar are documented in this file.
   counted a candidate the solver could not judge as rejected, and whether a
   SQL import was temporal was decided by substrings (a table named
   `trigger_log`, a field `afterwards`).
+- A `CASCADE` delete reached only the rows that refer to the deleted row
+  directly, so `accepts` refused a three-table cascade SQLite performs; it
+  now reaches every depth. A trigger static import skipped stayed skipped
+  after `DROP TRIGGER` removed it.
 
 ### Added
 
