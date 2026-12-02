@@ -198,7 +198,7 @@ Agents are Elinvar's first users ([DESIGN.md section 9.1](docs/DESIGN.md#91-what
     | `cargo x crap` | Change Risk Anti-Patterns score per function from `target/coverage/lcov.info` (`--max N` enforces a threshold) | 5 |
     | `cargo x mutants` | mutation testing via `cargo-mutants` using `mutants.toml` into `target/mutants/` | 5 |
     | `cargo x verus` | optional formal verification with Verus over `proofs/` (requires `verus` on `PATH`) | 5 |
-    | `cargo x dist` | build the release binary and package it with licenses, `SKILL.md`, archive, and SHA-256 checksum into `target/dist/` | 5 |
+    | `cargo x dist` | build the release binary and package it with licenses, `SKILL.md`, archive, and SHA-256 checksum into `target/dist/`; `--tag vX.Y.Z` first fails unless the tag names the workspace version | 5 |
 
     `cargo x` is an alias in `.cargo/config.toml` for
     `run --quiet --package xtask --`. `xtask` is a workspace crate that is

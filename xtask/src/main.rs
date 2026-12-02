@@ -55,8 +55,10 @@ verbs:
   mutants [--package CRATE] [--in-diff]
            run cargo-mutants using mutants.toml into target/mutants/
   verus    run the optional Verus verifier over proofs/
-  dist     build the release binary and package it with the licenses,
-           archive, and SHA-256 checksum into target/dist/
+  dist [--tag vX.Y.Z]
+           build the release binary and package it with the licenses,
+           archive, and SHA-256 checksum into target/dist/; with --tag,
+           first check that the tag names the workspace version
   bless <format>
            rewrite one format's golden files after an intended change;
            formats: instances, results";
@@ -73,7 +75,15 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     if !matches!(
         verb.as_str(),
-        "docs" | "bench" | "bless" | "generate" | "agents" | "coverage" | "crap" | "mutants"
+        "docs"
+            | "bench"
+            | "bless"
+            | "generate"
+            | "agents"
+            | "coverage"
+            | "crap"
+            | "mutants"
+            | "dist"
     ) && !rest.is_empty()
     {
         eprintln!("cargo x {verb}: unexpected arguments {rest:?}\n\n{USAGE}");
@@ -96,7 +106,14 @@ fn main() -> ExitCode {
         },
         "verify" => verify(&root),
         "corpus" => corpus(&root).map(|_| ()),
-        "dist" => dist(&root),
+        "dist" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => dist(&root, None),
+            ["--tag", tag] => dist(&root, Some(tag)),
+            _ => {
+                eprintln!("cargo x dist: expected no arguments or `--tag vX.Y.Z`\n\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         "msrv" => msrv(&root),
         "package" => package(&root),
         "coverage" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -501,12 +518,21 @@ fn host_target() -> String {
 /// Builds the release binary and packages it with the licenses, notices,
 /// README, `SKILL.md`, a `.tar.gz` or `.zip` archive, and a `.sha256`
 /// checksum (DESIGN.md section 9.7).
-fn dist(root: &Path) -> Outcome {
+fn dist(root: &Path, tag: Option<&str>) -> Outcome {
+    // A release's tag names the version it builds, so an archive can never
+    // carry one version's name and another's binary.
+    let version = env!("CARGO_PKG_VERSION");
+    if let Some(tag) = tag {
+        println!("$ check tag {tag} against version {version}");
+        if tag != format!("v{version}") {
+            eprintln!("cargo x dist: the tag `{tag}` is not `v{version}`, the workspace version");
+            return Err("dist tag".to_string());
+        }
+    }
     run(
         "dist",
         cargo(root).args(["build", "--release", "--locked", "--package", "elinvar-cli"]),
     )?;
-    let version = env!("CARGO_PKG_VERSION");
     let target = host_target();
     let stem = format!("elinvar-{version}-{target}");
     let dist_root = root.join("target/dist");
