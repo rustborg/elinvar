@@ -1,7 +1,7 @@
 -- A planted hole (CORPUS.md section 5), from a wrong "holds" and a wrong
 -- "proved" found on 2026-12-02: slicing took a frame over a changing set,
--- `all x: D | x.f' = x.f`, as a frame of `D` itself. Elinvar's own;
--- MIT OR Apache-2.0.
+-- `all x: D | x.f' = x.f`, as a frame of `D` itself. Fixed in 971f2fd.
+-- Elinvar's own; MIT OR Apache-2.0.
 
 sig X {}
 sig E {}

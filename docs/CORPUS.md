@@ -1,10 +1,11 @@
 # The corpus
 
-Status: phases 1 to 5 built, 2026-11-29. Every file of Alloy's example corpus
-is read and all 212 bounded commands agree with Alloy 6.2.0
+Status: phases 1 to 5 built, 2026-11-29; counts updated 2026-12-02. Every
+file of Alloy's example corpus is read and all 224 commands Alloy answers
+agree with Alloy 6.2.0, the planted holes among them
 ([section 4](#4-expected-answers)); twelve models are also translated in Rust
-([section 6](#6-the-first-ten)), two of them temporal; three planted holes are
-found, the README's sharing example among them.
+([section 6](#6-the-first-ten)), two of them temporal; seven planted holes
+are found, the README's sharing example among them.
 
 Elinvar never runs Alloy to build or test ([AGENTS.md](../AGENTS.md) law 2), so part of
 its evidence is a corpus of models with answers that Alloy gave once and
@@ -149,14 +150,22 @@ pinned SHA-256) on every model of `extra/models/` and every planted hole,
 one command at a time, and writes each command's answer to
 `corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
 none. It first ran on 2026-11-28, with a JDK unpacked under
-`target/oracle/`, and answered 214 commands (two of which error in Alloy
-itself). `cargo x corpus` compares every bounded command of every model
-with those answers (`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`),
-reading them with Alloy's 16 integer atoms in every universe, a model's own
-modules read beside it, and a budget of 2,000,000 conflicts per command: all
-212 bounded commands agree, none disagrees, and none runs out of budget. Every
-file is read; two commands of `temporal/trash` ask for unbounded steps
-(`for 1.. steps`), which REQUIREMENTS.md section 6 leaves out.
+`target/oracle/`. Its last run, on 2026-12-02, has 228 rows: 224 commands
+answered, and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
+which Alloy does not compile, the file `ins`, which has no commands, and the
+two commands of `temporal/trash` that ask for unbounded steps, `for 1..
+steps`, which REQUIREMENTS.md section 6 leaves out). A command that leaves
+no answer is an `ERROR` row of its own, and the oracle goes on to the next;
+until 2026-12-02 it stopped there instead, and five bounded commands of
+`temporal/trash` that follow the first unbounded one went uncompared.
+
+`cargo x corpus` compares every command of every model with those answers
+(`crates/elinvar-als/tests/text.rs`, `agrees_with_alloy`), reading them with
+Alloy's 16 integer atoms in every universe, a model's own modules read
+beside it, and a budget of 2,000,000 conflicts per command: all 224 agree,
+none disagrees, and none runs out of budget. A command of a model Elinvar
+reads with no row in `corpus/expected.txt` fails the comparison, so the
+answers cannot fall behind the corpus.
 
 The Rust translations of `corpus.rs` also say where their expected answers
 came from, before the oracle ran: the model's own `expect` line, its

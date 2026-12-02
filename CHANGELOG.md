@@ -38,7 +38,7 @@ All notable changes to Elinvar are documented in this file.
 - **Alloy 6 text reader and SQL importer (`elinvar-als`):** iterative
   precedence-climbing parser with nesting depth limit and flat `and`/`or`
   chains, type checker for the documented subset of Alloy 6 (agreeing with
-  Alloy 6.2.0 on all 212 bounded corpus commands, including `*r` restricted to
+  Alloy 6.2.0 on all 224 corpus commands it answers, including `*r` restricted to
   `univ`, ordered `enum`s, and `always` temporal signature facts), Alloy
   sequences (`seq T`, `seq/Int`, `for N seq`, `util/sequniv`), `util/ordering`,
   `util/relation`, `util/graph`, `util/boolean`, `util/integer`, `util/history`,

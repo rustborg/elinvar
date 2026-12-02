@@ -1,6 +1,6 @@
 -- A planted hole (CORPUS.md section 5), from a wrong "holds" found on
 -- 2026-12-02: slicing took a frame over part of a field's domain for a frame
--- of the whole field. Elinvar's own; MIT OR Apache-2.0.
+-- of the whole field. Fixed in 971f2fd. Elinvar's own; MIT OR Apache-2.0.
 
 sig X {}
 sig E {}

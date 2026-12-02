@@ -1,6 +1,6 @@
 -- A planted hole (CORPUS.md section 5), from a wrong "holds" found on
 -- 2026-12-02: slicing took a frame of one row, `p.f' = p.f`, for a frame of
--- the whole field. Elinvar's own; MIT OR Apache-2.0.
+-- the whole field. Fixed in 971f2fd. Elinvar's own; MIT OR Apache-2.0.
 
 sig X {}
 sig E {}

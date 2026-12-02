@@ -86,7 +86,10 @@ fn models(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// One command of a model, by index: its label and answer, `SAT` or
-/// `UNSAT`, or `ERROR` or `TIMEOUT`; `None` past the last command.
+/// `UNSAT`, or `ERROR` or `TIMEOUT`; `None` past the last command, which
+/// Alloy says on stderr. A command after the first that leaves no receipt,
+/// such as one with unbounded steps and no unbounded solver, is an `ERROR`
+/// of its own: the commands after it are still run.
 fn run_alloy(
     java: &Path,
     jar: &Path,
@@ -145,7 +148,7 @@ fn run_alloy(
         }
         // No receipt for the first command: the file does not compile.
         None if index == 0 => Some(("*".to_string(), "ERROR".to_string(), ms)),
-        None => None,
+        None => Some(("?".to_string(), "ERROR".to_string(), ms)),
     }
 }
 
@@ -177,7 +180,8 @@ pub fn oracle(root: &Path) -> Outcome {
         while let Some((label, answer, ms)) = run_alloy(&java, &jar, &model, index, &out) {
             println!("  {index} {label}: {answer}");
             lines.push(format!("{rel}\t{index}\t{label}\t{answer}\t{ms}"));
-            if answer == "ERROR" {
+            // A file that does not compile has no commands to go on to.
+            if answer == "ERROR" && label == "*" {
                 break;
             }
             index += 1;

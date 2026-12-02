@@ -301,6 +301,24 @@ fn agrees_with_alloy() {
         .filter_map(|(file, commands, model)| model.as_ref().map(|m| (file, commands, m)))
         .flat_map(|(file, commands, m)| commands.iter().map(move |c| (*file, m, c)))
         .collect();
+    // Every command of a model that is read has an answer from Alloy: a
+    // command missing from `expected.txt` was never compared, and the
+    // oracle must be run again (CORPUS.md section 4). A file Alloy itself
+    // does not compile (an `ERROR` labelled `*`) has no answers to give.
+    let uncompared: Vec<String> = read
+        .iter()
+        .filter(|(_, commands, _)| !commands.iter().any(|(_, l, a)| l == "*" && a == "ERROR"))
+        .filter_map(|(file, commands, model)| model.as_ref().map(|m| (file, commands, m)))
+        .flat_map(|(file, commands, m)| {
+            (0..m.commands.len())
+                .filter(|i| !commands.iter().any(|(j, _, _)| j == i))
+                .map(move |i| format!("{file} {i} {}", m.commands[i].name))
+        })
+        .collect();
+    assert!(
+        uncompared.is_empty(),
+        "commands with no answer from Alloy; run `cargo x oracle`: {uncompared:#?}"
+    );
     let outcomes: Vec<Outcome> = jobs
         .par_iter()
         .map(|&(file, model, (index, label, answer))| {
