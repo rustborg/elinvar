@@ -4688,6 +4688,93 @@ fn audit_checks_dump_rows_and_promises_without_solver_n32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// AGENTS.md law 20: an input that is not used, or an answer that rests on
+/// something unsettled or assumed, is said with a warning code.
+#[test]
+fn unused_inputs_and_unsettled_answers_are_warned_about() {
+    let codes = |out: &str| -> Vec<String> {
+        let v: Value = serde_json::from_str(out).unwrap();
+        let r = if v.is_array() { v[0].clone() } else { v };
+        r["warnings"]
+            .as_array()
+            .map(|w| {
+                w.iter()
+                    .map(|e| e["code"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // A file with no command runs Alloy's default, and says so.
+    let (c, out) = elinvar_stdin(&["run", "-", "--json"], "sig A {}\n");
+    assert_eq!(c, 0, "{out}");
+    assert_eq!(codes(&out), ["als.default_command"], "{out}");
+    let (_, out) = elinvar_stdin(&["run", "-", "--json"], "sig A {}\nrun {}\n");
+    assert!(codes(&out).is_empty(), "{out}");
+
+    // `--steps` on a model where nothing changes.
+    let (_, out) = elinvar_stdin(
+        &["run", "-", "--steps", "5", "--json"],
+        "sig A {}\nrun { some A }\n",
+    );
+    assert_eq!(codes(&out), ["cli.steps_ignored"], "{out}");
+    let (_, out) = elinvar_stdin(
+        &["run", "-", "--steps", "2", "--json"],
+        "var sig A {}\nrun { eventually some A }\n",
+    );
+    assert!(codes(&out).is_empty(), "{out}");
+
+    // `eval --state` past the last state: answered on the loop, and said.
+    let dir = std::env::temp_dir().join(format!("elinvar_warn_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("s.als");
+    std::fs::write(&model, "sig A {}\nrun { some A }\n").unwrap();
+    let (_, res) = elinvar(&["run", model.to_str().unwrap(), "--json"]);
+    let result = dir.join("s.json");
+    std::fs::write(&result, &res).unwrap();
+    let eval = |state: &str| {
+        elinvar(&[
+            "eval",
+            model.to_str().unwrap(),
+            result.to_str().unwrap(),
+            "some A",
+            "--state",
+            state,
+            "--json",
+        ])
+    };
+    let (c, out) = eval("3");
+    assert_eq!(c, 0, "{out}");
+    assert_eq!(codes(&out), ["cli.state_past_end"], "{out}");
+    assert!(out.contains("it is state 0"), "{out}");
+    let (_, out) = eval("0");
+    assert!(codes(&out).is_empty(), "{out}");
+
+    // A holds whose premise was not settled within its budget: 40 pigeons
+    // in 39 holes is unsatisfiable, but not within 500 conflicts.
+    let php = "sig Hole {}\nsig Pigeon { f: lone Hole }\n\
+               assert A { (all p: Pigeon | one p.f) and (all disj p, q: Pigeon | p.f != q.f) \
+               implies some Pigeon }\n";
+    let (c, out) = elinvar_stdin(
+        &["check", "-", "--budget", "500", "--json"],
+        &format!("{php}check A for exactly 40 Pigeon, exactly 39 Hole\n"),
+    );
+    assert_eq!(c, 0, "{out}");
+    assert!(
+        codes(&out).contains(&"model.premise_unknown".to_string()),
+        "{out}"
+    );
+    // Settled, the premise is vacuous instead.
+    let (_, out) = elinvar_stdin(
+        &["check", "-", "--json"],
+        &format!("{php}check A for exactly 6 Pigeon, exactly 5 Hole\n"),
+    );
+    let got = codes(&out);
+    assert!(got.contains(&"model.vacuous_premise".to_string()), "{out}");
+    assert!(!got.contains(&"model.premise_unknown".to_string()), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AGENTS.md law 20: rows and statements of a dump that `audit` does not
 /// read are warned about, and a file that is not a dump is refused rather
 /// than called clean.

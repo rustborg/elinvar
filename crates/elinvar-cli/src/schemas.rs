@@ -405,7 +405,8 @@ pub const EVAL_SCHEMA: &str = r##"{
             { "type": "integer" },
             { "$ref": "#/$defs/tuples" }
           ]
-        }
+        },
+        "warnings": { "type": "array", "items": { "$ref": "#/$defs/error" }, "description": "cli.state_past_end when `state` is past the trace's last state" }
       }
     },
     {

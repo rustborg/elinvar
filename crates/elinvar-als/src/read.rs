@@ -75,6 +75,11 @@ pub const ALS_CODES: &[elinvar::logic::Code] = &[
         "add `r' = r` (or another constraint) in the step predicate for each changing relation it should leave unchanged",
     ),
     elinvar::logic::Code::new(
+        "als.default_command",
+        "warning: the file has no `run` or `check` command, so Alloy's default command, `run {}` named Default, was run, which only shows the rules allow some case",
+        "add the command meant, such as `check Name for 4` for a promise or `run Name for 4` for an example",
+    ),
+    elinvar::logic::Code::new(
         "als.empty_by_type",
         "warning: a join, intersection, or comparison combines expressions whose column types never overlap",
         "check the column types on both sides; the join or intersection is always empty, or the comparison is trivially decided by types",
@@ -522,7 +527,13 @@ pub fn read_with_function_loader(
             expect: None,
             inductive: None,
             using_invariants: Vec::new(),
-            warnings: Vec::new(),
+            // LOGIC.md 15.1: said, so a forgotten command is not a quiet "found".
+            warnings: vec![als_error(
+                "als.default_command",
+                "the file has no command, so Alloy's default, `run {} for 3` named Default, was run"
+                    .to_string(),
+                r.place(Pos { line: 1, column: 1 }),
+            )],
             int_literals: Vec::new(),
             step_labels: Vec::new(),
             error: None,
@@ -1084,7 +1095,13 @@ fn read_inner(
             expect: None,
             inductive: None,
             using_invariants: Vec::new(),
-            warnings: Vec::new(),
+            // LOGIC.md 15.1: said, so a forgotten command is not a quiet "found".
+            warnings: vec![als_error(
+                "als.default_command",
+                "the file has no command, so Alloy's default, `run {} for 3` named Default, was run"
+                    .to_string(),
+                r.place(Pos { line: 1, column: 1 }),
+            )],
             int_literals: Vec::new(),
             step_labels: Vec::new(),
             error: None,

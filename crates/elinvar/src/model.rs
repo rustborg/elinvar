@@ -52,6 +52,11 @@ pub const MODEL_CODES: &[Code] = &[
         "increase the scope or steps, or inspect why the premise can never happen",
     ),
     Code::new(
+        "model.premise_unknown",
+        "warning: a `check` of an implication holds, but whether its premise is ever satisfied was not settled within the budget for that question, so the `holds` may be vacuous",
+        "raise `--budget` or `--timeout`, or lower the scope, and check again; or `run` the premise to see a case of it",
+    ),
+    Code::new(
         "model.invalid_steps",
         "a command asks for 0 steps; a trace needs at least 1 state",
         "use at least 1 step (`but 1 steps` or `--steps 1`)",
@@ -2851,6 +2856,9 @@ impl<'m> Command<'m> {
                 ) if !inner.is_temporal() => inner.not().always(),
                 _ => witness.not(),
             };
+            use crate::solve::Verdict as V;
+            // `Some(true)` the premise never holds, `Some(false)` it can,
+            // `None` the capped budget ran out before either was known.
             let vacuous = match crate::coi::try_check_coi(
                 &bounds,
                 &facts,
@@ -2858,23 +2866,44 @@ impl<'m> Command<'m> {
                 &prem_opts,
                 &mut *make_solver,
             ) {
-                Ok(Some(res)) => res.verdict == crate::solve::Verdict::Holds,
+                Ok(Some(res)) if res.verdict == V::Unknown => None,
+                Ok(Some(res)) => Some(res.verdict == V::Holds),
                 _ => {
                     let prem_part =
                         crate::coi::partition_coi(&bounds, &facts, &witness, &prem_opts);
                     let (p_bounds, p_facts) = prem_part
                         .as_ref()
                         .map_or((&bounds, &facts), |p| (&p.coi_bounds, &p.coi_facts));
-                    run_with_solver(
+                    match run_with_solver(
                         p_bounds,
                         &p_facts.and(&witness),
                         &prem_opts,
                         &mut *make_solver,
-                    )
-                    .is_ok_and(|res| res.verdict == crate::solve::Verdict::None)
+                    ) {
+                        Ok(res) if res.verdict == V::Unknown => None,
+                        Ok(res) => Some(res.verdict == V::None),
+                        // The check's own solve reports the error.
+                        Err(_) => Some(false),
+                    }
                 }
             };
-            if vacuous {
+            if vacuous.is_none() {
+                // AGENTS.md laws 14 and 20: a `holds` over a premise that may
+                // never happen is not left to look like a plain `holds`.
+                out.push(
+                    model_error(
+                        "model.premise_unknown",
+                        format!(
+                            "whether the premise of `{}` can ever be satisfied was not found \
+                             within {} conflicts, so this `holds` may be vacuous",
+                            self.name,
+                            prem_opts.budget.conflicts.unwrap_or(0)
+                        ),
+                    )
+                    .at(self.formula.place().clone()),
+                );
+            }
+            if vacuous == Some(true) {
                 out.push(
                     model_error(
                         "model.vacuous_premise",

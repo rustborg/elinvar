@@ -294,9 +294,7 @@ fn solve_with_modules(
             if let Some(k) = over.scope {
                 cmd = cmd.scope(k);
             }
-            if let Some(n) = over.steps {
-                cmd = cmd.steps(n);
-            }
+            cmd = with_steps(cmd, &model, over.steps);
             if let Some(b) = budget_from_overrides(over, 10_000_000) {
                 cmd = cmd.budget(b);
             }
@@ -354,6 +352,25 @@ fn solve_with_modules(
 /// W11: climbs scopes starting at `over.scope` (or the command's default scope)
 /// under a shared conflict and/or time budget until a counterexample/proof/vacuity
 /// is found or the budget runs out.
+/// `--steps N` on the command, or, on a model where nothing changes and so
+/// no trace is searched, a warning that it was not used (AGENTS.md law 20).
+fn with_steps<'m>(
+    cmd: elinvar::Command<'m>,
+    model: &AlsModel,
+    steps: Option<usize>,
+) -> elinvar::Command<'m> {
+    let Some(n) = steps else { return cmd };
+    if model.model.relations().iter().any(|r| r.is_changing()) {
+        return cmd.steps(n);
+    }
+    cmd.with_warning(coded(
+        "cli.steps_ignored",
+        format!(
+            "`--steps {n}` was not used: nothing in the model changes, so no trace is searched"
+        ),
+    ))
+}
+
 fn climb_check(
     model: &AlsModel,
     spec: &elinvar_als::CommandSpec,
@@ -398,9 +415,7 @@ fn climb_check(
             .scope(s)
             .budget(budget)
             .slicing(!over.no_slicing);
-        if let Some(n) = over.steps {
-            cmd = cmd.steps(n);
-        }
+        cmd = with_steps(cmd, model, over.steps);
         if let Some(k) = over.inductive {
             cmd = cmd.by_induction(k);
         }
@@ -939,9 +954,7 @@ pub fn run_all(
     if let Some(k) = over.scope {
         cmd = cmd.scope(k);
     }
-    if let Some(n) = over.steps {
-        cmd = cmd.steps(n);
-    }
+    cmd = with_steps(cmd, &model, over.steps);
     if let Some(b) = budget_from_overrides(over, 10_000_000) {
         cmd = cmd.budget(b);
     }
@@ -4340,8 +4353,26 @@ pub fn eval_with_options(
                 }
                 other => format!("{other}\n"),
             };
+            let mut json =
+                json!({ "elinvar": 1, "expression": expression, "state": state, "value": v });
+            let mut text = text;
+            // LOGIC.md 13.1: a position past the last state is on the loop.
+            // That is an answer, but likely not the state meant, so it is said.
+            let len = trace.states().len();
+            if state >= len {
+                let shown = trace.state_at(state);
+                let w = coded(
+                    "cli.state_past_end",
+                    format!(
+                        "state {state} is past the trace's {len} state(s); the trace loops, \
+                         so it is state {shown}"
+                    ),
+                );
+                text.push_str(&format!("warning[{}]: {}\n", w.code, w.message));
+                json["warnings"] = json!([w]);
+            }
             Output {
-                json: json!({ "elinvar": 1, "expression": expression, "state": state, "value": v }),
+                json,
                 text,
                 status: 0,
             }
@@ -5475,6 +5506,16 @@ pub const CLI_CODES: &[elinvar::logic::Code] = &[
         "cli.usage",
         "a verb was given a flag, argument, or value it does not take, or a verb that does not exist",
         "read the verb's `--help` (or `elinvar --help` for the verbs), and pass what it lists",
+    ),
+    elinvar::logic::Code::new(
+        "cli.steps_ignored",
+        "warning: `--steps` (or the `steps` argument) was given for a model where nothing changes, so there is no trace for it to bound",
+        "drop `--steps`, or declare what changes with `var`",
+    ),
+    elinvar::logic::Code::new(
+        "cli.state_past_end",
+        "warning: `--state K` (or `state`) is at or past the number of states in the trace; the trace loops, so K is read as the state the loop reaches there (LOGIC.md section 13.1)",
+        "give a state from 0 to one less than the number of states; a static instance has only state 0",
     ),
     elinvar::logic::Code::new(
         "cli.input",

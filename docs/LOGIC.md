@@ -647,6 +647,7 @@ builder turns them into bounds and facts (R11).
 | `model.diff_mismatch` | two models compared with `diff` do not declare the same signatures and fields with the same arities and mutability | the mismatched relation |
 | `model.trivial_holds` | a `check` assertion holds from the bounds alone without using any rule of the model | the check |
 | `model.vacuous_premise` | an implication promise's premise is never satisfied in any allowed case within the scope | the check |
+| `model.premise_unknown` | warning: an implication promise holds, but whether its premise is ever satisfied was not settled within the budget for that question (the command's conflict budget, at most 50,000) | the check and the conflicts spent |
 | `model.invalid_steps` | a command asks for 0 steps; a trace needs at least 1 state | the command |
 | `model.scope_too_large` | a command asks for more than 4096 non-integer atoms in total, or its relations have more than 2^24 (16,777,216) possible tuples in all, each a solver variable | the requested atom or tuple count, and the relation that passed the limit |
 
@@ -946,7 +947,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `open util/graph[A]` and `open util/graph[B]`, a library module opened with two lists of arguments | two modules, as Alloy makes one for each list: each copy's declarations are named `alias/name`. Two opens of `util/ordering` on one set are one ordering |
 | `this/A` | `A` |
 | `@f` in a signature fact | the field `f` itself, not `this.f` |
-| a file without commands | Alloy's default command, `run {}` named `Default` |
+| a file without commands | Alloy's default command, `run {}` named `Default`, with the warning `als.default_command` |
 | (an option, off by default) | a set `Int` of exactly 16 atoms in every command, the integers Alloy puts in every universe ([section 10](#10-compatibility-with-alloy-and-kodkod)), so that `univ`, `iden`, and `*` range over what they do in Alloy; the comparison with Alloy reads models so |
 
 ### 15.2 What is not read
@@ -983,6 +984,7 @@ that call themselves. Each is
 | `sql.database` | `elinvar fuzz` could not run the external database command given to `--against` or the database rejected the schema | the command and database error |
 | `als.int_wrap` | warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps | the literal, bitwidth, range, and wrapped value |
 | `als.unframed_var` | warning: a step predicate primes some `var` relation(s) while leaving another `var` relation unconstrained | the predicate and unconstrained relation names |
+| `als.default_command` | warning: the file has no command, so Alloy's default, `run {}` named `Default`, was run | the default command |
 | `als.empty_by_type` | warning: a join or comparison combines expressions whose column types never overlap | the operator and the disjoint types |
 
 Every error's place is the file, line, and column in the model text. The
