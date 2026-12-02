@@ -53,6 +53,36 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `--no-slicing` | `check`, `diff` | Solve every check whole instead of slicing away what the assertion cannot see first: slower, and the reference answer |
 | `--dot` / `--mermaid` / `--format FMT` | `render` | Output format: `dot` (default) or `mermaid` |
 | `--state K` | `eval`, `render` | Pick one state `K` (0-indexed) of a trace |
+| `--timeout DUR` | `check`, `run`, `diff`, `tests`, `fuzz`, `discover`, `ci` | Wall-clock limit (`500ms`, `30s`, `2m`): per solve for `check`, `run`, `diff`, per test for `tests`, for the whole run for `fuzz`, `discover`, and `ci`. Running out turns an answer into `unknown`, never into another answer |
+| `--with FILE` | `check`, `run`, `tests`, `diff`, `accepts`, `import`, `fuzz`, `discover`, `audit`, `eval` | Append a sidecar: `.als` promises, predicates, and commands, or `.sql` views and queries (repeatable) |
+| `--tables A,B` | `check`, `run`, `tests`, `diff`, `accepts`, `import`, `fuzz`, `discover`, `audit`, `eval` | For a `.sql` schema, only these tables and the tables their foreign keys point to |
+| `--with-referencing` | as `--tables` | With `--tables`, also the tables whose foreign keys point into the slice |
+| `--brief` | `check`, `run` | Leave empty relations and ordering helpers out of the text |
+
+## Flags of one verb
+
+| Flag | Verb | Effect |
+|---|---|---|
+| `--summary` | `check` | One Markdown table across all checks; with `--json`, the summary shape of `schema:results` |
+| `--climb` | `check` | Raise the scope step by step under the budget until a counterexample is found or the budget runs out |
+| `--induction [K]` | `check` | Prove `always P` for any number of steps by k-induction (default `K` 1); `proved` when it succeeds |
+| `--shrink` | `run` | Shrink the instance found to the fewest atoms and tuples |
+| `--all` | `run` | Enumerate every instance up to the scope, one of each group that differ only by renaming atoms |
+| `--limit N` | `run` | With `--all`, stop after `N` instances (default `1000`) |
+| `--sql` | `tests`, `run`, `render` | Render as executable SQL: test cases as replay scripts, `run --all` instances as inserts, a result as statements (`--format sql`) |
+| `--values SPEC` | `tests`, `render` | Sample values for SQL columns: `table.col=v1,v2`, or `@file` with one such line each (repeatable) |
+| `--allow-dead S1,S2` | `tests` | Steps expected never to happen, so they are not reported as dead; also read from `-- expect-dead:` comments |
+| `--strict` | `import` | Exit 3 if any SQL rule was not read |
+| `--only-ruled` | `import` | Leave out columns that no key, index, constraint, or trigger mentions |
+| `--migration FILE` | `diff` | Compare `BASE` with `BASE` plus the migration `FILE` |
+| `--data FILE` | `audit` | The SQL dump to audit, as INSERT statements (required; `-` for stdin) |
+| `--show-rejected` | `discover` | Also list the candidates that were refuted, with their counterexamples |
+| `--against CMD` | `fuzz` | The database command to compare with (default `sqlite3`; for example `psql mydb`) |
+| `--seed N` | `fuzz` | The seed of the random scripts (default `1`); the same seed gives the same scripts |
+| `--scripts N` | `fuzz` | How many random scripts (default `100`) |
+| `--length N` | `fuzz` | Statements per script (default `8`) |
+| `--junit` / `--sarif` | `ci` | Write JUnit XML or SARIF 2.1.0 instead of the Markdown table |
+| `--mcp` | `serve` | Serve the verbs as MCP tools over stdio |
 
 ## Exit codes
 
