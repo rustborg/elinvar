@@ -101,6 +101,13 @@ All notable changes to Elinvar are documented in this file.
   support, `--json`, and stateless MCP server (`elinvar serve --mcp`, exposing
   `discover`, `audit`, and all schemas as MCP resources).
 
+### Changed
+
+- The repository moved to `rustborg/elinvar`: the crates' `repository` and
+  `homepage`, the install command, the book's links, and the `$id` of every
+  result schema (`https://github.com/rustborg/elinvar/docs/schema/...`)
+  name it.
+
 ### Fixed
 
 - Slicing (cone of influence) took some frames for frames of a whole field:

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/accepts-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/accepts-v1.json",
   "title": "Elinvar accepts response, version 1",
   "description": "The JSON output of `elinvar accepts` on a trace JSON or SQL DML script.",
   "oneOf": [

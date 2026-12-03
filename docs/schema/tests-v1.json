@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/tests-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/tests-v1.json",
   "title": "Elinvar tests response, version 1",
   "description": "The JSON output of `elinvar tests` (step reachability and per-guard refusal tests).",
   "oneOf": [

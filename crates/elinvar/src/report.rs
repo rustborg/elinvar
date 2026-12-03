@@ -20,7 +20,7 @@ pub const RESULT_VERSION: u32 = 1;
 /// `cargo x generate` writes it to `docs/schema/result-v1.json`.
 pub const RESULT_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/result-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json",
   "title": "Elinvar result, version 1",
   "description": "The result of a run or check command (LOGIC.md section 14.1).",
   "type": "object",

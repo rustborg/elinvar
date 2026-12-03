@@ -8,8 +8,8 @@ authors = ["Dilshod Tadjibaev"]
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/antimora/elinvar"
-homepage = "https://github.com/antimora/elinvar"
+repository = "https://github.com/rustborg/elinvar"
+homepage = "https://github.com/rustborg/elinvar"
 readme = "README.md"
 
 [workspace.lints.rust]

@@ -24,7 +24,7 @@ pub struct SchemaSpec {
 /// JSON Schema for `elinvar diff --json` (version 1).
 pub const DIFF_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/diff-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/diff-v1.json",
   "title": "Elinvar diff response, version 1",
   "description": "The JSON output of `elinvar diff` (model diff, `--of FUN`, or SQL schema diff).",
   "oneOf": [
@@ -227,7 +227,7 @@ pub const DIFF_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar import --json` (version 1).
 pub const IMPORT_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/import-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/import-v1.json",
   "title": "Elinvar import response, version 1",
   "description": "The JSON output of `elinvar import` on SQL DDL.",
   "oneOf": [
@@ -331,7 +331,7 @@ pub const IMPORT_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar render --json` (version 1).
 pub const RENDER_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/render-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/render-v1.json",
   "title": "Elinvar render response, version 1",
   "description": "The JSON output of `elinvar render` (Graphviz DOT, Mermaid, or SQL replay).",
   "oneOf": [
@@ -387,7 +387,7 @@ pub const RENDER_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar eval --json` (version 1).
 pub const EVAL_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/eval-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/eval-v1.json",
   "title": "Elinvar eval response, version 1",
   "description": "The JSON output of `elinvar eval` for an expression, formula, or integer term.",
   "oneOf": [
@@ -454,7 +454,7 @@ pub const EVAL_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar tests --json` (version 1).
 pub const TESTS_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/tests-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/tests-v1.json",
   "title": "Elinvar tests response, version 1",
   "description": "The JSON output of `elinvar tests` (step reachability and per-guard refusal tests).",
   "oneOf": [
@@ -611,7 +611,7 @@ pub const TESTS_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar accepts --json` (version 1).
 pub const ACCEPTS_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/accepts-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/accepts-v1.json",
   "title": "Elinvar accepts response, version 1",
   "description": "The JSON output of `elinvar accepts` on a trace JSON or SQL DML script.",
   "oneOf": [
@@ -698,7 +698,7 @@ pub const ACCEPTS_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar fuzz --json` (version 1).
 pub const FUZZ_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/fuzz-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/fuzz-v1.json",
   "title": "Elinvar fuzz response, version 1",
   "description": "The JSON output of `elinvar fuzz` (random SQL differential testing against a real database).",
   "oneOf": [
@@ -804,7 +804,7 @@ pub const FUZZ_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar discover --json` (version 1).
 pub const DISCOVER_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/discover-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/discover-v1.json",
   "title": "Elinvar discover response, version 1",
   "description": "The JSON output of `elinvar discover` (proved SQL schema invariants and the rules they rest on).",
   "oneOf": [
@@ -898,7 +898,7 @@ pub const DISCOVER_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar ci --json` (version 1).
 pub const CI_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/ci-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/ci-v1.json",
   "title": "Elinvar ci response, version 1",
   "description": "The JSON output of `elinvar ci` (repository manifest runner).",
   "oneOf": [
@@ -968,7 +968,7 @@ pub const CI_SCHEMA: &str = r##"{
 /// JSON Schema for `elinvar audit --json` (version 1).
 pub const AUDIT_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/audit-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/audit-v1.json",
   "title": "Elinvar audit response, version 1",
   "description": "The JSON output of `elinvar audit` (direct single-state database dump auditing without the SAT solver).",
   "oneOf": [
@@ -1083,15 +1083,15 @@ pub const AUDIT_SCHEMA: &str = r##"{
 /// (version 1). One result is `schema:result`, referred to by its `$id`.
 pub const RESULTS_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/results-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/results-v1.json",
   "title": "Elinvar check and run output, version 1",
   "description": "What `check` and `run` print with `--json`: one result (schema:result) when the file has one command or the command is named; an array of results, in the file's order, when it has more; with `check --summary`, a summary of the checks; with `run --all`, the instances found.",
   "oneOf": [
-    { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" },
+    { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json" },
     {
       "type": "array",
       "minItems": 2,
-      "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" }
+      "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json" }
     },
     {
       "description": "check --summary",
@@ -1113,10 +1113,10 @@ pub const RESULTS_SCHEMA: &str = r##"{
                 "description": "null when the check has errors",
                 "enum": ["counterexample", "holds", "proved", "vacuous", "unknown", null]
               },
-              "scope": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/sizes" },
+              "scope": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/sizes" },
               "expect": { "type": ["integer", "null"], "minimum": 0 },
               "expect_met": { "type": ["boolean", "null"] },
-              "warnings": { "type": "array", "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/error" } },
+              "warnings": { "type": "array", "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/error" } },
               "needed_rules": {
                 "description": "with --explain, the rules a holds check needed",
                 "type": "array",
@@ -1147,18 +1147,18 @@ pub const RESULTS_SCHEMA: &str = r##"{
           "type": "array",
           "items": {
             "oneOf": [
-              { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+              { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" },
               {
                 "description": "a trace, without the steps a result's trace names",
                 "type": "object",
                 "required": ["fixed", "states", "loop_to"],
                 "additionalProperties": false,
                 "properties": {
-                  "fixed": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+                  "fixed": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" },
                   "states": {
                     "type": "array",
                     "minItems": 1,
-                    "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" }
+                    "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" }
                   },
                   "loop_to": { "type": "integer", "minimum": 0 }
                 }
@@ -1181,7 +1181,7 @@ pub const RESULTS_SCHEMA: &str = r##"{
 /// or an unreadable input, printed with `--json` in place of the verb's result.
 pub const USAGE_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/usage-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/usage-v1.json",
   "title": "Elinvar usage refusal, version 1",
   "description": "What `--json` prints, with exit status 3, when a verb cannot start: a flag, argument, or verb it does not take (`cli.usage`), or an input it cannot read (`cli.input`). Errors found in a model or schema that was read use the verb's own result instead.",
   "type": "object",

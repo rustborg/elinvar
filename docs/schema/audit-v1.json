@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/audit-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/audit-v1.json",
   "title": "Elinvar audit response, version 1",
   "description": "The JSON output of `elinvar audit` (direct single-state database dump auditing without the SAT solver).",
   "oneOf": [

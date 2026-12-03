@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/discover-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/discover-v1.json",
   "title": "Elinvar discover response, version 1",
   "description": "The JSON output of `elinvar discover` (proved SQL schema invariants and the rules they rest on).",
   "oneOf": [

@@ -10,7 +10,7 @@ through the **CLI** or through **MCP**. Both return the same JSON; MCP offers ev
 Install the binary once:
 
 ```sh
-cargo install --git https://github.com/antimora/elinvar elinvar-cli
+cargo install --git https://github.com/rustborg/elinvar elinvar-cli
 ```
 
 (Or from a local checkout: `cargo install --path crates/elinvar-cli`. Elinvar is not on

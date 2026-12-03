@@ -20,5 +20,5 @@ arbitrary file reads, panics/DoS on untrusted input, or soundness bugs that
 silently accept broken designs).
 
 Instead, report vulnerabilities privately via GitHub Security Advisories on
-<https://github.com/antimora/elinvar/security/advisories/new>. Include a
+<https://github.com/rustborg/elinvar/security/advisories/new>. Include a
 minimal reproducer model or CLI/MCP input and the version of Elinvar tested.

@@ -630,7 +630,7 @@ fn render_sarif(entries: &[EntryResult]) -> String {
                 "driver": {
                     "name": "elinvar",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/antimora/elinvar"
+                    "informationUri": "https://github.com/rustborg/elinvar"
                 }
             },
             "results": results

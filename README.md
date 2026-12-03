@@ -32,7 +32,7 @@ Every rule can look right on its own while the interaction between two rules hid
 Elinvar is not published on crates.io. Install the `elinvar` binary from the repository:
 
 ```sh
-cargo install --git https://github.com/antimora/elinvar elinvar-cli
+cargo install --git https://github.com/rustborg/elinvar elinvar-cli
 ```
 
 Or build from a local checkout:

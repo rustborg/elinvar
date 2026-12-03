@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/results-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/results-v1.json",
   "title": "Elinvar check and run output, version 1",
   "description": "What `check` and `run` print with `--json`: one result (schema:result) when the file has one command or the command is named; an array of results, in the file's order, when it has more; with `check --summary`, a summary of the checks; with `run --all`, the instances found.",
   "oneOf": [
-    { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" },
+    { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json" },
     {
       "type": "array",
       "minItems": 2,
-      "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json" }
+      "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json" }
     },
     {
       "description": "check --summary",
@@ -30,10 +30,10 @@
                 "description": "null when the check has errors",
                 "enum": ["counterexample", "holds", "proved", "vacuous", "unknown", null]
               },
-              "scope": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/sizes" },
+              "scope": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/sizes" },
               "expect": { "type": ["integer", "null"], "minimum": 0 },
               "expect_met": { "type": ["boolean", "null"] },
-              "warnings": { "type": "array", "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/error" } },
+              "warnings": { "type": "array", "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/error" } },
               "needed_rules": {
                 "description": "with --explain, the rules a holds check needed",
                 "type": "array",
@@ -64,18 +64,18 @@
           "type": "array",
           "items": {
             "oneOf": [
-              { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+              { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" },
               {
                 "description": "a trace, without the steps a result's trace names",
                 "type": "object",
                 "required": ["fixed", "states", "loop_to"],
                 "additionalProperties": false,
                 "properties": {
-                  "fixed": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" },
+                  "fixed": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" },
                   "states": {
                     "type": "array",
                     "minItems": 1,
-                    "items": { "$ref": "https://github.com/antimora/elinvar/docs/schema/result-v1.json#/$defs/instance" }
+                    "items": { "$ref": "https://github.com/rustborg/elinvar/docs/schema/result-v1.json#/$defs/instance" }
                   },
                   "loop_to": { "type": "integer", "minimum": 0 }
                 }

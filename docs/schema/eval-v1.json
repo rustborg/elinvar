@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/eval-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/eval-v1.json",
   "title": "Elinvar eval response, version 1",
   "description": "The JSON output of `elinvar eval` for an expression, formula, or integer term.",
   "oneOf": [

@@ -7,7 +7,7 @@ This page takes you from zero to finding and fixing your first design bug in a f
 Elinvar is a single Rust binary with no Java, Python, or C runtime required.
 
 ```sh
-cargo install --git https://github.com/antimora/elinvar elinvar-cli
+cargo install --git https://github.com/rustborg/elinvar elinvar-cli
 elinvar --version
 ```
 

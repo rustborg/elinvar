@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/antimora/elinvar/docs/schema/diff-v1.json",
+  "$id": "https://github.com/rustborg/elinvar/docs/schema/diff-v1.json",
   "title": "Elinvar diff response, version 1",
   "description": "The JSON output of `elinvar diff` (model diff, `--of FUN`, or SQL schema diff).",
   "oneOf": [

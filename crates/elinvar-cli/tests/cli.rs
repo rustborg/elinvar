@@ -2169,7 +2169,7 @@ fn diff_sql_coi_and_tables_trigger_closure_b23() {
 
 /// Validates `v` against the JSON Schema (draft 2020-12) subset used by
 /// `docs/schema/*-v1.json`.
-const RESULT_ID: &str = "https://github.com/antimora/elinvar/docs/schema/result-v1.json";
+const RESULT_ID: &str = "https://github.com/rustborg/elinvar/docs/schema/result-v1.json";
 
 fn validate_json_schema(schema: &Value, root: &Value, v: &Value, path: &str) -> Result<(), String> {
     if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
