@@ -5,24 +5,23 @@ the same commit as any change of focus. The reasons and the full record are in
 [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); the plan by phase is in
 [section 11](docs/DESIGN.md#11-roadmap).
 
-Updated 2026-12-02.
+Updated 2026-12-03.
 
 ## Now
 
 Every phase of the roadmap is built, plus bounded integers and a pluggable `Solver`
-API. What remains is CI green on three platforms, then a tagged release with binary
+API. CI is green on three platforms. What remains is a tagged release with binary
 archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
 ([DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions)).
 
 ## Owed
 
-- CI has never run: GitHub refuses the jobs for a billing reason. `cargo x verify` has
-  passed on macOS only, so Linux, Windows, and the golden first instances on three
-  platforms are unchecked.
+- The Docs workflow builds the book but cannot deploy it until GitHub Pages is
+  enabled in the repository's settings.
 
 ## Next, in order
 
-1. CI green on Linux, macOS, and Windows, then the first release.
+1. The first release.
 
 ## Not now
 
@@ -30,6 +29,10 @@ archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
   check-as-you-type incremental IDE support (REQUIREMENTS.md section 8).
 
 ## Done lately
+
+- 2026-12-03: CI green on Linux, macOS, and Windows, golden first instances included
+  (run 47008296191). The Windows runner installs `sqlite3` for the fuzz tests, and the
+  engine crate is optimized in dev builds so the tests' speed bounds hold on CI runners.
 
 - 2026-12-01: closed all four Pass 17 items in `ISSUES.md` (`B62`, `B69`, `B73`, `W30`):
   - `B73`: filtered `*_ord_*` and `util/ordering` helper signatures (`time_ord_2`, etc.) from

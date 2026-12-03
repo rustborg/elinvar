@@ -14,9 +14,12 @@ completed and cleared.
 
 ## 1. Release blockers (before `0.1.0`)
 
-- [ ] Push local commits on `main` to `origin/main`.
-- [ ] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
-  Windows (including golden first instances on all three platforms).
+- [x] Push local commits on `main` to `origin/main`.
+- [x] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
+  Windows (including golden first instances on all three platforms): run
+  47008296191, 2026-12-03.
+- [ ] Enable GitHub Pages in the repository's settings, so the Docs workflow
+  can deploy the book.
 - [ ] Tag `v0.1.0` once all checks are green, so `release.yml` builds and
   attaches the archives.
 
