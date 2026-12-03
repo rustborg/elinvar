@@ -24,10 +24,6 @@ and CI green on Linux, macOS, and Windows with golden first instances, run
 
 Work not yet done:
 
-- [ ] Alloy text still refused (LOGIC.md 15.2): an
-  ordering on a subset of a union. Each new construct
-  gets a model in `corpus/language/` and its answers from
-  `cargo x oracle --only`.
 - [ ] Analyzer options Alloy has and Elinvar lacks: `noOverflow`, and solver and symmetry-breaking flags.
 
 ## 2. Pre-release baselines and CI gates

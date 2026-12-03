@@ -98,6 +98,14 @@ struct SetDecl {
     place: Option<Place>,
 }
 
+/// What an ordering orders: a set, or a subset of a union of sets, which
+/// is a relation of one column over several (LOGIC.md 12.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ordered {
+    Set(usize),
+    Union(usize),
+}
+
 #[derive(Clone, Debug)]
 struct RelationDecl {
     relation: Relation,
@@ -303,7 +311,7 @@ pub struct Model {
     transition_extras: BTreeMap<String, Vec<Formula>>,
     /// Orderings: the set, its `first` and `next`, and whether it is an enum
     /// ordering whose `one` extensions follow declaration order (LOGIC.md 12.9, B27).
-    orderings: Vec<(usize, Relation, Relation, bool)>,
+    orderings: Vec<(Ordered, Relation, Relation, bool)>,
     errors: Vec<Error>,
 }
 
@@ -538,15 +546,27 @@ impl Model {
                 })
                 .collect();
         }
-        self.orderings.iter().find_map(|(i, f, n, _)| {
-            if f == r {
-                Some(vec![top(*i)])
-            } else if n == r {
-                Some(vec![top(*i), top(*i)])
-            } else {
-                None
+        self.orderings.iter().find_map(|(o, f, n, _)| {
+            if f != r && n != r {
+                return None;
             }
-        })
+            // A union over several top-level sets has none of its own.
+            let t = match *o {
+                Ordered::Set(i) => top(i),
+                Ordered::Union(j) => {
+                    let mut tops: Vec<usize> = self.relations[j].columns[0]
+                        .iter()
+                        .map(|&i| self.top(i))
+                        .collect();
+                    tops.dedup();
+                    match tops.as_slice() {
+                        [one] => top(*one),
+                        _ => return Some(None),
+                    }
+                }
+            };
+            Some(Some(if f == r { vec![t] } else { vec![t.clone(), t] }))
+        })?
     }
 
     /// The top-level sets each of a relation's columns ranges over, by
@@ -582,14 +602,16 @@ impl Model {
 
     /// An ordering of a set (LOGIC.md 12.9). On a top-level set, its scope
     /// becomes exact, and `first` and `next` follow its atoms in order. On
-    /// a set that extends or is `in` another, `first` and `next` are a total
-    /// order of it that the solver finds, and each command makes its size
-    /// exact. An ordering on a set that changes over time is
+    /// a set that extends or is `in` another, or a subset of a union made
+    /// by `relation_over_unions` with one column, `first` and `next` are a
+    /// total order of it that the solver finds, and its size is fixed as
+    /// LOGIC.md 12.9 says. An ordering on a set that changes over time is
     /// `model.not_a_set`.
     ///
     /// # Panics
     ///
-    /// If `set` is not a set of this model.
+    /// If `set` is neither a set of this model nor such a subset of a
+    /// union.
     pub fn ordering(&mut self, set: &Expr) -> Ordering {
         self.add_ordering(set, false)
     }
@@ -601,12 +623,26 @@ impl Model {
     }
 
     fn add_ordering(&mut self, set: &Expr, is_enum: bool) -> Ordering {
-        let i = self.parent(set);
-        let name = self.sets[i].relation.name().to_string();
+        let union = match set.kind() {
+            ExprKind::Relation(r) if self.index_of(set).is_none() => self
+                .relations
+                .iter()
+                .position(|d| &d.relation == r && d.columns.len() == 1),
+            _ => None,
+        };
+        let (ordered, relation, free) = match union {
+            Some(j) => (Ordered::Union(j), self.relations[j].relation.clone(), true),
+            None => {
+                let i = self.parent(set);
+                let sub = matches!(self.sets[i].kind, SetKind::Sub { .. });
+                (Ordered::Set(i), self.sets[i].relation.clone(), sub)
+            }
+        };
+        let name = relation.name().to_string();
         let first = Relation::unary(format!("{name}/first"));
         let next = Relation::binary(format!("{name}/next"));
-        if matches!(self.sets[i].kind, SetKind::Sub { .. }) {
-            if self.sets[i].relation.is_changing() {
+        if free {
+            if relation.is_changing() {
                 self.errors.push(model_error(
                     "model.not_a_set",
                     format!("an ordering on `{name}`, which changes over time"),
@@ -616,7 +652,7 @@ impl Model {
                 // makes them a total order of the set; each command makes
                 // the set's size exact (`scope_facts`).
                 let (s, f, nx) = (
-                    Expr::relation(&self.sets[i].relation),
+                    Expr::relation(&relation),
                     Expr::relation(&first),
                     Expr::relation(&next),
                 );
@@ -638,7 +674,7 @@ impl Model {
             }
         }
         self.orderings
-            .push((i, first.clone(), next.clone(), is_enum));
+            .push((ordered, first.clone(), next.clone(), is_enum));
         Ordering {
             set: set.clone(),
             first: Expr::relation(&first),
@@ -647,13 +683,15 @@ impl Model {
     }
 
     fn is_ordered(&self, i: usize) -> bool {
-        self.orderings.iter().any(|(j, _, _, _)| *j == i)
+        self.orderings
+            .iter()
+            .any(|(o, _, _, _)| *o == Ordered::Set(i))
     }
 
     fn is_non_enum_ordered(&self, i: usize) -> bool {
         self.orderings
             .iter()
-            .any(|(j, _, _, is_enum)| *j == i && !*is_enum)
+            .any(|(o, _, _, is_enum)| *o == Ordered::Set(i) && !*is_enum)
     }
 
     pub(crate) fn has_changing(&self) -> bool {
@@ -1538,10 +1576,13 @@ impl<'m> Command<'m> {
         let mut parts = bounds
             .map(|b| crate::symmetry::partition_without(b, &own))
             .unwrap_or_default();
-        for (i, _, _, _) in &m.orderings {
-            let set = &m.sets[*i];
+        for (o, _, _, _) in &m.orderings {
+            let (relation, kind) = match *o {
+                Ordered::Set(i) => (&m.sets[i].relation, Some((i, &m.sets[i].kind))),
+                Ordered::Union(j) => (&m.relations[j].relation, None),
+            };
             let upper: Vec<u64> = bounds
-                .and_then(|b| b.upper(&set.relation))
+                .and_then(|b| b.upper(relation))
                 .map(|t| t.indices().collect())
                 .unwrap_or_default();
             let part = upper
@@ -1550,24 +1591,24 @@ impl<'m> Command<'m> {
                 .filter(|&k| upper.iter().all(|a| parts[k].contains(a)));
             // A set that extends another has atoms of its own in Alloy,
             // and so a part of its own, which nothing else is inside.
-            let extends = matches!(set.kind, SetKind::Sub { extends: true, .. });
+            let extends = matches!(kind, Some((_, SetKind::Sub { extends: true, .. })));
             if let Some(k) = part
                 && !extends
             {
                 parts.remove(k);
             }
-            let k = match set.kind {
-                SetKind::Sub { extends: true, .. } => match self.own_scope(*i) {
+            let k = match kind {
+                Some((i, SetKind::Sub { extends: true, .. })) => match self.own_scope(i) {
                     Some((k, _)) => Some(k),
-                    None => self.size_of(m.top(*i)).map(|(k, _)| k),
+                    None => self.size_of(m.top(i)).map(|(k, _)| k),
                 },
-                SetKind::Sub { .. } => part.map(|_| upper.len()),
-                _ => None,
+                Some((_, SetKind::Sub { .. })) | None => part.map(|_| upper.len()),
+                Some(_) => None,
             };
             if let Some(k) = k {
-                let e = Expr::relation(&set.relation);
+                let e = Expr::relation(relation);
                 out.push((
-                    format!("ordering {}", set.relation.name()),
+                    format!("ordering {}", relation.name()),
                     size_fact(&e, k, true),
                 ));
             }
@@ -1888,10 +1929,27 @@ impl<'m> Command<'m> {
         }
         // LOGIC.md 12.9: an ordering follows its set's atoms in order; one
         // on a subset ranges over its top-level set's atoms.
-        for (i, first, next, _) in &m.orderings {
-            let place = &m.sets[*i].place;
-            if matches!(m.sets[*i].kind, SetKind::Sub { .. }) {
-                let atoms: Vec<u64> = ranges[m.top(*i)].clone().collect();
+        for (o, first, next, _) in &m.orderings {
+            let (i, union) = match *o {
+                Ordered::Set(i) => (i, None),
+                Ordered::Union(j) => (m.relations[j].columns[0][0], Some(j)),
+            };
+            let place = match union {
+                Some(j) => &m.relations[j].place,
+                None => &m.sets[i].place,
+            };
+            if union.is_some() || matches!(m.sets[i].kind, SetKind::Sub { .. }) {
+                // A subset of a union ranges over its sets' top-level sets.
+                let mut tops: Vec<usize> = match union {
+                    Some(j) => m.relations[j].columns[0]
+                        .iter()
+                        .map(|&c| m.top(c))
+                        .collect(),
+                    None => vec![m.top(i)],
+                };
+                tops.sort_unstable();
+                tops.dedup();
+                let atoms: Vec<u64> = tops.iter().flat_map(|&t| ranges[t].clone()).collect();
                 let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
                 let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
                 for &a in &atoms {
@@ -1904,7 +1962,7 @@ impl<'m> Command<'m> {
                 b.bound_upper(next, nx).map_err(at_place(place))?;
                 continue;
             }
-            let atoms: Vec<u64> = ranges[*i].clone().collect();
+            let atoms: Vec<u64> = ranges[i].clone().collect();
             let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
             let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
             if let Some(&a) = atoms.first() {

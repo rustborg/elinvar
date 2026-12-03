@@ -514,15 +514,7 @@ pub fn read_with_function_loader(
     r.signatures(&tree.sigs);
     r.strings(&tree);
     for (alias, (elem, pos)) in pardinus_order(&tree.orderings) {
-        if r.union_cols(elem).is_some() {
-            // LOGIC.md 15.2: an ordering on a subset of a union.
-            r.err(
-                "als.unsupported",
-                format!("`open util/ordering[{elem}]`: an ordering on a subset of a union of signatures is not read (LOGIC.md 15.2)"),
-                *pos,
-            );
-            continue;
-        }
+        // LOGIC.md 12.9: a signature, or a subset of a union of them.
         match r.sig(elem) {
             Some(set) => {
                 let o = match r.orderings.iter().find(|(_, o, _)| o.set.same_node(&set)) {
@@ -1162,15 +1154,7 @@ fn read_inner(
         r.ints();
     }
     for (alias, (elem, pos)) in pardinus_order(&tree.orderings) {
-        if r.union_cols(elem).is_some() {
-            // LOGIC.md 15.2: an ordering on a subset of a union.
-            r.err(
-                "als.unsupported",
-                format!("`open util/ordering[{elem}]`: an ordering on a subset of a union of signatures is not read (LOGIC.md 15.2)"),
-                *pos,
-            );
-            continue;
-        }
+        // LOGIC.md 12.9: a signature, or a subset of a union of them.
         match r.sig(elem) {
             Some(set) => {
                 // One ordering per set: Alloy makes one instance of a module

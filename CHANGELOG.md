@@ -183,6 +183,8 @@ All notable changes to Elinvar are documented in this file.
   instance.
 - `String` and string literals, each command's `String` being the
   literals it reads, as in Alloy.
+- `open util/ordering[C]` where `C` is a subset of a union of signatures,
+  `sig C in A + B`.
 - `util/sequence` and `util/seqrel`. The ordering a library module opens
   for itself no longer makes an unqualified `first` or `next` of the
   model's own ordering ambiguous.

@@ -630,7 +630,10 @@ builder turns them into bounds and facts (R11).
   `alias/Ord.Next` (`SymmetryBreaker.sort`), a library module's own
   ordering being `module/ord`, and a top-level ordered set takes its part
   too (`corpus/language/ordered_subsig_split.als`,
-  `ordered_shared_a.als`, `ordered_shared_z.als`).
+  `ordered_shared_a.als`, `ordered_shared_z.als`). An ordering on a subset
+  of a union of sets is one on a set `in` another, over the atoms of the
+  sets' top-level sets: over two top-level sets its upper bound lies in two
+  parts and its size is free (`ordered_union_subset.als`).
   The order is the solver's to find, not fixed by atoms, because the set's
   atoms are not known before solving. An ordering on a set that changes
   over time is `model.not_a_set`.
@@ -962,7 +965,7 @@ an error that names it, never a wrong answer (DESIGN.md section 9.4).
 | `disj f, g: e` among a signature's fields | for each atom of the signature, `f` and `g` hold no tuple in common |
 | `all disj x, y: e \| F` | `x` and `y` differ |
 | `univ`, `iden`, `none` | the builder's `univ` and `iden` (section 12.9), and `none` |
-| `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the signature `S`, top-level or not (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with no declaration of the name, as `next`. With several orderings open, `next` alone means the one whose set is the type of what it meets: the last column of the left side of a join, the first column of the other side of any other operator, the parameter's signature for a call's argument, and the first column of the argument of `min [e]` and the like |
+| `open util/ordering[S]`, `open util/ordering[S] as o` | an ordering on the signature `S`, top-level or not, or a subset of a union of signatures (section 12.9), with Alloy's `first`, `last`, `next`, `prev`, `nexts`, `prevs`, `lt`, `gt`, `lte`, `gte`, `larger`, `smaller`, `max`, and `min` (`util/ordering.als` at the pinned commit), called as `o/next` or, with no declaration of the name, as `next`. With several orderings open, `next` alone means the one whose set is the type of what it meets: the last column of the left side of a join, the first column of the other side of any other operator, the parameter's signature for a call's argument, and the first column of the argument of `min [e]` and the like |
 | a subset of a union of signatures, `sig C in A + B { ... }`, and a subset of it | a relation of arity 1 over the sets of `A` and `B`, with the fact `C in A + B` and its multiplicity; its fields range over the same sets. A signature that extends a subset signature is an error (`als.syntax`), as in Alloy (`CompModule.java` at `59ba203`) |
 | a field over a union of signatures, `f: set A + B` | a relation whose column ranges over the top-level sets of `A` and `B` |
 | a field named in several signatures | the one the type of what it meets picks out, on either side of a join or a restriction and under `^`, `*`, and `~` |
@@ -992,7 +995,7 @@ solve, carrying each instance into the next: `execute_greedyCommand` in
 alone, when it runs, while the file's other commands run, `open` of a library module other than `util/ordering`, `util/relation`,
 `util/graph`, `util/boolean`, `util/ternary`, `util/natural`, `util/history`,
 `util/time`, `util/sequence`, `util/seqrel`, `util/integer`, and `util/sequniv`, or of a model's own module whose file is
-not found (model text given without a file, as over MCP, has none), two sequence modules (`util/sequence` and `util/seqrel`, or one of them with two arguments, which Alloy keeps apart as two modules with a `SeqIdx` each), an ordering on a subset of a union of signatures, a declaration
+not found (model text given without a file, as over MCP, has none), two sequence modules (`util/sequence` and `util/seqrel`, or one of them with two arguments, which Alloy keeps apart as two modules with a `SeqIdx` each), a declaration
 over sets or relations that skolemization cannot remove (an error of the
 logic, `logic.higher_order`), a field whose columns cannot be told apart by signature, an overloaded field or an ordering's function whose meaning the type
 does not settle, scopes on signatures
