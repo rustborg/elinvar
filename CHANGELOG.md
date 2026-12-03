@@ -177,6 +177,9 @@ All notable changes to Elinvar are documented in this file.
   instance.
 - `String` and string literals, each command's `String` being the
   literals it reads, as in Alloy.
+- `util/sequence` and `util/seqrel`. The ordering a library module opens
+  for itself no longer makes an unqualified `first` or `next` of the
+  model's own ordering ambiguous.
 - `docs/SQL.md`, the specification of SQL import and the verbs that use it.
 - `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
 - SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,

@@ -308,6 +308,12 @@ const SEQ_BUILTINS: [(&str, usize); 20] = [
     ("subseq", 3),
 ];
 
+/// The aliases of the orderings Elinvar's library modules open. As in
+/// Alloy, where a module's own opens are its own, an unqualified `first`
+/// or `next` in the model means the model's ordering before one of these
+/// (LOGIC.md 15.1).
+const MODULE_ORDERINGS: [&str; 3] = ["natural_ord", "sequence_ord", "seqrel_ord"];
+
 const ORDERING_FNS: [(&str, usize); 14] = [
     ("first", 0),
     ("last", 0),
@@ -344,7 +350,8 @@ struct Env {
 struct Reader<'t> {
     file: &'t str,
     m: Model,
-    /// Open orderings: alias, ordering, and whether opened implicitly by an `enum` (LOGIC.md 15.1, B27).
+    /// Open orderings: alias, ordering, and whether opened implicitly, by an
+    /// `enum` or inside a library module (LOGIC.md 15.1, B27).
     orderings: Vec<(String, elinvar::Ordering, bool)>,
     /// With several orderings open, the one an unqualified `first` or
     /// `next` means where the context's type says so.
@@ -506,7 +513,8 @@ pub fn read_with_function_loader(
                     Some((_, o, _)) => o.clone(),
                     None => r.m.ordering(&set),
                 };
-                r.orderings.push((alias.clone(), o, false));
+                r.orderings
+                    .push((alias.clone(), o, MODULE_ORDERINGS.contains(&alias.as_str())));
             }
             None => r.err(
                 "als.unknown_name",
@@ -669,6 +677,8 @@ pub(crate) fn module_text(name: &str) -> Option<(&'static str, Option<&'static s
         "util/ternary" => Some((include_str!("modules/ternary.als"), None)),
         "util/natural" => Some((include_str!("modules/natural.als"), None)),
         "util/time" => Some((include_str!("modules/time.als"), None)),
+        "util/sequence" => Some((include_str!("modules/sequence.als"), Some("elem"))),
+        "util/seqrel" => Some((include_str!("modules/seqrel.als"), Some("elem"))),
         "util/history" => Some((include_str!("modules/history.als"), Some("Tick"))),
         _ => None,
     }
@@ -1154,7 +1164,8 @@ fn read_inner(
                     Some((_, o, _)) => o.clone(),
                     None => r.m.ordering(&set),
                 };
-                r.orderings.push((alias.clone(), o, false));
+                r.orderings
+                    .push((alias.clone(), o, MODULE_ORDERINGS.contains(&alias.as_str())));
             }
             None => r.err(
                 "als.unknown_name",
@@ -3737,7 +3748,15 @@ impl<'t> Reader<'t> {
     fn call(&mut self, name: &str, args: Vec<Val>, pos: Pos) -> Option<Val> {
         let resolved = self.resolve(name);
         let name = resolved.as_str();
-        let declared = self.preds.iter().chain(&self.funs).any(|p| p.name == name);
+        let count = |p: &ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
+        // LOGIC.md 15.1: an ordering's function unless a declaration of the
+        // name takes as many arguments (util/sequence's `first[s]` beside
+        // an ordering's `first`).
+        let declared = self
+            .preds
+            .iter()
+            .chain(&self.funs)
+            .any(|p| p.name == name && count(p) == args.len());
         if !declared && let Some((o, k)) = self.ordering_fn(name) {
             let want = ORDERING_FNS[k].1;
             if args.len() != want {
@@ -3767,7 +3786,6 @@ impl<'t> Reader<'t> {
         // LOGIC.md 15.1: among the declarations with as many parameters as
         // arguments, the one whose parameter types the arguments fit, as
         // Alloy resolves overloads.
-        let count = |p: &ParamsT| p.params.iter().map(|d| d.names.len()).sum::<usize>();
         let candidates: Vec<(&'t ParamsT, bool)> = self
             .preds
             .iter()

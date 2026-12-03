@@ -1,8 +1,8 @@
 # The corpus
 
-Status: phases 1 to 5 built, 2026-11-29; counts updated 2026-12-02. Every
+Status: phases 1 to 5 built, 2026-11-29; counts updated 2026-12-03. Every
 file of Alloy's example corpus is read and all 224 commands Alloy answers
-agree with Alloy 6.2.0, the planted holes among them, and so do the 122
+agree with Alloy 6.2.0, the planted holes among them, and so do the 160
 commands of the language cases ([section 4](#4-expected-answers)); twelve models are also translated in Rust
 ([section 6](#6-the-first-ten)), two of them temporal; seven planted holes
 are found, the README's sharing example among them.
@@ -155,8 +155,8 @@ every language case,
 one command at a time, and writes each command's answer to
 `corpus/expected.txt`: SAT for an instance or a counterexample, UNSAT for
 none. It first ran on 2026-11-28, with a JDK unpacked under
-`target/oracle/`. Its last run, on 2026-12-02, has 350 rows: 346 commands
-answered, 122 of them the language cases', and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
+`target/oracle/`. Its last run, on 2026-12-03, has 388 rows: 384 commands
+answered, 160 of them the language cases', and 4 that are `ERROR` in Alloy itself (the file `s_ringlead`,
 which Alloy does not compile, the file `ins`, which has no commands, and the
 two commands of `temporal/trash` that ask for unbounded steps, `for 1..
 steps`, which REQUIREMENTS.md section 6 leaves out). A command that leaves

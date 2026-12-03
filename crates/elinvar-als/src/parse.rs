@@ -686,8 +686,10 @@ impl<'f> Parser<'f> {
                         } else if matches!(
                             name.as_str(),
                             "util/relation" | "util/boolean" | "util/ternary" | "util/natural"
-                        ) || (matches!(name.as_str(), "util/graph" | "util/history")
-                            && args.len() == 1)
+                        ) || (matches!(
+                            name.as_str(),
+                            "util/graph" | "util/history" | "util/sequence" | "util/seqrel"
+                        ) && args.len() == 1)
                             || (name == "util/time" && args.is_empty())
                         {
                             if name == "util/time" {
@@ -697,6 +699,26 @@ impl<'f> Parser<'f> {
                                     .expect("util/time is a module Elinvar has");
                                 let toks = Lexer::tokens(&name, text)?;
                                 macros.extend(Parser::new(&name, toks).file()?.macros);
+                            }
+                            // LOGIC.md 15.2: one sequence module, opened
+                            // with one argument, as both declare `SeqIdx`
+                            // and Elinvar keeps no copy of a module apart
+                            // with its facts and ordering.
+                            if matches!(name.as_str(), "util/sequence" | "util/seqrel")
+                                && let Some((other, other_args, _)) =
+                                    f.opens.iter().find(|(n, a, _)| {
+                                        matches!(n.as_str(), "util/sequence" | "util/seqrel")
+                                            && (*n != name || a[0] != args[0].0)
+                                    })
+                            {
+                                f.unsupported.push((
+                                    format!(
+                                        "`open {name}[{}]` beside `open {other}[{}]`",
+                                        args[0].0, other_args[0]
+                                    ),
+                                    pos,
+                                ));
+                                continue;
                             }
                             if name == "util/history" {
                                 // W15: util/history[Tick] automatically orders `Tick`.

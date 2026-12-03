@@ -145,7 +145,11 @@ fn errors_have_codes_and_places_in_the_text() {
             "als.unsupported",
             2,
         ),
-        ("open util/seqrel[A]\nsig A {}", "als.unsupported", 1),
+        (
+            "open util/sequence[A]\nopen util/seqrel[A]\nsig A {}",
+            "als.unsupported",
+            2,
+        ),
         // LOGIC.md 15.2: a growing scope is reported, never read as its
         // first number (which once gave a wrong `none`).
         ("sig A {}\nrun { #A = 3 } for 1..3 A", "als.unsupported", 2),
