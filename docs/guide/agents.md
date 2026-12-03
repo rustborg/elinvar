@@ -10,10 +10,10 @@ through the **CLI** or through **MCP**. Both return the same JSON; MCP offers ev
 Install the binary once:
 
 ```sh
-cargo install --git https://github.com/rustborg/elinvar elinvar-cli
+cargo install --git https://github.com/rustborg/elinvar elinvar
 ```
 
-(Or from a local checkout: `cargo install --path crates/elinvar-cli`. Elinvar is not on
+(Or from a local checkout: `cargo install --path crates/elinvar`. Elinvar is not on
 crates.io; a tagged release also has binary archives on the
 [releases page](https://github.com/rustborg/elinvar/releases).)
 

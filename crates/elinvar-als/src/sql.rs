@@ -2,7 +2,7 @@
 //! `--temporal`, `CREATE TRIGGER` statements) into an Alloy 6 model in
 //! Elinvar's subset (REQUIREMENTS.md section 8).
 
-use elinvar::logic::{Error, Place};
+use elinvar_engine::logic::{Error, Place};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -11318,7 +11318,7 @@ fn import_sql_with_peer(
         bitwidth: if uses_int {
             bw
         } else {
-            elinvar::logic::DEFAULT_BITWIDTH
+            elinvar_engine::logic::DEFAULT_BITWIDTH
         },
         int_bounds,
         int_allowed,

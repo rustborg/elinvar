@@ -118,10 +118,10 @@ corpus/holes/frame-*.als               frames over part of a field, one row,
 corpus/language/*.als                  language cases: `;`, macros, defined
                                        fields, `disj[...]`, number literals,
                                        `private` and string names, `sum disj`
-crates/elinvar/tests/corpus.rs         Alloy's models in Rust, each citing its
+crates/elinvar-engine/tests/corpus.rs  Alloy's models in Rust, each citing its
                                        .als file at the pinned commit, with its
                                        expected answers and where they come from
-crates/elinvar/tests/holes.rs          the planted holes in Rust
+crates/elinvar-engine/tests/holes.rs   the planted holes in Rust
 ```
 
 Alloy's `.als` files are not copied: the terms of Alloy's LICENSE at

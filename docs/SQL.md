@@ -9,7 +9,7 @@ checks, unique indexes, triggers) and writes an Alloy 6 model in Elinvar's
 subset ([LOGIC.md section 15](LOGIC.md#15-model-text)). The other verbs check
 that model against scripts, a real database, a data dump, or candidate
 invariants. The importer is in `crates/elinvar-als/src/sql.rs`; the verbs
-are in `crates/elinvar-cli`. This file says what they do now. The command
+are in the `cli` module of `crates/elinvar`. This file says what they do now. The command
 line in general is [DESIGN.md section 9.3](DESIGN.md#93-the-command-line),
 and results as data are [DESIGN.md section 9.5](DESIGN.md#95-results-as-data).
 

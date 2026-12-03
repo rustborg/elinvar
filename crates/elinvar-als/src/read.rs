@@ -1,85 +1,85 @@
 //! From the syntax tree to a model of the builder (LOGIC.md section 15).
 
 use crate::parse::{DeclT, FileT, Node, ParamsT, Pos, SigT, Term};
-use elinvar::logic::{
+use elinvar_engine::logic::{
     BinaryOp, Decl, DeclMult, Error, Expr, Formula, IntComparison, IntExpr, IntOp, Multiplicity,
     Place, Quantifier, TemporalBinaryOp, TemporalOp, UnaryOp, Variable,
 };
-use elinvar::{Command, Model};
+use elinvar_engine::{Command, Model};
 
 /// The codes of `elinvar-als` (LOGIC.md 15.3).
-pub const ALS_CODES: &[elinvar::logic::Code] = &[
-    elinvar::logic::Code::new(
+pub const ALS_CODES: &[elinvar_engine::logic::Code] = &[
+    elinvar_engine::logic::Code::new(
         "als.syntax",
         "text that is not Alloy, or not this subset's grammar",
         "write the model in the subset of Alloy 6 that LOGIC.md section 15 lists",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.unknown_name",
         "a name that is no signature, field, predicate, function, parameter, or variable in scope",
         "declare the name, or fix its spelling",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.unsupported",
         "a construct outside the subset of LOGIC.md section 15.2",
         "rewrite the model without it; LOGIC.md section 15.2 lists what is not read",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.sort",
         "a formula where an expression belongs, or the other way round",
         "write an expression where a set or relation is wanted, and a formula where true or false is",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.duplicate",
         "two declarations of one name",
         "give each signature, field, predicate, function, and assertion its own name",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.arguments",
         "a predicate or function called with the wrong number of arguments, or with arguments whose types fit none or more than one of its overloads",
         "pass one argument per parameter, of the types of the declaration meant",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.no_command",
         "a command name the file does not have",
         "name a command of the file, or give none to run them all",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "eval.result",
         "`elinvar eval` is given a result it cannot read as an instance or trace of the model",
         "give the JSON of one result of `elinvar check --json` or `elinvar run --json` for this model",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "sql.skipped",
         "SQL import with `--strict` encountered a statement or constraint it does not read",
         "rewrite or remove the unsupported SQL rule, or drop `--strict` to inspect the skipped comments",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "sql.script",
         "`elinvar accepts` is given a SQL DML script containing a statement or expression it cannot read",
         "use single-row `INSERT INTO t (cols) VALUES (...)`, `UPDATE t SET ... WHERE ...`, and `DELETE FROM t WHERE ...` statements with literal or simple arithmetic values",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "sql.database",
         "`elinvar fuzz` could not run the external database command given to `--against` or the database rejected the schema",
         "check that `--against` names an installed database CLI (for example `--against sqlite3`) and that the schema loads without error",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.int_wrap",
         "warning: an integer literal written in the model does not fit the command's `Int` bitwidth and wraps",
         "increase the command's `Int` bitwidth (for example `but 6 Int`), or use a smaller literal",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.unframed_var",
         "warning: a step predicate updates some changing (`var`) relations while leaving others unconstrained",
         "add `r' = r` (or another constraint) in the step predicate for each changing relation it should leave unchanged",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.default_command",
         "warning: the file has no `run` or `check` command, so Alloy's default command, `run {}` named Default, was run, which only shows the rules allow some case",
         "add the command meant, such as `check Name for 4` for a promise or `run Name for 4` for an example",
     ),
-    elinvar::logic::Code::new(
+    elinvar_engine::logic::Code::new(
         "als.empty_by_type",
         "warning: a join, intersection, or comparison combines expressions whose column types never overlap",
         "check the column types on both sides; the join or intersection is always empty, or the comparison is trivially decided by types",
@@ -201,7 +201,7 @@ impl AlsModel {
         for (sname, vars, ranges, formula) in &spec.step_labels {
             cmd = cmd.with_step_label(sname, vars.clone(), ranges.clone(), formula.clone());
         }
-        let bw = effective_bw.unwrap_or(elinvar::logic::DEFAULT_BITWIDTH);
+        let bw = effective_bw.unwrap_or(elinvar_engine::logic::DEFAULT_BITWIDTH);
         if let Some((ints, seq_int)) = &self.seq_int {
             let max_pos = (1i64 << (bw.max(1) - 1)) as usize;
             let limit = spec.seq_scope.unwrap_or(4).min(max_pos) as i64;
@@ -368,7 +368,7 @@ struct Reader<'t> {
     m: Model,
     /// Open orderings: alias, ordering, and whether opened implicitly, by an
     /// `enum` or inside a library module (LOGIC.md 15.1, B27).
-    orderings: Vec<(String, elinvar::Ordering, bool)>,
+    orderings: Vec<(String, elinvar_engine::Ordering, bool)>,
     /// With several orderings open, the one an unqualified `first` or
     /// `next` means where the context's type says so.
     prefer: Option<usize>,
@@ -1679,7 +1679,7 @@ impl<'t> Reader<'t> {
     /// name, a column of a union having several; `None` when they cannot be
     /// told, as for `univ`.
     fn col_types(&self, e: &Expr) -> Option<Vec<Vec<String>>> {
-        use elinvar::logic::ExprKind as K;
+        use elinvar_engine::logic::ExprKind as K;
         let merge = |a: Vec<Vec<String>>, b: Vec<Vec<String>>| -> Option<Vec<Vec<String>>> {
             if a.len() != b.len() {
                 return None;
@@ -2666,16 +2666,18 @@ impl<'t> Reader<'t> {
                                             Term::Box(f, _) => render_node_text(f),
                                             _ => render_node_text(c),
                                         };
-                                        guards.push(elinvar::StepGuard::new(label, cf));
+                                        guards.push(elinvar_engine::StepGuard::new(label, cf));
                                     } else if !has_p && !is_sql_row_selector {
-                                        guards
-                                            .push(elinvar::StepGuard::new(render_node_text(c), cf));
+                                        guards.push(elinvar_engine::StepGuard::new(
+                                            render_node_text(c),
+                                            cf,
+                                        ));
                                     } else {
                                         effects.push(cf);
                                     }
                                 }
                                 if bind_ok && self.errors.len() == saved_err {
-                                    self.m.register_step_spec(elinvar::StepSpec::new(
+                                    self.m.register_step_spec(elinvar_engine::StepSpec::new(
                                         arm.pred_name,
                                         vars,
                                         ranges,
@@ -3592,7 +3594,7 @@ impl<'t> Reader<'t> {
     }
 
     fn formula_mentions_changing(f: &Formula) -> bool {
-        use elinvar::logic::{ExprKind, FormulaKind, IntExprKind};
+        use elinvar_engine::logic::{ExprKind, FormulaKind, IntExprKind};
         fn expr_ch(e: &Expr) -> bool {
             match e.kind() {
                 ExprKind::Relation(r) => r.is_changing(),

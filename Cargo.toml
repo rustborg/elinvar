@@ -21,5 +21,5 @@ unwrap_used = "warn"
 # The engine's solver runs about ten times slower unoptimized, which puts the
 # tests' speed bounds (cli.rs W25) at the mercy of a slow CI runner. Only this
 # crate is optimized, so the others keep fast builds and full debugging.
-[profile.dev.package.elinvar]
+[profile.dev.package.elinvar-engine]
 opt-level = 2

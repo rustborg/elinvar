@@ -10,7 +10,7 @@ All notable changes to Elinvar are documented in this file.
   bounds, relational expressions and formulas, temporal operators, bounded
   wrapping integers, an independent direct evaluator (the referee for every
   answer), and brute-force enumeration.
-- **Engine (`elinvar`):** skolemization, boolean circuit with structural
+- **Engine (`elinvar-engine`):** skolemization, boolean circuit with structural
   sharing, symmetry breaking, in-tree deterministic pure-Rust CDCL solver
   behind a pluggable `Solver` trait with conflict and wall-clock time budgets
   (`BudgetExhausted` distinguishing time vs. conflict exhaustion), bounded
@@ -65,7 +65,7 @@ All notable changes to Elinvar are documented in this file.
   looked-up date shifts, and plain `time_ord`/`date_ord` names, and `OR`-split guards), `--tables` / `--with-referencing` /
   `--only-ruled` slicing with dropped-rule reporting, string-shape sample
   synthesis, and `--strict` mode.
-- **Command line and MCP server (`elinvar-cli`):** single binary `elinvar` with
+- **Command line and MCP server (`elinvar`):** single binary `elinvar` with
   directory migration reading (`import migrations/`, etc.), repeatable `--with FILE`
   sidecars (`.als` promises and `.sql` views/queries), `--timeout DUR` wall-clock
   limits alongside `--budget` plus a stderr progress heartbeat for long runs,
@@ -140,6 +140,11 @@ All notable changes to Elinvar are documented in this file.
   `homepage`, the install command, the book's links, and the `$id` of every
   result schema (`https://github.com/rustborg/elinvar/docs/schema/...`)
   name it.
+- `elinvar` is the one crate to depend on and to install: the engine is now
+  `elinvar-engine`, and `elinvar-cli` became `elinvar`, which re-exports the
+  engine (`use elinvar::prelude::*` is unchanged), the Alloy reader as
+  `elinvar::als`, and builds the `elinvar` binary, so the install command
+  ends in `elinvar`.
 
 ### Fixed
 

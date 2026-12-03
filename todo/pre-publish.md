@@ -45,7 +45,7 @@ Work not yet done:
     `file`, `expr`, `atom`
   - [crates/elinvar-als/src/sql.rs](../crates/elinvar-als/src/sql.rs):
     `parse_table` (split into helpers)
-  - [crates/elinvar/src/model.rs](../crates/elinvar/src/model.rs): `bounds`
+  - [crates/elinvar-engine/src/model.rs](../crates/elinvar-engine/src/model.rs): `bounds`
     (split into helpers)
 - [ ] Kill the remaining 11 mutants on the core referee (`eval.rs` lines 223,
   231, 498; `trace.rs` line 90; `universe.rs` `Tuple::atoms` and `Debug`
@@ -65,14 +65,14 @@ Work not yet done:
   - Evaluator totality on checked expressions and formulas.
 - [ ] Add `elinvar` solver and translation Verus proofs:
   - `proofs/sat_cdcl.rs` ->
-    [crates/elinvar/src/sat.rs](../crates/elinvar/src/sat.rs): two-watched
+    [crates/elinvar-engine/src/sat.rs](../crates/elinvar-engine/src/sat.rs): two-watched
     literal invariants, unit propagation soundness, 1-UIP learned-clause
     implication, and model satisfaction on `Solved::Sat`.
   - `proofs/circuit_tseitin.rs` ->
-    [crates/elinvar/src/circuit.rs](../crates/elinvar/src/circuit.rs):
+    [crates/elinvar-engine/src/circuit.rs](../crates/elinvar-engine/src/circuit.rs):
     equisatisfiability of each gate encoding.
   - `proofs/symmetry.rs` ->
-    [crates/elinvar/src/symmetry.rs](../crates/elinvar/src/symmetry.rs):
+    [crates/elinvar-engine/src/symmetry.rs](../crates/elinvar-engine/src/symmetry.rs):
     preserves satisfiability.
 
 ## 4. Performance work (post-0.1.0 or as needed)
@@ -82,7 +82,7 @@ law 16) and full corpus agreement (`cargo x corpus`, [AGENTS.md](../AGENTS.md)
 law 15). `elinvar-logic` stays unoptimized by design ([AGENTS.md](../AGENTS.md)
 law 12).
 
-- [ ] **CDCL solver ([crates/elinvar/src/sat.rs](../crates/elinvar/src/sat.rs)):**
+- [ ] **CDCL solver ([crates/elinvar-engine/src/sat.rs](../crates/elinvar-engine/src/sat.rs)):**
   - Add blocking literals in watch lists and fast-path binary clauses to cut
     cache misses during `propagate`.
   - Use a compact flat clause arena with garbage collection during `reduce` to
@@ -90,7 +90,7 @@ law 12).
   - Evaluate Glucose-style LBD/EMA restarts, clause vivification, failed-literal
     probing, and bounded variable elimination (BVE) preprocessing (keeping
     tie-breaking strictly deterministic).
-- [ ] **Translation and circuit ([crates/elinvar/src/translate.rs](../crates/elinvar/src/translate.rs), [crates/elinvar/src/circuit.rs](../crates/elinvar/src/circuit.rs)):**
+- [ ] **Translation and circuit ([crates/elinvar-engine/src/translate.rs](../crates/elinvar-engine/src/translate.rs), [crates/elinvar-engine/src/circuit.rs](../crates/elinvar-engine/src/circuit.rs)):**
   - Use sparser relational matrix/table representations to skip provably-false
     entries earlier during joins, products, and transitive closures.
   - Use sequential-counter / commander cardinality encodings for `one` and
@@ -98,12 +98,12 @@ law 12).
   - Strengthen structural hashing and algebraic gate simplifications (constant
     folding, ITE simplification, subsumption) and verify polarity-aware
     Plaisted-Greenbaum CNF emission.
-- [ ] **Temporal solving and shrinking ([crates/elinvar/src/solve.rs](../crates/elinvar/src/solve.rs), [crates/elinvar/src/report.rs](../crates/elinvar/src/report.rs)):**
+- [ ] **Temporal solving and shrinking ([crates/elinvar-engine/src/solve.rs](../crates/elinvar-engine/src/solve.rs), [crates/elinvar-engine/src/report.rs](../crates/elinvar-engine/src/report.rs)):**
   - Reuse solver state via assumptions across shrinking steps and (where sound)
     across trace lengths instead of rebuilding circuits from scratch.
   - Speed up atom/tuple shrinking with binary search or batched removals while
     keeping the shrunk result deterministic.
-- [ ] **Symmetry breaking ([crates/elinvar/src/symmetry.rs](../crates/elinvar/src/symmetry.rs)):**
+- [ ] **Symmetry breaking ([crates/elinvar-engine/src/symmetry.rs](../crates/elinvar-engine/src/symmetry.rs)):**
   - Measure conflict counts on the slowest corpus models and tighten symmetry
     predicates / partition refinement where it measurably cuts search.
 - [ ] **Allocation and hot-path profiling:**

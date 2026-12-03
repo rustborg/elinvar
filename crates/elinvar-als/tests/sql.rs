@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used)] // test helpers, as clippy.toml allows in tests
 
-use elinvar::Verdict;
+use elinvar_engine::Verdict;
 
 #[test]
 fn imports_table_level_pk_unique_fk_check_and_multiword_types() {
@@ -70,7 +70,7 @@ fn rejects_empty_or_malformed_sql_with_error_codes() {
     assert_eq!(unclosed_str[0].code, "als.syntax");
 }
 
-fn run_extra(sql: &str, extra_als: &str) -> (elinvar_als::SqlImport, elinvar::Report) {
+fn run_extra(sql: &str, extra_als: &str) -> (elinvar_als::SqlImport, elinvar_engine::Report) {
     let imp = elinvar_als::import_sql("schema.sql", sql).unwrap();
     let full = format!("{}\n{extra_als}\n", imp.model);
     let als = elinvar_als::read("schema.als", &full)
@@ -371,7 +371,10 @@ CREATE TABLE c (id INTEGER PRIMARY KEY, label TEXT);
     assert_eq!(show.verdict, Some(Verdict::Found), "{}", show.story);
 }
 
-fn run_temporal_extra(sql: &str, extra_als: &str) -> (elinvar_als::SqlImport, elinvar::Report) {
+fn run_temporal_extra(
+    sql: &str,
+    extra_als: &str,
+) -> (elinvar_als::SqlImport, elinvar_engine::Report) {
     let opts = elinvar_als::SqlImportOptions::new().temporal(true);
     let imp = elinvar_als::import_sql_with("schema.sql", sql, &opts).unwrap();
     let full = format!("{}\n{extra_als}\n", imp.model);

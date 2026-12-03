@@ -2,7 +2,7 @@
 //! The tree is untyped: whether a term is a formula or an expression is
 //! decided when it is read into a model (`read.rs`).
 
-use elinvar::logic::{Error, Place};
+use elinvar_engine::logic::{Error, Place};
 
 /// Where a token or a term starts in the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

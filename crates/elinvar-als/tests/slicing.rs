@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used)] // test helpers, as clippy.toml allows in tests
 
-use elinvar::Verdict;
+use elinvar_engine::Verdict;
 
 /// A fixed linear congruential generator: the same models on every run
 /// (AGENTS.md law 16).

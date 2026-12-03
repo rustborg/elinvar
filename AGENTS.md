@@ -68,8 +68,9 @@ Several laws apply only there.
    workspace ([DESIGN.md section 7.4](docs/DESIGN.md#74-the-solver)).
 7. No `unsafe` anywhere in the workspace (R27); the workspace lints forbid it.
 8. Dependencies point one way ([DESIGN.md section 5.3](docs/DESIGN.md#53-dependencies)). `elinvar-logic`
-   depends on `serde` and on no other Elinvar crate. Only `elinvar-cli` reads
-   files and stdin, and nothing touches the network.
+   depends on `serde` and on no other Elinvar crate. Only the `cli` module of
+   `elinvar` and its binary read files and stdin, and nothing touches the
+   network.
 9. Edition 2024 and the stable toolchain for the whole workspace (R27). The
    minimum supported Rust version is 1.94, set by a dated decision in
    [DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions); `cargo x msrv` checks it, and raising it is a

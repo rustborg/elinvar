@@ -9,7 +9,7 @@
 //! let model = elinvar_als::read("example.als", text).unwrap();
 //! let check = &model.commands[0];
 //! let report = model.command(check).report();
-//! assert_eq!(report.verdict, Some(elinvar::Verdict::Counterexample));
+//! assert_eq!(report.verdict, Some(elinvar_engine::Verdict::Counterexample));
 //! ```
 
 mod parse;

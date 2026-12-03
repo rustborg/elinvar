@@ -12,8 +12,9 @@ elinvar = { git = "https://github.com/rustborg/elinvar" }
 ```
 
 Elinvar is not published on crates.io (pin a release with `tag = "v0.1.0"` if you prefer).
-Default `elinvar` depends only on `elinvar-logic` and `serde`, with zero `unsafe` code and
-no C/Java build tools.
+`elinvar` brings the engine, the Alloy reader (`elinvar::als`), and the command line's
+two small dependencies, `rayon` and `serde_json`, with zero `unsafe` code and no C/Java
+build tools.
 
 ## 2. Check a static design
 

@@ -1,11 +1,11 @@
 //! LOGIC.md section 15: model text. The planted holes of `corpus/holes/`,
 //! and Alloy's own models read unmodified from `target/upstream/` after
 //! `cargo x fetch`, agree with their `expect` lines and with the Rust
-//! translations of `crates/elinvar/tests/corpus.rs`.
+//! translations of `crates/elinvar-engine/tests/corpus.rs`.
 
 #![allow(clippy::unwrap_used)] // test helpers, as clippy.toml allows in tests
 
-use elinvar::Verdict;
+use elinvar_engine::Verdict;
 use std::path::Path;
 
 fn root() -> &'static Path {
@@ -87,7 +87,7 @@ fn upstream(rel: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Alloy's models, unmodified, against the answers the Rust translations
-/// in `crates/elinvar/tests/corpus.rs` record.
+/// in `crates/elinvar-engine/tests/corpus.rs` record.
 #[test]
 fn alloy_models_unmodified() {
     let cases: &[(&str, &[Verdict])] = &[
@@ -359,7 +359,7 @@ fn agrees_with_alloy() {
             // unsettled, not as agreeing or disagreeing.
             let r = model
                 .command(spec)
-                .budget(elinvar::sat::Budget::conflicts(2_000_000))
+                .budget(elinvar_engine::sat::Budget::conflicts(2_000_000))
                 .report();
             if r.verdict == Some(Verdict::Unknown) {
                 return Outcome::Unsettled(format!("{file} {index} {label}"));
@@ -801,16 +801,16 @@ run Show { some posts and some tags } for 3
     );
 
     // B6: bounds errors from Model::bounds never point into Elinvar's own Rust source.
-    let mut dup = elinvar::Model::new();
+    let mut dup = elinvar_engine::Model::new();
     let a = dup.set("A");
     let r = dup.relation("A", &[&a, &a]);
-    dup.set_place(&r, elinvar::logic::Place::new("dup.als", 2, 5));
+    dup.set_place(&r, elinvar_engine::logic::Place::new("dup.als", 2, 5));
     let rep = dup.run(&a.some()).scope(2).report();
     assert_eq!(rep.errors.len(), 1);
     assert_eq!(rep.errors[0].code, "bounds.duplicate_name");
     assert_eq!(
         rep.errors[0].place,
-        Some(elinvar::logic::Place::new("dup.als", 2, 5))
+        Some(elinvar_engine::logic::Place::new("dup.als", 2, 5))
     );
 
     // W6: `broken_at` works when the assertion is written as `A implies always P`.
@@ -891,7 +891,7 @@ run Show { some Full and no Empty } for 2
     let r = m.command(m.find("Show").unwrap()).report();
     assert!(r.story.contains("empty: Empty"), "{}", r.story);
     assert!(r.story.contains("order: "), "{}", r.story);
-    let brief = elinvar::story_brief(&r);
+    let brief = elinvar_engine::story_brief(&r);
     assert!(!brief.contains("empty:"), "{brief}");
     assert!(!brief.contains("order:"), "{brief}");
     assert!(brief.contains("Full = {"), "{brief}");
@@ -1423,7 +1423,7 @@ check SeenRequiresShared for 3 but 5 steps
     // When budget is tiny (exhausted during explain), verdict stays `Holds` with a note.
     let r2_tight = m
         .command(m.find("SeenRequiresShared").unwrap())
-        .budget(elinvar::sat::Budget::conflicts(50))
+        .budget(elinvar_engine::sat::Budget::conflicts(50))
         .report_explained();
     if r2_tight.verdict == Some(Verdict::Holds) {
         assert!(

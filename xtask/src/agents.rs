@@ -115,7 +115,7 @@ fn passes(root: &Path, task: &Task, answer: &Value) -> Result<bool, String> {
         return Ok(answer["verdict"] == want);
     }
     let text = std::fs::read_to_string(root.join(&task.model)).map_err(|e| e.to_string())?;
-    elinvar_cli::verbs::replay(&task.model, &text, &task.command, answer)
+    elinvar::cli::verbs::replay(&task.model, &text, &task.command, answer)
 }
 
 /// Validates the tasks: each reference command gives the expected verdict,
@@ -126,7 +126,7 @@ pub fn check(root: &Path) -> Outcome {
     for t in &all {
         let text =
             std::fs::read_to_string(root.join(&t.model)).map_err(|e| format!("agents: {e}"))?;
-        let out = elinvar_cli::verbs::solve(
+        let out = elinvar::cli::verbs::solve(
             "check",
             &t.model,
             &text,
@@ -165,7 +165,7 @@ nothing after it.";
 pub fn run(root: &Path, cmd: &str) -> Outcome {
     crate::run(
         "agents",
-        crate::cargo(root).args(["build", "--release", "--locked", "--package", "elinvar-cli"]),
+        crate::cargo(root).args(["build", "--release", "--locked", "--package", "elinvar"]),
     )?;
     let exe = root.join(if cfg!(windows) {
         "target/release/elinvar.exe"

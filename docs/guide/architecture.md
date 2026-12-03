@@ -9,7 +9,8 @@ server are clients of the same calls and the same result types
           |                              |                            |
           +------------ the same calls and result types --------------+
                                          |
-  elinvar: the engine
+  elinvar: the facade (re-exports) and the command line, over
+  elinvar-engine: the engine
     model builder, scopes to bounds, time unrolled into steps
     skolemize -> circuit -> clauses -> solver (behind a trait)
     symmetry breaking, next instance, shrinking, stories
@@ -26,9 +27,9 @@ server are clients of the same calls and the same result types
 | Crate | Role | Phase |
 |---|---|---|
 | `elinvar-logic` | the logic and its evaluator | 1 |
-| `elinvar` | the engine, and the one crate a user depends on | 2 |
+| `elinvar-engine` | the engine | 2 |
 | `elinvar-als` | reads Alloy text into a model | 5 |
-| `elinvar-cli` | the `elinvar` binary | 5 |
+| `elinvar` | the one crate a user depends on or installs: re-exports the engine and the Alloy reader, and builds the `elinvar` binary | 5 |
 | `xtask` | the `cargo x` verbs | 0 |
 
 ## The referee

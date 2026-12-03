@@ -176,7 +176,8 @@ decisions below are now settled.
    unrolling `(past_depth + 1) * L` positions so a single solve covers every loop target.
 6. **One crate or several.** Decided 2026-11-28: `elinvar-logic` and `elinvar`, split so
    that the evaluator cannot depend on the solver, with `elinvar-als` and `elinvar-cli` in
-   phase 5.
+   phase 5. On 2026-12-03 the engine became `elinvar-engine` and the command line the
+   `elinvar` facade ([DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions)).
 
 ## 8. Where Elinvar goes past Alloy
 

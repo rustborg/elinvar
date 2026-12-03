@@ -115,10 +115,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "elinvar"
 version = "0.1.0"
 dependencies = [
- "elinvar",
- "elinvar-logic",
- "macerator",
- "serde",
+ "elinvar-als",
+ "elinvar-engine",
+ "rayon",
  "serde_json",
 ]
 
@@ -126,17 +125,18 @@ dependencies = [
 name = "elinvar-als"
 version = "0.1.0"
 dependencies = [
- "elinvar",
+ "elinvar-engine",
  "rayon",
 ]
 
 [[package]]
-name = "elinvar-cli"
+name = "elinvar-engine"
 version = "0.1.0"
 dependencies = [
- "elinvar",
- "elinvar-als",
- "rayon",
+ "elinvar-engine",
+ "elinvar-logic",
+ "macerator",
+ "serde",
  "serde_json",
 ]
 
@@ -355,7 +355,6 @@ version = "0.1.0"
 dependencies = [
  "elinvar",
  "elinvar-als",
- "elinvar-cli",
  "serde_json",
 ]
 

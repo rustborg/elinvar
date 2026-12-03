@@ -578,8 +578,8 @@ on the time.
 
 ### 12.9 The model builder
 
-Most models are not written as bounds. The model builder of the `elinvar`
-crate declares sets and relations, and a command gives each set a scope; the
+Most models are not written as bounds. The model builder of the `elinvar-engine`
+crate (re-exported by `elinvar`) declares sets and relations, and a command gives each set a scope; the
 builder turns them into bounds and facts (R11).
 
 - A top-level set gets its own atoms, named after it and numbered from 0:

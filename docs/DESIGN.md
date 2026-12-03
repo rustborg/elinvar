@@ -141,9 +141,9 @@ REQUIREMENTS.md.
 | Crate | Role | From phase |
 |---|---|---|
 | `elinvar-logic` | the relational core: universe, relations, bounds, the syntax tree, instances, traces, the evaluator, and brute-force enumeration | 1 |
-| `elinvar` | the engine and the facade: the model builder, translation, the solver trait and the default solver, symmetry breaking, `run` and `check`, time, shrinking, stories. It re-exports `elinvar-logic` as `elinvar::logic` and its common items in `elinvar::prelude` | 2 |
+| `elinvar-engine` | the engine: the model builder, translation, the solver trait and the default solver, symmetry breaking, `run` and `check`, time, shrinking, stories. It re-exports `elinvar-logic` as `logic` and its common items in `prelude` | 2 |
 | `elinvar-als` | reads Alloy text into a model: parser, name resolution, the type and arity check, scopes | 5 |
-| `elinvar-cli` | the `elinvar` binary: `check`, `run`, `eval`, `explain`, `serve --mcp` | 5 |
+| `elinvar` | the facade and the `elinvar` binary: re-exports `elinvar-engine` and `elinvar-als` (as `elinvar::als`), and holds `check`, `run`, `eval`, `explain`, `serve --mcp`, and the other verbs in its `cli` module. The one crate a user depends on or installs | 5 |
 | `elinvar-macros` | a macro or derive for models, only if the builder turns out noisy (R23) | 4, if needed |
 | `xtask` | the `cargo x` verbs; never published | 0 |
 
@@ -151,15 +151,18 @@ Why two library crates and not one: the split is the trust boundary. The
 referee must not be able to call what it referees (AGENTS.md law 12), and a
 crate boundary is the one module boundary the compiler enforces. Nothing
 else is split until something needs it: translation, solving, and time are
-private modules of `elinvar`.
+private modules of `elinvar-engine`. The facade is a crate of its own so that
+the crate a user names, `elinvar`, is both the library and the binary
+(section 13, 2026-12-03).
 
 Public paths and source layout:
 
 - A crate's public API is the `pub use` list in its `lib.rs`. Source
   directories are private modules, so moving code between them never changes
   a public path.
-- `elinvar` re-exports `elinvar-logic` as `elinvar::logic` (and its common
-  building types in `elinvar::prelude`), so a user needs one crate.
+- `elinvar` re-exports `elinvar-engine`, and through it `elinvar-logic` as
+  `elinvar::logic` and the common building types in `elinvar::prelude`, and
+  `elinvar-als` as `elinvar::als`, so a user needs one crate.
 - White-box tests stay inline in their module. Spec tests that drive a crate
   live in `tests/`, and corpus models in `corpus/` at the workspace root
   ([CORPUS.md section 3](CORPUS.md#3-layout)).
@@ -167,14 +170,16 @@ Public paths and source layout:
 ### 5.3 Dependencies
 
 - `elinvar-logic` depends on `serde` and on no other Elinvar crate.
-- `elinvar` depends on `elinvar-logic` and `serde`. Its bit-sliced SIMD
-  brute-force counter (`bitslice.rs`) uses `macerator` (pinned exactly,
+- `elinvar-engine` depends on `elinvar-logic` and `serde`. Its bit-sliced
+  SIMD brute-force counter (`bitslice.rs`) uses `macerator` (pinned exactly,
   pre-1.0) behind the optional `bitslice` feature, enabled for workspace
-  tests and off by default for downstream dependents. The default solver
-  (`Cdcl`) is written inside `elinvar` with no external solver dependency.
-- `elinvar-als` depends on `elinvar`. `elinvar-cli` depends on both.
-- The libraries do no I/O. Only `elinvar-cli` reads files and stdin, and
-  nothing touches the network.
+  tests and off by default for downstream dependents; `elinvar` passes on a
+  feature of the same name. The default solver (`Cdcl`) is written inside
+  `elinvar-engine` with no external solver dependency.
+- `elinvar-als` depends on `elinvar-engine`. `elinvar` depends on both, and
+  on `rayon` and `serde_json` for its command line.
+- The libraries do no I/O. Only the `cli` module of `elinvar` and its binary
+  read files and stdin, and nothing touches the network.
 - No crate in the workspace needs a C toolchain. `cargo deny` bans `cc`,
   `cmake`, `bindgen`, and `pkg-config` (AGENTS.md law 6).
 
@@ -207,7 +212,7 @@ this: the bounds are then the only place two atoms can be told apart
 ([section 7.5](#75-symmetry-breaking)).
 
 Sets with a size limit (R11), subsets, and "exactly one of" are not core
-notions. The model builder in `elinvar` turns them into bounds and formulas.
+notions. The model builder in `elinvar-engine` turns them into bounds and formulas.
 
 ### 6.3 Expressions and formulas
 
@@ -976,7 +981,7 @@ needs Alloy only when its answers are regenerated.
   brute force finds, and with it on, both agree on whether any exists.
   Formulas come from the spec tests and from a seeded generator of random
   formulas, so a failure is reproduced from its seed. A second, bit-sliced
-  counter in `elinvar` (`count_bitsliced`) evaluates 4,096 instances at
+  counter in `elinvar-engine` (`count_bitsliced`) evaluates 4,096 instances at
   once with SIMD bit operations (`macerator`), which takes the comparison
   to five atoms, 2^25 instances of a relation, against known counts. It
   must agree with the plain counter of `elinvar-logic`, which stays the
@@ -1016,7 +1021,7 @@ written into phases 4 and 5.
 | 2. Finding | LOGIC.md extended first; skolemization, circuit, clauses, the solver trait and the default solver, symmetry breaking, `run`, `check`, verdicts and budgets, the next instance, the referee wired in; the corpus and `cargo x corpus`, `oracle`, `bench corpus` (R8 to R18) | the first ten corpus models agree with Alloy; every planted hole in a static model is found; the solver agrees with brute force on random formulas; first instances identical on three platforms |
 | 3. Time | LOGIC.md extended first; changing relations, temporal formulas, traces, the unrolling, the evaluator on traces, actions with frames (R19 to R22) | the sharing example's hole is found as a three-step trace; the temporal corpus agrees with Alloy 6 |
 | 4. Answers | the Rust front polished, results as data with schemas, error codes with fixes, stories, shrinking, `assert_holds` (R23 to R26, R30 to R33) | the README example is under fifty lines and its failure reads as a short story; result JSON pinned by golden files |
-| 5. The agent door | `elinvar-als` for the documented subset of Alloy 6, `elinvar-cli`, `serve --mcp`, `SKILL.md`, the agent suite (R34, R35) | Alloy's example models that stay inside the subset run unmodified and agree with Alloy; an agent suite baseline is recorded; release binaries |
+| 5. The agent door | `elinvar-als` for the documented subset of Alloy 6, the command line, `serve --mcp`, `SKILL.md`, the agent suite (R34, R35) | Alloy's example models that stay inside the subset run unmodified and agree with Alloy; an agent suite baseline is recorded; release binaries |
 
 Phases 1 and 2 are the critical path: that is where trust is won or lost,
 and nothing in a later phase delays them (AGENTS.md law 35).
@@ -1066,7 +1071,7 @@ Decided on 2026-11-28, by the user:
 - License: MIT OR Apache-2.0, the Rust convention ([section 14](#14-naming-and-licensing)). This
   settles open decision 1 of REQUIREMENTS.md.
 - The default solver is Elinvar's own conflict-driven solver, written in
-  the `elinvar` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
+  the `elinvar-engine` crate, not `batsat` ([section 7.4](#74-the-solver)). Settles open item 2.
 - Elinvar aims to be the best version of Alloy, not a copy: matching
   Alloy's verdicts matters, matching its internals does not.
 - Integers are in scope: bounded and wrapping, as Alloy's are
@@ -1081,7 +1086,7 @@ Decided on 2026-11-28, by the user:
   release builds (`cargo x dist`). Set with the user on 2026-11-28; recorded
   here on 2026-12-02.
 - SIMD, through `macerator`, for brute-force enumeration: a bit-sliced
-  counter in `elinvar` (section 10). The solver's hot path, unit
+  counter in `elinvar-engine` (section 10). The solver's hot path, unit
   propagation, walks pointers and gains nothing from SIMD, so it does not
   use it.
 - Threads, through `rayon`, asked for by the user on 2026-11-29: the
@@ -1099,6 +1104,15 @@ Decided on 2026-11-28, by the user:
   `#[non_exhaustive]` in the same change: the public signature breaks once,
   before the first release, and not again ([LOGIC.md section 16](LOGIC.md#16-integers)). Decided
   by the user on 2026-12-02.
+- The crate a user names is `elinvar`, for both uses: `cargo install
+  elinvar` installs the command line, and `use elinvar::prelude::*` reaches
+  the library. The engine is renamed `elinvar-engine`, and `elinvar-cli`
+  becomes the `elinvar` facade, which re-exports the engine and the Alloy
+  reader and holds the command line in its `cli` module
+  ([section 5.2](#52-crates)). The cost: a library user also builds the command line's
+  two dependencies, `rayon` and `serde_json`; a feature to leave them out
+  waits for someone to need it (AGENTS.md law 25). Decided by the user on
+  2026-12-03, before the first release, so no published name changes.
 
 Assumed on 2026-11-28 while the user's answers are pending, each the
 recommended option of a question put to them; each is easy to reverse:
@@ -1120,7 +1134,8 @@ Decided on 2026-11-28, by the user, as the first draft proposed them:
 
 - Crates: `elinvar-logic` and `elinvar` as the two libraries, split at the
   trust boundary, with `elinvar-als` and `elinvar-cli` in phase 5
-  ([section 5.2](#52-crates)). Answers open decision 6 of REQUIREMENTS.md.
+  ([section 5.2](#52-crates)). Answers open decision 6 of REQUIREMENTS.md. The engine and
+  the command line were renamed on 2026-12-03 (above).
 - Model text is a subset of Alloy 6's syntax ([section 9.4](#94-model-text)). Answers open
   decision 4 with "yes".
 - `triggered` is included with the other temporal operators, and added to
@@ -1179,8 +1194,8 @@ Open:
 
 ## 14. Naming and licensing
 
-- The name is Elinvar ([README.md](../README.md)). The crates, `elinvar`, `elinvar-logic`,
-  `elinvar-als`, and `elinvar-cli`, are not on crates.io (section 13), and
+- The name is Elinvar ([README.md](../README.md)). The crates, `elinvar`, `elinvar-engine`,
+  `elinvar-logic`, and `elinvar-als`, are not on crates.io (section 13), and
   their names are not reserved there.
 - Elinvar is not affiliated with Alloy, Kodkod, Electrum, or Pardinus, and
   credits them in the README and in [NOTICES.md](../NOTICES.md).
