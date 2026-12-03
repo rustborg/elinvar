@@ -5964,8 +5964,13 @@ fn fuzz_column_date_shift_is_fast_and_respects_timeout_b54() {
     ]);
     let elapsed = t0.elapsed();
     assert_eq!(c1, 0, "B54 fuzz must agree: {out1}");
+    // B54 took minutes; this run takes about 2 s on macOS. Fuzz starts
+    // `sqlite3` once per statement, and on the Windows CI runner those 200
+    // starts alone took 17 to 22 s, so Windows gets a wider bound that still
+    // catches minutes. Decided by the user on 2026-12-03.
+    let bound = if cfg!(windows) { 60 } else { 15 };
     assert!(
-        elapsed < std::time::Duration::from_secs(15),
+        elapsed < std::time::Duration::from_secs(bound),
         "B54 column-shift fuzz was too slow: {elapsed:?}\n{out1}"
     );
     let v1: Value = serde_json::from_str(&out1).unwrap();
