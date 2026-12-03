@@ -225,12 +225,13 @@ fn unusable_arguments_exit_3() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(result.as_bytes())
-            .unwrap();
+        // The binary refuses the arguments without reading stdin, and may
+        // exit before the write ends: a broken pipe is that refusal, not a
+        // failure. The exit code and message below decide the test.
+        let written = child.stdin.take().unwrap().write_all(result.as_bytes());
+        if let Err(e) = written {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{args:?}: {e}");
+        }
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
