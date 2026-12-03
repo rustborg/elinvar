@@ -2,7 +2,7 @@
 
 All notable changes to Elinvar are documented in this file.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-03
 
 ### Added
 
@@ -101,6 +101,38 @@ All notable changes to Elinvar are documented in this file.
   support, `--json`, and stateless MCP server (`elinvar serve --mcp`, exposing
   `discover`, `audit`, and all schemas as MCP resources).
 - `CITATION.cff`, so GitHub offers a citation for the repository.
+- Coded refusals before a verb starts (`cli.usage`, `cli.input`) and
+  `schema:usage`; `schema:results` for every shape `check` and `run` print.
+- Warnings for what was not used or not settled: `audit.dropped_rows`,
+  `audit.ignored_statement`, `audit.no_rows`, `als.default_command`,
+  `cli.steps_ignored`, `cli.state_past_end`, and `model.premise_unknown`.
+- `int2elem` and `elem2int` of `util/integer`.
+- Alloy text: `;` (`F and after G`), macros (`let m[a] { ... }`), defined
+  fields (`g = e`), `disj[a, b, ...]`, `sum disj`, hex and binary numbers,
+  `private`, and string names of facts and assertions, each checked against
+  Alloy 6.2.0 by a new language case in `corpus/language/`.
+- The integer shifts `<<`, `>>`, and `>>>`, in the library (`IntOp`,
+  `IntExpr::shift_left` and the others) and in Alloy text, with Alloy
+  6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
+- `open util/sequniv`, with or without `as`.
+- `sig C in A + B`, a subset of a union of signatures.
+- Overloaded predicates and functions (`pred A.p`, `pred B.p`), told apart
+  by the types of the arguments, and `util/ternary` and `util/natural`.
+- `open util/ordering[S]` where `S` extends or is `in` another signature.
+- `util/time`, and a predicate or function passed to a macro by name.
+- `run --explain`: the rules that, with the run's predicate, allow no
+  instance.
+- `String` and string literals, each command's `String` being the
+  literals it reads, as in Alloy.
+- `open util/ordering[C]` where `C` is a subset of a union of signatures,
+  `sig C in A + B`.
+- `util/sequence` and `util/seqrel`. The ordering a library module opens
+  for itself no longer makes an unqualified `first` or `next` of the
+  model's own ordering ambiguous.
+- `docs/SQL.md`, the specification of SQL import and the verbs that use it.
+- `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
+- SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,
+  `promises`, `views`, `tables`).
 
 ### Changed
 
@@ -165,38 +197,3 @@ All notable changes to Elinvar are documented in this file.
   reason`.
 - A signature that extends a subset signature was read; Alloy refuses it,
   and so does Elinvar now (`als.syntax`).
-
-### Added
-
-- Coded refusals before a verb starts (`cli.usage`, `cli.input`) and
-  `schema:usage`; `schema:results` for every shape `check` and `run` print.
-- Warnings for what was not used or not settled: `audit.dropped_rows`,
-  `audit.ignored_statement`, `audit.no_rows`, `als.default_command`,
-  `cli.steps_ignored`, `cli.state_past_end`, and `model.premise_unknown`.
-- `int2elem` and `elem2int` of `util/integer`.
-- Alloy text: `;` (`F and after G`), macros (`let m[a] { ... }`), defined
-  fields (`g = e`), `disj[a, b, ...]`, `sum disj`, hex and binary numbers,
-  `private`, and string names of facts and assertions, each checked against
-  Alloy 6.2.0 by a new language case in `corpus/language/`.
-- The integer shifts `<<`, `>>`, and `>>>`, in the library (`IntOp`,
-  `IntExpr::shift_left` and the others) and in Alloy text, with Alloy
-  6.2.0's reading of the amount. `IntOp` is now `#[non_exhaustive]`.
-- `open util/sequniv`, with or without `as`.
-- `sig C in A + B`, a subset of a union of signatures.
-- Overloaded predicates and functions (`pred A.p`, `pred B.p`), told apart
-  by the types of the arguments, and `util/ternary` and `util/natural`.
-- `open util/ordering[S]` where `S` extends or is `in` another signature.
-- `util/time`, and a predicate or function passed to a macro by name.
-- `run --explain`: the rules that, with the run's predicate, allow no
-  instance.
-- `String` and string literals, each command's `String` being the
-  literals it reads, as in Alloy.
-- `open util/ordering[C]` where `C` is a subset of a union of signatures,
-  `sig C in A + B`.
-- `util/sequence` and `util/seqrel`. The ordering a library module opens
-  for itself no longer makes an unqualified `first` or `next` of the
-  model's own ordering ambiguous.
-- `docs/SQL.md`, the specification of SQL import and the verbs that use it.
-- `cargo x oracle --only FILE`, and Alloy's reason when it gives no answer.
-- SQL on the MCP tools `check`, `run`, `eval`, and `accepts` (`is_sql`,
-  `promises`, `views`, `tables`).

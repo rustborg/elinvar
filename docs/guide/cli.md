@@ -51,7 +51,7 @@ Two-file commands (`diff`, `eval`) accept `-` for one of the two inputs, not bot
 | `--from-any` / `--from-empty` | `check`, `run`, `diff`, `import` | For `.sql` schemas, start from any allowed state (`diff` and `import` default) or empty tables (`check` and `run` default) |
 | `--budget N` | `check`, `run`, `diff` | Maximum solver conflicts per solve (default `10000000`) |
 | `--no-slicing` | `check`, `diff` | Solve every check whole instead of slicing away what the assertion cannot see first: slower, and the reference answer |
-| `--dot` / `--mermaid` / `--format FMT` | `render` | Output format: `dot` (default) or `mermaid` |
+| `--dot` / `--mermaid` / `--format FMT` | `render` | Output format: `dot` (default), `mermaid`, or `sql` |
 | `--state K` | `eval`, `render` | Pick one state `K` (0-indexed) of a trace |
 | `--timeout DUR` | `check`, `run`, `diff`, `tests`, `fuzz`, `discover`, `ci` | Wall-clock limit (`500ms`, `30s`, `2m`): per solve for `check`, `run`, `diff`, per test for `tests`, for the whole run for `fuzz`, `discover`, and `ci`. Running out turns an answer into `unknown`, never into another answer; shrinking has its own conflict budget and no time limit |
 | `--with FILE` | `check`, `run`, `tests`, `diff`, `accepts`, `import`, `fuzz`, `discover`, `audit`, `eval` | Append a sidecar: `.als` promises, predicates, and commands, or `.sql` views and queries (repeatable) |

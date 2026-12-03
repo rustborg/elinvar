@@ -2,14 +2,16 @@
 
 Find the holes in a design before you build it.
 
-Elinvar is a fast, single-binary relational model finder in Rust, inspired by
-[Alloy](https://alloytools.org/). You describe the things in your system, the links
-between them, the rules, and a promise that must always hold. Elinvar exhaustively checks
-every small case and either tells you the promise holds up to that size, or shows you the
-smallest counterexample that breaks it.
+Elinvar is a fast, single-binary relational model finder and SQL schema verifier in pure
+Rust, inspired by [Alloy](https://alloytools.org/). You describe the things in your
+system, the links between them, the rules, and a promise that must always hold. Elinvar
+exhaustively checks every small case and either tells you the promise holds up to that
+size, or hands you the smallest counterexample that breaks it, double-checked by an
+independent referee.
 
-Zero Java, zero runtime dependencies. Works from the command line, inside Rust
-`cargo test`, and directly with AI coding agents (CLI or MCP).
+Built for both engineers and AI coding agents: zero Java, zero `unsafe`, zero runtime
+dependencies, deterministic across platforms. Use it from the command line, inside Rust
+`cargo test`, or as a stateless MCP server (`elinvar serve --mcp`).
 
 Read the book at <https://rustborg.github.io/elinvar/>.
 
@@ -21,12 +23,14 @@ Every rule can look right on its own while the interaction between two rules hid
   group membership or follow is removed?
 - **Workflows and state machines:** Is there a sequence of valid steps that reaches an
   illegal state?
-- **Database schemas:** Turn SQL `CREATE TABLE` statements straight into a checkable model
-  with `elinvar import` and test business invariants against your real constraints.
+- **Database schemas and migrations:** Import SQL `CREATE TABLE`, `CHECK`, `VIEW`, and
+  `TRIGGER` rules directly (`import`), prove invariants (`discover`), diff migrations
+  (`diff --migration`), audit real dumps (`audit`), and fuzz against SQLite or Postgres
+  (`fuzz`).
 - **Design changes:** Compare two revisions of a design with `elinvar diff` to see a
   minimal case allowed by one and forbidden by the other.
-- **Contradictory rules:** Unlike a naive checker, Elinvar distinguishes "holds" from
-  "your rules contradict each other and allow no case at all" (`vacuous`), and explains
+- **Contradictory rules:** Unlike a naive checker, Elinvar distinguishes `holds` from
+  `vacuous` (your rules contradict each other and allow no case at all) and explains
   which rules did the work (`--explain`).
 
 ## Quick start
@@ -98,17 +102,17 @@ Elinvar finds the 3-step hole automatically (share, unfollow, note) and shrinks 
 people and 1 item:
 
 ```text
-check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
+check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1 [expect 1: met]
   start
     Person = {Person0, Person1}
     Item = {Item0}
     owner = {Item0 -> Person1}
     follows = {Person0 -> Person1}
-  step 1  shared gains {Item0 -> Person0}
-  step 2  follows loses {Person0 -> Person1}
-  step 3  notes gains {Item0 -> Person0}
+  step 1  share(Item0, Person0)  shared gains {Item0 -> Person0}
+  step 2  unfollow(Person0, Person1)  follows loses {Person0 -> Person1}
+  step 3  note(Item0, Person0)  notes gains {Item0 -> Person0}
   step 4  nothing changes, back to state 3
-  broken at state 2, as step 3 begins
+  broken at state 2, as step 3 begins (for i = Item0, p = Person0)
   searched every case up to Person: 3, Item: 3, steps: 6.
 ```
 
@@ -178,6 +182,11 @@ See [Checking designs in Rust](docs/guide/rust.md) for a full walkthrough.
 
 ## Using Elinvar with AI coding agents
 
+Writing code is now cheap; catching subtle rule interactions before code is written is
+harder. Elinvar gives coding agents a fast, stateless formal oracle with versioned JSON
+Schemas, stable exit codes, and `vacuous` detection so an agent cannot accidentally pass
+a broken spec by contradicting its own rules.
+
 - **MCP server:** point Claude Code, Cursor, or any MCP client at `elinvar serve --mcp`.
   It exposes 11 tools (`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `tests`,
   `accepts`, `discover`, `audit`, `explain`), server instructions on `initialize`, and
@@ -190,10 +199,13 @@ See [Using Elinvar with coding agents](docs/guide/agents.md) and
 
 ## What Elinvar does not do
 
-- **Not an unbounded proof:** `holds` means no counterexample exists up to the scope you
-  searched. Small scopes catch most bugs, and you can raise `--scope` when needed.
-- **Checks designs, not code:** Elinvar verifies the model of your rules, not your
-  implementation directly.
+- **Not an unbounded proof over arbitrary sizes:** `holds` means no counterexample exists
+  up to the scope you searched (`--induction` / `by induction` proves `always P` for any
+  number of steps within that scope, returning `proved`). Small scopes catch most bugs,
+  and you can raise `--scope` when needed.
+- **Checks designs and schemas, not source code:** Elinvar verifies models of your rules
+  and SQL schemas rather than your Rust or application implementation directly,
+  complementing code-level verifiers such as Verus or Kani.
 
 ## Elinvar and Alloy
 

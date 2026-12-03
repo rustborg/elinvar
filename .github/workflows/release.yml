@@ -23,6 +23,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # The fuzz tests run `sqlite3` as the database they compare with; the
+      # Linux and macOS runners have it, the Windows runner does not. Fuzz
+      # starts it once per statement, so the real executable goes on PATH
+      # ahead of Chocolatey's shim, which would start a second process for
+      # each.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install sqlite --no-progress -y
+          $exe = Get-ChildItem C:\ProgramData\chocolatey\lib\SQLite -Recurse -Filter sqlite3.exe | Select-Object -First 1
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - uses: Swatinem/rust-cache@v2
       - run: cargo x verify
 
@@ -45,7 +61,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os }}
-          path: target/dist/*
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.zip
+            target/dist/*.sha256
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -58,4 +77,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256

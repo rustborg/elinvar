@@ -8,9 +8,10 @@ its panic message.
 
 ```toml
 [dev-dependencies]
-elinvar = "0.1"
+elinvar = { git = "https://github.com/rustborg/elinvar" }
 ```
 
+Elinvar is not published on crates.io (pin a release with `tag = "v0.1.0"` if you prefer).
 Default `elinvar` depends only on `elinvar-logic` and `serde`, with zero `unsafe` code and
 no C/Java build tools.
 

@@ -31,7 +31,7 @@ verbs:
   explain [CODE|schema:<verb>|skill]
                            explain an error code, print a verb's JSON Schema (or `schema`
                            to list them), print the embedded agent guide, or list every code
-  serve --mcp              offer all verbs as MCP tools over stdio
+  serve --mcp              run the Model Context Protocol (MCP) server over stdio
 
 Pass `-` for any single input file argument to read from stdin.
 `elinvar <verb> --help` explains each verb in full; `elinvar --version` prints the version.
