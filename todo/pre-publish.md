@@ -10,13 +10,12 @@ Windows path/agent portability, CI/release/docs workflows, `CHANGELOG.md`,
 upstream Kodkod citations and doc headers, `cargo x package`, `cargo x msrv` on
 Rust `1.94.0`, `cargo x corpus` across all 224 Alloy 6.2.0 commands, the
 `coverage` / `crap` / `mutants` / `verus` / `bench` harnesses, pushing `main`,
-and CI green on Linux, macOS, and Windows with golden first instances, run
-47008296191 on 2026-12-03) have been completed and cleared.
+CI green on Linux, macOS, and Windows with golden first instances, run
+47008296191 on 2026-12-03, and the move to the public `rustborg/elinvar`
+with the book deployed by GitHub Pages) have been completed and cleared.
 
 ## 1. Release blockers (before `0.1.0`)
 
-- [ ] Enable GitHub Pages in the repository's settings, so the Docs workflow
-  can deploy the book.
 - [ ] Tag `v0.1.0` once all checks are green, so `release.yml` builds and
   attaches the archives.
 

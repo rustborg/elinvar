@@ -16,8 +16,7 @@ archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
 
 ## Owed
 
-- The Docs workflow builds the book but cannot deploy it until GitHub Pages is
-  enabled in the repository's settings.
+- Nothing.
 
 ## Next, in order
 
@@ -29,6 +28,9 @@ archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
   check-as-you-type incremental IDE support (REQUIREMENTS.md section 8).
 
 ## Done lately
+
+- 2026-12-03: the repository moved to `rustborg/elinvar` and is public; the book is
+  deployed at <https://rustborg.github.io/elinvar/>.
 
 - 2026-12-03: CI green on Linux, macOS, and Windows, golden first instances included
   (run 47008296191). The Windows runner installs `sqlite3` for the fuzz tests, and the
