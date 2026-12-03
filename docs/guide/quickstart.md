@@ -12,7 +12,8 @@ elinvar --version
 ```
 
 (Or from a local checkout: `cargo install --path crates/elinvar-cli`. Elinvar is not on
-crates.io; a tagged release also has binary archives on the repository's releases page.)
+crates.io; a tagged release also has binary archives on the
+[releases page](https://github.com/rustborg/elinvar/releases).)
 
 Check that it runs cleanly. You can get help for any command with `elinvar --help` or
 `elinvar <verb> --help`.

@@ -17,7 +17,7 @@ machine-readable JSON output, or `--help` for full flag details.
 | `elinvar ci [MANIFEST]` | Run a repository manifest under one timeout (Markdown, JUnit, SARIF, JSON) |
 | `elinvar diff OLD NEW` | Compare two models or schemas (also `diff BASE --migration MIG.sql`, `--of FUN`, `--ignore-unread`) |
 | `elinvar import FILE\|DIR` | Convert SQL DDL (or a `migrations/` directory) into an Alloy 6 model |
-| `elinvar render RESULT` | Render a JSON result's instance or trace as Graphviz `dot` or Mermaid |
+| `elinvar render RESULT` | Render a JSON result's instance or trace as Graphviz `dot`, Mermaid, or SQL |
 | `elinvar eval FILE RESULT EXPR` | Evaluate an expression or formula on a saved result without re-solving |
 | `elinvar explain [SUBJECT]` | Explain an error code, print a JSON Schema (`schema[:NAME]`), print `skill`, or list all codes |
 | `elinvar serve --mcp` | Run the Model Context Protocol (MCP) server over stdio |

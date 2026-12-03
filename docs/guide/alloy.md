@@ -15,7 +15,8 @@ affiliated with none.
 | symmetry breaking | skips cases that differ only by renaming | the same method ([DESIGN.md section 7.5](../DESIGN.md#75-symmetry-breaking)) |
 | time, from Pardinus | changing relations, `always`, `eventually`, traces that loop | bounded lasso traces ([DESIGN.md section 8](../DESIGN.md#8-time)) |
 | the visualizer | draws an instance | text stories, plus Graphviz `dot` and Mermaid (`elinvar render`) |
-| integers and sequences | bounded, wrapping arithmetic and `seq` | supported with configurable bitwidth ([LOGIC.md section 16](../LOGIC.md#16-integers)) and `util/sequniv` |
+| integers, strings, and sequences | bounded, wrapping arithmetic, string literals, and `seq` | supported with configurable bitwidth ([LOGIC.md section 16](../LOGIC.md#16-integers)), `String` with each command's literals, and `util/sequniv` |
+| the library modules | `util/ordering`, `util/relation`, `util/graph`, `util/boolean`, `util/ternary`, `util/natural`, `util/integer`, `util/time`, `util/sequence`, `util/seqrel`, `util/sequniv` | each read, in Elinvar's own statement of it with Alloy's names and parameters ([LOGIC.md section 15.1](../LOGIC.md#151-what-is-read)) |
 
 ## The same, on purpose
 

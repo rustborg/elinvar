@@ -14,7 +14,8 @@ cargo install --git https://github.com/rustborg/elinvar elinvar-cli
 ```
 
 (Or from a local checkout: `cargo install --path crates/elinvar-cli`. Elinvar is not on
-crates.io.)
+crates.io; a tagged release also has binary archives on the
+[releases page](https://github.com/rustborg/elinvar/releases).)
 
 Add Elinvar to your MCP client configuration (Claude Code, Claude Desktop, Cursor, etc.):
 

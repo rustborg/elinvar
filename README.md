@@ -11,6 +11,8 @@ smallest counterexample that breaks it.
 Zero Java, zero runtime dependencies. Works from the command line, inside Rust
 `cargo test`, and directly with AI coding agents (CLI or MCP).
 
+Read the book at <https://rustborg.github.io/elinvar/>.
+
 ## What it helps you with
 
 Every rule can look right on its own while the interaction between two rules hides a bug:
@@ -41,8 +43,9 @@ Or build from a local checkout:
 cargo install --path crates/elinvar-cli
 ```
 
-A tagged release also has archives for Linux, macOS, and Windows on the repository's
-releases page, each with the binary, `SKILL.md`, the licenses, and a SHA-256 checksum.
+A tagged release also has archives for Linux, macOS, and Windows on the
+[releases page](https://github.com/rustborg/elinvar/releases), each with the binary,
+`SKILL.md`, the licenses, and a SHA-256 checksum.
 
 Check a design right from stdin (no temp file needed). Here, each employee has at most one
 manager, nobody is their own manager, and we promise everyone reaches someone at the top:
@@ -116,11 +119,25 @@ check NotesNeedAccess: COUNTEREXAMPLE in 4 states, with Person: 2, Item: 1
 elinvar check corpus/holes/sharing.als
 elinvar check corpus/holes/sharing.als --json
 
-# Explain which rules established `holds` or caused `vacuous`
+# Explain which rules established `holds` or caused `vacuous`, or why a run
+# found no instance
 elinvar check model.als --explain
+elinvar run model.als --explain
 
-# Import a SQL DDL schema into an Alloy 6 model
+# Import a SQL DDL schema (or a migrations directory) into an Alloy 6 model
 elinvar import schema.sql > schema.als
+
+# Does the schema allow this SQL script? Does a real database agree with the model?
+elinvar accepts schema.sql script.sql
+elinvar fuzz schema.sql --against sqlite3
+
+# Prove invariants of a schema, check a dump against its rules, or vet a migration
+elinvar discover schema.sql
+elinvar audit schema.sql --data dump.sql
+elinvar diff schema.sql --migration add_guard.sql
+
+# Run every check a repository's elinvar.toml lists, under one timeout
+elinvar ci --junit
 
 # Compare two design revisions (equivalent, tightened, loosened, or diverged)
 elinvar diff v1.als v2.als
@@ -162,9 +179,9 @@ See [Checking designs in Rust](docs/guide/rust.md) for a full walkthrough.
 ## Using Elinvar with AI coding agents
 
 - **MCP server:** point Claude Code, Cursor, or any MCP client at `elinvar serve --mcp`.
-  It exposes all 7 tools (`check`, `run`, `diff`, `import_sql`, `render`, `eval`,
-  `explain`), server instructions on `initialize`, and embedded resources
-  (`skill://elinvar/SKILL.md` and `elinvar://schema/result-v1.json`).
+  It exposes 11 tools (`check`, `run`, `diff`, `import_sql`, `render`, `eval`, `tests`,
+  `accepts`, `discover`, `audit`, `explain`), server instructions on `initialize`, and
+  embedded resources (`skill://elinvar/SKILL.md` and every JSON Schema).
 - **CLI agents:** any agent with shell access can run `elinvar explain skill` to load the
   embedded guide directly from the binary, then pipe models with `elinvar check - --json`.
 
@@ -178,7 +195,19 @@ See [Using Elinvar with coding agents](docs/guide/agents.md) and
 - **Checks designs, not code:** Elinvar verifies the model of your rules, not your
   implementation directly.
 
+## Elinvar and Alloy
+
+Elinvar reads a documented subset of Alloy 6, and its answers are checked against Alloy
+6.2.0's: the 224 commands that Alloy answers in its example models and in Elinvar's
+planted holes, and 183 commands written to try one construct of the language each, give
+the same verdict in both. See
+[Alloy, and what Elinvar takes from it](docs/guide/alloy.md) and
+[docs/CORPUS.md](docs/CORPUS.md).
+
 ## Documentation
+
+The guides and specifications are published as a book at
+<https://rustborg.github.io/elinvar/>.
 
 | Guide | Contents |
 |---|---|
@@ -187,14 +216,16 @@ See [Using Elinvar with coding agents](docs/guide/agents.md) and
 | [Command-line reference](docs/guide/cli.md) | every verb, flag, stdin piping, and exit code |
 | [Checking designs in Rust](docs/guide/rust.md) | writing models in Rust and asserting invariants in `cargo test` |
 | [Using Elinvar with coding agents](docs/guide/agents.md) | MCP setup, CLI agent loop, and prompt ideas |
+| [Modeling dated history tables](docs/guide/history.md) | append-only, timestamped tables with `util/history` |
 | [Finding holes in a design](docs/guide/finding-holes.md) | conceptual introduction, no background required |
 | [Alloy and Elinvar](docs/guide/alloy.md) | what Elinvar shares with Alloy and where it differs |
+| [Architecture overview](docs/guide/architecture.md) | the crates and how a model becomes an answer |
 
 For internals and specifications: [docs/DESIGN.md](docs/DESIGN.md),
 [docs/LOGIC.md](docs/LOGIC.md), [docs/CORPUS.md](docs/CORPUS.md),
 [docs/CODES.md](docs/CODES.md), [REQUIREMENTS.md](REQUIREMENTS.md),
-[FOCUS.md](FOCUS.md), and [AGENTS.md](AGENTS.md). Run `cargo x docs` to read the full
-book locally.
+[FOCUS.md](FOCUS.md), and [AGENTS.md](AGENTS.md). Run `cargo x docs` to read the book
+locally.
 
 ## The name
 
