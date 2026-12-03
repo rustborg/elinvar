@@ -65,7 +65,9 @@ fn place(joined: &str, line: usize) -> Option<(String, usize)> {
     Some((file.clone(), line - start + 1))
 }
 
-/// Every `{"file", "line"}` place in `v` that is in a directory read.
+/// Every `{"file", "line"}` place in `v` that is in a directory read, and
+/// every place in its strings, as `remap_text` maps them: a generated
+/// model's comments and the reasons a rule is not read.
 pub fn remap_json(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(map) => {
@@ -82,6 +84,7 @@ pub fn remap_json(v: &mut serde_json::Value) {
             map.values_mut().for_each(remap_json);
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(remap_json),
+        serde_json::Value::String(s) => *s = remap_text(s),
         _ => {}
     }
 }

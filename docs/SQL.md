@@ -26,8 +26,8 @@ migrations: its regular files whose extension is `sql`, in any case, are
 sorted by file name in byte order and joined, each preceded by a line
 `-- migration: NAME` and followed by an empty line. A directory with no
 such file is `cli.input`. A place in a result or a message, in JSON and in
-text, names the migration file and the line in it; the comments of a
-generated model count lines of the joined text.
+text, names the migration file and the line in it, and so do the
+comments of a generated model and the reasons in them.
 
 `--with FILE`, repeatable, adds a sidecar. A sidecar whose name ends in
 `.sql` is appended to the schema text, so it can add views and named
@@ -169,7 +169,7 @@ Every statement falls into one of three groups.
 The import result lists ignored statements under `ignored` and skipped
 ones under `skipped`, each with its place, its SQL text, and a reason. The
 generated model carries each skipped item as a comment
-`-- not read (line N): SQL -- reason`.
+`-- not read: FILE:LINE: SQL -- reason`.
 
 Skipped items include, with the reasons the importer gives:
 
@@ -177,7 +177,7 @@ Skipped items include, with the reasons the importer gives:
 |---|---|
 | a statement of no known form (`CREATE FUNCTION`, `CREATE DOMAIN`, `INSERT`) | `statement is not read by SQL import` |
 | `CREATE TYPE` that is not `AS ENUM` | `unsupported CREATE TYPE definition (only AS ENUM is read)` |
-| a check, filter, or condition outside [section 2.5](#25-expressions) | `unsupported CHECK expression (stopped at line L, col C near TOKEN)` and similar |
+| a check, filter, or condition outside [section 2.5](#25-expressions) | `unsupported CHECK expression (stopped at FILE:LINE:COL near TOKEN)` and similar |
 | a rule with an integer outside -32768..32767 | `integer literal N exceeds Elinvar's 16-bit Int range (-32768..32767)` |
 | `GENERATED ...` on a column | `GENERATED column expression is not read` |
 | a `DEFAULT` that is not a literal (`now()`), but for `nextval(...)` on a primary key | `DEFAULT that is not a literal is not read: ...` |

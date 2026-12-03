@@ -1837,7 +1837,10 @@ impl<'a> Parser<'a> {
                     Tok::Num(n) => n.to_string(),
                     Tok::Sym(s) => s.clone(),
                 };
-                format!("stopped at line {}, col {} near `{text}`", t.line, t.col)
+                format!(
+                    "stopped at {}:{}:{} near `{text}`",
+                    self.file, t.line, t.col
+                )
             }
             None => "stopped at end of input".to_string(),
         }
@@ -10749,8 +10752,8 @@ fn import_sql_with_peer(
         for sk in &table_skipped[ti] {
             let _ = writeln!(
                 out,
-                "-- not read (line {}): {} -- {}",
-                sk.place.line, sk.sql, sk.reason
+                "-- not read: {}:{}: {} -- {}",
+                sk.place.file, sk.place.line, sk.sql, sk.reason
             );
         }
         out.push('\n');
@@ -10781,8 +10784,8 @@ fn import_sql_with_peer(
     for sk in &top_skipped {
         let _ = writeln!(
             out,
-            "-- not read (line {}): {} -- {}",
-            sk.place.line, sk.sql, sk.reason
+            "-- not read: {}:{}: {} -- {}",
+            sk.place.file, sk.place.line, sk.sql, sk.reason
         );
     }
     if !top_skipped.is_empty() {

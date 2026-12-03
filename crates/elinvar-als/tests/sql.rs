@@ -198,7 +198,7 @@ CREATE TABLE doors (
     assert_eq!(imp.skipped.len(), 1, "{:?}", imp.skipped);
     assert!(
         imp.model
-            .contains("-- not read (line 6): CHECK (state = 'open')")
+            .contains("-- not read: doors.sql:6: CHECK (state = 'open')")
     );
 }
 
@@ -301,7 +301,7 @@ CREATE TRIGGER jobs_kept BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT, 'kept')
     assert_eq!(imp.skipped.len(), 2, "{:#?}", imp.skipped);
     assert!(imp.skipped[0].sql.contains("hex(code"));
     assert!(imp.skipped[1].sql.contains("CREATE TRIGGER"));
-    assert!(imp.model.contains("-- not read (line "));
+    assert!(imp.model.contains("-- not read: jobs.sql:"));
 
     // Verify every supported rule actually holds!
     // 1. `kind NOT IN ('x', 'y')`
@@ -613,7 +613,7 @@ END;
     assert_eq!(imp_bad.skipped.len(), 1);
     let reason = &imp_bad.skipped[0].reason;
     assert!(
-        reason.contains("line 4") && reason.contains("hex"),
+        reason.contains("bad.sql:4:") && reason.contains("hex"),
         "expected exact line and token in skipped reason, got: {reason}"
     );
 }

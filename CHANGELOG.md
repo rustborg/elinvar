@@ -145,6 +145,10 @@ All notable changes to Elinvar are documented in this file.
   conflict budget only, as LOGIC.md 14.3 says.
 - A place in a migrations directory named the directory and a line of the
   joined text; it names the migration file and its own line.
+- A generated model's comment on a rule it does not read, and the reason in
+  it, gave a line of a migrations directory's joined text; they now name
+  the migration file and its own line, as `-- not read: FILE:LINE: SQL --
+  reason`.
 - A signature that extends a subset signature was read; Alloy refuses it,
   and so does Elinvar now (`als.syntax`).
 

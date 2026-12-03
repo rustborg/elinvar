@@ -4766,6 +4766,38 @@ fn places_in_a_migrations_directory_name_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SQL.md sections 1.1 and 3: a generated model's comment on a rule it
+/// does not read, and the reason in it, name the migration file and the
+/// line in it, in the model printed and in the model in JSON.
+#[test]
+fn a_generated_models_comments_name_the_migration_file() {
+    let dir = std::env::temp_dir().join(format!("elinvar_mig_comments_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("001_a.sql"),
+        "CREATE TABLE a (id INTEGER PRIMARY KEY);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("002_b.sql"),
+        "CREATE TABLE b (id INTEGER PRIMARY KEY);\n\nCREATE TABLE c (x INTEGER CHECK (x REGEXP 3));\n",
+    )
+    .unwrap();
+    let d = dir.to_str().unwrap();
+    let want = dir.join("002_b.sql").display().to_string();
+    let comment = format!(
+        "-- not read: {want}:3: CHECK (x REGEXP 3) -- unsupported CHECK expression (stopped at {want}:3:36 near `REGEXP`)"
+    );
+    let (c, text) = elinvar(&["import", d]);
+    assert_eq!(c, 0, "{text}");
+    assert!(text.contains(&comment), "{text}");
+    let (_, out) = elinvar(&["import", d, "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["model"].as_str().unwrap().contains(&comment), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SQL.md section 4.6: a CASCADE delete reaches rows two tables away, as
 /// SQLite's does (`PRAGMA foreign_keys=ON` deletes `b`'s and `c`'s rows).
 #[test]
