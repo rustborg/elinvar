@@ -3,7 +3,7 @@
 Updated: 2026-12-03.
 
 Remaining items before releasing Elinvar `0.1.0` as GitHub Release archives.
-The crates are not published on crates.io (DESIGN.md section 13). All previously checked items (crate license bundling, `bitslice` and
+The crates were published on crates.io on 2026-12-03 (DESIGN.md section 13). All previously checked items (crate license bundling, `bitslice` and
 workspace-path test guards, install docs, docs.rs metadata, CLI/MCP flag and
 error-envelope fixes, Mermaid/DOT/explainer/sandbox bug fixes, `.gitattributes`,
 Windows path/agent portability, CI/release/docs workflows, `CHANGELOG.md`,

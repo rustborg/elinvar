@@ -10,8 +10,8 @@ Updated 2026-12-03.
 ## Now
 
 Every phase of the roadmap is built, plus bounded integers and a pluggable `Solver`
-API. CI is green on three platforms. What remains is a tagged release with binary
-archives, MSRV 1.94 (AGENTS.md law 9). The crates are not published on crates.io
+API. CI is green on three platforms, and on MSRV 1.94 (AGENTS.md law 9). Version
+0.1.0 is released on GitHub with binary archives and published on crates.io
 ([DESIGN.md section 13](docs/DESIGN.md#13-decisions-and-open-questions)).
 
 ## Owed

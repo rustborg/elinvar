@@ -35,10 +35,10 @@ Every rule can look right on its own while the interaction between two rules hid
 
 ## Quick start
 
-Elinvar is not published on crates.io. Install the `elinvar` binary from the repository:
+Install the `elinvar` binary from crates.io:
 
 ```sh
-cargo install --git https://github.com/rustborg/elinvar elinvar
+cargo install elinvar
 ```
 
 Or build from a local checkout:

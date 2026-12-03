@@ -8,10 +8,9 @@ its panic message.
 
 ```toml
 [dev-dependencies]
-elinvar = { git = "https://github.com/rustborg/elinvar" }
+elinvar = "0.1"
 ```
 
-Elinvar is not published on crates.io (pin a release with `tag = "v0.1.0"` if you prefer).
 `elinvar` brings the engine, the Alloy reader (`elinvar::als`), and the command line's
 two small dependencies, `rayon` and `serde_json`, with zero `unsafe` code and no C/Java
 build tools.

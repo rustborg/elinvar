@@ -7,12 +7,12 @@ This page takes you from zero to finding and fixing your first design bug in a f
 Elinvar is a single Rust binary with no Java, Python, or C runtime required.
 
 ```sh
-cargo install --git https://github.com/rustborg/elinvar elinvar
+cargo install elinvar
 elinvar --version
 ```
 
-(Or from a local checkout: `cargo install --path crates/elinvar`. Elinvar is not on
-crates.io; a tagged release also has binary archives on the
+(Or from a local checkout: `cargo install --path crates/elinvar`. A tagged release
+also has binary archives on the
 [releases page](https://github.com/rustborg/elinvar/releases).)
 
 Check that it runs cleanly. You can get help for any command with `elinvar --help` or

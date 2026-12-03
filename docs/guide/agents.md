@@ -10,11 +10,11 @@ through the **CLI** or through **MCP**. Both return the same JSON; MCP offers ev
 Install the binary once:
 
 ```sh
-cargo install --git https://github.com/rustborg/elinvar elinvar
+cargo install elinvar
 ```
 
-(Or from a local checkout: `cargo install --path crates/elinvar`. Elinvar is not on
-crates.io; a tagged release also has binary archives on the
+(Or from a local checkout: `cargo install --path crates/elinvar`. A tagged release
+also has binary archives on the
 [releases page](https://github.com/rustborg/elinvar/releases).)
 
 Add Elinvar to your MCP client configuration (Claude Code, Claude Desktop, Cursor, etc.):
