@@ -616,9 +616,21 @@ builder turns them into bounds and facts (R11).
   `next` every pair, and a fact that they are a total order of the set:
   `one first`, `first in s`, `next in s -> s`, `no next.first`, each atom
   of `s` with at most one before and one after it, `s in first.*next`, and
-  `no ^next & iden`. Each command makes the set's size exact, its own scope
-  if it has one and its top-level set's otherwise, as Alloy 6.2.0 answers
-  for `util/ordering[exactly elem]` (`corpus/language/ordered_subsig.als`).
+  `no ^next & iden`. A set that extends another has an exact size in each
+  command, its own scope if it has one and its top-level set's otherwise,
+  as Alloy 6.2.0 answers for `util/ordering[exactly elem]`
+  (`corpus/language/ordered_subsig.als`). A set `in` another is exact only
+  as Pardinus makes it (`SymmetryBreaker.breakTotalOrder` at `d3e7aea`):
+  when its upper bound lies inside one part of the universe ([section 12.5](#125-symmetry-breaking)'s
+  parts, of the bounds without the orderings' own relations, which Alloy
+  does not fix in advance), the set is that whole upper bound, and the part
+  is taken, so no later ordering's set is made exact by it. Otherwise, as
+  beside a `one` extension of its parent, its size is free. Orderings are
+  taken in the order of the names Alloy gives their relations,
+  `alias/Ord.Next` (`SymmetryBreaker.sort`), a library module's own
+  ordering being `module/ord`, and a top-level ordered set takes its part
+  too (`corpus/language/ordered_subsig_split.als`,
+  `ordered_shared_a.als`, `ordered_shared_z.als`).
   The order is the solver's to find, not fixed by atoms, because the set's
   atoms are not known before solving. An ordering on a set that changes
   over time is `model.not_a_set`.

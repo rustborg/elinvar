@@ -145,6 +145,12 @@ All notable changes to Elinvar are documented in this file.
   conflict budget only, as LOGIC.md 14.3 says.
 - A place in a migrations directory named the directory and a line of the
   joined text; it names the migration file and its own line.
+- An ordering on a signature `in` another always made the signature's size
+  exact, where Alloy does so only when the parent's atoms are
+  interchangeable: beside a `one` extension of the parent, a `run` found no
+  instance that Alloy finds, and a `check` could say `holds` where Alloy
+  finds a counterexample. Of two orderings over the same atoms, the one
+  Alloy settles first is now the one made exact.
 - A generated model's comment on a rule it does not read, and the reason in
   it, gave a line of a migrations directory's joined text; they now name
   the migration file and its own line, as `-- not read: FILE:LINE: SQL --

@@ -1510,21 +1510,64 @@ impl<'m> Command<'m> {
                 size_fact(e, *k, *exact),
             ));
         }
-        // LOGIC.md 12.9: util/ordering's parameter is `exactly elem`, so an
-        // ordered subset has exactly its own scope, or else its top-level
-        // set's, as Alloy 6.2.0 answers.
-        for (i, _, _, _) in &m.orderings {
-            if !matches!(m.sets[*i].kind, SetKind::Sub { .. }) {
-                continue;
+        out.extend(self.ordering_sizes(bounds));
+        out
+    }
+
+    /// LOGIC.md 12.9: the sizes orderings fix. util/ordering's parameter is
+    /// `exactly elem`, so a set that extends another has exactly its own
+    /// scope, or else its top-level set's. A set `in` another is exact only
+    /// as Pardinus's `SymmetryBreaker.breakTotalOrder` at `d3e7aea` makes
+    /// it: when its upper bound lies in one part of the universe that no
+    /// ordering before it has taken, it is that upper bound. The parts are
+    /// those of the bounds without the orderings' own relations, which
+    /// Alloy does not fix in advance, and the orderings are taken in the
+    /// order the model declares them.
+    fn ordering_sizes(&self, bounds: Option<&Bounds>) -> Vec<(String, Formula)> {
+        let m = self.model;
+        let mut out = Vec::new();
+        let computed;
+        let bounds = match bounds {
+            Some(b) => Some(b),
+            None => {
+                computed = self.bounds().ok();
+                computed.as_ref()
             }
-            let k = match self.own_scope(*i) {
-                Some((k, _)) => Some(k),
-                None => self.size_of(m.top(*i)).map(|(k, _)| k),
+        };
+        let own: Vec<&Relation> = m.orderings.iter().flat_map(|(_, f, n, _)| [f, n]).collect();
+        let mut parts = bounds
+            .map(|b| crate::symmetry::partition_without(b, &own))
+            .unwrap_or_default();
+        for (i, _, _, _) in &m.orderings {
+            let set = &m.sets[*i];
+            let upper: Vec<u64> = bounds
+                .and_then(|b| b.upper(&set.relation))
+                .map(|t| t.indices().collect())
+                .unwrap_or_default();
+            let part = upper
+                .first()
+                .and_then(|a| parts.iter().position(|p| p.contains(a)))
+                .filter(|&k| upper.iter().all(|a| parts[k].contains(a)));
+            // A set that extends another has atoms of its own in Alloy,
+            // and so a part of its own, which nothing else is inside.
+            let extends = matches!(set.kind, SetKind::Sub { extends: true, .. });
+            if let Some(k) = part
+                && !extends
+            {
+                parts.remove(k);
+            }
+            let k = match set.kind {
+                SetKind::Sub { extends: true, .. } => match self.own_scope(*i) {
+                    Some((k, _)) => Some(k),
+                    None => self.size_of(m.top(*i)).map(|(k, _)| k),
+                },
+                SetKind::Sub { .. } => part.map(|_| upper.len()),
+                _ => None,
             };
             if let Some(k) = k {
-                let e = Expr::relation(&m.sets[*i].relation);
+                let e = Expr::relation(&set.relation);
                 out.push((
-                    format!("ordering {}", m.sets[*i].relation.name()),
+                    format!("ordering {}", set.relation.name()),
                     size_fact(&e, k, true),
                 ));
             }

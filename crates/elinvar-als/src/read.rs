@@ -314,6 +314,22 @@ const SEQ_BUILTINS: [(&str, usize); 20] = [
 /// (LOGIC.md 15.1).
 const MODULE_ORDERINGS: [&str; 3] = ["natural_ord", "sequence_ord", "seqrel_ord"];
 
+/// The orderings in the order Pardinus visits them, which decides which
+/// of two orderings over one part of the universe fixes its set (LOGIC.md
+/// 12.9): by the name of the ordering's `Next` relation
+/// (`SymmetryBreaker.sort` at `d3e7aea`), which Alloy names
+/// `alias/Ord.Next` (`BoundsComputer` and `CompUtil.parseRecursively` at
+/// `59ba203`), a library module's own ordering being `module/ord`.
+fn pardinus_order(orderings: &[(String, (String, Pos))]) -> Vec<(&String, &(String, Pos))> {
+    let key = |alias: &str| match alias.strip_suffix("_ord") {
+        Some(module) if MODULE_ORDERINGS.contains(&alias) => format!("{module}/ord/Ord.Next"),
+        _ => format!("{alias}/Ord.Next"),
+    };
+    let mut out: Vec<(&String, &(String, Pos))> = orderings.iter().map(|(a, e)| (a, e)).collect();
+    out.sort_by_key(|(a, _)| key(a));
+    out
+}
+
 const ORDERING_FNS: [(&str, usize); 14] = [
     ("first", 0),
     ("last", 0),
@@ -497,7 +513,7 @@ pub fn read_with_function_loader(
     r.duplicates(&tree);
     r.signatures(&tree.sigs);
     r.strings(&tree);
-    for (alias, (elem, pos)) in &tree.orderings {
+    for (alias, (elem, pos)) in pardinus_order(&tree.orderings) {
         if r.union_cols(elem).is_some() {
             // LOGIC.md 15.2: an ordering on a subset of a union.
             r.err(
@@ -1145,7 +1161,7 @@ fn read_inner(
         // Alloy's integer atoms are in every universe (ScopeComputer.java).
         r.ints();
     }
-    for (alias, (elem, pos)) in &tree.orderings {
+    for (alias, (elem, pos)) in pardinus_order(&tree.orderings) {
         if r.union_cols(elem).is_some() {
             // LOGIC.md 15.2: an ordering on a subset of a union.
             r.err(

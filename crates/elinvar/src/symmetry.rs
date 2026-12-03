@@ -2,7 +2,7 @@
 
 use crate::circuit::{Bool, Circuit};
 use crate::translate::{Primary, Translator};
-use elinvar_logic::{Bounds, TupleSet};
+use elinvar_logic::{Bounds, Relation, TupleSet};
 
 /// The predicate compares at most this many entries per pair of atoms by
 /// default, as Kodkod and Alloy do.
@@ -34,6 +34,12 @@ fn preserved(set: &TupleSet, n: u64, a: u64, b: u64) -> bool {
 /// atom order, parts in the order of their first atom.
 #[must_use]
 pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
+    partition_without(bounds, &[])
+}
+
+/// The parts of the universe as `partition` gives them, with the bounds of
+/// `skip` left out.
+pub(crate) fn partition_without(bounds: &Bounds, skip: &[&Relation]) -> Vec<Vec<u64>> {
     let u = bounds.universe();
     let n = u.size() as u64;
     // LOGIC.md 16.4: an integer atom is told apart by its integer.
@@ -43,6 +49,7 @@ pub fn partition(bounds: &Bounds) -> Vec<Vec<u64>> {
             && plain(b)
             && bounds
                 .entries()
+                .filter(|(r, _, _)| !skip.contains(r))
                 .all(|(_, lower, upper)| preserved(lower, n, a, b) && preserved(upper, n, a, b))
     };
     let mut parts: Vec<Vec<u64>> = Vec::new();

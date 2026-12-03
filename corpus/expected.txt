@@ -54,6 +54,12 @@ corpus/language/natural.als	7	Order	UNSAT	327
 corpus/language/natural.als	8	MaxIn	UNSAT	348
 corpus/language/natural.als	9	NotSo	SAT	312
 corpus/language/natural.als	10	Ints	SAT	339
+corpus/language/ordered_shared_a.als	0	Two	SAT	386
+corpus/language/ordered_shared_a.als	1	Three	SAT	373
+corpus/language/ordered_shared_a.als	2	Same	SAT	349
+corpus/language/ordered_shared_z.als	0	Two	UNSAT	345
+corpus/language/ordered_shared_z.als	1	Three	SAT	345
+corpus/language/ordered_shared_z.als	2	Same	UNSAT	337
 corpus/language/ordered_subsig.als	0	Ext3	SAT	358
 corpus/language/ordered_subsig.als	1	Ext2	UNSAT	314
 corpus/language/ordered_subsig.als	2	Sibling	UNSAT	330
@@ -67,6 +73,10 @@ corpus/language/ordered_subsig.als	9	Chain	UNSAT	316
 corpus/language/ordered_subsig.als	10	NoLoop	UNSAT	335
 corpus/language/ordered_subsig.als	11	NotSo	SAT	335
 corpus/language/ordered_subsig.als	12	Lasts	SAT	336
+corpus/language/ordered_subsig_split.als	0	Three	SAT	338
+corpus/language/ordered_subsig_split.als	1	Two	SAT	336
+corpus/language/ordered_subsig_split.als	2	One	SAT	332
+corpus/language/ordered_subsig_split.als	3	Chain	UNSAT	331
 corpus/language/overload.als	0	ReceiverA	SAT	295
 corpus/language/overload.als	1	ReceiverB	SAT	307
 corpus/language/overload.als	2	Fun	SAT	296
