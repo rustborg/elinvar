@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Elinvar logo">
+  <rect x="2" y="2" width="124" height="124" rx="26" fill="#F7F6F2" stroke="#DDD9CE" stroke-width="2"/>
+  <g transform="translate(14.86, 14.08) scale(0.78)">
+    <path fill="#1A1D24" d="M 112 20 H 58 A 44 44 0 0 0 58 108 H 112 V 90 H 58 A 26 26 0 0 1 58 38 H 112 Z"/>
+    <rect fill="#1A1D24" x="28" y="55" width="76" height="18"/>
+    <polygon fill="#C45B33" points="68,45 87,64 68,83 49,64"/>
+  </g>
+</svg>

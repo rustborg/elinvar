@@ -1,6 +1,6 @@
 <div align="center">
 
-# Elinvar
+# <img src="docs/logo.svg" alt="" width="38" height="38" align="absmiddle">&nbsp;Elinvar
 
 [![crates.io](https://img.shields.io/crates/v/elinvar.svg?label=crates.io&color=e6733c)](https://crates.io/crates/elinvar)
 [![docs.rs](https://img.shields.io/docsrs/elinvar?label=docs.rs)](https://docs.rs/elinvar)
