@@ -32,6 +32,9 @@ cargo x msrv     # run tests on Rust 1.94.0
 cargo x corpus   # run the full release corpus against Alloy 6.2.0 answers
 ```
 
+The `fuzz` tests compare Elinvar with a real database, so `cargo x verify`
+needs the `sqlite3` command on `PATH`.
+
 ## Licensing
 
 Unless you explicitly state otherwise, any contribution intentionally submitted

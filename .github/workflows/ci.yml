@@ -24,6 +24,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
+      # The fuzz tests run `sqlite3` as the database they compare with; the
+      # Linux and macOS runners have it, the Windows runner does not.
+      - if: runner.os == 'Windows'
+        run: choco install sqlite --no-progress -y
       - uses: Swatinem/rust-cache@v2
       # AGENTS.md law 31: CI calls the verb and nothing else.
       - run: cargo x verify
