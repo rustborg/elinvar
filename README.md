@@ -6,7 +6,7 @@
 [![docs.rs](https://img.shields.io/docsrs/elinvar?label=docs.rs)](https://docs.rs/elinvar)
 [![CI](https://github.com/rustborg/elinvar/actions/workflows/ci.yml/badge.svg)](https://github.com/rustborg/elinvar/actions/workflows/ci.yml)
 [![license](https://img.shields.io/crates/l/elinvar?color=2f6fb0)](https://github.com/rustborg/elinvar#license)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/rustborg/elinvar)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-5a67d8)](https://deepwiki.com/rustborg/elinvar)
 
 **Find the holes in a design before you build it.**
 
