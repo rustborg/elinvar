@@ -1,6 +1,22 @@
+<div align="center">
+
 # Elinvar
 
-Find the holes in a design before you build it.
+[![crates.io](https://img.shields.io/crates/v/elinvar.svg?label=crates.io&color=e6733c)](https://crates.io/crates/elinvar)
+[![docs.rs](https://img.shields.io/docsrs/elinvar?label=docs.rs)](https://docs.rs/elinvar)
+[![CI](https://github.com/rustborg/elinvar/actions/workflows/ci.yml/badge.svg)](https://github.com/rustborg/elinvar/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/elinvar?color=2f6fb0)](https://github.com/rustborg/elinvar#license)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/rustborg/elinvar)
+
+**Find the holes in a design before you build it.**
+
+[Book](https://rustborg.github.io/elinvar/) |
+[Quick start](https://rustborg.github.io/elinvar/guide/quickstart.html) |
+[Examples](https://rustborg.github.io/elinvar/guide/examples.html) |
+[API docs](https://docs.rs/elinvar) |
+[Releases](https://github.com/rustborg/elinvar/releases)
+
+</div>
 
 Elinvar is a fast, single-binary relational model finder and SQL schema verifier in pure
 Rust, inspired by [Alloy](https://alloytools.org/). You describe the things in your
@@ -12,8 +28,6 @@ independent referee.
 Built for both engineers and AI coding agents: zero Java, zero `unsafe`, zero runtime
 dependencies, deterministic across platforms. Use it from the command line, inside Rust
 `cargo test`, or as a stateless MCP server (`elinvar serve --mcp`).
-
-Read the book at <https://rustborg.github.io/elinvar/>.
 
 ## What it helps you with
 
