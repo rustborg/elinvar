@@ -93,12 +93,7 @@ pub fn predicate(
                 if image == p.tuple {
                     continue;
                 }
-                let y = tr
-                    .relation_table_in(r, p.state)
-                    .entries
-                    .get(&image)
-                    .copied()
-                    .unwrap_or(Bool::FALSE);
+                let y = tr.relation_table_in(r, p.state).get(image);
                 // A pair already compared the other way round adds nothing:
                 // it matters only once the two are equal (Kodkod's
                 // atSameIndex).
@@ -120,12 +115,15 @@ pub fn predicate(
 
 /// `xs <= ys` in lexicographic order, false before true.
 fn lex_leq(c: &mut Circuit, xs: &[Bool], ys: &[Bool]) -> Bool {
-    let mut parts = Vec::new();
+    let len = xs.len().min(ys.len());
+    let mut parts = Vec::with_capacity(len);
     let mut equal_so_far = Bool::TRUE;
-    for (&x, &y) in xs.iter().zip(ys) {
+    for (idx, (&x, &y)) in xs.iter().zip(ys).enumerate() {
         parts.push(c.or([!equal_so_far, !x, y]));
-        let same = !c.xor(x, y);
-        equal_so_far = c.and([equal_so_far, same]);
+        if idx + 1 < len {
+            let same = !c.xor(x, y);
+            equal_so_far = c.and([equal_so_far, same]);
+        }
     }
     c.and(parts)
 }

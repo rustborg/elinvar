@@ -1703,6 +1703,24 @@ impl<'m> Command<'m> {
         self
     }
 
+    /// Symmetry breaking on or off (DESIGN.md section 7.5); on by default.
+    pub fn symmetry_breaking(mut self, on: bool) -> Command<'m> {
+        self.options.symmetry_breaking = on;
+        self
+    }
+
+    /// Maximum entries compared per symmetry pair (default 20, as in Alloy).
+    pub fn predicate_length(mut self, length: usize) -> Command<'m> {
+        self.options.predicate_length = length;
+        self
+    }
+
+    /// Forbid signed integer overflow (Alloy `noOverflow`); off by default.
+    pub fn no_overflow(mut self, on: bool) -> Command<'m> {
+        self.options.no_overflow = on;
+        self
+    }
+
     /// Search options: symmetry breaking and the budget.
     pub fn options(mut self, options: Options) -> Command<'m> {
         self.options = options;
@@ -1713,6 +1731,18 @@ impl<'m> Command<'m> {
     ///
     /// Errors: `model.no_scope`, `model.not_a_set`.
     pub fn bounds(&self) -> Result<Bounds, Vec<Error>> {
+        let (sizes, has_ints) = self.validate_bounds_inputs()?;
+        let (u, ranges) = self.build_universe(&sizes, has_ints)?;
+        let (set_lower, set_upper) = self.compute_set_bounds(&sizes, &ranges);
+        let mut b = Bounds::new(&u);
+        self.bind_sets(&mut b, &u, &set_lower, &set_upper)?;
+        self.bind_relations(&mut b, &u, &set_upper)?;
+        self.bind_orderings(&mut b, &u, &ranges)?;
+        Ok(b)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn validate_bounds_inputs(&self) -> Result<(Vec<(usize, bool)>, bool), Vec<Error>> {
         let m = self.model;
         let mut errors = m.errors.clone();
         errors.extend(self.errors.iter().cloned());
@@ -1776,10 +1806,19 @@ impl<'m> Command<'m> {
         if !errors.is_empty() {
             return Err(errors);
         }
+        Ok((sizes, has_ints))
+    }
+
+    fn build_universe(
+        &self,
+        sizes: &[(usize, bool)],
+        has_ints: bool,
+    ) -> Result<(Universe, Vec<std::ops::Range<u64>>), Vec<Error>> {
+        let m = self.model;
         let mut names = Vec::new();
         let mut ranges = Vec::new();
         let mut ints: Vec<(String, i64)> = Vec::new();
-        for (s, &(k, _)) in m.sets.iter().zip(&sizes) {
+        for (s, &(k, _)) in m.sets.iter().zip(sizes) {
             let start = names.len() as u64;
             if s.ints {
                 // LOGIC.md 16.1: one atom per integer, named by it.
@@ -1810,6 +1849,15 @@ impl<'m> Command<'m> {
         } else {
             u
         };
+        Ok((u, ranges))
+    }
+
+    fn compute_set_bounds(
+        &self,
+        sizes: &[(usize, bool)],
+        ranges: &[std::ops::Range<u64>],
+    ) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+        let m = self.model;
         // Tight lower and upper atom lists per set (LOGIC.md 12.9): static
         // exact extensions of an unordered top-level set get disjoint exact
         // atoms, as Alloy's BoundsComputer assigns them.
@@ -1847,14 +1895,23 @@ impl<'m> Command<'m> {
                 set_upper[i] = set_upper[parent].clone();
             }
         }
+        (set_lower, set_upper)
+    }
+
+    fn bind_sets(
+        &self,
+        b: &mut Bounds,
+        u: &Universe,
+        set_lower: &[Vec<u64>],
+        set_upper: &[Vec<u64>],
+    ) -> Result<(), Vec<Error>> {
         let make_set = |atoms: &[u64]| -> Result<TupleSet, Error> {
-            let mut t = TupleSet::empty(&u, 1)?;
+            let mut t = TupleSet::empty(u, 1)?;
             for &a in atoms {
                 t.insert_index(a)?;
             }
             Ok(t)
         };
-        let mut b = Bounds::new(&u);
         let at_place = |place: &Option<Place>| {
             let p = place.clone();
             move |mut e: Error| {
@@ -1862,13 +1919,30 @@ impl<'m> Command<'m> {
                 vec![e]
             }
         };
-        for (i, s) in m.sets.iter().enumerate() {
+        for (i, s) in self.model.sets.iter().enumerate() {
             let lower = make_set(&set_lower[i]).map_err(at_place(&s.place))?;
             let upper = make_set(&set_upper[i]).map_err(at_place(&s.place))?;
             b.bound(&s.relation, lower, upper)
                 .map_err(at_place(&s.place))?;
         }
+        Ok(())
+    }
+
+    fn bind_relations(
+        &self,
+        b: &mut Bounds,
+        u: &Universe,
+        set_upper: &[Vec<u64>],
+    ) -> Result<(), Vec<Error>> {
+        let m = self.model;
         let n = u.size() as u64;
+        let at_place = |place: &Option<Place>| {
+            let p = place.clone();
+            move |mut e: Error| {
+                e.place = p;
+                vec![e]
+            }
+        };
         // Each possible tuple of a relation is a solver variable, so a
         // relation of high arity at a large scope would exhaust memory before
         // any budget is consulted (AGENTS.md law 22). Count them first.
@@ -1904,7 +1978,7 @@ impl<'m> Command<'m> {
             }
         }
         for r in &m.relations {
-            let mut upper = TupleSet::empty(&u, r.columns.len()).map_err(at_place(&r.place))?;
+            let mut upper = TupleSet::empty(u, r.columns.len()).map_err(at_place(&r.place))?;
             let mut indices = vec![0u64];
             for c in &r.columns {
                 let mut atoms: Vec<u64> = Vec::new();
@@ -1927,6 +2001,24 @@ impl<'m> Command<'m> {
             b.bound_upper(&r.relation, upper)
                 .map_err(at_place(&r.place))?;
         }
+        Ok(())
+    }
+
+    fn bind_orderings(
+        &self,
+        b: &mut Bounds,
+        u: &Universe,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<(), Vec<Error>> {
+        let m = self.model;
+        let n = u.size() as u64;
+        let at_place = |place: &Option<Place>| {
+            let p = place.clone();
+            move |mut e: Error| {
+                e.place = p;
+                vec![e]
+            }
+        };
         // LOGIC.md 12.9: an ordering follows its set's atoms in order; one
         // on a subset ranges over its top-level set's atoms.
         for (o, first, next, _) in &m.orderings {
@@ -1950,8 +2042,8 @@ impl<'m> Command<'m> {
                 tops.sort_unstable();
                 tops.dedup();
                 let atoms: Vec<u64> = tops.iter().flat_map(|&t| ranges[t].clone()).collect();
-                let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
-                let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
+                let mut f = TupleSet::empty(u, 1).map_err(at_place(place))?;
+                let mut nx = TupleSet::empty(u, 2).map_err(at_place(place))?;
                 for &a in &atoms {
                     f.insert_index(a).map_err(at_place(place))?;
                     for &c in &atoms {
@@ -1963,8 +2055,8 @@ impl<'m> Command<'m> {
                 continue;
             }
             let atoms: Vec<u64> = ranges[i].clone().collect();
-            let mut f = TupleSet::empty(&u, 1).map_err(at_place(place))?;
-            let mut nx = TupleSet::empty(&u, 2).map_err(at_place(place))?;
+            let mut f = TupleSet::empty(u, 1).map_err(at_place(place))?;
+            let mut nx = TupleSet::empty(u, 2).map_err(at_place(place))?;
             if let Some(&a) = atoms.first() {
                 f.insert_index(a).map_err(at_place(place))?;
             }
@@ -1974,7 +2066,7 @@ impl<'m> Command<'m> {
             b.bound_exactly(first, f).map_err(at_place(place))?;
             b.bound_exactly(next, nx).map_err(at_place(place))?;
         }
-        Ok(b)
+        Ok(())
     }
 
     /// Assigns disjoint exact atoms to static `one` and `exactly k`

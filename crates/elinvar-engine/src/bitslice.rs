@@ -11,11 +11,14 @@
 //! operator, a prime, or a declaration over sets falls back to the plain
 //! counter.
 
+use crate::simd::{
+    and_words, andnot_words, is_all_zero_words, not_words, or_and_assign_words, or_assign_words,
+    or_words,
+};
 use elinvar_logic::{
     Against, BinaryOp, Bounds, Decl, Error, Expr, ExprKind, Formula, FormulaKind, Multiplicity,
     Quantifier, Relation, UnaryOp, Variable, check_formula, count as plain_count,
 };
-use macerator::{Scalar, Simd, Vector, with_simd};
 use std::collections::BTreeMap;
 
 /// Words in a mask: 64 of them, 4,096 instances per block.
@@ -24,42 +27,6 @@ const LANES: u64 = (WORDS * 64) as u64;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Mask(Vec<u64>);
-
-#[with_simd]
-fn and_words<S: Simd>(dst: &mut [u64], a: &[u64], b: &[u64]) {
-    let lanes = u64::lanes::<S>();
-    let whole = dst.len() / lanes * lanes;
-    for i in (0..whole).step_by(lanes) {
-        (Vector::<S, u64>::load(&a[i..]) & Vector::<S, u64>::load(&b[i..])).store(&mut dst[i..]);
-    }
-    for i in whole..dst.len() {
-        dst[i] = a[i] & b[i];
-    }
-}
-
-#[with_simd]
-fn or_words<S: Simd>(dst: &mut [u64], a: &[u64], b: &[u64]) {
-    let lanes = u64::lanes::<S>();
-    let whole = dst.len() / lanes * lanes;
-    for i in (0..whole).step_by(lanes) {
-        (Vector::<S, u64>::load(&a[i..]) | Vector::<S, u64>::load(&b[i..])).store(&mut dst[i..]);
-    }
-    for i in whole..dst.len() {
-        dst[i] = a[i] | b[i];
-    }
-}
-
-#[with_simd]
-fn andnot_words<S: Simd>(dst: &mut [u64], a: &[u64], b: &[u64]) {
-    let lanes = u64::lanes::<S>();
-    let whole = dst.len() / lanes * lanes;
-    for i in (0..whole).step_by(lanes) {
-        (Vector::<S, u64>::load(&a[i..]) & !Vector::<S, u64>::load(&b[i..])).store(&mut dst[i..]);
-    }
-    for i in whole..dst.len() {
-        dst[i] = a[i] & !b[i];
-    }
-}
 
 impl Mask {
     fn zeros() -> Mask {
@@ -82,6 +49,14 @@ impl Mask {
         d
     }
 
+    fn or_assign(&mut self, o: &Mask) {
+        or_assign_words(&mut self.0, &o.0);
+    }
+
+    fn or_and_assign(&mut self, a: &Mask, b: &Mask) {
+        or_and_assign_words(&mut self.0, &a.0, &b.0);
+    }
+
     /// `self and not o`
     fn andnot(&self, o: &Mask) -> Mask {
         let mut d = Mask::zeros();
@@ -90,11 +65,13 @@ impl Mask {
     }
 
     fn not(&self) -> Mask {
-        Mask::ones().andnot(self)
+        let mut d = Mask::zeros();
+        not_words(&mut d.0, &self.0);
+        d
     }
 
     fn is_zero(&self) -> bool {
-        self.0.iter().all(|&w| w == 0)
+        is_all_zero_words(&self.0)
     }
 
     fn count(&self) -> u64 {
@@ -223,9 +200,10 @@ impl Block<'_> {
                 let mut chosen = Vec::new();
                 self.bindings(decls, &mut chosen, Mask::ones(), &mut |b, atoms, guard| {
                     let v = guard.and(&b.formula(body));
-                    let idx = atoms.iter().fold(0u64, |acc, &x| acc * n + x);
-                    let cur = get(&values, idx);
-                    put(&mut values, idx, cur.or(&v));
+                    if !v.is_zero() {
+                        let idx = atoms.iter().fold(0u64, |acc, &x| acc * n + x);
+                        values.entry(idx).or_insert_with(Mask::zeros).or_assign(&v);
+                    }
                 });
                 return values;
             }
@@ -254,11 +232,13 @@ impl Block<'_> {
             for (&y, mb) in b {
                 if y / tail == x % n {
                     let i = (x / n) * tail + y % tail;
-                    let cur = get(&out, i);
-                    put(&mut out, i, cur.or(&ma.and(mb)));
+                    out.entry(i)
+                        .or_insert_with(Mask::zeros)
+                        .or_and_assign(ma, mb);
                 }
             }
         }
+        out.retain(|_, m| !m.is_zero());
         out
     }
 

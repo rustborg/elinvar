@@ -168,8 +168,7 @@ impl Universe {
     /// `value` wrapped at the bitwidth: its low bits in two's complement,
     /// read back as a signed number (LOGIC.md 16.1).
     pub fn wrap(&self, value: i64) -> i64 {
-        let shift = 64 - self.0.bitwidth;
-        value.wrapping_shl(shift).wrapping_shr(shift)
+        wrap_bits(value, self.0.bitwidth)
     }
 
     /// The number of atoms.
@@ -469,5 +468,43 @@ impl Serialize for TupleSet {
             seq.serialize_element(&t.names())?;
         }
         seq.end()
+    }
+}
+
+/// Wraps `value` into signed two's-complement `bitwidth` bits (LOGIC.md 16.2).
+pub(crate) fn wrap_bits(value: i64, bitwidth: u32) -> i64 {
+    let shift = 64 - bitwidth;
+    value.wrapping_shl(shift).wrapping_shr(shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuple_atoms_returns_exact_indices() {
+        let u = Universe::new(["A", "B", "C"]).expect("valid universe");
+        let t = u.tuple(&["B", "C"]).expect("valid tuple");
+        assert_eq!(t.atoms(), &[1, 2]);
+        assert_eq!(t.names(), vec!["B", "C"]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_tuple_index_roundtrip() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= 8);
+        let a0: usize = kani::any();
+        let a1: usize = kani::any();
+        kani::assume(a0 < n && a1 < n);
+        let idx = (a0 as u64) * (n as u64) + (a1 as u64);
+        let decoded = atoms_of_index(n, 2, idx);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], a0);
+        assert_eq!(decoded[1], a1);
     }
 }

@@ -139,3 +139,29 @@ impl Serialize for Trace {
         st.end()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::universe::Universe;
+
+    #[test]
+    fn loop_to_and_state_at_periodicity() {
+        let u = Universe::new(["A"]).expect("valid universe");
+        let fixed = Instance::new(&u);
+        let states = vec![Instance::new(&u), Instance::new(&u), Instance::new(&u)];
+        let t1 = Trace::new(fixed.clone(), states.clone(), 1).expect("valid trace");
+        assert_eq!(t1.loop_to(), 1);
+        assert_eq!(t1.state_at(0), 0);
+        assert_eq!(t1.state_at(1), 1);
+        assert_eq!(t1.state_at(2), 2);
+        assert_eq!(t1.state_at(3), 1);
+        assert_eq!(t1.state_at(4), 2);
+        assert_eq!(t1.state_at(5), 1);
+
+        let t2 = Trace::new(fixed, states, 2).expect("valid trace");
+        assert_eq!(t2.loop_to(), 2);
+        assert_eq!(t2.state_at(3), 2);
+        assert_eq!(t2.state_at(4), 2);
+    }
+}

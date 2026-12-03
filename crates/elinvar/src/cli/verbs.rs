@@ -51,6 +51,12 @@ pub struct Overrides {
     /// Solve every check whole, with no slicing (`--no-slicing`, DESIGN.md
     /// section 7.9): slower, and the reference answer slicing must match.
     pub no_slicing: bool,
+    /// Symmetry-breaking predicate length (`--symmetry N`, `0` or
+    /// `--no-symmetry` disables symmetry breaking; default 20).
+    pub symmetry: Option<usize>,
+    /// Forbid signed integer overflow (`--no-overflow`, matching Alloy's
+    /// `noOverflow` option; off by default).
+    pub no_overflow: bool,
     /// Minimum default `Int` bitwidth inferred from a `.sql` schema so
     /// commands without an explicit `N Int` scope do not wrap schema literals (B53).
     pub default_bitwidth: Option<u32>,
@@ -301,6 +307,16 @@ fn solve_with_modules(
             if over.no_slicing {
                 cmd = cmd.slicing(false);
             }
+            if let Some(sym) = over.symmetry {
+                if sym == 0 {
+                    cmd = cmd.symmetry_breaking(false);
+                } else {
+                    cmd = cmd.symmetry_breaking(true).predicate_length(sym);
+                }
+            }
+            if over.no_overflow {
+                cmd = cmd.no_overflow(true);
+            }
             if let Some(k) = over.inductive
                 && check
             {
@@ -414,7 +430,15 @@ fn climb_check(
             .command(spec)
             .scope(s)
             .budget(budget)
-            .slicing(!over.no_slicing);
+            .slicing(!over.no_slicing)
+            .no_overflow(over.no_overflow);
+        if let Some(sym) = over.symmetry {
+            if sym == 0 {
+                cmd = cmd.symmetry_breaking(false);
+            } else {
+                cmd = cmd.symmetry_breaking(true).predicate_length(sym);
+            }
+        }
         cmd = with_steps(cmd, model, over.steps);
         if let Some(k) = over.inductive {
             cmd = cmd.by_induction(k);
@@ -4942,7 +4966,16 @@ pub fn diff_with_options_and_extra(
         )
     };
     let scope = over.scope.unwrap_or(3);
-    let mut opts = Options::default().slicing(!over.no_slicing);
+    let mut opts = Options::default()
+        .slicing(!over.no_slicing)
+        .no_overflow(over.no_overflow);
+    if let Some(sym) = over.symmetry {
+        if sym == 0 {
+            opts = opts.symmetry_breaking(false);
+        } else {
+            opts = opts.symmetry_breaking(true).predicate_length(sym);
+        }
+    }
     let has_changing = old_model
         .model
         .relations()
@@ -5211,7 +5244,16 @@ pub fn diff_of_with_extra(
         (om, oe, nm, ne)
     };
     let scope = over.scope.unwrap_or(3);
-    let mut opts = Options::default().slicing(!over.no_slicing);
+    let mut opts = Options::default()
+        .slicing(!over.no_slicing)
+        .no_overflow(over.no_overflow);
+    if let Some(sym) = over.symmetry {
+        if sym == 0 {
+            opts = opts.symmetry_breaking(false);
+        } else {
+            opts = opts.symmetry_breaking(true).predicate_length(sym);
+        }
+    }
     if let Some(n) = over.steps {
         opts = opts.steps(n);
     } else if sql_mode

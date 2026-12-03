@@ -73,6 +73,8 @@ fn model_props() -> Value {
         "induction": { "type": "integer", "minimum": 1, "description": "prove `always P` for any number of steps by k-induction" },
         "climb": { "type": "boolean", "description": "climb scopes automatically under budget until a hole is found or budget runs out" },
         "no_slicing": { "type": "boolean", "description": "on check, solve every check whole instead of slicing it first: slower, and the reference answer" },
+        "symmetry": { "type": "integer", "minimum": 0, "description": "symmetry-breaking predicate length (default 20; 0 disables symmetry breaking)" },
+        "no_overflow": { "type": "boolean", "description": "forbid signed integer overflow (Alloy `noOverflow`; off by default)" },
         "summary": { "type": "boolean", "description": "return a compact summary table across all checks" },
         "shrink": { "type": "boolean", "description": "on run, shrink the found instance to the fewest atoms and tuples" },
         "all": { "type": "boolean", "description": "on run, enumerate all non-isomorphic instances up to scope" },
@@ -337,6 +339,8 @@ fn call(name: &str, args: &Value) -> Result<Output, String> {
         from_any: opt_bool(args, "from_any")?,
         from_empty: opt_bool(args, "from_empty")?,
         no_slicing: opt_bool(args, "no_slicing")?,
+        symmetry: opt_usize(args, "symmetry")?,
+        no_overflow: opt_bool(args, "no_overflow")?,
         default_bitwidth: None,
     };
     // `is_sql`, `promises`, and `views` stand for a `.sql` file and its

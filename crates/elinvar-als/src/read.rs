@@ -1467,6 +1467,111 @@ impl<'t> Reader<'t> {
         self.string_set = Some(set);
     }
 
+    /// Registers a subset signature whose parent is a union of sets, returning
+    /// `false` if any parent signature has not been declared yet.
+    fn register_union_subset(&mut self, s: &SigT, name: &str, pos: Pos) -> bool {
+        let Some((first, _)) = &s.inside else {
+            return false;
+        };
+        let parents: Vec<&String> = std::iter::once(first)
+            .chain(s.also_in.iter().map(|(p, _)| p))
+            .collect();
+        let Some(exprs): Option<Vec<Expr>> = parents.iter().map(|p| self.sig(p)).collect() else {
+            return false;
+        };
+        let mut cols: Vec<Expr> = Vec::new();
+        for (p, e) in parents.iter().zip(&exprs) {
+            for c in self.union_cols(p).unwrap_or_else(|| vec![e.clone()]) {
+                if !cols.iter().any(|x| x.to_string() == c.to_string()) {
+                    cols.push(c);
+                }
+            }
+        }
+        let col_refs: Vec<&Expr> = cols.iter().collect();
+        let e = self.m.relation_over_unions(name, &[col_refs], s.var);
+        let union = exprs[1..].iter().fold(exprs[0].clone(), |a, b| a.union(b));
+        let mut f = e.is_in(&union);
+        if let Some(m) = s.mult {
+            f = f.and(&e.apply_multiplicity(mult(m)));
+        }
+        self.m
+            .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
+        self.m.set_place(&e, self.place(pos));
+        self.sigs.push((name.to_string(), e));
+        self.union_subsets.push((name.to_string(), cols));
+        true
+    }
+
+    /// Registers one non-union signature, returning `false` if its parent has
+    /// not been declared yet.
+    fn register_single_sig(
+        &mut self,
+        s: &SigT,
+        name: &str,
+        pos: Pos,
+        abstract_subs: &mut Vec<String>,
+    ) -> bool {
+        // CompModule.java at 59ba203: only a top-level signature or
+        // an extension can be extended.
+        if let Some((p, ppos)) = &s.extends
+            && self.subset_sigs.contains(&self.resolve(p))
+        {
+            self.err(
+                "als.syntax",
+                format!("cannot extend the subset signature `{p}`: a signature can only extend a top-level signature or an extension"),
+                *ppos,
+            );
+            return true;
+        }
+        let parent = s.extends.as_ref().or(s.inside.as_ref());
+        let parent_expr = match parent {
+            None => None,
+            Some((p, _)) => match self.sig(p) {
+                Some(e) => Some(e),
+                None => return false,
+            },
+        };
+        let e = match (&parent_expr, s.extends.is_some(), s.var) {
+            (None, _, false) if s.is_abstract => self.m.abstract_set(name),
+            (None, _, false) if s.mult == Some("one") => self.m.one(name),
+            (None, _, false) => self.m.set(name),
+            (None, _, true) => self.m.changing_set(name),
+            (Some(p), true, false) => {
+                if s.is_abstract {
+                    abstract_subs.push(name.to_string());
+                }
+                if s.mult == Some("one") {
+                    self.m.one_extends(name, p)
+                } else {
+                    self.m.extends(name, p)
+                }
+            }
+            (Some(p), false, false) => self.m.subset(name, p),
+            (Some(p), false, true) => self.m.changing_subset(name, p),
+            (Some(_), true, true) => {
+                self.err(
+                    "als.unsupported",
+                    format!("`var sig {name} extends ...`"),
+                    pos,
+                );
+                return true;
+            }
+        };
+        // `one` is the builder's own for a top-level set and for an
+        // extension; it is a fact only for a subset.
+        let top_one = s.mult == Some("one") && (parent_expr.is_none() || s.extends.is_some());
+        if let Some(m) = s.mult
+            && !top_one
+        {
+            let f = e.apply_multiplicity(mult(m));
+            self.m
+                .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
+        }
+        self.m.set_place(&e, self.place(pos));
+        self.sigs.push((name.to_string(), e));
+        true
+    }
+
     fn signatures(&mut self, sigs: &'t [SigT]) {
         let mut pending: Vec<(&SigT, &(String, Pos))> = sigs
             .iter()
@@ -1476,111 +1581,20 @@ impl<'t> Reader<'t> {
         while !pending.is_empty() {
             let before = pending.len();
             let mut rest = Vec::new();
-            for (s, (name, pos)) in pending {
+            for (s, np @ (name, pos)) in pending {
                 // LOGIC.md 15.1: a subset of a union, or of such a subset,
                 // is a relation over its parents' sets, inside their union.
-                if let Some((first, _)) = &s.inside
-                    && (!s.also_in.is_empty() || self.union_cols(first).is_some())
-                {
-                    let parents: Vec<&String> = std::iter::once(first)
-                        .chain(s.also_in.iter().map(|(p, _)| p))
-                        .collect();
-                    let exprs: Option<Vec<Expr>> = parents.iter().map(|p| self.sig(p)).collect();
-                    let Some(exprs) = exprs else {
-                        rest.push((
-                            s,
-                            &s.names[s.names.iter().position(|x| &x.0 == name).unwrap_or(0)],
-                        ));
-                        continue;
-                    };
-                    let mut cols: Vec<Expr> = Vec::new();
-                    for (p, e) in parents.iter().zip(&exprs) {
-                        for c in self.union_cols(p).unwrap_or_else(|| vec![e.clone()]) {
-                            if !cols.iter().any(|x| x.to_string() == c.to_string()) {
-                                cols.push(c);
-                            }
-                        }
-                    }
-                    let col_refs: Vec<&Expr> = cols.iter().collect();
-                    let e = self.m.relation_over_unions(name, &[col_refs], s.var);
-                    let union = exprs[1..].iter().fold(exprs[0].clone(), |a, b| a.union(b));
-                    let mut f = e.is_in(&union);
-                    if let Some(m) = s.mult {
-                        f = f.and(&e.apply_multiplicity(mult(m)));
-                    }
-                    self.m
-                        .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
-                    self.m.set_place(&e, self.place(*pos));
-                    self.sigs.push((name.clone(), e));
-                    self.union_subsets.push((name.clone(), cols));
-                    continue;
-                }
-                // CompModule.java at 59ba203: only a top-level signature or
-                // an extension can be extended.
-                if let Some((p, ppos)) = &s.extends
-                    && self.subset_sigs.contains(&self.resolve(p))
-                {
-                    self.err(
-                        "als.syntax",
-                        format!("cannot extend the subset signature `{p}`: a signature can only extend a top-level signature or an extension"),
-                        *ppos,
-                    );
-                    continue;
-                }
-                let parent = s.extends.as_ref().or(s.inside.as_ref());
-                let parent_expr = match parent {
-                    None => None,
-                    Some((p, _)) => match self.sig(p) {
-                        Some(e) => Some(e),
-                        None => {
-                            rest.push((
-                                s,
-                                &s.names[s.names.iter().position(|x| &x.0 == name).unwrap_or(0)],
-                            ));
-                            continue;
-                        }
-                    },
+                let is_union = s.inside.as_ref().is_some_and(|(first, _)| {
+                    !s.also_in.is_empty() || self.union_cols(first).is_some()
+                });
+                let done = if is_union {
+                    self.register_union_subset(s, name, *pos)
+                } else {
+                    self.register_single_sig(s, name, *pos, &mut abstract_subs)
                 };
-                let e = match (&parent_expr, s.extends.is_some(), s.var) {
-                    (None, _, false) if s.is_abstract => self.m.abstract_set(name),
-                    (None, _, false) if s.mult == Some("one") => self.m.one(name),
-                    (None, _, false) => self.m.set(name),
-                    (None, _, true) => self.m.changing_set(name),
-                    (Some(p), true, false) => {
-                        if s.is_abstract {
-                            abstract_subs.push(name.clone());
-                        }
-                        if s.mult == Some("one") {
-                            self.m.one_extends(name, p)
-                        } else {
-                            self.m.extends(name, p)
-                        }
-                    }
-                    (Some(p), false, false) => self.m.subset(name, p),
-                    (Some(p), false, true) => self.m.changing_subset(name, p),
-                    (Some(_), true, true) => {
-                        self.err(
-                            "als.unsupported",
-                            format!("`var sig {name} extends ...`"),
-                            *pos,
-                        );
-                        continue;
-                    }
-                };
-                // `one` is the builder's own for a top-level set and for an
-                // extension; it is a fact only for a subset.
-                let top_one =
-                    s.mult == Some("one") && (parent_expr.is_none() || s.extends.is_some());
-                match s.mult {
-                    Some(m) if !top_one => {
-                        let f = e.apply_multiplicity(mult(m));
-                        self.m
-                            .fact_named(format!("sig {name}"), if s.var { f.always() } else { f });
-                    }
-                    _ => {}
+                if !done {
+                    rest.push((s, np));
                 }
-                self.m.set_place(&e, self.place(*pos));
-                self.sigs.push((name.clone(), e));
             }
             if rest.len() == before {
                 for (s, _) in rest {
@@ -3332,35 +3346,28 @@ impl<'t> Reader<'t> {
     }
 
     /// A function or predicate of util/integer (`util/integer.als` at
-    /// `59ba203`), in Elinvar's own statement of it (LOGIC.md 15.1).
-    fn int_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
-        let qualified = name.starts_with("int/") || name.starts_with("integer/");
-        let bare = name
-            .strip_prefix("int/")
-            .or_else(|| name.strip_prefix("integer/"))
-            .unwrap_or(name);
-        // `int2elem` and `elem2int` take an order and its elements, not integers.
-        if !qualified && !matches!(bare, "int2elem" | "elem2int") {
-            for a in args {
-                if let Val::E(e) = a
-                    && let Some(cols) = self.col_types(e)
-                    && cols.len() == 1
-                    && !cols[0].is_empty()
-                    && !cols[0].iter().any(|t| t == "Int")
-                {
-                    let place = self.place(pos);
-                    self.warnings.push(als_error(
-                        "als.empty_by_type",
-                        format!(
-                            "integer helper `{name}` given expression of type {}; did you mean `util/ordering` or an `enum` ordering?",
-                            cols[0].join("+")
-                        ),
-                        place,
-                    ));
-                }
+    fn warn_non_int_helper_args(&mut self, name: &str, args: &[Val], pos: Pos) {
+        for a in args {
+            if let Val::E(e) = a
+                && let Some(cols) = self.col_types(e)
+                && cols.len() == 1
+                && !cols[0].is_empty()
+                && !cols[0].iter().any(|t| t == "Int")
+            {
+                let place = self.place(pos);
+                self.warnings.push(als_error(
+                    "als.empty_by_type",
+                    format!(
+                        "integer helper `{name}` given expression of type {}; did you mean `util/ordering` or an `enum` ordering?",
+                        cols[0].join("+")
+                    ),
+                    place,
+                ));
             }
         }
-        self.ints();
+    }
+
+    fn int_order_builtin(&mut self, bare: &str, args: &[Val], pos: Pos) -> Option<Val> {
         if matches!(bare, "max" | "min" | "prevs" | "nexts") && args.len() == 1 {
             let es = self.as_expr(args[0].clone(), pos)?;
             let next = self.int_next();
@@ -3390,15 +3397,15 @@ impl<'t> Reader<'t> {
             let next = self.as_expr(args[1].clone(), pos)?;
             return Some(Val::I(next.closure().join(&e).count()));
         }
-        let mut ns = Vec::new();
-        for a in args {
-            ns.push(self.as_int(a.clone(), pos)?);
-        }
+        None
+    }
+
+    fn int_arith_builtin(bare: &str, ns: &[IntExpr]) -> Val {
         let zero = IntExpr::constant(0);
         let op = |o| Val::I(ns[0].apply(o, &ns[1]));
         let cmp = |c| Val::F(ns[0].compare_with(c, &ns[1]));
         let cmp0 = |c| Val::F(ns[0].compare_with(c, &zero));
-        Some(match bare {
+        match bare {
             "add" | "plus" => op(IntOp::Plus),
             "sub" | "minus" => op(IntOp::Minus),
             "mul" => op(IntOp::Times),
@@ -3435,7 +3442,31 @@ impl<'t> Reader<'t> {
                 Val::I(IntExpr::if_then_else(&less, a, b))
             }
             _ => unreachable!("only names of INT_BUILTINS are given"),
-        })
+        }
+    }
+
+    /// `59ba203`), in Elinvar's own statement of it (LOGIC.md 15.1).
+    fn int_builtin(&mut self, name: &str, args: &[Val], pos: Pos) -> Option<Val> {
+        let qualified = name.starts_with("int/") || name.starts_with("integer/");
+        let bare = name
+            .strip_prefix("int/")
+            .or_else(|| name.strip_prefix("integer/"))
+            .unwrap_or(name);
+        // `int2elem` and `elem2int` take an order and its elements, not integers.
+        if !qualified && !matches!(bare, "int2elem" | "elem2int") {
+            self.warn_non_int_helper_args(name, args, pos);
+        }
+        self.ints();
+        if matches!(bare, "max" | "min" | "prevs" | "nexts") && args.len() == 1
+            || matches!(bare, "int2elem" | "elem2int")
+        {
+            return self.int_order_builtin(bare, args, pos);
+        }
+        let mut ns = Vec::new();
+        for a in args {
+            ns.push(self.as_int(a.clone(), pos)?);
+        }
+        Some(Self::int_arith_builtin(bare, &ns))
     }
 
     /// A sequence function or predicate (`util/sequniv.als` at `59ba203`,
@@ -4104,6 +4135,40 @@ impl<'t> Reader<'t> {
         }
     }
 
+    fn val_prefix(&mut self, op: &str, a: &Node, env: &Env) -> Option<Val> {
+        Some(match op {
+            "!" => Val::F(self.formula(a, env)?.not()),
+            "#" => {
+                self.ints();
+                Val::I(self.expr(a, env)?.count())
+            }
+            "int" => {
+                self.ints();
+                Val::I(self.int(a, env)?)
+            }
+            "~" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Transpose)),
+            "^" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Closure)),
+            "*" => {
+                let e = self.expr(a, env)?;
+                Val::E(self.rclosure(e))
+            }
+            "no" | "some" | "one" | "lone" => {
+                Val::F(self.expr(a, env)?.apply_multiplicity(mult(op)))
+            }
+            t => {
+                let op = match t {
+                    "always" => TemporalOp::Always,
+                    "eventually" => TemporalOp::Eventually,
+                    "after" => TemporalOp::After,
+                    "before" => TemporalOp::Before,
+                    "historically" => TemporalOp::Historically,
+                    _ => TemporalOp::Once,
+                };
+                Val::F(self.formula(a, env)?.temporal(op))
+            }
+        })
+    }
+
     fn val_unplaced(&mut self, n: &Node, env: &Env) -> Option<Val> {
         Some(match &n.term {
             Term::Name(name) => return self.name(name, n.pos, env),
@@ -4136,37 +4201,7 @@ impl<'t> Reader<'t> {
                     return None;
                 }
             },
-            Term::Prefix(op, a) => match *op {
-                "!" => Val::F(self.formula(a, env)?.not()),
-                "#" => {
-                    self.ints();
-                    Val::I(self.expr(a, env)?.count())
-                }
-                "int" => {
-                    self.ints();
-                    Val::I(self.int(a, env)?)
-                }
-                "~" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Transpose)),
-                "^" => Val::E(self.expr(a, env)?.apply_unary(UnaryOp::Closure)),
-                "*" => {
-                    let e = self.expr(a, env)?;
-                    Val::E(self.rclosure(e))
-                }
-                "no" | "some" | "one" | "lone" => {
-                    Val::F(self.expr(a, env)?.apply_multiplicity(mult(op)))
-                }
-                t => {
-                    let op = match t {
-                        "always" => TemporalOp::Always,
-                        "eventually" => TemporalOp::Eventually,
-                        "after" => TemporalOp::After,
-                        "before" => TemporalOp::Before,
-                        "historically" => TemporalOp::Historically,
-                        _ => TemporalOp::Once,
-                    };
-                    Val::F(self.formula(a, env)?.temporal(op))
-                }
-            },
+            Term::Prefix(op, a) => return self.val_prefix(op, a, env),
             Term::Chain(op, items) => {
                 let mut fs = Vec::with_capacity(items.len());
                 for it in items {

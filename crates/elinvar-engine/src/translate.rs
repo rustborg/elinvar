@@ -5,42 +5,98 @@
 //! their declarations can hold. A node met again with the same values of
 //! its free variables is translated once (R8).
 
-use crate::circuit::{Bool, Circuit};
+use crate::circuit::{Bool, Circuit, FastMap};
 use elinvar_logic::{
     BinaryOp, Bounds, Decl, Expr, ExprKind, Formula, FormulaKind, IntComparison, IntExpr,
     IntExprKind, IntOp, Multiplicity, Quantifier, Relation, TemporalBinaryOp, TemporalOp, UnaryOp,
     Variable,
 };
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-/// A table: tuple index to value. Absent entries are false.
+/// A sparse table: sorted `(tuple index, value)` pairs. Absent entries are false.
 #[derive(Clone, Debug, Default)]
 pub struct Table {
     pub arity: usize,
-    pub entries: BTreeMap<u64, Bool>,
+    pub entries: Vec<(u64, Bool)>,
 }
 
 impl Table {
     fn new(arity: usize) -> Table {
         Table {
             arity,
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
         }
     }
 
-    /// The tuple indices either table has an entry for, in order.
-    fn union_keys(a: &Table, b: &Table) -> BTreeSet<u64> {
-        a.entries.keys().chain(b.entries.keys()).copied().collect()
+    fn with_capacity(arity: usize, cap: usize) -> Table {
+        Table {
+            arity,
+            entries: Vec::with_capacity(cap),
+        }
     }
 
-    fn get(&self, i: u64) -> Bool {
-        self.entries.get(&i).copied().unwrap_or(Bool::FALSE)
+    /// Visits every key present in `a` or `b`, in ascending order, with `(va, vb)`.
+    fn merge_with(a: &Table, b: &Table, mut f: impl FnMut(u64, Bool, Bool)) {
+        let (mut i, mut j) = (0, 0);
+        let (ae, be) = (&a.entries, &b.entries);
+        while i < ae.len() && j < be.len() {
+            let (ka, va) = ae[i];
+            let (kb, vb) = be[j];
+            match ka.cmp(&kb) {
+                std::cmp::Ordering::Less => {
+                    f(ka, va, Bool::FALSE);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    f(kb, Bool::FALSE, vb);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    f(ka, va, vb);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        while i < ae.len() {
+            let (ka, va) = ae[i];
+            f(ka, va, Bool::FALSE);
+            i += 1;
+        }
+        while j < be.len() {
+            let (kb, vb) = be[j];
+            f(kb, Bool::FALSE, vb);
+            j += 1;
+        }
+    }
+
+    pub(crate) fn get(&self, i: u64) -> Bool {
+        match self.entries.binary_search_by_key(&i, |&(k, _)| k) {
+            Ok(idx) => self.entries[idx].1,
+            Err(_) => Bool::FALSE,
+        }
+    }
+
+    /// Appends `(i, v)` when keys are produced in strictly ascending order.
+    #[inline]
+    fn push_sorted(&mut self, i: u64, v: Bool) {
+        if v != Bool::FALSE {
+            debug_assert!(self.entries.last().is_none_or(|&(last, _)| i > last));
+            self.entries.push((i, v));
+        }
     }
 
     fn insert(&mut self, i: u64, v: Bool) {
-        if v != Bool::FALSE {
-            self.entries.insert(i, v);
+        if v == Bool::FALSE {
+            return;
+        }
+        if self.entries.last().is_none_or(|&(last, _)| i > last) {
+            self.entries.push((i, v));
+            return;
+        }
+        match self.entries.binary_search_by_key(&i, |&(k, _)| k) {
+            Ok(idx) => self.entries[idx].1 = v,
+            Err(idx) => self.entries.insert(idx, (i, v)),
         }
     }
 }
@@ -138,10 +194,11 @@ pub struct Translator<'c> {
     /// `in_loop[q] = loop_0 or ... or loop_q`: whether state `q` is in the loop.
     in_loop: Vec<Bool>,
     env: Vec<(Variable, u64)>,
-    free_vars: BTreeMap<usize, Vec<Variable>>,
-    expr_cache: BTreeMap<(usize, usize, Vec<u64>), Rc<Table>>,
-    formula_cache: BTreeMap<(usize, usize, Vec<u64>), Bool>,
-    int_cache: BTreeMap<(usize, usize, Vec<u64>), Vec<Bool>>,
+    /// Lookup-only caches, never iterated (AGENTS.md law 16).
+    free_vars: FastMap<usize, Vec<Variable>>,
+    expr_cache: FastMap<(usize, usize, Vec<u64>), Rc<Table>>,
+    formula_cache: FastMap<(usize, usize, Vec<u64>), Bool>,
+    int_cache: FastMap<(usize, usize, Vec<u64>), Vec<Bool>>,
     /// The bitwidth, and the integer atoms with their integers, in index
     /// order (LOGIC.md 16.1).
     width: usize,
@@ -149,6 +206,8 @@ pub struct Translator<'c> {
     deadline: Option<std::time::Instant>,
     timed_out: bool,
     ticks: u32,
+    no_overflow: bool,
+    overflow_guards: Vec<Bool>,
 }
 
 /// One primary variable: its relation's position in the bounds, the state
@@ -219,10 +278,10 @@ impl<'c> Translator<'c> {
             loop_vars: loop_vars.clone(),
             in_loop,
             env: Vec::new(),
-            free_vars: BTreeMap::new(),
-            expr_cache: BTreeMap::new(),
-            formula_cache: BTreeMap::new(),
-            int_cache: BTreeMap::new(),
+            free_vars: FastMap::default(),
+            expr_cache: FastMap::default(),
+            formula_cache: FastMap::default(),
+            int_cache: FastMap::default(),
             width: bounds.universe().bitwidth() as usize,
             ints: bounds
                 .universe()
@@ -232,8 +291,79 @@ impl<'c> Translator<'c> {
             deadline: None,
             timed_out: false,
             ticks: 0,
+            no_overflow: false,
+            overflow_guards: Vec::new(),
         };
         (tr, primaries, loop_vars)
+    }
+
+    /// Enables or disables Alloy-style signed integer overflow prevention
+    /// (`noOverflow` in `A4Options.java`).
+    pub fn set_no_overflow(&mut self, on: bool) {
+        self.no_overflow = on;
+    }
+
+    /// Conjunction of all overflow-freedom guards collected during translation.
+    pub fn overflow_free(&mut self) -> Bool {
+        let guards = std::mem::take(&mut self.overflow_guards);
+        self.circuit.and(guards)
+    }
+
+    fn record_add_overflow(&mut self, x: &[Bool], y: &[Bool], res: &[Bool]) {
+        if !self.no_overflow || x.is_empty() {
+            return;
+        }
+        let (sx, sy, sr) = (x[x.len() - 1], y[y.len() - 1], res[res.len() - 1]);
+        let same_sign = !self.circuit.xor(sx, sy);
+        let sign_flipped = self.circuit.xor(sx, sr);
+        let overflow = self.circuit.and([same_sign, sign_flipped]);
+        self.overflow_guards.push(!overflow);
+    }
+
+    fn record_sub_overflow(&mut self, x: &[Bool], y: &[Bool], res: &[Bool]) {
+        if !self.no_overflow || x.is_empty() {
+            return;
+        }
+        let (sx, sy, sr) = (x[x.len() - 1], y[y.len() - 1], res[res.len() - 1]);
+        let diff_sign = self.circuit.xor(sx, sy);
+        let sign_flipped = self.circuit.xor(sx, sr);
+        let overflow = self.circuit.and([diff_sign, sign_flipped]);
+        self.overflow_guards.push(!overflow);
+    }
+
+    fn record_div_overflow(&mut self, x: &[Bool], y: &[Bool]) {
+        if !self.no_overflow || x.is_empty() {
+            return;
+        }
+        let w = x.len();
+        // Signed division overflows iff x == MIN (100...0) and y == -1 (111...1).
+        let mut is_min_parts = Vec::with_capacity(w);
+        is_min_parts.push(x[w - 1]);
+        for &b in &x[..w - 1] {
+            is_min_parts.push(!b);
+        }
+        let is_min = self.circuit.and(is_min_parts);
+        let is_neg1 = self.circuit.and(y.iter().copied());
+        let overflow = self.circuit.and([is_min, is_neg1]);
+        self.overflow_guards.push(!overflow);
+    }
+
+    fn record_mul_overflow(&mut self, x: &[Bool], y: &[Bool]) {
+        if !self.no_overflow || x.is_empty() {
+            return;
+        }
+        let w = x.len();
+        let wide_w = w * 2;
+        let mut sx = x.to_vec();
+        sx.resize(wide_w, x[w - 1]);
+        let mut sy = y.to_vec();
+        sy.resize(wide_w, y[w - 1]);
+        let prod = self.multiply(&sx, &sy);
+        let sign = prod[w - 1];
+        for &hi in &prod[w..wide_w] {
+            let diff = self.circuit.xor(hi, sign);
+            self.overflow_guards.push(!diff);
+        }
     }
 
     /// Sets an optional wall-clock deadline checked periodically during translation
@@ -477,23 +607,30 @@ impl<'c> Translator<'c> {
                 let ta = self.expr(a);
                 return match op {
                     UnaryOp::Transpose => {
-                        for (&i, &v) in &ta.entries {
-                            out.insert((i % n) * n + i / n, v);
+                        out.entries.reserve(ta.entries.len());
+                        for &(i, v) in &ta.entries {
+                            out.entries.push(((i % n) * n + i / n, v));
                         }
+                        out.entries.sort_unstable_by_key(|&(k, _)| k);
                         out
                     }
                     UnaryOp::Closure => self.closure(&ta),
                     UnaryOp::ReflexiveClosure => {
-                        let mut t = self.closure(&ta);
+                        let t = self.closure(&ta);
+                        let mut diag = Table::with_capacity(2, n as usize);
                         for a in 0..n {
-                            t.entries.insert(a * n + a, Bool::TRUE);
+                            diag.push_sorted(a * n + a, Bool::TRUE);
                         }
-                        t
+                        let mut merged = Table::with_capacity(2, t.entries.len() + n as usize);
+                        Table::merge_with(&t, &diag, |k, vt, vd| {
+                            merged.push_sorted(k, if vd == Bool::TRUE { Bool::TRUE } else { vt });
+                        });
+                        merged
                     }
                 };
             }
             ExprKind::Comprehension(decls, body) => {
-                let mut values: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
+                let mut pairs: Vec<(u64, Bool)> = Vec::new();
                 let mut chosen = Vec::new();
                 let mut guards = Vec::new();
                 self.bindings(decls, &mut chosen, &mut guards, &mut |tr, atoms, guards| {
@@ -501,12 +638,21 @@ impl<'c> Translator<'c> {
                     let mut all = guards.to_vec();
                     all.push(b);
                     let v = tr.circuit.and(all);
-                    let idx = atoms.iter().fold(0u64, |acc, &x| acc * n + x);
-                    values.entry(idx).or_default().push(v);
+                    if v != Bool::FALSE {
+                        let idx = atoms.iter().fold(0u64, |acc, &x| acc * n + x);
+                        pairs.push((idx, v));
+                    }
                 });
-                for (i, vs) in values {
-                    let v = self.circuit.or(vs);
-                    out.insert(i, v);
+                pairs.sort_by_key(|&(k, _)| k);
+                let mut i = 0;
+                while i < pairs.len() {
+                    let k = pairs[i].0;
+                    let start = i;
+                    while i < pairs.len() && pairs[i].0 == k {
+                        i += 1;
+                    }
+                    let v = self.circuit.or(pairs[start..i].iter().map(|&(_, b)| b));
+                    out.push_sorted(k, v);
                 }
             }
             ExprKind::Prime(a) => {
@@ -524,10 +670,12 @@ impl<'c> Translator<'c> {
                 let tables: Vec<Rc<Table>> = (0..l)
                     .map(|j| self.at(d_next * l + j, |tr| tr.expr(a)))
                     .collect();
-                let keys: BTreeSet<u64> = tables
+                let mut keys: Vec<u64> = tables
                     .iter()
-                    .flat_map(|t| t.entries.keys().copied())
+                    .flat_map(|t| t.entries.iter().map(|&(k, _)| k))
                     .collect();
+                keys.sort_unstable();
+                keys.dedup();
                 for idx in keys {
                     let parts: Vec<Bool> = (0..l)
                         .map(|j| {
@@ -536,7 +684,7 @@ impl<'c> Translator<'c> {
                         })
                         .collect();
                     let v = self.circuit.or(parts);
-                    out.insert(idx, v);
+                    out.push_sorted(idx, v);
                 }
             }
             ExprKind::IntToSet(v) => {
@@ -553,11 +701,10 @@ impl<'c> Translator<'c> {
                 let cv = self.formula(c);
                 let ta = self.expr(a);
                 let tb = self.expr(b);
-                let keys = Table::union_keys(&ta, &tb);
-                for i in keys {
-                    let v = self.circuit.ite(cv, ta.get(i), tb.get(i));
-                    out.insert(i, v);
-                }
+                Table::merge_with(&ta, &tb, |i, va, vb| {
+                    let v = self.circuit.ite(cv, va, vb);
+                    out.push_sorted(i, v);
+                });
             }
         }
         out
@@ -568,31 +715,59 @@ impl<'c> Translator<'c> {
         let mut out = Table::new(arity);
         match op {
             BinaryOp::Union => {
-                let keys = Table::union_keys(a, b);
-                for i in keys {
-                    let v = self.circuit.or([a.get(i), b.get(i)]);
-                    out.insert(i, v);
-                }
+                out.entries.reserve(a.entries.len().max(b.entries.len()));
+                Table::merge_with(a, b, |i, va, vb| {
+                    let v = self.circuit.or([va, vb]);
+                    out.push_sorted(i, v);
+                });
             }
             BinaryOp::Intersection => {
-                for (&i, &v) in &a.entries {
-                    let w = self.circuit.and([v, b.get(i)]);
-                    out.insert(i, w);
+                let (mut i, mut j) = (0, 0);
+                let (ae, be) = (&a.entries, &b.entries);
+                while i < ae.len() && j < be.len() {
+                    match ae[i].0.cmp(&be[j].0) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let w = self.circuit.and([ae[i].1, be[j].1]);
+                            out.push_sorted(ae[i].0, w);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
                 }
             }
             BinaryOp::Difference => {
-                for (&i, &v) in &a.entries {
-                    let w = self.circuit.and([v, !b.get(i)]);
-                    out.insert(i, w);
+                let (mut i, mut j) = (0, 0);
+                let (ae, be) = (&a.entries, &b.entries);
+                while i < ae.len() && j < be.len() {
+                    match ae[i].0.cmp(&be[j].0) {
+                        std::cmp::Ordering::Less => {
+                            out.push_sorted(ae[i].0, ae[i].1);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let w = self.circuit.and([ae[i].1, !be[j].1]);
+                            out.push_sorted(ae[i].0, w);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                while i < ae.len() {
+                    out.push_sorted(ae[i].0, ae[i].1);
+                    i += 1;
                 }
             }
             BinaryOp::Join => return self.join(a, b),
             BinaryOp::Product => {
                 let shift = self.pow(b.arity);
-                for (&x, &va) in &a.entries {
-                    for (&y, &vb) in &b.entries {
+                out.entries.reserve(a.entries.len() * b.entries.len());
+                for &(x, va) in &a.entries {
+                    for &(y, vb) in &b.entries {
                         let v = self.circuit.and([va, vb]);
-                        out.insert(x * shift + y, v);
+                        out.push_sorted(x * shift + y, v);
                     }
                 }
             }
@@ -600,34 +775,34 @@ impl<'c> Translator<'c> {
                 // LOGIC.md 3: a tuple of A stays when B has no tuple with
                 // its first atom.
                 let row = self.pow(a.arity - 1);
-                let mut rows: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
-                for (&y, &vb) in &b.entries {
-                    rows.entry(y / row).or_default().push(vb);
+                let mut row_any: Vec<Bool> = vec![Bool::FALSE; n as usize];
+                let mut j = 0;
+                while j < b.entries.len() {
+                    let r = (b.entries[j].0 / row) as usize;
+                    let start = j;
+                    while j < b.entries.len() && (b.entries[j].0 / row) as usize == r {
+                        j += 1;
+                    }
+                    row_any[r] = self.circuit.or(b.entries[start..j].iter().map(|&(_, v)| v));
                 }
-                let mut row_any: BTreeMap<u64, Bool> = BTreeMap::new();
-                for (r, vs) in rows {
-                    let v = self.circuit.or(vs);
-                    row_any.insert(r, v);
-                }
-                let keys = Table::union_keys(a, b);
-                for i in keys {
-                    let blocked = row_any.get(&(i / row)).copied().unwrap_or(Bool::FALSE);
-                    let keep = self.circuit.and([a.get(i), !blocked]);
-                    let v = self.circuit.or([keep, b.get(i)]);
-                    out.insert(i, v);
-                }
+                Table::merge_with(a, b, |i, va, vb| {
+                    let blocked = row_any[(i / row) as usize];
+                    let keep = self.circuit.and([va, !blocked]);
+                    let v = self.circuit.or([keep, vb]);
+                    out.push_sorted(i, v);
+                });
             }
             BinaryOp::DomainRestriction => {
                 let row = self.pow(b.arity - 1);
-                for (&y, &vb) in &b.entries {
+                for &(y, vb) in &b.entries {
                     let v = self.circuit.and([vb, a.get(y / row)]);
-                    out.insert(y, v);
+                    out.push_sorted(y, v);
                 }
             }
             BinaryOp::RangeRestriction => {
-                for (&x, &va) in &a.entries {
+                for &(x, va) in &a.entries {
                     let v = self.circuit.and([va, b.get(x % n)]);
-                    out.insert(x, v);
+                    out.push_sorted(x, v);
                 }
             }
         }
@@ -635,26 +810,51 @@ impl<'c> Translator<'c> {
     }
 
     fn join(&mut self, a: &Table, b: &Table) -> Table {
+        let out_arity = a.arity + b.arity - 2;
+        if a.entries.is_empty() || b.entries.is_empty() {
+            return Table::new(out_arity);
+        }
         let n = self.n;
         let tail = self.pow(b.arity - 1);
-        let mut by_first: BTreeMap<u64, Vec<(u64, Bool)>> = BTreeMap::new();
-        for (&y, &vb) in &b.entries {
-            by_first.entry(y / tail).or_default().push((y % tail, vb));
+        // `b.entries` is sorted by `y`, so entries sharing `first = y / tail`
+        // form a contiguous slice.
+        let mut ranges = vec![(0usize, 0usize); n as usize];
+        let mut idx = 0;
+        while idx < b.entries.len() {
+            let first = (b.entries[idx].0 / tail) as usize;
+            let start = idx;
+            while idx < b.entries.len() && (b.entries[idx].0 / tail) as usize == first {
+                idx += 1;
+            }
+            ranges[first] = (start, idx);
         }
-        let mut sums: BTreeMap<u64, Vec<Bool>> = BTreeMap::new();
-        for (&x, &va) in &a.entries {
-            if let Some(ys) = by_first.get(&(x % n)) {
-                let prefix = x / n;
-                for &(rest, vb) in ys {
+        let mut pairs: Vec<(u64, Bool)> = Vec::new();
+        for &(x, va) in &a.entries {
+            let (start, end) = ranges[(x % n) as usize];
+            if start < end {
+                let prefix = (x / n) * tail;
+                for &(y, vb) in &b.entries[start..end] {
                     let v = self.circuit.and([va, vb]);
-                    sums.entry(prefix * tail + rest).or_default().push(v);
+                    if v != Bool::FALSE {
+                        pairs.push((prefix + (y % tail), v));
+                    }
                 }
             }
         }
-        let mut out = Table::new(a.arity + b.arity - 2);
-        for (i, vs) in sums {
-            let v = self.circuit.or(vs);
-            out.insert(i, v);
+        if pairs.is_empty() {
+            return Table::new(out_arity);
+        }
+        pairs.sort_by_key(|&(k, _)| k);
+        let mut out = Table::new(out_arity);
+        let mut i = 0;
+        while i < pairs.len() {
+            let k = pairs[i].0;
+            let start = i;
+            while i < pairs.len() && pairs[i].0 == k {
+                i += 1;
+            }
+            let v = self.circuit.or(pairs[start..i].iter().map(|&(_, b)| b));
+            out.push_sorted(k, v);
         }
         out
     }
@@ -662,11 +862,21 @@ impl<'c> Translator<'c> {
     /// LOGIC.md 12.3: `T = A`, then `T = T + T . T` until `T` covers paths
     /// of length `n`.
     fn closure(&mut self, a: &Table) -> Table {
+        if a.entries.is_empty() {
+            return Table::new(2);
+        }
         let mut t = a.clone();
         let mut covered = 1u64;
         while covered < self.n {
             let tt = self.join(&t, &t);
-            t = self.binary(BinaryOp::Union, &t, &tt, 2);
+            if tt.entries.is_empty() {
+                break;
+            }
+            let next = self.binary(BinaryOp::Union, &t, &tt, 2);
+            if next.entries == t.entries {
+                break;
+            }
+            t = next;
             covered *= 2;
         }
         t
@@ -687,7 +897,7 @@ impl<'c> Translator<'c> {
             return;
         }
         let range = self.expr(&decls[k].expr);
-        for (&atom, &g) in &range.entries {
+        for &(atom, g) in &range.entries {
             self.env.push((decls[k].var.clone(), atom));
             chosen.push(atom);
             guards.push(g);
@@ -746,28 +956,38 @@ impl<'c> Translator<'c> {
             FormulaKind::Subset(a, b) => {
                 let ta = self.expr(a);
                 let tb = self.expr(b);
-                let mut parts = Vec::new();
-                for (&i, &va) in &ta.entries {
-                    parts.push(self.circuit.implies(va, tb.get(i)));
+                let mut parts = Vec::with_capacity(ta.entries.len());
+                let (mut i, mut j) = (0, 0);
+                let (ae, be) = (&ta.entries, &tb.entries);
+                while i < ae.len() {
+                    let (ka, va) = ae[i];
+                    while j < be.len() && be[j].0 < ka {
+                        j += 1;
+                    }
+                    let vb = if j < be.len() && be[j].0 == ka {
+                        be[j].1
+                    } else {
+                        Bool::FALSE
+                    };
+                    parts.push(self.circuit.implies(va, vb));
+                    i += 1;
                 }
                 self.circuit.and(parts)
             }
             FormulaKind::Equal(a, b) => {
                 let ta = self.expr(a);
                 let tb = self.expr(b);
-                let keys = Table::union_keys(&ta, &tb);
                 // LOGIC.md 12.3: equality is inclusion both ways.
-                let mut parts = Vec::new();
-                for i in keys {
-                    let (a, b) = (ta.get(i), tb.get(i));
-                    parts.push(self.circuit.implies(a, b));
-                    parts.push(self.circuit.implies(b, a));
-                }
+                let mut parts = Vec::with_capacity((ta.entries.len() + tb.entries.len()) * 2);
+                Table::merge_with(&ta, &tb, |_, va, vb| {
+                    parts.push(self.circuit.implies(va, vb));
+                    parts.push(self.circuit.implies(vb, va));
+                });
                 self.circuit.and(parts)
             }
             FormulaKind::Multiplicity(m, a) => {
                 let ta = self.expr(a);
-                let vs: Vec<Bool> = ta.entries.values().copied().collect();
+                let vs: Vec<Bool> = ta.entries.iter().map(|&(_, v)| v).collect();
                 self.count(*m, vs)
             }
             FormulaKind::Not(g) => !self.formula(g),
@@ -861,7 +1081,7 @@ impl<'c> Translator<'c> {
                 // LOGIC.md 16.4: balanced tree of adders over the entries of
                 // `e` in index order, as Kodkod's BooleanFactory.sum builds it.
                 let t = self.expr(e);
-                let entries: Vec<Bool> = t.entries.values().copied().collect();
+                let entries: Vec<Bool> = t.entries.iter().map(|&(_, v)| v).collect();
                 let mut sum = self.sum_bits(&entries);
                 sum.resize(w, Bool::FALSE);
                 sum
@@ -884,10 +1104,24 @@ impl<'c> Translator<'c> {
             IntExprKind::Binary(op, a, b) => {
                 let (x, y) = (self.int(a), self.int(b));
                 match op {
-                    IntOp::Plus => self.add(&x, &y, Bool::FALSE),
-                    IntOp::Minus => self.subtract(&x, &y),
-                    IntOp::Times => self.multiply(&x, &y),
-                    IntOp::Divide => self.divide(&x, &y).0,
+                    IntOp::Plus => {
+                        let res = self.add(&x, &y, Bool::FALSE);
+                        self.record_add_overflow(&x, &y, &res);
+                        res
+                    }
+                    IntOp::Minus => {
+                        let res = self.subtract(&x, &y);
+                        self.record_sub_overflow(&x, &y, &res);
+                        res
+                    }
+                    IntOp::Times => {
+                        self.record_mul_overflow(&x, &y);
+                        self.multiply(&x, &y)
+                    }
+                    IntOp::Divide => {
+                        self.record_div_overflow(&x, &y);
+                        self.divide(&x, &y).0
+                    }
                     IntOp::Remainder => self.divide(&x, &y).1,
                     IntOp::ShiftLeft | IntOp::ShiftRight | IntOp::UnsignedShiftRight => {
                         self.shift(*op, &x, &y)
@@ -900,7 +1134,9 @@ impl<'c> Translator<'c> {
             IntExprKind::Negate(a) => {
                 let x = self.int(a);
                 let zero = self.constant(0);
-                self.subtract(&zero, &x)
+                let res = self.subtract(&zero, &x);
+                self.record_sub_overflow(&zero, &x, &res);
+                res
             }
             IntExprKind::IfThenElse(c, a, b) => {
                 let cv = self.formula(c);
@@ -955,7 +1191,9 @@ impl<'c> Translator<'c> {
                 let mid = terms.len() / 2;
                 let left = self.sum_tree(&terms[..mid]);
                 let right = self.sum_tree(&terms[mid..]);
-                self.add(&left, &right, Bool::FALSE)
+                let res = self.add(&left, &right, Bool::FALSE);
+                self.record_add_overflow(&left, &right, &res);
+                res
             }
         }
     }
@@ -1431,4 +1669,42 @@ fn node_id_formula(f: &Formula) -> usize {
 
 fn node_id_int(v: &IntExpr) -> usize {
     (v.kind() as *const IntExprKind) as usize
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_table_invariants() {
+        let mut a = Table::with_capacity(1, 2);
+        let mut b = Table::with_capacity(1, 2);
+        let k0: u64 = kani::any();
+        let k1: u64 = kani::any();
+        let k2: u64 = kani::any();
+        kani::assume(k0 < 8 && k1 < 8 && k2 < 8);
+        let v0 = if kani::any() { Bool::TRUE } else { Bool::FALSE };
+        let v1 = if kani::any() { Bool::TRUE } else { Bool::FALSE };
+        let v2 = if kani::any() { Bool::TRUE } else { Bool::FALSE };
+        a.insert(k0, v0);
+        a.insert(k1, v1);
+        b.insert(k1, v1);
+        b.insert(k2, v2);
+        // Strictly ascending keys and no `Bool::FALSE` entries.
+        for w in a.entries.windows(2) {
+            assert!(w[0].0 < w[1].0);
+        }
+        for &(_, v) in &a.entries {
+            assert!(v != Bool::FALSE);
+        }
+        let mut prev: Option<u64> = None;
+        Table::merge_with(&a, &b, |k, va, vb| {
+            if let Some(p) = prev {
+                assert!(k > p);
+            }
+            prev = Some(k);
+            assert!(va != Bool::FALSE || vb != Bool::FALSE);
+        });
+    }
 }

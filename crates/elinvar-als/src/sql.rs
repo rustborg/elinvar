@@ -3259,6 +3259,58 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_table_foreign_key(
+        &mut self,
+        item_start: usize,
+        cname: Option<String>,
+        fks: &mut Vec<ParsedFk>,
+        skipped: &mut Vec<SqlSkipped>,
+    ) -> Result<(), Error> {
+        let _ = self.eat_kw("KEY");
+        let cols = self.col_list()?;
+        if self.eat_kw("REFERENCES") {
+            let target_table = self.table_name()?;
+            let target_cols = if self.is_sym("(") {
+                self.col_list()?
+            } else {
+                Vec::new()
+            };
+            let (on_delete, unread) = self.parse_fk_actions();
+            self.skip_item_tail();
+            let sql = self.slice_sql(item_start, self.pos);
+            if let Some(reason) = unread {
+                skipped.push(SqlSkipped {
+                    place: self.place_at(item_start),
+                    sql: sql.clone(),
+                    reason,
+                });
+            }
+            fks.push(ParsedFk {
+                constraint_name: cname,
+                cols,
+                target_table,
+                target_cols,
+                on_delete,
+                place: self.place_at(item_start),
+                sql,
+            });
+        } else {
+            self.skip_item_tail();
+            skipped.push(SqlSkipped {
+                place: self.place_at(item_start),
+                sql: self.slice_sql(item_start, self.pos),
+                reason: "FOREIGN KEY is missing REFERENCES clause".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_table_exclude_constraint(&self) -> bool {
+        self.is_kw("EXCLUDE")
+            && (matches!(self.peek_at(1), Some(Spanned { tok: Tok::Word(w), .. }) if w.eq_ignore_ascii_case("USING"))
+                || matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(x), .. }) if x == "("))
+    }
+
     fn parse_table(&mut self) -> Result<ParsedTable, Error> {
         if self.eat_kw("IF") {
             let _ = self.eat_kw("NOT");
@@ -3305,53 +3357,14 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_item_tail();
             } else if self.eat_kw("FOREIGN") {
-                let _ = self.eat_kw("KEY");
-                let cols = self.col_list()?;
-                if self.eat_kw("REFERENCES") {
-                    let target_table = self.table_name()?;
-                    let target_cols = if self.is_sym("(") {
-                        self.col_list()?
-                    } else {
-                        Vec::new()
-                    };
-                    let (on_delete, unread) = self.parse_fk_actions();
-                    self.skip_item_tail();
-                    let sql = self.slice_sql(item_start, self.pos);
-                    if let Some(reason) = unread {
-                        skipped.push(SqlSkipped {
-                            place: self.place_at(item_start),
-                            sql: sql.clone(),
-                            reason,
-                        });
-                    }
-                    fks.push(ParsedFk {
-                        constraint_name: cname,
-                        cols,
-                        target_table,
-                        target_cols,
-                        on_delete,
-                        place: self.place_at(item_start),
-                        sql,
-                    });
-                } else {
-                    self.skip_item_tail();
-                    skipped.push(SqlSkipped {
-                        place: self.place_at(item_start),
-                        sql: self.slice_sql(item_start, self.pos),
-                        reason: "FOREIGN KEY is missing REFERENCES clause".to_string(),
-                    });
-                }
+                self.parse_table_foreign_key(item_start, cname, &mut fks, &mut skipped)?;
             } else if self.eat_kw("CHECK") {
                 match self.parse_check_paren(item_start, cname) {
                     Ok(c) => checks.push(c),
                     Err(s) => skipped.push(s),
                 }
                 self.skip_item_tail();
-            } else if self.is_kw("EXCLUDE")
-                && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Word(w), .. })
-                    if w.eq_ignore_ascii_case("USING"))
-                    | matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(x), .. }) if x == "(")
-            {
+            } else if self.is_table_exclude_constraint() {
                 // A Postgres exclusion constraint is a rule the model lacks;
                 // a column may still be named `exclude`.
                 self.skip_item_tail();

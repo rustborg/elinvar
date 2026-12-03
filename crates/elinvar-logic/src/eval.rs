@@ -675,3 +675,120 @@ impl<'a> Evaluator<'a> {
 fn transpose(n: u64, a: &BTreeSet<u64>) -> BTreeSet<u64> {
     a.iter().map(|x| (x % n) * n + x / n).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Decl, Expr, Formula};
+    use crate::relation::{Relation, Variable};
+    use crate::universe::{TupleSet, Universe};
+
+    /// LOGIC.md 13.1/13.2: non-zero `loop_to` with `period >= 2` and
+    /// `past_depth > 0` exercises `Evaluator::next` wraparound and `state_at`
+    /// modulo arithmetic.
+    #[test]
+    fn past_operators_on_nonzero_loop_period_two() {
+        let u = Universe::new(["A", "B", "C"]).expect("valid universe");
+        let r = Relation::changing("r", 1);
+        let fixed = Instance::new(&u);
+        let mk = |name: &str| {
+            let mut inst = Instance::new(&u);
+            let mut ts = TupleSet::empty(&u, 1).expect("valid arity");
+            ts.insert(&u.tuple(&[name]).expect("valid tuple"))
+                .expect("valid insert");
+            inst.set(&r, ts).expect("valid set");
+            inst
+        };
+        // Trace: state 0 = {A}, state 1 = {B}, state 2 = {C}, loop_to = 1 (period 2).
+        // Infinite sequence: A, B, C, B, C, B, C, ...
+        let trace = Trace::new(fixed, vec![mk("A"), mk("B"), mk("C")], 1).expect("valid trace");
+        let re = Expr::relation(&r);
+        let a = Variable::new("a");
+        // At state 0, `r` is {A}; after 1 step, `r` is {B}; after 2 steps, `r` is {C}.
+        // `always (once (after r = r))` is false (r alternates B, C), while
+        // `always (after (after r) = r)` is false at 0 (C != A) and true from 1 onward.
+        let r_next2_eq_r = re.prime().prime().equals(&re);
+        assert!(
+            !evaluate_trace(&trace, &r_next2_eq_r.always()).expect("eval"),
+            "fails at position 0 because state 2 is C != A"
+        );
+        // `after (always (after (after r) = r))` holds across the loop B, C, B, C...
+        // Adding a `once` wrapper forces `past_depth >= 1` so `positions = 1 + 2*2 = 5`.
+        let loop_periodic = r_next2_eq_r.and(&re.some().once()).always().after();
+        assert!(evaluate_trace(&trace, &loop_periodic).expect("eval"));
+
+        // `always (once (r' = r))` is false because consecutive states always differ.
+        let never_stutter = re.prime().equals(&re).once().always();
+        assert!(!evaluate_trace(&trace, &never_stutter).expect("eval"));
+
+        // Nested quantifiers over two declarations exercise `bindings` base case & recursion.
+        let b = Variable::new("b");
+        let both = Formula::some(
+            vec![Decl::new(&a, &re), Decl::new(&b, &re.prime())],
+            &Expr::variable(&a).equals(&Expr::variable(&b)).not(),
+        );
+        assert!(evaluate_trace(&trace, &both.always()).expect("eval"));
+    }
+
+    /// LOGIC.md 16.2: on bitwidth 4, `m = bits(4 - 1) = 2`, so shifting by 4
+    /// reads low 2 bits (`0`) rather than 3 bits (`4`), killing `w - 1 -> w / 1`.
+    #[test]
+    fn shift_mask_uses_bitwidth_minus_one() {
+        let u = Universe::new(["N0"])
+            .expect("valid")
+            .with_ints(4, &[("N0", 0)])
+            .expect("valid ints");
+        let inst = Instance::new(&u);
+        let one = IntExpr::constant(1);
+        let four = IntExpr::constant(4);
+        let shifted = one.shift_left(&four);
+        assert!(evaluate(&inst, &shifted.equals(&one)).expect("eval"));
+    }
+
+    /// LOGIC.md 5: higher-order bindings over >63 items return `eval.too_large`
+    /// (65 items kills `items.len() > 63 -> items.len() == 63`).
+    #[test]
+    fn higher_order_bindings_over_65_items_refused() {
+        let names: Vec<String> = (0..65).map(|i| format!("A{i}")).collect();
+        let u = Universe::new(names).expect("valid");
+        let inst = Instance::new(&u);
+        let s = Variable::new("s");
+        let f = Formula::some(
+            vec![Decl::with(&s, crate::ast::DeclMult::Set, &Expr::univ())],
+            &Expr::variable(&s).some(),
+        );
+        let err = evaluate(&inst, &f).expect_err("over 63 items");
+        assert_eq!(err[0].code, "enumerate.too_large");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::universe::wrap_bits;
+
+    #[kani::proof]
+    fn kani_int_wrap_and_div_rem() {
+        let width: u32 = kani::any();
+        kani::assume(width >= 1 && width <= 8);
+        let x: i64 = kani::any();
+        let y: i64 = kani::any();
+        let w = i64::from(width);
+        let min_v = -(1i64 << (w - 1));
+        let max_v = (1i64 << (w - 1)) - 1;
+        let wx = wrap_bits(x, width);
+        let wy = wrap_bits(y, width);
+        assert!(wx >= min_v && wx <= max_v);
+        assert!(wy >= min_v && wy <= max_v);
+        // Kodkod division and remainder rules never panic, including y == 0 and MIN / -1.
+        let q = if wy == 0 {
+            -wx.signum()
+        } else {
+            wx.wrapping_div(wy)
+        };
+        let r = if wy == 0 { wx } else { wx.wrapping_rem(wy) };
+        let wq = wrap_bits(q, width);
+        let wr = wrap_bits(r, width);
+        assert!(wq >= min_v && wq <= max_v);
+        assert!(wr >= min_v && wr <= max_v);
+    }
+}

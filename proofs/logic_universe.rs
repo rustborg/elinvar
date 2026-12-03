@@ -52,12 +52,14 @@ pub proof fn lemma_encode_in_bounds(atoms: Seq<nat>, n: nat)
     if atoms.len() > 0 {
         let prefix = atoms.drop_last();
         lemma_encode_in_bounds(prefix, n);
-        assert(atoms.last() < n);
-        assert(encode_tuple(prefix, n) + 1 <= pow_nat(n, prefix.len()));
-        assert((encode_tuple(prefix, n) + 1) * n <= pow_nat(n, prefix.len()) * n) by (nonlinear_arith)
+        let p = encode_tuple(prefix, n);
+        let bound = pow_nat(n, prefix.len());
+        assert(p * n + atoms.last() < bound * n) by (nonlinear_arith)
             requires
-                encode_tuple(prefix, n) + 1 <= pow_nat(n, prefix.len()),
+                p < bound,
+                atoms.last() < n,
                 n > 0;
+        assert(pow_nat(n, atoms.len()) == bound * n);
     }
 }
 
@@ -74,14 +76,11 @@ pub proof fn lemma_decode_encode_inverse(atoms: Seq<nat>, n: nat)
         let prefix = atoms.drop_last();
         let last = atoms.last();
         let p = encode_tuple(prefix, n);
-        assert((p * n + last) / n == p) by (nonlinear_arith)
-            requires
-                n > 0,
-                last < n;
-        assert((p * n + last) % n == last) by (nonlinear_arith)
-            requires
-                n > 0,
-                last < n;
+        vstd::arithmetic::div_mod::lemma_div_multiples_vanish_fancy(p as int, last as int, n as int);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(p as int, last as int, n as int);
+        vstd::arithmetic::div_mod::lemma_small_mod(last, n);
+        assert((p * n + last) / n == p);
+        assert((p * n + last) % n == last);
         lemma_decode_encode_inverse(prefix, n);
     }
 }

@@ -34,7 +34,7 @@ fn crap_score(comp: u32, cov: f64) -> f64 {
 pub fn run_crap(root: &Path, max_crap: Option<f64>) -> Outcome {
     let lcov_path = root.join("target/coverage/lcov.info");
     if !lcov_path.exists() {
-        coverage::coverage(root, false)?;
+        coverage::coverage(root, false, None)?;
     }
     let lcov_text = fs::read_to_string(&lcov_path)
         .map_err(|e| format!("crap: cannot read {}: {e}", lcov_path.display()))?;

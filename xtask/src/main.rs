@@ -6,6 +6,7 @@ mod bench;
 mod coverage;
 mod crap;
 mod fetch;
+mod kani;
 mod mutants;
 mod oracle;
 mod verus;
@@ -49,13 +50,14 @@ verbs:
   msrv     the workspace's tests on the minimum supported Rust version (1.94)
   package  verify crates.io packaging and feature matrix for all publishable
            crates
-  coverage [--html]
+  coverage [--html] [--min N]
            run cargo-llvm-cov across the workspace into target/coverage/
   crap [--max N]
            compute Change Risk Anti-Patterns (CRAP) score per function from
            target/coverage/lcov.info
   mutants [--package CRATE] [--in-diff]
            run cargo-mutants using mutants.toml into target/mutants/
+  kani     run optional Kani bounded model-checking harnesses
   verus    run the optional Verus verifier over proofs/
   dist [--tag vX.Y.Z]
            build the release binary and package it with the licenses,
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
             | "coverage"
             | "crap"
             | "mutants"
+            | "kani"
             | "dist"
             | "oracle"
     ) && !rest.is_empty()
@@ -120,10 +123,26 @@ fn main() -> ExitCode {
         "msrv" => msrv(&root),
         "package" => package(&root),
         "coverage" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [] => coverage::coverage(&root, false),
-            ["--html"] => coverage::coverage(&root, true),
+            [] => coverage::coverage(&root, false, None),
+            ["--html"] => coverage::coverage(&root, true, None),
+            ["--min", n] => match n.parse::<f64>() {
+                Ok(v) => coverage::coverage(&root, false, Some(v)),
+                Err(_) => {
+                    eprintln!("cargo x coverage: `--min` needs a number\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            ["--html", "--min", n] | ["--min", n, "--html"] => match n.parse::<f64>() {
+                Ok(v) => coverage::coverage(&root, true, Some(v)),
+                Err(_) => {
+                    eprintln!("cargo x coverage: `--min` needs a number\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             _ => {
-                eprintln!("cargo x coverage: expected no arguments or `--html`\n\n{USAGE}");
+                eprintln!(
+                    "cargo x coverage: expected no arguments, `--html`, and/or `--min N`\n\n{USAGE}"
+                );
                 return ExitCode::FAILURE;
             }
         },
@@ -144,6 +163,10 @@ fn main() -> ExitCode {
         "mutants" => {
             let borrowed: Vec<&str> = rest.iter().map(String::as_str).collect();
             mutants::run_mutants(&root, &borrowed)
+        }
+        "kani" => {
+            let borrowed: Vec<&str> = rest.iter().map(String::as_str).collect();
+            kani::run_kani(&root, &borrowed)
         }
         "verus" => verus::run_verus(&root),
         "agents" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {

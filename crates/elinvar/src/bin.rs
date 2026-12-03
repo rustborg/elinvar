@@ -77,6 +77,9 @@ flags:
                        falls back to bounded traces if the inductive step does not close
   --no-slicing         solve every check whole, without first slicing away what the
                        assertion cannot see: slower, and the reference answer
+  --symmetry N         symmetry-breaking predicate length (default 20; 0 disables)
+  --no-symmetry        disable symmetry breaking (same as `--symmetry 0`)
+  --no-overflow        forbid signed integer overflow (Alloy `noOverflow`)
   --scope N            the scope of every top-level signature the command does not name
   --steps N            at most N states in a trace
   --budget N           at most N solver conflicts per solve (default 10000000)
@@ -441,6 +444,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--brief" => a.over.brief = true,
             "--climb" => a.over.climb = true,
             "--no-slicing" => a.over.no_slicing = true,
+            "--no-symmetry" => a.over.symmetry = Some(0),
+            "--symmetry" => a.over.symmetry = Some(number("--symmetry")?),
+            "--no-overflow" => a.over.no_overflow = true,
             "--summary" => a.over.summary = true,
             "--shrink" => a.over.shrink = true,
             "--all" => a.all = true,
@@ -591,6 +597,16 @@ fn validate_flags(verb: &str, a: &Args) -> Result<(), String> {
     if a.over.no_slicing && !matches!(verb, "check" | "diff") {
         return Err(format!(
             "`--no-slicing` is only valid for `check` and `diff`, not `{verb}`"
+        ));
+    }
+    if a.over.symmetry.is_some() && !matches!(verb, "check" | "run" | "diff") {
+        return Err(format!(
+            "`--symmetry` / `--no-symmetry` is only valid for `check`, `run`, and `diff`, not `{verb}`"
+        ));
+    }
+    if a.over.no_overflow && !matches!(verb, "check" | "run" | "diff") {
+        return Err(format!(
+            "`--no-overflow` is only valid for `check`, `run`, and `diff`, not `{verb}`"
         ));
     }
     if a.over.summary && verb != "check" {

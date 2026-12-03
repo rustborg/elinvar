@@ -139,3 +139,75 @@ fn the_builders_int_set() {
         .bitwidth(3);
     assert_eq!(narrow.bounds().unwrap().universe().size(), 8);
 }
+
+/// Alloy `noOverflow`: at bitwidth 3 (-4..3), `3 + 1` wraps to `-4` by default
+/// (so `some s: one Int | sum s + 1 < 0` is satisfiable), while with
+/// `no_overflow(true)` every overflowing case is ruled out.
+#[test]
+fn no_overflow_forbids_wrapping_arithmetic() {
+    let (b, s, t, u) = problem(); // bitwidth 3: -4..=3
+    // 3 + 1 wraps to -4; without no_overflow, `s = {3}` satisfies `s > 0 && s + 1 < 0`.
+    let positive_wraps_negative = Formula::and_all([
+        s.one(),
+        t.no(),
+        u.no(),
+        s.sum().gt(&IntExpr::constant(0)),
+        s.sum()
+            .plus(&IntExpr::constant(1))
+            .lt(&IntExpr::constant(0)),
+    ]);
+    let default_out =
+        elinvar_engine::run(&b, &positive_wraps_negative, &Options::default()).unwrap();
+    assert_eq!(default_out.verdict, elinvar_engine::Verdict::Found);
+    let no_ovf_out = elinvar_engine::run(
+        &b,
+        &positive_wraps_negative,
+        &Options::default().no_overflow(true),
+    )
+    .unwrap();
+    assert_eq!(no_ovf_out.verdict, elinvar_engine::Verdict::None);
+
+    // Multiplication overflow: `2 * 2 = 4` wraps to `-4` in 3-bit signed.
+    let mul_wraps = Formula::and_all([
+        s.one(),
+        t.no(),
+        u.no(),
+        s.sum().equals(&IntExpr::constant(2)),
+        s.sum()
+            .times(&IntExpr::constant(2))
+            .lt(&IntExpr::constant(0)),
+    ]);
+    assert_eq!(
+        elinvar_engine::run(&b, &mul_wraps, &Options::default())
+            .unwrap()
+            .verdict,
+        elinvar_engine::Verdict::Found
+    );
+    assert_eq!(
+        elinvar_engine::run(&b, &mul_wraps, &Options::default().no_overflow(true))
+            .unwrap()
+            .verdict,
+        elinvar_engine::Verdict::None
+    );
+
+    // Negation overflow: `-(-4)` wraps to `-4` in 3-bit signed.
+    let neg_wraps = Formula::and_all([
+        s.one(),
+        t.no(),
+        u.no(),
+        s.sum().equals(&IntExpr::constant(-4)),
+        s.sum().negate().lt(&IntExpr::constant(0)),
+    ]);
+    assert_eq!(
+        elinvar_engine::run(&b, &neg_wraps, &Options::default())
+            .unwrap()
+            .verdict,
+        elinvar_engine::Verdict::Found
+    );
+    assert_eq!(
+        elinvar_engine::run(&b, &neg_wraps, &Options::default().no_overflow(true))
+            .unwrap()
+            .verdict,
+        elinvar_engine::Verdict::None
+    );
+}

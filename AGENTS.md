@@ -199,6 +199,7 @@ Agents are Elinvar's first users ([DESIGN.md section 9.1](docs/DESIGN.md#91-what
     | `cargo x coverage` | workspace coverage reports via `cargo-llvm-cov` into `target/coverage/` (`--html` adds HTML) | 5 |
     | `cargo x crap` | Change Risk Anti-Patterns score per function from `target/coverage/lcov.info` (`--max N` enforces a threshold) | 5 |
     | `cargo x mutants` | mutation testing via `cargo-mutants` using `mutants.toml` into `target/mutants/` | 5 |
+    | `cargo x kani` | optional bounded model checking with Kani over `#[cfg(kani)]` harnesses (requires `cargo-kani` on `PATH`) | 5 |
     | `cargo x verus` | optional formal verification with Verus over `proofs/` (requires `verus` on `PATH`) | 5 |
     | `cargo x dist` | build the release binary and package it with licenses, `SKILL.md`, archive, and SHA-256 checksum into `target/dist/`; `--tag vX.Y.Z` first fails unless the tag names the workspace version | 5 |
 

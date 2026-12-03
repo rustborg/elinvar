@@ -629,6 +629,11 @@ impl Command<'_> {
     {
         let mut best = found;
         let mut cmd = self.clone();
+        // LOGIC.md 14.3: fewer states come before fewer atoms, so atom
+        // shrinking never needs to search traces longer than `best`.
+        if let Some(trace) = &best.trace {
+            cmd.options.steps = cmd.options.steps.min(trace.states().len());
+        }
         let mut spent = 0u64;
         let mut fully = true;
         // LOGIC.md 14.3: shrinking is bounded by conflicts only, never by
@@ -648,14 +653,37 @@ impl Command<'_> {
                 continue;
             }
             let mut k = start;
-            if can_fast_skip_unused
-                && start > 0
-                && used_atoms_for_top_set(&cmd, &best, &set, start) == 0
-            {
-                // W25: `best` already uses 0 atoms of `set` and no formula
-                // mentions `univ`/`iden`, so shrinking `set` to 0 needs no SAT call.
-                cmd = cmd.with_scope(&set, 0);
-                continue 'sets;
+            if can_fast_skip_unused && start > 0 {
+                let used = used_atoms_for_top_set(&cmd, &best, &set, start);
+                if used == 0 {
+                    // W25: `best` already uses 0 atoms of `set` and no formula
+                    // mentions `univ`/`iden`, so shrinking `set` to 0 needs no SAT call.
+                    cmd = cmd.with_scope(&set, 0);
+                    continue 'sets;
+                }
+                if used + 1 < k {
+                    // Jump directly to the number of atoms `best` actually uses
+                    // before stepping down one by one (deterministic; falls back
+                    // to `k - 1` if `used` is unexpectedly UNSAT).
+                    let budget = left(spent);
+                    let mut trial = cmd.with_scope(&set, used);
+                    trial.options = trial.options.budget(budget);
+                    if let Ok(out) = trial.solve_with(&mut *make_solver) {
+                        spent += out.stats.conflicts;
+                        if out.verdict == target_verdict {
+                            best = out;
+                            cmd = trial;
+                            k = used;
+                        } else if out.verdict == Verdict::Unknown {
+                            fully = false;
+                            break 'sets;
+                        }
+                    }
+                    if spent >= SHRINK_CONFLICTS {
+                        fully = false;
+                        break 'sets;
+                    }
+                }
             }
             while k > 0 {
                 let budget = left(spent);

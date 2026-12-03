@@ -168,18 +168,43 @@ const UNDEF: u8 = 2;
 /// decision levels among its literals when it was learnt; lower is more
 /// useful.
 const HEADER: usize = 2;
+const NO_REASON: u32 = u32::MAX;
+const DEAD_CLAUSE: u32 = u32::MAX;
+const BIN_FLAG: u32 = 1 << 31;
+const CREF_MASK: u32 = !BIN_FLAG;
 
 /// A clause watching a literal, with another of its literals: when that
 /// one is true the clause is satisfied and need not be visited.
+/// Packed into 8 bytes: the high bit of `cref_and_bin` marks a binary clause,
+/// and the lower 31 bits hold the arena offset.
 #[derive(Clone, Copy)]
 struct Watcher {
-    cref: usize,
+    cref_and_bin: u32,
     blocker: Lit,
-    /// A clause of two literals: the blocker is the other one, so the
-    /// clause itself is read only when it propagates.
-    binary: bool,
 }
 
+impl Watcher {
+    #[inline]
+    fn new(cref: usize, blocker: Lit, binary: bool) -> Watcher {
+        debug_assert!(cref <= CREF_MASK as usize);
+        Watcher {
+            cref_and_bin: (cref as u32) | if binary { BIN_FLAG } else { 0 },
+            blocker,
+        }
+    }
+
+    #[inline]
+    fn cref(self) -> usize {
+        (self.cref_and_bin & CREF_MASK) as usize
+    }
+
+    #[inline]
+    fn is_binary(self) -> bool {
+        (self.cref_and_bin & BIN_FLAG) != 0
+    }
+}
+
+#[inline]
 fn value_of(values: &[u8], l: Lit) -> u8 {
     let v = values[l.var().0 as usize];
     if v == UNDEF {
@@ -204,15 +229,17 @@ pub struct Cdcl {
     clause_count: usize,
     learnts: usize,
     max_learnts: f64,
-    /// Buffers reused by clause minimization.
+    /// Buffers reused by clause minimization, conflict analysis, and clause addition.
     stack: Vec<Lit>,
     to_clear: Vec<Lit>,
+    learnt_buf: Vec<Lit>,
+    clause_buf: Vec<Lit>,
     /// For each literal, the clauses watching it: visited when it becomes
     /// false.
     watches: Vec<Vec<Watcher>>,
     values: Vec<u8>,
     level: Vec<u32>,
-    reason: Vec<Option<usize>>,
+    reason: Vec<u32>,
     phase: Vec<bool>,
     activity: Vec<f64>,
     var_inc: f64,
@@ -251,6 +278,8 @@ impl Cdcl {
             max_learnts: 0.0,
             stack: Vec::new(),
             to_clear: Vec::new(),
+            learnt_buf: Vec::new(),
+            clause_buf: Vec::new(),
             watches: Vec::new(),
             values: Vec::new(),
             level: Vec::new(),
@@ -286,7 +315,8 @@ impl Cdcl {
         self.trail_lim.len()
     }
 
-    fn enqueue(&mut self, l: Lit, reason: Option<usize>) {
+    #[inline]
+    fn enqueue(&mut self, l: Lit, reason: u32) {
         let v = l.var().0 as usize;
         debug_assert_eq!(self.values[v], UNDEF);
         self.values[v] = if l.is_negative() { FALSE } else { TRUE };
@@ -305,7 +335,7 @@ impl Cdcl {
             let v = l.var().0 as usize;
             self.phase[v] = !l.is_negative();
             self.values[v] = UNDEF;
-            self.reason[v] = None;
+            self.reason[v] = NO_REASON;
             self.heap.insert(v as u32, &self.activity);
         }
         self.trail.truncate(start);
@@ -316,6 +346,10 @@ impl Cdcl {
     /// Puts a clause in the arena; its offset.
     fn push_clause(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> usize {
         let cref = self.arena.len();
+        assert!(
+            cref <= CREF_MASK as usize,
+            "clause arena exceeded 2^31 literals"
+        );
         self.arena.push(Lit(lits.len() as u32));
         self.arena.push(Lit(lbd << 1 | u32::from(learnt)));
         self.arena.extend_from_slice(lits);
@@ -323,10 +357,12 @@ impl Cdcl {
         cref
     }
 
+    #[inline]
     fn clause_len(&self, cref: usize) -> usize {
         self.arena[cref].0 as usize
     }
 
+    #[inline]
     fn lits(&self, cref: usize) -> &[Lit] {
         &self.arena[cref + HEADER..cref + HEADER + self.clause_len(cref)]
     }
@@ -335,16 +371,8 @@ impl Cdcl {
         let c = self.lits(cref);
         let (a, b) = (c[0], c[1]);
         let binary = c.len() == 2;
-        self.watches[a.index()].push(Watcher {
-            cref,
-            blocker: b,
-            binary,
-        });
-        self.watches[b.index()].push(Watcher {
-            cref,
-            blocker: a,
-            binary,
-        });
+        self.watches[a.index()].push(Watcher::new(cref, b, binary));
+        self.watches[b.index()].push(Watcher::new(cref, a, binary));
     }
 
     /// Unit propagation. Returns a conflicting clause, if any.
@@ -365,37 +393,33 @@ impl Cdcl {
                     j += 1;
                     continue;
                 }
-                if w.binary {
+                let cref = w.cref();
+                if w.is_binary() {
                     ws[j] = w;
                     j += 1;
                     if blocker == FALSE {
-                        conflict = Some(w.cref);
-                        while i < ws.len() {
-                            ws[j] = ws[i];
-                            j += 1;
-                            i += 1;
-                        }
+                        conflict = Some(cref);
+                        let rem = ws.len() - i;
+                        ws.copy_within(i.., j);
+                        j += rem;
+                        break;
                     } else {
                         // Analysis reads a reason's implied literal first.
-                        let lits = &mut self.arena[w.cref + HEADER..w.cref + HEADER + 2];
+                        let lits = &mut self.arena[cref + HEADER..cref + HEADER + 2];
                         if lits[0] != w.blocker {
                             lits.swap(0, 1);
                         }
-                        self.enqueue(w.blocker, Some(w.cref));
+                        self.enqueue(w.blocker, cref as u32);
                     }
                     continue;
                 }
-                let len = self.arena[w.cref].0 as usize;
-                let lits = &mut self.arena[w.cref + HEADER..w.cref + HEADER + len];
+                let len = self.arena[cref].0 as usize;
+                let lits = &mut self.arena[cref + HEADER..cref + HEADER + len];
                 if lits[0] == false_lit {
                     lits.swap(0, 1);
                 }
                 let first = lits[0];
-                let kept = Watcher {
-                    cref: w.cref,
-                    blocker: first,
-                    binary: false,
-                };
+                let kept = Watcher::new(cref, first, false);
                 if first != w.blocker && value_of(&self.values, first) == TRUE {
                     ws[j] = kept;
                     j += 1;
@@ -416,14 +440,13 @@ impl Cdcl {
                 ws[j] = kept;
                 j += 1;
                 if value_of(&self.values, first) == FALSE {
-                    conflict = Some(w.cref);
-                    while i < ws.len() {
-                        ws[j] = ws[i];
-                        j += 1;
-                        i += 1;
-                    }
+                    conflict = Some(cref);
+                    let rem = ws.len() - i;
+                    ws.copy_within(i.., j);
+                    j += rem;
+                    break;
                 } else {
-                    self.enqueue(first, Some(w.cref));
+                    self.enqueue(first, cref as u32);
                 }
             }
             ws.truncate(j);
@@ -439,18 +462,18 @@ impl Cdcl {
     fn bump(&mut self, v: usize) {
         self.activity[v] += self.var_inc;
         if self.activity[v] > 1e100 {
-            for a in &mut self.activity {
-                *a *= 1e-100;
-            }
+            crate::simd::scale_f64(&mut self.activity, 1e-100);
             self.var_inc *= 1e-100;
         }
         self.heap.increased(v as u32, &self.activity);
     }
 
-    /// First-UIP conflict analysis. Returns the learnt clause, its
-    /// asserting literal first, and the level to go back to.
-    fn analyze(&mut self, mut confl: usize) -> (Vec<Lit>, usize) {
-        let mut learnt = vec![Lit(0)];
+    /// First-UIP conflict analysis. Populates `self.learnt_buf` with the learnt
+    /// clause (asserting literal first) and returns the level to go back to.
+    fn analyze(&mut self, mut confl: usize) -> usize {
+        let mut learnt = std::mem::take(&mut self.learnt_buf);
+        learnt.clear();
+        learnt.push(Lit(0));
         let mut path = 0usize;
         let mut p: Option<Lit> = None;
         let mut index = self.trail.len();
@@ -483,11 +506,16 @@ impl Cdcl {
             if path == 0 {
                 break;
             }
-            confl = self.reason[v]
-                .expect("a literal at the conflict level with a seen successor has a reason");
+            let r = self.reason[v];
+            debug_assert_ne!(
+                r, NO_REASON,
+                "a literal at the conflict level with a seen successor has a reason"
+            );
+            confl = r as usize;
         }
         learnt[0] = !p.expect("analysis visits at least one literal");
         self.minimize(&mut learnt);
+        self.minimize_binary(&mut learnt);
         let mut back = 0;
         if learnt.len() > 1 {
             let mut max_i = 1;
@@ -501,7 +529,8 @@ impl Cdcl {
             learnt.swap(1, max_i);
             back = self.level[learnt[1].var().0 as usize] as usize;
         }
-        (learnt, back)
+        self.learnt_buf = learnt;
+        back
     }
 
     fn abstract_level(&self, v: usize) -> u32 {
@@ -522,7 +551,7 @@ impl Cdcl {
         for i in 1..learnt.len() {
             let l = learnt[i];
             let v = l.var().0 as usize;
-            if self.reason[v].is_none() || !self.redundant(l, levels, &mut to_clear) {
+            if self.reason[v] == NO_REASON || !self.redundant(l, levels, &mut to_clear) {
                 learnt[j] = l;
                 j += 1;
             }
@@ -534,19 +563,43 @@ impl Cdcl {
         self.to_clear = to_clear;
     }
 
+    /// Binary-clause resolution minimization (Sorensson & Biere): if a binary
+    /// clause `(learnt[0] or b)` exists in the database and `!b` is in
+    /// `learnt[1..]`, resolving the two eliminates `!b` from `learnt`.
+    fn minimize_binary(&self, learnt: &mut Vec<Lit>) {
+        if learnt.len() <= 2 || learnt.len() > 30 {
+            return;
+        }
+        let first = learnt[0];
+        let ws = &self.watches[first.index()];
+        for &w in ws {
+            if !w.is_binary() {
+                continue;
+            }
+            let target = !w.blocker;
+            if let Some(pos) = learnt[1..].iter().position(|&l| l == target) {
+                learnt.swap_remove(pos + 1);
+                if learnt.len() <= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
     fn redundant(&mut self, p: Lit, levels: u32, to_clear: &mut Vec<Lit>) -> bool {
         let mut stack = std::mem::take(&mut self.stack);
         stack.clear();
         stack.push(p);
         let top = to_clear.len();
         while let Some(q) = stack.pop() {
-            let c =
-                self.reason[q.var().0 as usize].expect("only literals with a reason are pushed");
+            let r = self.reason[q.var().0 as usize];
+            debug_assert_ne!(r, NO_REASON, "only literals with a reason are pushed");
+            let c = r as usize;
             for k in 1..self.clause_len(c) {
                 let l = self.arena[c + HEADER + k];
                 let v = l.var().0 as usize;
                 if !self.seen[v] && self.level[v] > 0 {
-                    if self.reason[v].is_some() && self.abstract_level(v) & levels != 0 {
+                    if self.reason[v] != NO_REASON && self.abstract_level(v) & levels != 0 {
                         self.seen[v] = true;
                         stack.push(l);
                         to_clear.push(l);
@@ -589,35 +642,275 @@ impl Cdcl {
             c += HEADER + len;
         }
         learnt.sort_unstable();
-        let drop: std::collections::BTreeSet<usize> = learnt[learnt.len() / 2..]
-            .iter()
-            .map(|&(_, _, c)| c)
-            .collect();
+        let dropped = learnt.len() - learnt.len() / 2;
+        for &(_, _, c) in &learnt[learnt.len() / 2..] {
+            self.arena[c + 1] = Lit(DEAD_CLAUSE);
+        }
         let old = std::mem::take(&mut self.arena);
         self.arena = Vec::with_capacity(old.len());
         self.clause_count = 0;
         let mut c = 0;
         while c < old.len() {
             let len = old[c].0 as usize;
-            if !drop.contains(&c) {
+            if old[c + 1].0 != DEAD_CLAUSE {
                 self.arena.extend_from_slice(&old[c..c + HEADER + len]);
                 self.clause_count += 1;
             }
             c += HEADER + len;
         }
-        self.learnts -= drop.len();
+        self.learnts -= dropped;
         for w in &mut self.watches {
             w.clear();
         }
-        self.reason.fill(None);
+        self.reason.fill(NO_REASON);
+        // Attach binary clauses first so unit propagation resolves all binary
+        // implications and conflicts before scanning longer clauses.
         let mut c = 0;
         while c < self.arena.len() {
-            self.attach(c);
-            c += HEADER + self.clause_len(c);
+            let len = self.clause_len(c);
+            if len == 2 {
+                self.attach(c);
+            }
+            c += HEADER + len;
+        }
+        let mut c = 0;
+        while c < self.arena.len() {
+            let len = self.clause_len(c);
+            if len > 2 {
+                self.attach(c);
+            }
+            c += HEADER + len;
         }
         // A watch rebuilt on a literal already false at level 0 is only
         // safe once that literal is propagated again.
         self.qhead = 0;
+        if self.propagate().is_some() {
+            self.ok = false;
+            return;
+        }
+        self.probe();
+        if !self.ok {
+            return;
+        }
+        self.vivify();
+    }
+
+    /// Deterministic level-0 failed-literal probing: for unassigned variables
+    /// with binary watches, temporarily assume each polarity; a conflict proves
+    /// the opposite literal at level 0.
+    fn probe(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        const MAX_PROBES: usize = 128;
+        let mut probed = 0usize;
+        for v in 0..self.values.len() {
+            if probed >= MAX_PROBES || !self.ok {
+                break;
+            }
+            if self.values[v] != UNDEF {
+                continue;
+            }
+            let pos = Lit::positive(Var(v as u32));
+            let neg = !pos;
+            let has_bin = self.watches[pos.index()]
+                .first()
+                .is_some_and(|w| w.is_binary())
+                || self.watches[neg.index()]
+                    .first()
+                    .is_some_and(|w| w.is_binary());
+            if !has_bin {
+                continue;
+            }
+            probed += 1;
+            for lit in [pos, neg] {
+                if self.values[v] != UNDEF {
+                    break;
+                }
+                self.trail_lim.push(self.trail.len());
+                self.enqueue(lit, NO_REASON);
+                let failed = self.propagate().is_some();
+                self.cancel_until(0);
+                if failed {
+                    self.enqueue(!lit, NO_REASON);
+                    if self.propagate().is_some() {
+                        self.ok = false;
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Unit propagation that skips a single clause `ignore` (used only during
+    /// clause vivification so normal `propagate` has no extra branch).
+    fn propagate_ignoring(&mut self, ignore: usize) -> Option<usize> {
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            let false_lit = !p;
+            let mut ws = std::mem::take(&mut self.watches[false_lit.index()]);
+            let (mut i, mut j) = (0, 0);
+            let mut conflict = None;
+            while i < ws.len() {
+                let w = ws[i];
+                i += 1;
+                let cref = w.cref();
+                if cref == ignore {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                let blocker = value_of(&self.values, w.blocker);
+                if blocker == TRUE {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if w.is_binary() {
+                    ws[j] = w;
+                    j += 1;
+                    if blocker == FALSE {
+                        conflict = Some(cref);
+                        let rem = ws.len() - i;
+                        ws.copy_within(i.., j);
+                        j += rem;
+                        break;
+                    } else {
+                        let lits = &mut self.arena[cref + HEADER..cref + HEADER + 2];
+                        if lits[0] != w.blocker {
+                            lits.swap(0, 1);
+                        }
+                        self.enqueue(w.blocker, cref as u32);
+                    }
+                    continue;
+                }
+                let len = self.arena[cref].0 as usize;
+                let lits = &mut self.arena[cref + HEADER..cref + HEADER + len];
+                if lits[0] == false_lit {
+                    lits.swap(0, 1);
+                }
+                let first = lits[0];
+                let kept = Watcher::new(cref, first, false);
+                if first != w.blocker && value_of(&self.values, first) == TRUE {
+                    ws[j] = kept;
+                    j += 1;
+                    continue;
+                }
+                let mut moved = false;
+                for k in 2..lits.len() {
+                    if value_of(&self.values, lits[k]) != FALSE {
+                        lits.swap(1, k);
+                        self.watches[lits[1].index()].push(kept);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                ws[j] = kept;
+                j += 1;
+                if value_of(&self.values, first) == FALSE {
+                    conflict = Some(cref);
+                    let rem = ws.len() - i;
+                    ws.copy_within(i.., j);
+                    j += rem;
+                    break;
+                } else {
+                    self.enqueue(first, cref as u32);
+                }
+            }
+            ws.truncate(j);
+            self.watches[false_lit.index()] = ws;
+            if conflict.is_some() {
+                self.qhead = self.trail.len();
+                return conflict;
+            }
+        }
+        None
+    }
+
+    /// Shortens high-quality learnt clauses (LBD <= 4, len >= 3) at level 0
+    /// by temporarily assuming the negation of each literal and checking
+    /// whether remaining literals are already implied or conflicting.
+    fn vivify(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        const MAX_CANDIDATES: usize = 128;
+        let mut candidates: Vec<(u32, usize)> = Vec::new();
+        let mut c = 0;
+        while c < self.arena.len() {
+            let len = self.clause_len(c);
+            let flags = self.arena[c + 1].0;
+            if (flags & 1) == 1 && len >= 3 && (flags >> 1) <= 4 {
+                candidates.push((flags >> 1, c));
+            }
+            c += HEADER + len;
+        }
+        // Best LBD first, then oldest (lowest offset): deterministic.
+        candidates.sort_unstable();
+        candidates.truncate(MAX_CANDIDATES);
+        let mut lits = Vec::new();
+        let mut kept = Vec::new();
+        for (old_lbd, cref) in candidates {
+            if !self.ok {
+                return;
+            }
+            let len = self.clause_len(cref);
+            lits.clear();
+            lits.extend_from_slice(&self.arena[cref + HEADER..cref + HEADER + len]);
+            if lits.iter().any(|&l| self.lit_value(l) == TRUE) {
+                continue;
+            }
+            kept.clear();
+            for &l in &lits {
+                match self.lit_value(l) {
+                    TRUE => {
+                        kept.push(l);
+                        break;
+                    }
+                    FALSE => {}
+                    _ => {
+                        kept.push(l);
+                        self.trail_lim.push(self.trail.len());
+                        self.enqueue(!l, NO_REASON);
+                        if self.propagate_ignoring(cref).is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.cancel_until(0);
+            if kept.len() < lits.len() {
+                match kept.len() {
+                    0 => {
+                        self.ok = false;
+                        return;
+                    }
+                    1 => {
+                        if self.lit_value(kept[0]) == FALSE {
+                            self.ok = false;
+                            return;
+                        }
+                        if self.lit_value(kept[0]) == UNDEF {
+                            self.enqueue(kept[0], NO_REASON);
+                            if self.propagate().is_some() {
+                                self.ok = false;
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Demote the subsumed longer clause so the next `reduce`
+                        // evicts it first.
+                        self.arena[cref + 1] = Lit(((u32::MAX >> 2) << 1) | 1);
+                        let new_lbd = old_lbd.min(kept.len() as u32);
+                        let new_cref = self.push_clause(&kept, true, new_lbd);
+                        self.learnts += 1;
+                        self.attach(new_cref);
+                    }
+                }
+            }
+        }
     }
 
     fn compute_lbd(&mut self, lits: &[Lit]) -> u32 {
@@ -664,8 +957,9 @@ impl Cdcl {
                     continue;
                 }
                 match self.reason[x] {
-                    None => core.push(lit),
-                    Some(cref) => {
+                    NO_REASON => core.push(lit),
+                    r => {
+                        let cref = r as usize;
                         let start = cref + HEADER;
                         let end = start + self.clause_len(cref);
                         for j in start..end {
@@ -716,17 +1010,20 @@ impl Cdcl {
                     self.conflict.clear();
                     return Search::Unsat;
                 }
-                let (learnt, back) = self.analyze(confl);
+                let back = self.analyze(confl);
                 self.cancel_until(back);
-                if learnt.len() == 1 {
-                    self.enqueue(learnt[0], None);
+                if self.learnt_buf.len() == 1 {
+                    let unit = self.learnt_buf[0];
+                    self.enqueue(unit, NO_REASON);
                 } else {
+                    let learnt = std::mem::take(&mut self.learnt_buf);
                     let first = learnt[0];
                     let lbd = self.compute_lbd(&learnt);
                     let cref = self.push_clause(&learnt, true, lbd);
+                    self.learnt_buf = learnt;
                     self.learnts += 1;
                     self.attach(cref);
-                    self.enqueue(first, Some(cref));
+                    self.enqueue(first, cref as u32);
                 }
                 self.var_inc /= 0.95;
                 if budget.conflicts.is_some_and(|c| *spent >= c) {
@@ -768,7 +1065,7 @@ impl Cdcl {
                     },
                 };
                 self.trail_lim.push(self.trail.len());
-                self.enqueue(next, None);
+                self.enqueue(next, NO_REASON);
             }
         }
     }
@@ -795,7 +1092,7 @@ impl Solver for Cdcl {
         let v = self.values.len() as u32;
         self.values.push(UNDEF);
         self.level.push(0);
-        self.reason.push(None);
+        self.reason.push(NO_REASON);
         self.phase.push(false);
         self.activity.push(0.0);
         self.seen.push(false);
@@ -810,33 +1107,50 @@ impl Solver for Cdcl {
             return;
         }
         self.cancel_until(0);
-        let mut lits = clause.to_vec();
+        let mut lits = std::mem::take(&mut self.clause_buf);
+        lits.clear();
+        lits.extend_from_slice(clause);
         lits.sort_unstable();
         lits.dedup();
-        let mut kept = Vec::with_capacity(lits.len());
-        for (i, &l) in lits.iter().enumerate() {
+        let mut kept = 0usize;
+        for i in 0..lits.len() {
+            let l = lits[i];
             if i + 1 < lits.len() && lits[i + 1] == !l {
+                self.clause_buf = lits;
                 return; // a tautology: l and not l, adjacent after sorting
             }
             match self.lit_value(l) {
-                TRUE => return,
+                TRUE => {
+                    self.clause_buf = lits;
+                    return;
+                }
                 FALSE => {}
-                _ => kept.push(l),
+                _ => {
+                    lits[kept] = l;
+                    kept += 1;
+                }
             }
         }
-        match kept.len() {
+        lits.truncate(kept);
+        match lits.len() {
             0 => self.ok = false,
             1 => {
-                self.enqueue(kept[0], None);
+                let unit = lits[0];
+                self.clause_buf = lits;
+                self.enqueue(unit, NO_REASON);
                 if self.propagate().is_some() {
                     self.ok = false;
                 }
+                return;
             }
             _ => {
-                let cref = self.push_clause(&kept, false, 0);
+                let cref = self.push_clause(&lits, false, 0);
+                self.clause_buf = lits;
                 self.attach(cref);
+                return;
             }
         }
+        self.clause_buf = lits;
     }
 
     fn solve(&mut self, assumptions: &[Lit], budget: &Budget) -> Solved {
@@ -869,6 +1183,9 @@ impl Solver for Cdcl {
                     self.restarts += 1;
                     if self.learnts as f64 > self.max_learnts {
                         self.reduce();
+                        if !self.ok {
+                            break Solved::Unsat;
+                        }
                         self.max_learnts *= 1.1;
                     }
                 }
@@ -895,15 +1212,18 @@ impl Solver for Cdcl {
     }
 }
 
+const NOT_IN_HEAP: u32 = u32::MAX;
+
 /// A binary heap of variables, highest activity first, the lower variable
 /// first on a tie.
 #[derive(Default)]
 struct Heap {
     heap: Vec<u32>,
-    position: Vec<Option<usize>>,
+    position: Vec<u32>,
 }
 
 impl Heap {
+    #[inline]
     fn before(a: u32, b: u32, activity: &[f64]) -> bool {
         let (x, y) = (activity[a as usize], activity[b as usize]);
         x > y || (x == y && a < b)
@@ -911,20 +1231,22 @@ impl Heap {
 
     fn insert(&mut self, v: u32, activity: &[f64]) {
         if self.position.len() <= v as usize {
-            self.position.resize(v as usize + 1, None);
+            self.position.resize(v as usize + 1, NOT_IN_HEAP);
         }
-        if self.position[v as usize].is_some() {
+        if self.position[v as usize] != NOT_IN_HEAP {
             return;
         }
         self.heap.push(v);
         let i = self.heap.len() - 1;
-        self.position[v as usize] = Some(i);
+        self.position[v as usize] = i as u32;
         self.up(i, activity);
     }
 
     fn increased(&mut self, v: u32, activity: &[f64]) {
-        if let Some(i) = self.position.get(v as usize).copied().flatten() {
-            self.up(i, activity);
+        if let Some(&pos) = self.position.get(v as usize)
+            && pos != NOT_IN_HEAP
+        {
+            self.up(pos as usize, activity);
         }
     }
 
@@ -934,10 +1256,10 @@ impl Heap {
         }
         let top = self.heap[0];
         let last = self.heap.pop().expect("the heap is not empty");
-        self.position[top as usize] = None;
+        self.position[top as usize] = NOT_IN_HEAP;
         if !self.heap.is_empty() {
             self.heap[0] = last;
-            self.position[last as usize] = Some(0);
+            self.position[last as usize] = 0;
             self.down(0, activity);
         }
         Some(top)
@@ -951,11 +1273,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[parent];
-            self.position[self.heap[i] as usize] = Some(i);
+            self.position[self.heap[i] as usize] = i as u32;
             i = parent;
         }
         self.heap[i] = v;
-        self.position[v as usize] = Some(i);
+        self.position[v as usize] = i as u32;
     }
 
     fn down(&mut self, mut i: usize, activity: &[f64]) {
@@ -977,11 +1299,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[child];
-            self.position[self.heap[i] as usize] = Some(i);
+            self.position[self.heap[i] as usize] = i as u32;
             i = child;
         }
         self.heap[i] = v;
-        self.position[v as usize] = Some(i);
+        self.position[v as usize] = i as u32;
     }
 }
 
@@ -1151,5 +1473,50 @@ mod tests {
         let b_confl = Budget::conflicts(2).with_time(Duration::from_secs(60));
         assert_eq!(s.solve(&[], &b_confl), Solved::Unknown);
         assert_eq!(s.unknown_reason(), Some(BudgetExhausted::Conflicts));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_lit_and_watcher_roundtrip() {
+        let v: u32 = kani::any();
+        kani::assume(v < (1 << 20));
+        let val: bool = kani::any();
+        let lit = Lit::new(Var(v), val);
+        assert_eq!(lit.var(), Var(v));
+        assert_eq!(!lit.is_negative(), val);
+        assert_eq!(!(!lit), lit);
+
+        let cref: usize = kani::any();
+        kani::assume(cref <= CREF_MASK as usize);
+        let binary: bool = kani::any();
+        let w = Watcher::new(cref, lit, binary);
+        assert_eq!(w.cref(), cref);
+        assert_eq!(w.is_binary(), binary);
+        assert_eq!(w.blocker, lit);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_heap_order_and_invariants() {
+        let a0: u8 = kani::any();
+        let a1: u8 = kani::any();
+        let a2: u8 = kani::any();
+        let act = [f64::from(a0), f64::from(a1), f64::from(a2)];
+        let mut h = Heap::default();
+        h.insert(0, &act);
+        h.insert(1, &act);
+        h.insert(2, &act);
+        let first = h.pop(&act).expect("3 items");
+        let second = h.pop(&act).expect("2 items");
+        let third = h.pop(&act).expect("1 item");
+        assert!(h.pop(&act).is_none());
+        // Strict deterministic order: highest activity first, lowest var on tie.
+        assert!(Heap::before(first, second, &act));
+        assert!(Heap::before(second, third, &act));
+        assert!(first != second && second != third && first != third);
     }
 }

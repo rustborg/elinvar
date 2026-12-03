@@ -607,6 +607,110 @@ impl<'f> Parser<'f> {
     }
 
     /// The whole file.
+    fn parse_open(&mut self, f: &mut FileT, macros: &mut Vec<Macro>, pos: Pos) -> P<()> {
+        self.next();
+        let name = self.name()?.0;
+        let mut args = Vec::new();
+        if self.eat_sym("[") {
+            while !self.eat_sym("]") {
+                if matches!(self.peek(), Tok::End) {
+                    return self.error("`]`");
+                }
+                match self.next() {
+                    Tok::Name(n) if n != "exactly" => {
+                        let at = self.toks[self.at - 1].1;
+                        // A module's signature, `msg/Node`.
+                        let mut n = n;
+                        while self.is_sym("/") && matches!(self.peek_at(1), Tok::Name(_)) {
+                            self.next();
+                            if let Tok::Name(rest) = self.next() {
+                                n = format!("{n}/{rest}");
+                            }
+                        }
+                        args.push((n, at));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let alias = if self.eat_word("as") {
+            self.name()?.0
+        } else {
+            name.rsplit('/').next().unwrap_or(&name).to_string()
+        };
+        // Alloy opens util/integer in every module, so an open
+        // of it adds nothing (LOGIC.md 15.1).
+        if name == "util/integer" {
+            return Ok(());
+        }
+        if name == "util/sequniv" && args.is_empty() {
+            // LOGIC.md 15.1: the sequence functions, which a
+            // model that uses `seq` has as `seq/...` anyway;
+            // `alias/f` from here on is `seq/f`.
+            for k in self.at..self.toks.len().saturating_sub(1) {
+                if matches!(&self.toks[k].0, Tok::Name(n) if *n == alias)
+                    && matches!(self.toks[k + 1].0, Tok::Sym("/"))
+                {
+                    self.toks[k].0 = Tok::Name("seq".to_string());
+                }
+            }
+            return Ok(());
+        }
+        if name == "util/ordering" && args.len() == 1 {
+            f.orderings.push((alias, args.remove(0)));
+            return Ok(());
+        }
+        if matches!(
+            name.as_str(),
+            "util/relation" | "util/boolean" | "util/ternary" | "util/natural"
+        ) || (matches!(
+            name.as_str(),
+            "util/graph" | "util/history" | "util/sequence" | "util/seqrel"
+        ) && args.len() == 1)
+            || (name == "util/time" && args.is_empty())
+        {
+            if name == "util/time" {
+                // LOGIC.md 15.1: its macros are expanded in
+                // the file that opens it.
+                let (text, _) =
+                    crate::read::module_text(&name).expect("util/time is a module Elinvar has");
+                let toks = Lexer::tokens(&name, text)?;
+                macros.extend(Parser::new(&name, toks).file()?.macros);
+            }
+            // LOGIC.md 15.2: one sequence module, opened
+            // with one argument, as both declare `SeqIdx`
+            // and Elinvar keeps no copy of a module apart
+            // with its facts and ordering.
+            if matches!(name.as_str(), "util/sequence" | "util/seqrel")
+                && let Some((other, other_args, _)) = f.opens.iter().find(|(n, a, _)| {
+                    matches!(n.as_str(), "util/sequence" | "util/seqrel")
+                        && (*n != name || a[0] != args[0].0)
+                })
+            {
+                f.unsupported.push((
+                    format!(
+                        "`open {name}[{}]` beside `open {other}[{}]`",
+                        args[0].0, other_args[0]
+                    ),
+                    pos,
+                ));
+                return Ok(());
+            }
+            if name == "util/history" {
+                // W15: util/history[Tick] automatically orders `Tick`.
+                f.orderings.push((format!("{alias}_ord"), args[0].clone()));
+            }
+            f.opens
+                .push((name, args.into_iter().map(|(a, _)| a).collect(), alias));
+        } else if name.starts_with("util/") {
+            f.unsupported.push((format!("`open {name}`"), pos));
+        } else {
+            f.local_opens
+                .push((name, args.into_iter().map(|(a, _)| a).collect(), alias, pos));
+        }
+        Ok(())
+    }
+
     pub fn file(&mut self) -> P<FileT> {
         let mut f = FileT::default();
         let mut macros = Vec::new();
@@ -634,109 +738,7 @@ impl<'f> Parser<'f> {
                             }
                         }
                     }
-                    "open" => {
-                        self.next();
-                        let name = self.name()?.0;
-                        let mut args = Vec::new();
-                        if self.eat_sym("[") {
-                            while !self.eat_sym("]") {
-                                if matches!(self.peek(), Tok::End) {
-                                    return self.error("`]`");
-                                }
-                                match self.next() {
-                                    Tok::Name(n) if n != "exactly" => {
-                                        let at = self.toks[self.at - 1].1;
-                                        // A module's signature, `msg/Node`.
-                                        let mut n = n;
-                                        while self.is_sym("/")
-                                            && matches!(self.peek_at(1), Tok::Name(_))
-                                        {
-                                            self.next();
-                                            if let Tok::Name(rest) = self.next() {
-                                                n = format!("{n}/{rest}");
-                                            }
-                                        }
-                                        args.push((n, at));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        let alias = if self.eat_word("as") {
-                            self.name()?.0
-                        } else {
-                            name.rsplit('/').next().unwrap_or(&name).to_string()
-                        };
-                        // Alloy opens util/integer in every module, so an open
-                        // of it adds nothing (LOGIC.md 15.1).
-                        if name == "util/integer" {
-                        } else if name == "util/sequniv" && args.is_empty() {
-                            // LOGIC.md 15.1: the sequence functions, which a
-                            // model that uses `seq` has as `seq/...` anyway;
-                            // `alias/f` from here on is `seq/f`.
-                            for k in self.at..self.toks.len().saturating_sub(1) {
-                                if matches!(&self.toks[k].0, Tok::Name(n) if *n == alias)
-                                    && matches!(self.toks[k + 1].0, Tok::Sym("/"))
-                                {
-                                    self.toks[k].0 = Tok::Name("seq".to_string());
-                                }
-                            }
-                        } else if name == "util/ordering" && args.len() == 1 {
-                            f.orderings.push((alias, args.remove(0)));
-                        } else if matches!(
-                            name.as_str(),
-                            "util/relation" | "util/boolean" | "util/ternary" | "util/natural"
-                        ) || (matches!(
-                            name.as_str(),
-                            "util/graph" | "util/history" | "util/sequence" | "util/seqrel"
-                        ) && args.len() == 1)
-                            || (name == "util/time" && args.is_empty())
-                        {
-                            if name == "util/time" {
-                                // LOGIC.md 15.1: its macros are expanded in
-                                // the file that opens it.
-                                let (text, _) = crate::read::module_text(&name)
-                                    .expect("util/time is a module Elinvar has");
-                                let toks = Lexer::tokens(&name, text)?;
-                                macros.extend(Parser::new(&name, toks).file()?.macros);
-                            }
-                            // LOGIC.md 15.2: one sequence module, opened
-                            // with one argument, as both declare `SeqIdx`
-                            // and Elinvar keeps no copy of a module apart
-                            // with its facts and ordering.
-                            if matches!(name.as_str(), "util/sequence" | "util/seqrel")
-                                && let Some((other, other_args, _)) =
-                                    f.opens.iter().find(|(n, a, _)| {
-                                        matches!(n.as_str(), "util/sequence" | "util/seqrel")
-                                            && (*n != name || a[0] != args[0].0)
-                                    })
-                            {
-                                f.unsupported.push((
-                                    format!(
-                                        "`open {name}[{}]` beside `open {other}[{}]`",
-                                        args[0].0, other_args[0]
-                                    ),
-                                    pos,
-                                ));
-                                continue;
-                            }
-                            if name == "util/history" {
-                                // W15: util/history[Tick] automatically orders `Tick`.
-                                f.orderings.push((format!("{alias}_ord"), args[0].clone()));
-                            }
-                            f.opens
-                                .push((name, args.into_iter().map(|(a, _)| a).collect(), alias));
-                        } else if name.starts_with("util/") {
-                            f.unsupported.push((format!("`open {name}`"), pos));
-                        } else {
-                            f.local_opens.push((
-                                name,
-                                args.into_iter().map(|(a, _)| a).collect(),
-                                alias,
-                                pos,
-                            ));
-                        }
-                    }
+                    "open" => self.parse_open(&mut f, &mut macros, pos)?,
                     "fact" => {
                         self.next();
                         let name = if let Tok::Str(t) = self.peek().clone() {

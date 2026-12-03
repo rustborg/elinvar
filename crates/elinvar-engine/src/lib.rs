@@ -33,6 +33,7 @@ pub mod prelude;
 mod render;
 mod report;
 pub mod sat;
+mod simd;
 mod skolem;
 mod solve;
 mod symmetry;

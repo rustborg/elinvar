@@ -19,8 +19,15 @@ pub fn run_mutants(root: &Path, args: &[&str]) -> Outcome {
         return Err("mutants".to_string());
     }
     let out_dir = root.join("target/mutants");
+    let config = root.join("mutants.toml");
     let mut cmd = crate::cargo(root);
-    cmd.args(["mutants", "--output", &out_dir.to_string_lossy()]);
+    cmd.args([
+        "mutants",
+        "--config",
+        &config.to_string_lossy(),
+        "--output",
+        &out_dir.to_string_lossy(),
+    ]);
     if !args
         .iter()
         .any(|a| *a == "-j" || *a == "--jobs" || a.starts_with("-j") || a.starts_with("--jobs="))

@@ -12,6 +12,7 @@ exclude_globs = [
 exclude_re = [
     "impl.*Display for",
     "impl.*Debug for",
+    "fn fmt\\(",
 ]
 
 timeout_multiplier = 3.0

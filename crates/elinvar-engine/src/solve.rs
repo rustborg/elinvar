@@ -31,6 +31,10 @@ pub struct Options {
     /// (DESIGN.md section 7.9). On by default; off, every check is solved
     /// whole, which gives the reference answer slicing is compared with.
     pub slicing: bool,
+    /// Forbid signed integer overflow (`noOverflow` in Alloy 6.2.0,
+    /// `A4Options.java`): when true, any case whose integer arithmetic overflows
+    /// the bitwidth is ruled out. Off by default, matching Alloy's default.
+    pub no_overflow: bool,
 }
 
 /// Alloy's default limit on steps (`ScopeComputer.java`, `maxtrace`).
@@ -47,6 +51,7 @@ impl Default for Options {
             steps: DEFAULT_STEPS,
             predicate_length: symmetry::PREDICATE_LENGTH,
             slicing: true,
+            no_overflow: false,
         }
     }
 }
@@ -70,6 +75,13 @@ impl Options {
     #[must_use]
     pub fn slicing(mut self, on: bool) -> Options {
         self.slicing = on;
+        self
+    }
+
+    /// The same options with overflow prevention on or off (Alloy `noOverflow`).
+    #[must_use]
+    pub fn no_overflow(mut self, on: bool) -> Options {
+        self.no_overflow = on;
         self
     }
 
@@ -228,9 +240,14 @@ impl Search {
         } else {
             let (mut tr, primaries, loop_vars) = Translator::new(&mut circuit, bounds, shape);
             tr.set_deadline(deadline);
+            tr.set_no_overflow(options.no_overflow);
             let mut root = tr.formula(formula);
             if tr.timed_out() || expired() {
                 timed_out = true;
+            }
+            if !timed_out && options.no_overflow && root != Bool::FALSE {
+                let of = tr.overflow_free();
+                root = tr.circuit.and([root, of]);
             }
             if !timed_out && !loop_vars.is_empty() && root != Bool::FALSE {
                 let lc = tr.loop_constraint();
@@ -375,6 +392,18 @@ impl Search {
         assumptions: &[Lit],
         budget: &Budget,
     ) -> Result<Option<(Instance, Vec<Instance>)>, ()> {
+        Ok(self
+            .solve_assuming_bits(assumptions, budget)?
+            .map(|bits| self.read_from(&bits)))
+    }
+
+    /// A model under assumptions, returning only primary-variable booleans
+    /// without constructing full `Instance`s (used during tuple shrinking).
+    fn solve_assuming_bits(
+        &mut self,
+        assumptions: &[Lit],
+        budget: &Budget,
+    ) -> Result<Option<Vec<bool>>, ()> {
         if self.timed_out {
             return Err(());
         }
@@ -384,11 +413,25 @@ impl Search {
         match self.solver.solve(assumptions, budget) {
             Solved::Unsat => Ok(None),
             Solved::Unknown => Err(()),
-            Solved::Sat => Ok(Some(self.read())),
+            Solved::Sat => Ok(Some(
+                self.primaries
+                    .iter()
+                    .map(|p| self.is_true(p.value))
+                    .collect(),
+            )),
         }
     }
 
     fn read(&self) -> (Instance, Vec<Instance>) {
+        let bits: Vec<bool> = self
+            .primaries
+            .iter()
+            .map(|p| self.is_true(p.value))
+            .collect();
+        self.read_from(&bits)
+    }
+
+    fn read_from(&self, bits: &[bool]) -> (Instance, Vec<Instance>) {
         let universe = self.bounds.universe();
         let mut fixed = Instance::new(universe);
         let mut states: Vec<Instance> = (0..self.shape.states)
@@ -409,8 +452,8 @@ impl Search {
                 vec![lower.clone(); count]
             })
             .collect();
-        for p in &self.primaries {
-            if self.is_true(p.value) {
+        for (p, &val) in self.primaries.iter().zip(bits) {
+            if val {
                 sets[p.relation][p.state]
                     .insert_index(p.tuple)
                     .expect("a primary variable's tuple is in its relation's upper bound");
@@ -844,46 +887,84 @@ pub(crate) fn shrink_tuples(
     // on time (AGENTS.md law 17).
     let left = |s: &Search| Budget::conflicts(budget.saturating_sub(spent(s)).max(1));
     let first_budget = left(&search);
-    let Ok(Some(mut current)) = search.solve_assuming(&[], &first_budget) else {
+    let Ok(Some(mut current)) = search.solve_assuming_bits(&[], &first_budget) else {
         return None;
     };
     let mut forced: Vec<Lit> = Vec::new();
     let mut finished = true;
-    for k in 0..search.primaries.len() {
-        let p = search.primaries[k];
-        let (r, _, _) = sk
-            .bounds
-            .entries()
-            .nth(p.relation)
-            .expect("a primary variable's relation is in the bounds");
-        let owner = if temporal && r.is_changing() {
-            &current.1[p.state]
-        } else {
-            &current.0
-        };
-        if !owner.get(r).is_some_and(|t| t.contains_index(p.tuple)) {
+    let total_primaries = search.primaries.len();
+    let mut k = 0usize;
+    let mut batch = Vec::with_capacity(4);
+    while k < total_primaries {
+        if !current[k] {
+            k += 1;
             continue;
         }
         if spent(&search) >= budget {
             finished = false;
             break;
         }
-        let step_budget = left(&search);
-        // Try without this tuple, keeping it out if a model remains.
-        forced.push(!search.circuit.lit(p.value));
-        match search.solve_assuming(&forced, &step_budget) {
-            Ok(Some(found)) => current = found,
-            Ok(None) => {
-                forced.pop();
+        // Try removing up to 4 true primaries at once; if the batch is UNSAT,
+        // fall back to testing them individually in number order.
+        batch.clear();
+        let mut scan = k;
+        while scan < total_primaries && batch.len() < 4 {
+            if current[scan] {
+                batch.push(scan);
             }
-            Err(()) => {
+            scan += 1;
+        }
+        if batch.len() >= 2 {
+            let saved_len = forced.len();
+            for &idx in &batch {
+                forced.push(!search.circuit.lit(search.primaries[idx].value));
+            }
+            let step_budget = left(&search);
+            match search.solve_assuming_bits(&forced, &step_budget) {
+                Ok(Some(found)) => {
+                    current = found;
+                    k = scan;
+                    continue;
+                }
+                Ok(None) => {
+                    forced.truncate(saved_len);
+                }
+                Err(()) => {
+                    forced.truncate(saved_len);
+                    finished = false;
+                    break;
+                }
+            }
+        }
+        for &idx in &batch {
+            if !current[idx] {
+                continue;
+            }
+            if spent(&search) >= budget {
                 finished = false;
                 break;
             }
+            let step_budget = left(&search);
+            forced.push(!search.circuit.lit(search.primaries[idx].value));
+            match search.solve_assuming_bits(&forced, &step_budget) {
+                Ok(Some(found)) => current = found,
+                Ok(None) => {
+                    forced.pop();
+                }
+                Err(()) => {
+                    forced.pop();
+                    finished = false;
+                    break;
+                }
+            }
         }
+        if !finished {
+            break;
+        }
+        k = scan;
     }
     let used = spent(&search);
-    Some((wrap(current), used, finished))
+    Some((wrap(search.read_from(&current)), used, finished))
 }
 
 fn format_duration(d: Duration) -> String {
