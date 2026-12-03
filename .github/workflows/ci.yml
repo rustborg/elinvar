@@ -25,9 +25,16 @@ jobs:
         with:
           tool: cargo-deny
       # The fuzz tests run `sqlite3` as the database they compare with; the
-      # Linux and macOS runners have it, the Windows runner does not.
+      # Linux and macOS runners have it, the Windows runner does not. Fuzz
+      # starts it once per statement, so the real executable goes on PATH
+      # ahead of Chocolatey's shim, which would start a second process for
+      # each.
       - if: runner.os == 'Windows'
-        run: choco install sqlite --no-progress -y
+        shell: pwsh
+        run: |
+          choco install sqlite --no-progress -y
+          $exe = Get-ChildItem C:\ProgramData\chocolatey\lib\SQLite -Recurse -Filter sqlite3.exe | Select-Object -First 1
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - uses: Swatinem/rust-cache@v2
       # AGENTS.md law 31: CI calls the verb and nothing else.
       - run: cargo x verify
