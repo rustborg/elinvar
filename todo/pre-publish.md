@@ -17,7 +17,8 @@ with the book deployed by GitHub Pages) have been completed and cleared.
 ## 1. Release blockers (before `0.1.0`)
 
 - [ ] Tag `v0.1.0` once all checks are green, so `release.yml` builds and
-  attaches the archives.
+  attaches the archives. Add `date-released` to `CITATION.cff` in the same
+  commit, and keep its `version` with the workspace's.
 
 ## 1a. Open from the 2026-12-02 release audit
 

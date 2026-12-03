@@ -239,6 +239,11 @@ Alloy is by Daniel Jackson and the Alloy team at MIT. Kodkod is by Emina Torlak.
 extension of Alloy 6 comes from the Electrum project and its engine, Pardinus. Elinvar is
 not affiliated with any of them.
 
+## Citing
+
+If you use Elinvar in your work, cite it with [CITATION.cff](CITATION.cff); GitHub's
+"Cite this repository" button gives it as APA or BibTeX.
+
 ## License
 
 Elinvar is licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at

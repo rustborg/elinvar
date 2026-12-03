@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use Elinvar in your work, please cite it as below."
+type: software
+title: "Elinvar: find the holes in a design before you build it"
+abstract: >-
+  Elinvar is a relational model finder in Rust, inspired by Alloy. It reads a
+  documented subset of Alloy 6 and SQL schemas, checks every small case of a
+  design within a bound, and either reports that a promise holds up to that
+  bound or shows the smallest counterexample that breaks it. It runs from the
+  command line, inside cargo test, and over the Model Context Protocol for
+  coding agents.
+authors:
+  - family-names: Tadjibaev
+    given-names: Dilshod
+version: 0.1.0
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/rustborg/elinvar"
+url: "https://rustborg.github.io/elinvar/"
+keywords:
+  - formal methods
+  - model finding
+  - Alloy
+  - relational logic
+  - SAT
+  - Rust

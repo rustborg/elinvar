@@ -100,6 +100,7 @@ All notable changes to Elinvar are documented in this file.
   `schema:audit` under `docs/schema/`, and embedded `skill`), stdin (`-`)
   support, `--json`, and stateless MCP server (`elinvar serve --mcp`, exposing
   `discover`, `audit`, and all schemas as MCP resources).
+- `CITATION.cff`, so GitHub offers a citation for the repository.
 
 ### Changed
 
