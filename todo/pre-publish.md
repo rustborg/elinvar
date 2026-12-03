@@ -1,6 +1,6 @@
 # Pre-publish TODOs
 
-Updated: 2026-12-02.
+Updated: 2026-12-03.
 
 Remaining items before releasing Elinvar `0.1.0` as GitHub Release archives.
 The crates are not published on crates.io (DESIGN.md section 13). All previously checked items (crate license bundling, `bitslice` and
@@ -8,16 +8,13 @@ workspace-path test guards, install docs, docs.rs metadata, CLI/MCP flag and
 error-envelope fixes, Mermaid/DOT/explainer/sandbox bug fixes, `.gitattributes`,
 Windows path/agent portability, CI/release/docs workflows, `CHANGELOG.md`,
 upstream Kodkod citations and doc headers, `cargo x package`, `cargo x msrv` on
-Rust `1.94.0`, `cargo x corpus` across all 224 Alloy 6.2.0 commands, and the
-`coverage` / `crap` / `mutants` / `verus` / `bench` harnesses) have been
-completed and cleared.
+Rust `1.94.0`, `cargo x corpus` across all 224 Alloy 6.2.0 commands, the
+`coverage` / `crap` / `mutants` / `verus` / `bench` harnesses, pushing `main`,
+and CI green on Linux, macOS, and Windows with golden first instances, run
+47008296191 on 2026-12-03) have been completed and cleared.
 
 ## 1. Release blockers (before `0.1.0`)
 
-- [x] Push local commits on `main` to `origin/main`.
-- [x] Unblock GitHub Actions billing and observe CI green on Linux, macOS, and
-  Windows (including golden first instances on all three platforms): run
-  47008296191, 2026-12-03.
 - [ ] Enable GitHub Pages in the repository's settings, so the Docs workflow
   can deploy the book.
 - [ ] Tag `v0.1.0` once all checks are green, so `release.yml` builds and
@@ -40,7 +37,7 @@ Work not yet done:
 - [ ] Record a full corpus benchmark baseline (`cargo x bench corpus --save`)
   comparing Elinvar vs Alloy 6.2.0 and identifying the slowest 10 corpus
   commands (R29).
-- [ ] Set baseline coverage floors in CI once Linux/Windows CI is running.
+- [ ] Set baseline coverage floors in CI.
 
 ## 3. Ongoing hardening (CRAP, mutation testing, formal proofs)
 
