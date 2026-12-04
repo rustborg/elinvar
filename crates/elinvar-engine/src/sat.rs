@@ -255,6 +255,7 @@ pub struct Cdcl {
     /// Subset of the last solve's assumptions that derived `Unsat`.
     conflict: Vec<Lit>,
     restarts: u32,
+    reduces: u32,
     /// Which limit stopped the last solve when it returned `Solved::Unknown`.
     last_unknown: Option<BudgetExhausted>,
     /// Conflicts over the solver's life, for statistics.
@@ -297,6 +298,7 @@ impl Cdcl {
             model: Vec::new(),
             conflict: Vec::new(),
             restarts: 0,
+            reduces: 0,
             last_unknown: None,
             total_conflicts: 0,
         }
@@ -688,11 +690,16 @@ impl Cdcl {
             self.ok = false;
             return;
         }
-        self.probe();
-        if !self.ok {
-            return;
+        if (self.reduces & 3) == 0 {
+            self.probe();
+            if !self.ok {
+                return;
+            }
         }
-        self.vivify();
+        if (self.reduces & 1) == 0 {
+            self.vivify();
+        }
+        self.reduces += 1;
     }
 
     /// Deterministic level-0 failed-literal probing: for unassigned variables
