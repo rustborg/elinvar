@@ -58,6 +58,7 @@ An unterminated string, or an integer that does not fit in 64 bits, is
 |---|---|
 | `CREATE [OR REPLACE] [TEMP\|TEMPORARY] TABLE [IF NOT EXISTS] t (...)` | a table ([section 2.2](#22-columns), [section 2.3](#23-table-constraints)); options after the closing parenthesis are passed over |
 | `CREATE TYPE t AS ENUM ('a', ...)` | a closed set of values for columns of type `t` |
+| `CREATE DOMAIN d [AS] base_type [NOT NULL] [DEFAULT literal] [CHECK (expr)]` | a reusable column type whose base kind, `NOT NULL`, literal `DEFAULT`, and `CHECK` constraints (with `VALUE` bound to the column) are inherited by columns of type `d` |
 | `CREATE UNIQUE INDEX n ON t (cols) [WHERE cond]` | a uniqueness rule, partial when it has `WHERE` ([section 4.4](#44-rules)) |
 | `CREATE VIEW v [(cols)] AS SELECT ...` | a function of the state ([section 4.5](#45-views-and-named-queries)); a later view of the same name replaces an earlier one |
 | `-- name: q` (or `query:`) on the line before a top-level `SELECT` | a named query, read like a view |
@@ -77,6 +78,7 @@ of its last migration.
 | `TIMESTAMP`, `TIMESTAMPTZ`, `DATETIME`, `DATE`, `TIME`, `TIMETZ` | time |
 | `BOOL`, `BOOLEAN` | boolean |
 | the name of a `CREATE TYPE ... AS ENUM` | closed set of its values |
+| the name of a `CREATE DOMAIN` | inherits the domain's base kind, `NOT NULL`, literal `DEFAULT`, and `CHECK` constraints |
 | any other type (`TEXT`, `VARCHAR(n)`, `CHARACTER VARYING`, unknown names) | text |
 
 Lengths `(n)`, array brackets, schema qualifiers, and `WITH`/`WITHOUT TIME
@@ -92,6 +94,8 @@ ZONE` after a type are passed over. Columns of `NUMERIC`, `DECIMAL`,
 | `REFERENCES u [(c)] [ON DELETE action]` | a foreign key ([section 2.3](#23-table-constraints)) |
 | `CHECK (expr)` | a check on the row ([section 2.5](#25-expressions)) |
 | `DEFAULT literal` | the value `accepts`, `fuzz`, and `audit` give a column an `INSERT` leaves out; the model itself does not use it |
+| `GENERATED {ALWAYS\|BY DEFAULT} AS IDENTITY [...]` | marks the column `NOT NULL` and passes over sequence options |
+| `GENERATED ALWAYS AS (expr) [STORED\|VIRTUAL]` | when `expr` is supported ([section 2.5](#25-expressions)), read as a row check `col IS (expr)`; otherwise skipped |
 | `CONSTRAINT name` | names the constraint, so `ALTER TABLE ... DROP CONSTRAINT` can remove it |
 | `COLLATE x`, `STORAGE x`, `COMPRESSION x`, `ASC`, `DESC`, `DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` | passed over |
 
@@ -175,11 +179,11 @@ Skipped items include, with the reasons the importer gives:
 
 | What | Reason |
 |---|---|
-| a statement of no known form (`CREATE FUNCTION`, `CREATE DOMAIN`, `INSERT`) | `statement is not read by SQL import` |
+| a statement of no known form (`CREATE FUNCTION`, `INSERT`) | `statement is not read by SQL import` |
 | `CREATE TYPE` that is not `AS ENUM` | `unsupported CREATE TYPE definition (only AS ENUM is read)` |
 | a check, filter, or condition outside [section 2.5](#25-expressions) | `unsupported CHECK expression (stopped at FILE:LINE:COL near TOKEN)` and similar |
 | a rule with an integer outside -32768..32767 | `integer literal N exceeds Elinvar's 16-bit Int range (-32768..32767)` |
-| `GENERATED ...` on a column | `GENERATED column expression is not read` |
+| `GENERATED ...` on a column with an unsupported expression | `GENERATED column expression is not read` |
 | a `DEFAULT` that is not a literal (`now()`), but for `nextval(...)` on a primary key | `DEFAULT that is not a literal is not read: ...` |
 | any other column clause, such as SQLite's `ON CONFLICT REPLACE` | `column clause is not read` |
 | `EXCLUDE USING ...` | `EXCLUDE constraint is not read` |

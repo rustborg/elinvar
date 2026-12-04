@@ -1733,7 +1733,9 @@ fn rename_col_in_expr(expr: &mut SqlExpr, old_col: &str, new_col: &str) {
         SqlExpr::Not(a)
         | SqlExpr::IsNull(a, _)
         | SqlExpr::InList { expr: a, .. }
-        | SqlExpr::InSubquery { expr: a, .. } => {
+        | SqlExpr::InSubquery { expr: a, .. }
+        | SqlExpr::TextCheck { col: a, .. }
+        | SqlExpr::TextFn { arg: a, .. } => {
             rename_col_in_expr(a, old_col, new_col);
         }
         SqlExpr::Between { expr, lo, hi, .. } => {
@@ -1784,6 +1786,15 @@ struct ParsedSchema {
     views: Vec<ParsedView>,
 }
 
+#[derive(Clone, Debug)]
+struct ParsedDomain {
+    base: BaseColKind,
+    enum_vals: Option<Vec<String>>,
+    not_null: bool,
+    default_val: Option<SqlDefault>,
+    checks: Vec<ParsedCheck>,
+}
+
 struct Parser<'a> {
     file: &'a str,
     src: &'a str,
@@ -1794,6 +1805,7 @@ struct Parser<'a> {
     anon_param_counter: usize,
     /// Postgres `CREATE TYPE name AS ENUM (...)` definitions keyed by lowercase type name (N29).
     enum_types: BTreeMap<String, Vec<String>>,
+    domain_types: BTreeMap<String, ParsedDomain>,
     top_skipped: Vec<SqlSkipped>,
     top_ignored: Vec<SqlSkipped>,
     /// In static mode, each trigger skipped so far: its name, its table, and
@@ -3024,8 +3036,14 @@ impl<'a> Parser<'a> {
             self.bump();
             self.bump();
         }
-        let enum_vals_opt = self.enum_types.get(&raw_ty.to_ascii_lowercase()).cloned();
-        let base = if enum_vals_opt.is_some() {
+        let domain_opt = self.domain_types.get(&raw_ty.to_ascii_lowercase()).cloned();
+        let enum_vals_opt = domain_opt
+            .as_ref()
+            .and_then(|d| d.enum_vals.clone())
+            .or_else(|| self.enum_types.get(&raw_ty.to_ascii_lowercase()).cloned());
+        let base = if let Some(d) = &domain_opt {
+            d.base.clone()
+        } else if enum_vals_opt.is_some() {
             BaseColKind::Domain
         } else {
             match ty.as_str() {
@@ -3058,11 +3076,18 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let mut not_null = false;
+        let mut not_null = domain_opt.as_ref().is_some_and(|d| d.not_null);
         let mut unique = false;
         let mut primary_key = false;
         let mut inline_fk = None;
-        let mut default_val = None;
+        let mut default_val = domain_opt.as_ref().and_then(|d| d.default_val.clone());
+        if let Some(d) = &domain_opt {
+            for chk in &d.checks {
+                let mut cloned = chk.clone();
+                rename_col_in_expr(&mut cloned.expr, "value", &col_name);
+                checks.push(cloned);
+            }
+        }
         // A default that is not a literal: where it is written, and whether
         // it draws from a sequence.
         let mut dropped_default: Option<(usize, usize, bool)> = None;
@@ -3164,23 +3189,70 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if self.eat_kw("GENERATED") {
-                pending_cname = None;
-                while !self.is_sym(",")
-                    && !self.is_sym(")")
-                    && !(stop_at_semi && self.is_sym(";"))
-                    && self.pos < self.toks.len()
-                {
+                let cname = pending_cname.take();
+                let is_always = self.eat_kw("ALWAYS");
+                let is_by_default = !is_always && self.eat_kw("BY") && self.eat_kw("DEFAULT");
+                let has_as = (is_always || is_by_default) && self.eat_kw("AS");
+                if has_as && self.eat_kw("IDENTITY") {
                     if self.is_sym("(") {
                         self.skip_parens();
-                    } else {
-                        self.pos += 1;
                     }
+                    not_null = true;
+                } else if has_as && is_always && self.eat_sym("(") {
+                    let parsed = self.parse_expr();
+                    if let Some(expr) = parsed
+                        && self.eat_sym(")")
+                    {
+                        let _ = self.eat_kw("STORED") || self.eat_kw("VIRTUAL");
+                        checks.push(ParsedCheck {
+                            constraint_name: cname,
+                            expr: SqlExpr::Is(
+                                Box::new(SqlExpr::Col {
+                                    qual: None,
+                                    name: col_name.clone(),
+                                }),
+                                Box::new(expr),
+                                true,
+                            ),
+                            place: self.place_at(clause_start),
+                            sql: self.slice_sql(clause_start, self.pos),
+                        });
+                    } else {
+                        while !self.is_sym(",")
+                            && !self.is_sym(")")
+                            && !(stop_at_semi && self.is_sym(";"))
+                            && self.pos < self.toks.len()
+                        {
+                            if self.is_sym("(") {
+                                self.skip_parens();
+                            } else {
+                                self.pos += 1;
+                            }
+                        }
+                        skipped.push(SqlSkipped {
+                            place: self.place_at(clause_start),
+                            sql: self.slice_sql(clause_start, self.pos),
+                            reason: "GENERATED column expression is not read".to_string(),
+                        });
+                    }
+                } else {
+                    while !self.is_sym(",")
+                        && !self.is_sym(")")
+                        && !(stop_at_semi && self.is_sym(";"))
+                        && self.pos < self.toks.len()
+                    {
+                        if self.is_sym("(") {
+                            self.skip_parens();
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    skipped.push(SqlSkipped {
+                        place: self.place_at(clause_start),
+                        sql: self.slice_sql(clause_start, self.pos),
+                        reason: "GENERATED column expression is not read".to_string(),
+                    });
                 }
-                skipped.push(SqlSkipped {
-                    place: self.place_at(clause_start),
-                    sql: self.slice_sql(clause_start, self.pos),
-                    reason: "GENERATED column expression is not read".to_string(),
-                });
             } else if self.eat_kw("COLLATE") {
                 let _ = self.word();
             } else if self.eat_kw("STORAGE") || self.eat_kw("COMPRESSION") {
@@ -4078,6 +4150,127 @@ impl<'a> Parser<'a> {
         self.top_skipped.push(sk);
     }
 
+    /// Parses `CREATE DOMAIN [schema.]name [AS] base_type [NOT NULL] [DEFAULT lit] [CHECK (...)];`.
+    fn parse_create_domain(&mut self, stmt_start: usize) {
+        let place = self.place_at(stmt_start);
+        let Ok(dname) = self.table_name() else {
+            let sk = self.skip_stmt_rest(stmt_start, place, "malformed CREATE DOMAIN");
+            self.top_skipped.push(sk);
+            return;
+        };
+        let _ = self.eat_kw("AS");
+        let Ok(mut raw_ty) = self.word() else {
+            let sk = self.skip_stmt_rest(stmt_start, place, "malformed CREATE DOMAIN");
+            self.top_skipped.push(sk);
+            return;
+        };
+        while self.eat_sym(".") {
+            if let Ok(next_w) = self.word() {
+                raw_ty = next_w;
+            }
+        }
+        let ty = raw_ty.to_ascii_uppercase();
+        if matches!(ty.as_str(), "DOUBLE" | "CHARACTER" | "TIMESTAMP" | "TIME") {
+            while self.eat_kw("PRECISION")
+                || self.eat_kw("VARYING")
+                || self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+        }
+        if self.is_sym("(") {
+            self.skip_parens();
+        }
+        if matches!(ty.as_str(), "TIMESTAMP" | "TIME") {
+            while self.eat_kw("WITH")
+                || self.eat_kw("WITHOUT")
+                || self.eat_kw("TIME")
+                || self.eat_kw("ZONE")
+            {}
+        }
+        while self.is_sym("[")
+            && matches!(self.peek_at(1), Some(Spanned { tok: Tok::Sym(s), .. }) if s == "]")
+        {
+            self.bump();
+            self.bump();
+        }
+        let parent_dom = self.domain_types.get(&raw_ty.to_ascii_lowercase()).cloned();
+        let enum_vals = parent_dom
+            .as_ref()
+            .and_then(|d| d.enum_vals.clone())
+            .or_else(|| self.enum_types.get(&raw_ty.to_ascii_lowercase()).cloned());
+        let base = if let Some(d) = &parent_dom {
+            d.base.clone()
+        } else if enum_vals.is_some() {
+            BaseColKind::Domain
+        } else {
+            match ty.as_str() {
+                "INT" | "INTEGER" | "INT2" | "INT4" | "INT8" | "BIGINT" | "SMALLINT"
+                | "TINYINT" | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" | "NUMERIC" | "DECIMAL"
+                | "REAL" | "DOUBLE" => BaseColKind::Int,
+                "TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME" | "DATE" | "TIME" | "TIMETZ" => {
+                    BaseColKind::Timestamp
+                }
+                "BOOL" | "BOOLEAN" => BaseColKind::Bool,
+                _ => BaseColKind::Domain,
+            }
+        };
+        let mut not_null = parent_dom.as_ref().is_some_and(|d| d.not_null);
+        let mut default_val = parent_dom.as_ref().and_then(|d| d.default_val.clone());
+        let mut checks = parent_dom.map_or_else(Vec::new, |d| d.checks);
+        let mut pending_cname: Option<String> = None;
+        while !self.is_sym(";") && self.pos < self.toks.len() {
+            let clause_start = self.pos;
+            if self.eat_kw("CONSTRAINT") {
+                pending_cname = self.word().ok();
+            } else if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                not_null = true;
+                pending_cname = None;
+            } else if self.eat_kw("NULL") {
+                not_null = false;
+                pending_cname = None;
+            } else if self.eat_kw("DEFAULT") {
+                pending_cname = None;
+                let neg = self.eat_sym("-");
+                if let Some(d) = self.parse_default_atom(neg) {
+                    self.skip_pg_type_cast();
+                    default_val = Some(d);
+                } else {
+                    self.skip_alter_action_tail();
+                    self.top_skipped.push(SqlSkipped {
+                        place: self.place_at(clause_start),
+                        sql: self.slice_sql(clause_start, self.pos),
+                        reason: "DEFAULT that is not a literal is not read".to_string(),
+                    });
+                }
+            } else if self.eat_kw("CHECK") {
+                let cname = pending_cname.take();
+                match self.parse_check_paren(clause_start, cname) {
+                    Ok(c) => checks.push(c),
+                    Err(s) => self.top_skipped.push(s),
+                }
+            } else if self.eat_kw("COLLATE") {
+                let _ = self.word();
+                pending_cname = None;
+            } else {
+                pending_cname = None;
+                self.pos += 1;
+            }
+        }
+        let _ = self.eat_sym(";");
+        self.domain_types.insert(
+            dname.to_ascii_lowercase(),
+            ParsedDomain {
+                base,
+                enum_vals,
+                not_null,
+                default_val,
+                checks,
+            },
+        );
+    }
+
     fn skip_alter_action_tail(&mut self) {
         while !self.is_sym(",") && !self.is_sym(";") && self.pos < self.toks.len() {
             if self.is_sym("(") {
@@ -4725,6 +4918,14 @@ impl<'a> Parser<'a> {
                 }
                 if self.eat_kw("TYPE") {
                     self.parse_type_enum(stmt_start);
+                    prev_byte_end = self
+                        .toks
+                        .get(self.pos.saturating_sub(1))
+                        .map_or(prev_byte_end, |t| t.end);
+                    continue;
+                }
+                if self.eat_kw("DOMAIN") {
+                    self.parse_create_domain(stmt_start);
                     prev_byte_end = self
                         .toks
                         .get(self.pos.saturating_sub(1))
@@ -6784,6 +6985,41 @@ impl<'a> EmitCtx<'a> {
 
     /// Emits `(nonnull_a, nonnull_b, cmp_true, cmp_false)` for a comparison of
     /// two value expressions (`Col` or `Lit`).
+    fn emit_int_term(&mut self, expr: &SqlExpr) -> Result<Option<(AlloyF, String)>, String> {
+        match expr {
+            SqlExpr::Lit(SqlLit::Num(n)) => {
+                self.note_int(*n)?;
+                Ok(Some((AlloyF::True, n.to_string())))
+            }
+            SqlExpr::Col { qual, name } => {
+                let cr = self.resolve_col(qual, name)?;
+                let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
+                if !matches!(col.kind, ResolvedKind::Int) {
+                    return Ok(None);
+                }
+                let nn = cr.binding.col_nonnull(self.tables, cr.col_idx);
+                let acc = cr.binding.col_access(self.tables, cr.col_idx);
+                Ok(Some((nn, format!("int[{acc}]"))))
+            }
+            SqlExpr::Add(terms) if !terms.is_empty() => {
+                let mut iter = terms.iter();
+                let first = iter.next().expect("non-empty Add");
+                let Some((mut nn, mut acc)) = self.emit_int_term(first)? else {
+                    return Ok(None);
+                };
+                for t in iter {
+                    let Some((tnn, te)) = self.emit_int_term(t)? else {
+                        return Ok(None);
+                    };
+                    nn = nn.and(tnn);
+                    acc = format!("plus[{acc}, {te}]");
+                }
+                Ok(Some((nn, acc)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn emit_value_cmp(
         &mut self,
         a: &SqlExpr,
@@ -6795,6 +7031,15 @@ impl<'a> EmitCtx<'a> {
             other => other,
         };
         let is_eq_op = matches!(norm_op, "=" | "!=");
+
+        // Integer addition on either side (e.g. `total = price + tax`, `a + b >= c`).
+        if (matches!(a, SqlExpr::Add(_)) || matches!(b, SqlExpr::Add(_)))
+            && let (Some((nna, ea)), Some((nnb, eb))) =
+                (self.emit_int_term(a)?, self.emit_int_term(b)?)
+        {
+            let (ct, cf) = int_cmp_atoms(&ea, norm_op, &eb)?;
+            return Ok((nna, nnb, ct, cf));
+        }
 
         // Handle Col vs Col (including B3 FK-vs-PK and FK-vs-FK).
         if let (SqlExpr::Col { qual: qa, name: na }, SqlExpr::Col { qual: qb, name: nb }) = (a, b) {
@@ -9025,6 +9270,7 @@ fn import_sql_with_peer(
         temporal: opts.temporal,
         anon_param_counter: 0,
         enum_types: BTreeMap::new(),
+        domain_types: BTreeMap::new(),
         top_skipped: Vec::new(),
         top_ignored: Vec::new(),
         static_triggers: Vec::new(),
@@ -9621,6 +9867,7 @@ fn import_sql_with_peer(
                 temporal: opts.temporal,
                 anon_param_counter: 0,
                 enum_types: BTreeMap::new(),
+                domain_types: BTreeMap::new(),
                 top_skipped: Vec::new(),
                 top_ignored: Vec::new(),
                 static_triggers: Vec::new(),
@@ -12450,6 +12697,7 @@ pub fn diff_sql_plan(
             temporal: true,
             anon_param_counter: 0,
             enum_types: BTreeMap::new(),
+            domain_types: BTreeMap::new(),
             top_skipped: Vec::new(),
             top_ignored: Vec::new(),
             static_triggers: Vec::new(),
@@ -14124,6 +14372,59 @@ ALTER TABLE accounts SET LOGGED;
             res.skipped
                 .iter()
                 .any(|s| s.reason.contains("unsupported ALTER TABLE clause"))
+        );
+    }
+
+    #[test]
+    fn create_domain_and_generated_columns_are_modeled() {
+        // docs/SQL.md sections 2.1 and 2.2: CREATE DOMAIN and GENERATED columns.
+        let sql = r#"
+CREATE DOMAIN positive_int AS INT NOT NULL DEFAULT 1 CHECK (VALUE > 0);
+CREATE DOMAIN non_empty AS TEXT CHECK (length(VALUE) > 0);
+CREATE TABLE invoices (
+    id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    label non_empty NOT NULL,
+    price positive_int,
+    tax INT NOT NULL CHECK (tax >= 0),
+    total INT GENERATED ALWAYS AS (price + tax) STORED
+);
+"#;
+        let res = import_sql("domain_gen.sql", sql).expect("import");
+        assert!(
+            res.skipped.is_empty(),
+            "unexpected skipped: {:?}",
+            res.skipped
+        );
+        // The generated Alloy model must parse cleanly and enforce both
+        // `price > 0` (from CREATE DOMAIN) and `total = price + tax` (from GENERATED).
+        let with_assert = format!(
+            "{}\nassert domain_and_gen {{\n  all r: invoices | int[r.price] > 0 and int[r.total] = plus[int[r.price], int[r.tax]]\n}}\ncheck domain_and_gen for 3\n",
+            res.model
+        );
+        let read = crate::read("domain_gen.als", &with_assert).expect("read model");
+        let cmd = read
+            .commands
+            .iter()
+            .find(|c| c.name == "domain_and_gen")
+            .expect("command");
+        let solved = read.command(cmd).solve().expect("solve");
+        assert!(
+            matches!(solved.verdict, elinvar_engine::Verdict::Holds),
+            "expected Holds, got {:?}",
+            solved.verdict
+        );
+
+        // Unsupported GENERATED expression still reports in `skipped` (AGENTS.md law 20).
+        let bad =
+            "CREATE TABLE t (id INT PRIMARY KEY, r INT GENERATED ALWAYS AS (random()) STORED);";
+        let bad_res = import_sql("bad_gen.sql", bad).expect("import");
+        assert!(
+            bad_res
+                .skipped
+                .iter()
+                .any(|s| s.reason == "GENERATED column expression is not read"),
+            "{:?}",
+            bad_res.skipped
         );
     }
 }
