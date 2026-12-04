@@ -250,7 +250,7 @@ The guides and specifications are published as a book at
 For internals and specifications: [docs/DESIGN.md](docs/DESIGN.md),
 [docs/LOGIC.md](docs/LOGIC.md), [docs/CORPUS.md](docs/CORPUS.md),
 [docs/CODES.md](docs/CODES.md), [REQUIREMENTS.md](REQUIREMENTS.md),
-[FOCUS.md](FOCUS.md), and [AGENTS.md](AGENTS.md). Run `cargo x docs` to read the book
+and [AGENTS.md](AGENTS.md). Run `cargo x docs` to read the book
 locally.
 
 ## The name

@@ -4,8 +4,7 @@ Thank you for your interest in contributing to Elinvar.
 
 ## Ground rules
 
-All contributors (people and coding agents alike) follow [AGENTS.md](AGENTS.md)
-and check [FOCUS.md](FOCUS.md) for current priorities.
+All contributors (people and coding agents alike) follow [AGENTS.md](AGENTS.md).
 
 Key principles:
 

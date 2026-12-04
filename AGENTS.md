@@ -8,9 +8,6 @@ Status: active, 2026-11-29. All verbs in the table under law 31 are implemented.
 
 ## Read first
 
-What to work on now, and in what order, is in [FOCUS.md](FOCUS.md). A change of focus updates
-it in the same commit.
-
 Load only what the task needs:
 
 | Task | Read |
