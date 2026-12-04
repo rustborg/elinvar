@@ -2226,3 +2226,24 @@ fn is_keyword(n: &str) -> bool {
             | "enum"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn macro_substitute_handles_forms_and_shadowing() {
+        let src = r#"
+sig A { r: set A }
+let wrap[x, y] = {
+    all x: A | (some y implies x in y else none in A) and (let z = y | x in z.r)
+}
+let id[x] = x
+fact {
+    wrap[A, A]
+    some id[A]
+}
+run {} for 2
+"#;
+        let res = crate::read("macro_test.als", src);
+        assert!(res.is_ok(), "{:?}", res.err());
+    }
+}

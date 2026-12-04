@@ -4145,381 +4145,13 @@ impl<'a> Parser<'a> {
                     reason: "non-rule ownership statement (nothing to model)".to_string(),
                 });
             } else if self.eat_kw("ADD") {
-                let cname = if self.eat_kw("CONSTRAINT") {
-                    self.word().ok()
-                } else {
-                    None
-                };
-                if self.eat_kw("PRIMARY") {
-                    let _ = self.eat_kw("KEY");
-                    if let Ok(cols) = self.col_list() {
-                        let tbl = &mut tables[ti];
-                        if cols.len() > 1 {
-                            tbl.uniques.push(cols.clone());
-                        }
-                        if let Some(cn) = cname {
-                            tbl.pk_constraint_name = Some(cn.to_ascii_lowercase());
-                        }
-                        for c in &cols {
-                            if let Some(col) = tbl
-                                .columns
-                                .iter_mut()
-                                .find(|col| col.name.eq_ignore_ascii_case(c))
-                            {
-                                col.not_null = true;
-                                if cols.len() == 1 {
-                                    col.primary_key = true;
-                                    col.unique = true;
-                                }
-                            }
-                        }
-                        tbl.pks.extend(cols);
-                        self.skip_alter_action_tail();
-                    } else {
-                        self.skip_alter_action_tail();
-                        tables[ti].skipped.push(SqlSkipped {
-                            place: self.place_at(action_start),
-                            sql: self.slice_sql(action_start, self.pos),
-                            reason: "malformed ALTER TABLE ADD PRIMARY KEY".to_string(),
-                        });
-                    }
-                } else if self.eat_kw("UNIQUE") {
-                    if let Ok(cols) = self.col_list() {
-                        let tbl = &mut tables[ti];
-                        if !cols.is_empty() {
-                            if let Some(cn) = cname {
-                                tbl.named_uniques
-                                    .insert(cn.to_ascii_lowercase(), cols.clone());
-                            }
-                            tbl.uniques.push(cols);
-                        }
-                        self.skip_alter_action_tail();
-                    } else {
-                        self.skip_alter_action_tail();
-                        tables[ti].skipped.push(SqlSkipped {
-                            place: self.place_at(action_start),
-                            sql: self.slice_sql(action_start, self.pos),
-                            reason: "malformed ALTER TABLE ADD UNIQUE".to_string(),
-                        });
-                    }
-                } else if self.eat_kw("FOREIGN") {
-                    let _ = self.eat_kw("KEY");
-                    if let Ok(cols) = self.col_list()
-                        && self.eat_kw("REFERENCES")
-                        && let Ok(target_table) = self.table_name()
-                    {
-                        let target_cols = if self.is_sym("(") {
-                            self.col_list().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let (on_delete, unread) = self.parse_fk_actions();
-                        self.skip_alter_action_tail();
-                        let sql = self.slice_sql(action_start, self.pos);
-                        if let Some(reason) = unread {
-                            tables[ti].skipped.push(SqlSkipped {
-                                place: self.place_at(action_start),
-                                sql: sql.clone(),
-                                reason,
-                            });
-                        }
-                        tables[ti].fks.push(ParsedFk {
-                            constraint_name: cname,
-                            cols,
-                            target_table,
-                            target_cols,
-                            on_delete,
-                            place: self.place_at(action_start),
-                            sql,
-                        });
-                    } else {
-                        self.skip_alter_action_tail();
-                        tables[ti].skipped.push(SqlSkipped {
-                            place: self.place_at(action_start),
-                            sql: self.slice_sql(action_start, self.pos),
-                            reason: "malformed ALTER TABLE ADD FOREIGN KEY".to_string(),
-                        });
-                    }
-                } else if self.eat_kw("CHECK") {
-                    match self.parse_check_paren(action_start, cname) {
-                        Ok(c) => tables[ti].checks.push(c),
-                        Err(s) => tables[ti].skipped.push(s),
-                    }
-                    self.skip_alter_action_tail();
-                } else {
-                    // `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col_def`
-                    let _ = self.eat_kw("COLUMN");
-                    if self.eat_kw("IF") {
-                        let _ = self.eat_kw("NOT");
-                        let _ = self.eat_kw("EXISTS");
-                    }
-                    let mut new_checks = Vec::new();
-                    let mut new_skipped = Vec::new();
-                    match self.parse_column_def(&mut new_checks, &mut new_skipped, true) {
-                        Ok(col) => {
-                            let tbl = &mut tables[ti];
-                            if !tbl
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(&col.name))
-                            {
-                                tbl.columns.push(col);
-                            }
-                            tbl.checks.extend(new_checks);
-                            tbl.skipped.extend(new_skipped);
-                        }
-                        Err(_) => {
-                            self.skip_alter_action_tail();
-                            tables[ti].skipped.push(SqlSkipped {
-                                place: self.place_at(action_start),
-                                sql: self.slice_sql(action_start, self.pos),
-                                reason: "unsupported ALTER TABLE ADD clause".to_string(),
-                            });
-                        }
-                    }
-                }
+                self.alter_add(action_start, &mut tables[ti]);
             } else if self.eat_kw("RENAME") {
-                if self.eat_kw("TO") {
-                    if let Ok(new_name) = self.table_name() {
-                        let old_name = tables[ti].name.clone();
-                        tables[ti].name = new_name.clone();
-                        for t in tables.iter_mut() {
-                            for fk in &mut t.fks {
-                                if fk.target_table.eq_ignore_ascii_case(&old_name) {
-                                    fk.target_table = new_name.clone();
-                                }
-                            }
-                            for c in &mut t.columns {
-                                if let Some(fk) = &mut c.inline_fk
-                                    && fk.target_table.eq_ignore_ascii_case(&old_name)
-                                {
-                                    fk.target_table = new_name.clone();
-                                }
-                            }
-                        }
-                        for idx in unique_indexes.iter_mut() {
-                            if idx.table.eq_ignore_ascii_case(&old_name) {
-                                idx.table = new_name.clone();
-                            }
-                        }
-                        for tr in triggers.iter_mut() {
-                            if tr.table.eq_ignore_ascii_case(&old_name) {
-                                tr.table = new_name.clone();
-                            }
-                        }
-                    }
-                    self.skip_alter_action_tail();
-                } else {
-                    let _ = self.eat_kw("COLUMN");
-                    if let Ok(old_col) = self.word()
-                        && self.eat_kw("TO")
-                        && let Ok(new_col) = self.word()
-                    {
-                        let tbl = &mut tables[ti];
-                        let tname_cur = tbl.name.clone();
-                        for c in &mut tbl.columns {
-                            if c.name.eq_ignore_ascii_case(&old_col) {
-                                c.name = new_col.clone();
-                            }
-                            if let Some(fk) = &mut c.inline_fk {
-                                for fc in &mut fk.cols {
-                                    if fc.eq_ignore_ascii_case(&old_col) {
-                                        *fc = new_col.clone();
-                                    }
-                                }
-                            }
-                        }
-                        for pk in &mut tbl.pks {
-                            if pk.eq_ignore_ascii_case(&old_col) {
-                                *pk = new_col.clone();
-                            }
-                        }
-                        for u in &mut tbl.uniques {
-                            for uc in u {
-                                if uc.eq_ignore_ascii_case(&old_col) {
-                                    *uc = new_col.clone();
-                                }
-                            }
-                        }
-                        for u in tbl.named_uniques.values_mut() {
-                            for uc in u {
-                                if uc.eq_ignore_ascii_case(&old_col) {
-                                    *uc = new_col.clone();
-                                }
-                            }
-                        }
-                        for fk in &mut tbl.fks {
-                            for fc in &mut fk.cols {
-                                if fc.eq_ignore_ascii_case(&old_col) {
-                                    *fc = new_col.clone();
-                                }
-                            }
-                        }
-                        for chk in &mut tbl.checks {
-                            rename_col_in_expr(&mut chk.expr, &old_col, &new_col);
-                        }
-                        for idx in unique_indexes.iter_mut() {
-                            if idx.table.eq_ignore_ascii_case(&tname_cur) {
-                                for ic in &mut idx.cols {
-                                    if ic.eq_ignore_ascii_case(&old_col) {
-                                        *ic = new_col.clone();
-                                    }
-                                }
-                                if let Some(flt) = &mut idx.filter {
-                                    rename_col_in_expr(flt, &old_col, &new_col);
-                                }
-                            }
-                        }
-                    }
-                    self.skip_alter_action_tail();
-                }
+                self.alter_rename(ti, tables, unique_indexes, triggers);
             } else if self.eat_kw("DROP") {
-                if self.eat_kw("CONSTRAINT") {
-                    if self.eat_kw("IF") {
-                        let _ = self.eat_kw("EXISTS");
-                    }
-                    if let Ok(cname) = self.word() {
-                        let cn_low = cname.to_ascii_lowercase();
-                        let tbl = &mut tables[ti];
-                        tbl.checks.retain(|c| {
-                            !c.constraint_name
-                                .as_ref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
-                        });
-                        tbl.fks.retain(|fk| {
-                            !fk.constraint_name
-                                .as_ref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
-                        });
-                        for col in &mut tbl.columns {
-                            if col
-                                .inline_fk
-                                .as_ref()
-                                .and_then(|fk| fk.constraint_name.as_ref())
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
-                            {
-                                col.inline_fk = None;
-                            }
-                        }
-                        if let Some(ucols) = tbl.named_uniques.remove(&cn_low) {
-                            tbl.uniques.retain(|u| u != &ucols);
-                        }
-                        if tbl
-                            .pk_constraint_name
-                            .as_ref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
-                        {
-                            tbl.pk_constraint_name = None;
-                            tbl.pks.clear();
-                        }
-                    }
-                    self.skip_alter_action_tail();
-                } else {
-                    let _ = self.eat_kw("COLUMN");
-                    if self.eat_kw("IF") {
-                        let _ = self.eat_kw("EXISTS");
-                    }
-                    if let Ok(col_name) = self.word() {
-                        let tbl = &mut tables[ti];
-                        let tname_cur = tbl.name.clone();
-                        tbl.columns
-                            .retain(|c| !c.name.eq_ignore_ascii_case(&col_name));
-                        tbl.pks.retain(|c| !c.eq_ignore_ascii_case(&col_name));
-                        tbl.uniques
-                            .retain(|u| !u.iter().any(|c| c.eq_ignore_ascii_case(&col_name)));
-                        tbl.fks.retain(|fk| {
-                            !fk.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name))
-                        });
-                        tbl.checks.retain(|chk| {
-                            let mut refs = BTreeSet::new();
-                            chk.expr.collect_cols(&mut refs);
-                            !refs.contains(&col_name.to_ascii_lowercase())
-                        });
-                        for idx in unique_indexes.iter_mut() {
-                            if idx.table.eq_ignore_ascii_case(&tname_cur)
-                                && idx.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name))
-                            {
-                                idx.cols.clear();
-                            }
-                        }
-                    }
-                    self.skip_alter_action_tail();
-                }
+                self.alter_drop(&mut tables[ti], unique_indexes);
             } else if self.eat_kw("ALTER") {
-                let _ = self.eat_kw("COLUMN");
-                if let Ok(col_name) = self.word() {
-                    if self.eat_kw("SET") {
-                        if self.eat_kw("NOT") && self.eat_kw("NULL") {
-                            if let Some(c) = tables[ti]
-                                .columns
-                                .iter_mut()
-                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
-                            {
-                                c.not_null = true;
-                            }
-                            self.skip_alter_action_tail();
-                        } else if self.eat_kw("DEFAULT") {
-                            let neg = self.eat_sym("-");
-                            if let Some(d) = self.parse_default_atom(neg) {
-                                self.skip_pg_type_cast();
-                                if let Some(c) = tables[ti]
-                                    .columns
-                                    .iter_mut()
-                                    .find(|c| c.name.eq_ignore_ascii_case(&col_name))
-                                {
-                                    c.default_val = Some(d);
-                                }
-                                self.skip_alter_action_tail();
-                            } else {
-                                // `SET DEFAULT nextval(...)` from `pg_dump` is non-rule sequence plumbing.
-                                self.skip_alter_action_tail();
-                                let sql = self.slice_sql(action_start, self.pos);
-                                self.top_ignored.push(SqlSkipped {
-                                    place: self.place_at(action_start),
-                                    sql,
-                                    reason: "non-literal DEFAULT expression (nothing to model)"
-                                        .to_string(),
-                                });
-                            }
-                        } else {
-                            self.skip_alter_action_tail();
-                            let sql = self.slice_sql(action_start, self.pos);
-                            self.top_ignored.push(SqlSkipped {
-                                place: self.place_at(action_start),
-                                sql,
-                                reason: "non-rule ALTER COLUMN setting (nothing to model)"
-                                    .to_string(),
-                            });
-                        }
-                    } else if self.eat_kw("DROP") {
-                        if self.eat_kw("NOT") && self.eat_kw("NULL") {
-                            if let Some(c) = tables[ti]
-                                .columns
-                                .iter_mut()
-                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
-                            {
-                                c.not_null = false;
-                            }
-                        } else if self.eat_kw("DEFAULT")
-                            && let Some(c) = tables[ti]
-                                .columns
-                                .iter_mut()
-                                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
-                        {
-                            c.default_val = None;
-                        }
-                        self.skip_alter_action_tail();
-                    } else {
-                        self.skip_alter_action_tail();
-                        tables[ti].skipped.push(SqlSkipped {
-                            place: self.place_at(action_start),
-                            sql: self.slice_sql(action_start, self.pos),
-                            reason: "unsupported ALTER COLUMN clause".to_string(),
-                        });
-                    }
-                } else {
-                    self.skip_alter_action_tail();
-                }
+                self.alter_column(action_start, &mut tables[ti]);
             } else if self.eat_kw("VALIDATE")
                 || self.eat_kw("ENABLE")
                 || self.eat_kw("DISABLE")
@@ -4546,6 +4178,388 @@ impl<'a> Parser<'a> {
             }
         }
         let _ = self.eat_sym(";");
+    }
+
+    fn alter_add(&mut self, action_start: usize, tbl: &mut ParsedTable) {
+        let cname = if self.eat_kw("CONSTRAINT") {
+            self.word().ok()
+        } else {
+            None
+        };
+        if self.eat_kw("PRIMARY") {
+            let _ = self.eat_kw("KEY");
+            if let Ok(cols) = self.col_list() {
+                if cols.len() > 1 {
+                    tbl.uniques.push(cols.clone());
+                }
+                if let Some(cn) = cname {
+                    tbl.pk_constraint_name = Some(cn.to_ascii_lowercase());
+                }
+                for c in &cols {
+                    if let Some(col) = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|col| col.name.eq_ignore_ascii_case(c))
+                    {
+                        col.not_null = true;
+                        if cols.len() == 1 {
+                            col.primary_key = true;
+                            col.unique = true;
+                        }
+                    }
+                }
+                tbl.pks.extend(cols);
+                self.skip_alter_action_tail();
+            } else {
+                self.skip_alter_action_tail();
+                tbl.skipped.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql: self.slice_sql(action_start, self.pos),
+                    reason: "malformed ALTER TABLE ADD PRIMARY KEY".to_string(),
+                });
+            }
+        } else if self.eat_kw("UNIQUE") {
+            if let Ok(cols) = self.col_list() {
+                if !cols.is_empty() {
+                    if let Some(cn) = cname {
+                        tbl.named_uniques
+                            .insert(cn.to_ascii_lowercase(), cols.clone());
+                    }
+                    tbl.uniques.push(cols);
+                }
+                self.skip_alter_action_tail();
+            } else {
+                self.skip_alter_action_tail();
+                tbl.skipped.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql: self.slice_sql(action_start, self.pos),
+                    reason: "malformed ALTER TABLE ADD UNIQUE".to_string(),
+                });
+            }
+        } else if self.eat_kw("FOREIGN") {
+            let _ = self.eat_kw("KEY");
+            if let Ok(cols) = self.col_list()
+                && self.eat_kw("REFERENCES")
+                && let Ok(target_table) = self.table_name()
+            {
+                let target_cols = if self.is_sym("(") {
+                    self.col_list().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let (on_delete, unread) = self.parse_fk_actions();
+                self.skip_alter_action_tail();
+                let sql = self.slice_sql(action_start, self.pos);
+                if let Some(reason) = unread {
+                    tbl.skipped.push(SqlSkipped {
+                        place: self.place_at(action_start),
+                        sql: sql.clone(),
+                        reason,
+                    });
+                }
+                tbl.fks.push(ParsedFk {
+                    constraint_name: cname,
+                    cols,
+                    target_table,
+                    target_cols,
+                    on_delete,
+                    place: self.place_at(action_start),
+                    sql,
+                });
+            } else {
+                self.skip_alter_action_tail();
+                tbl.skipped.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql: self.slice_sql(action_start, self.pos),
+                    reason: "malformed ALTER TABLE ADD FOREIGN KEY".to_string(),
+                });
+            }
+        } else if self.eat_kw("CHECK") {
+            match self.parse_check_paren(action_start, cname) {
+                Ok(c) => tbl.checks.push(c),
+                Err(s) => tbl.skipped.push(s),
+            }
+            self.skip_alter_action_tail();
+        } else {
+            // `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col_def`
+            let _ = self.eat_kw("COLUMN");
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("NOT");
+                let _ = self.eat_kw("EXISTS");
+            }
+            let mut new_checks = Vec::new();
+            let mut new_skipped = Vec::new();
+            match self.parse_column_def(&mut new_checks, &mut new_skipped, true) {
+                Ok(col) => {
+                    if !tbl
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+                    {
+                        tbl.columns.push(col);
+                    }
+                    tbl.checks.extend(new_checks);
+                    tbl.skipped.extend(new_skipped);
+                }
+                Err(_) => {
+                    self.skip_alter_action_tail();
+                    tbl.skipped.push(SqlSkipped {
+                        place: self.place_at(action_start),
+                        sql: self.slice_sql(action_start, self.pos),
+                        reason: "unsupported ALTER TABLE ADD clause".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn alter_rename(
+        &mut self,
+        ti: usize,
+        tables: &mut [ParsedTable],
+        unique_indexes: &mut [ParsedUniqueIndex],
+        triggers: &mut [ParsedTrigger],
+    ) {
+        if self.eat_kw("TO") {
+            if let Ok(new_name) = self.table_name() {
+                let old_name = tables[ti].name.clone();
+                tables[ti].name = new_name.clone();
+                for t in tables.iter_mut() {
+                    for fk in &mut t.fks {
+                        if fk.target_table.eq_ignore_ascii_case(&old_name) {
+                            fk.target_table = new_name.clone();
+                        }
+                    }
+                    for c in &mut t.columns {
+                        if let Some(fk) = &mut c.inline_fk
+                            && fk.target_table.eq_ignore_ascii_case(&old_name)
+                        {
+                            fk.target_table = new_name.clone();
+                        }
+                    }
+                }
+                for idx in unique_indexes.iter_mut() {
+                    if idx.table.eq_ignore_ascii_case(&old_name) {
+                        idx.table = new_name.clone();
+                    }
+                }
+                for tr in triggers.iter_mut() {
+                    if tr.table.eq_ignore_ascii_case(&old_name) {
+                        tr.table = new_name.clone();
+                    }
+                }
+            }
+            self.skip_alter_action_tail();
+        } else {
+            let _ = self.eat_kw("COLUMN");
+            if let Ok(old_col) = self.word()
+                && self.eat_kw("TO")
+                && let Ok(new_col) = self.word()
+            {
+                let tbl = &mut tables[ti];
+                let tname_cur = tbl.name.clone();
+                for c in &mut tbl.columns {
+                    if c.name.eq_ignore_ascii_case(&old_col) {
+                        c.name = new_col.clone();
+                    }
+                    if let Some(fk) = &mut c.inline_fk {
+                        for fc in &mut fk.cols {
+                            if fc.eq_ignore_ascii_case(&old_col) {
+                                *fc = new_col.clone();
+                            }
+                        }
+                    }
+                }
+                for pk in &mut tbl.pks {
+                    if pk.eq_ignore_ascii_case(&old_col) {
+                        *pk = new_col.clone();
+                    }
+                }
+                for u in &mut tbl.uniques {
+                    for uc in u {
+                        if uc.eq_ignore_ascii_case(&old_col) {
+                            *uc = new_col.clone();
+                        }
+                    }
+                }
+                for u in tbl.named_uniques.values_mut() {
+                    for uc in u {
+                        if uc.eq_ignore_ascii_case(&old_col) {
+                            *uc = new_col.clone();
+                        }
+                    }
+                }
+                for fk in &mut tbl.fks {
+                    for fc in &mut fk.cols {
+                        if fc.eq_ignore_ascii_case(&old_col) {
+                            *fc = new_col.clone();
+                        }
+                    }
+                }
+                for chk in &mut tbl.checks {
+                    rename_col_in_expr(&mut chk.expr, &old_col, &new_col);
+                }
+                for idx in unique_indexes.iter_mut() {
+                    if idx.table.eq_ignore_ascii_case(&tname_cur) {
+                        for ic in &mut idx.cols {
+                            if ic.eq_ignore_ascii_case(&old_col) {
+                                *ic = new_col.clone();
+                            }
+                        }
+                        if let Some(flt) = &mut idx.filter {
+                            rename_col_in_expr(flt, &old_col, &new_col);
+                        }
+                    }
+                }
+            }
+            self.skip_alter_action_tail();
+        }
+    }
+
+    fn alter_drop(&mut self, tbl: &mut ParsedTable, unique_indexes: &mut [ParsedUniqueIndex]) {
+        if self.eat_kw("CONSTRAINT") {
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            if let Ok(cname) = self.word() {
+                let cn_low = cname.to_ascii_lowercase();
+                tbl.checks.retain(|c| {
+                    !c.constraint_name
+                        .as_ref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                });
+                tbl.fks.retain(|fk| {
+                    !fk.constraint_name
+                        .as_ref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                });
+                for col in &mut tbl.columns {
+                    if col
+                        .inline_fk
+                        .as_ref()
+                        .and_then(|fk| fk.constraint_name.as_ref())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                    {
+                        col.inline_fk = None;
+                    }
+                }
+                if let Some(ucols) = tbl.named_uniques.remove(&cn_low) {
+                    tbl.uniques.retain(|u| u != &ucols);
+                }
+                if tbl
+                    .pk_constraint_name
+                    .as_ref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&cn_low))
+                {
+                    tbl.pk_constraint_name = None;
+                    tbl.pks.clear();
+                }
+            }
+            self.skip_alter_action_tail();
+        } else {
+            let _ = self.eat_kw("COLUMN");
+            if self.eat_kw("IF") {
+                let _ = self.eat_kw("EXISTS");
+            }
+            if let Ok(col_name) = self.word() {
+                let tname_cur = tbl.name.clone();
+                tbl.columns
+                    .retain(|c| !c.name.eq_ignore_ascii_case(&col_name));
+                tbl.pks.retain(|c| !c.eq_ignore_ascii_case(&col_name));
+                tbl.uniques
+                    .retain(|u| !u.iter().any(|c| c.eq_ignore_ascii_case(&col_name)));
+                tbl.fks
+                    .retain(|fk| !fk.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name)));
+                tbl.checks.retain(|chk| {
+                    let mut refs = BTreeSet::new();
+                    chk.expr.collect_cols(&mut refs);
+                    !refs.contains(&col_name.to_ascii_lowercase())
+                });
+                for idx in unique_indexes.iter_mut() {
+                    if idx.table.eq_ignore_ascii_case(&tname_cur)
+                        && idx.cols.iter().any(|c| c.eq_ignore_ascii_case(&col_name))
+                    {
+                        idx.cols.clear();
+                    }
+                }
+            }
+            self.skip_alter_action_tail();
+        }
+    }
+
+    fn alter_column(&mut self, action_start: usize, tbl: &mut ParsedTable) {
+        let _ = self.eat_kw("COLUMN");
+        if let Ok(col_name) = self.word() {
+            if self.eat_kw("SET") {
+                if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                    if let Some(c) = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    {
+                        c.not_null = true;
+                    }
+                    self.skip_alter_action_tail();
+                } else if self.eat_kw("DEFAULT") {
+                    let neg = self.eat_sym("-");
+                    if let Some(d) = self.parse_default_atom(neg) {
+                        self.skip_pg_type_cast();
+                        if let Some(c) = tbl
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                        {
+                            c.default_val = Some(d);
+                        }
+                        self.skip_alter_action_tail();
+                    } else {
+                        // `SET DEFAULT nextval(...)` from `pg_dump` is non-rule sequence plumbing.
+                        self.skip_alter_action_tail();
+                        let sql = self.slice_sql(action_start, self.pos);
+                        self.top_ignored.push(SqlSkipped {
+                            place: self.place_at(action_start),
+                            sql,
+                            reason: "non-literal DEFAULT expression (nothing to model)".to_string(),
+                        });
+                    }
+                } else {
+                    self.skip_alter_action_tail();
+                    let sql = self.slice_sql(action_start, self.pos);
+                    self.top_ignored.push(SqlSkipped {
+                        place: self.place_at(action_start),
+                        sql,
+                        reason: "non-rule ALTER COLUMN setting (nothing to model)".to_string(),
+                    });
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                    if let Some(c) = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    {
+                        c.not_null = false;
+                    }
+                } else if self.eat_kw("DEFAULT")
+                    && let Some(c) = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                {
+                    c.default_val = None;
+                }
+                self.skip_alter_action_tail();
+            } else {
+                self.skip_alter_action_tail();
+                tbl.skipped.push(SqlSkipped {
+                    place: self.place_at(action_start),
+                    sql: self.slice_sql(action_start, self.pos),
+                    reason: "unsupported ALTER COLUMN clause".to_string(),
+                });
+            }
+        } else {
+            self.skip_alter_action_tail();
+        }
     }
 
     /// Applies `DROP TRIGGER / DROP INDEX / DROP TABLE` migrations to parsed state (N28).
@@ -5590,6 +5604,338 @@ impl<'a> EmitCtx<'a> {
         Ok(())
     }
 
+    fn emit_tv_in_list(
+        &mut self,
+        expr: &SqlExpr,
+        list: &[SqlLit],
+        negated: bool,
+    ) -> Result<Tv, String> {
+        if self.is_complex_value(expr) {
+            let list_c = list.to_vec();
+            return self.emit_with_value(expr, &mut |ctx, val| {
+                ctx.emit_tv(&SqlExpr::InList {
+                    expr: Box::new(val.clone()),
+                    list: list_c.clone(),
+                    negated,
+                })
+            });
+        }
+        if matches!(expr, SqlExpr::Lit(SqlLit::Null)) {
+            return Ok(Tv {
+                t: AlloyF::False,
+                f: AlloyF::False,
+            });
+        }
+        let SqlExpr::Col { qual, name } = expr else {
+            return Err("IN requires a column on the left-hand side".to_string());
+        };
+        let cr = self.resolve_col(qual, name)?;
+        let has_null = list.iter().any(|l| matches!(l, SqlLit::Null));
+        if has_null {
+            // Desugar to OR of comparisons so NULL in the IN list keeps SQL semantics.
+            let mut iter = list.iter();
+            let first = iter.next().expect("non-empty IN list");
+            let mut acc = SqlExpr::Cmp(
+                Box::new(expr.clone()),
+                "=".to_string(),
+                Box::new(SqlExpr::Lit(first.clone())),
+            );
+            for item in iter {
+                let c = SqlExpr::Cmp(
+                    Box::new(expr.clone()),
+                    "=".to_string(),
+                    Box::new(SqlExpr::Lit(item.clone())),
+                );
+                acc = SqlExpr::Or(Box::new(acc), Box::new(c));
+            }
+            let full = if negated {
+                SqlExpr::Not(Box::new(acc))
+            } else {
+                acc
+            };
+            return self.emit_tv(&full);
+        }
+        let nonnull = cr.binding.col_nonnull(self.tables, cr.col_idx);
+        let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
+        let acc = cr.binding.col_access(self.tables, cr.col_idx);
+        let in_set = match &col.kind {
+            ResolvedKind::Enum { values, .. } => {
+                let mut names = Vec::new();
+                for lit in list {
+                    let SqlLit::Str(s) = lit else {
+                        return Err(format!(
+                            "non-string literal in IN list for enum column `{}`",
+                            col.sql_name
+                        ));
+                    };
+                    let Some(ev) = values.get(s) else {
+                        return Err(format!(
+                            "string `{s}` is not in column `{}`'s declared values",
+                            col.sql_name
+                        ));
+                    };
+                    names.push(ev.clone());
+                }
+                let set = names.join(" + ");
+                AlloyF::atom(
+                    format!("{acc} in ({set})"),
+                    Some(format!("{acc} not in ({set})")),
+                )
+            }
+            ResolvedKind::Domain { literals, .. } => {
+                let mut names = Vec::new();
+                for lit in list {
+                    let SqlLit::Str(s) = lit else {
+                        return Err(format!(
+                            "non-string literal in IN list for text column `{}`",
+                            col.sql_name
+                        ));
+                    };
+                    let Some(ev) = literals.get(s) else {
+                        return Err(format!(
+                            "string `{s}` was not registered for column `{}`",
+                            col.sql_name
+                        ));
+                    };
+                    names.push(ev.clone());
+                }
+                let set = names.join(" + ");
+                AlloyF::atom(
+                    format!("{acc} in ({set})"),
+                    Some(format!("{acc} not in ({set})")),
+                )
+            }
+            ResolvedKind::Int => {
+                let mut eqs = Vec::new();
+                for lit in list {
+                    let SqlLit::Num(n) = lit else {
+                        return Err(format!(
+                            "non-integer literal in IN list for integer column `{}`",
+                            col.sql_name
+                        ));
+                    };
+                    self.note_int(*n)?;
+                    let eq = AlloyF::atom(
+                        format!("int[{acc}] = {n}"),
+                        Some(format!("int[{acc}] != {n}")),
+                    );
+                    eqs.push(eq);
+                }
+                AlloyF::or_all(eqs)
+            }
+            ResolvedKind::IntRegion { intervals, .. } => {
+                let mut names = Vec::new();
+                for lit in list {
+                    let SqlLit::Num(n) = lit else {
+                        return Err(format!(
+                            "non-integer literal in IN list for integer column `{}`",
+                            col.sql_name
+                        ));
+                    };
+                    if let Some((_, _, atom)) = intervals
+                        .iter()
+                        .find(|(lo, hi, _)| *lo == Some(*n) && *hi == Some(*n))
+                    {
+                        names.push(atom.clone());
+                    } else if let Some((_, _, atom)) = intervals.iter().find(|(lo, hi, _)| {
+                        lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h)
+                    }) {
+                        names.push(atom.clone());
+                    }
+                }
+                if names.is_empty() {
+                    AlloyF::False
+                } else {
+                    let set = names.join(" + ");
+                    AlloyF::atom(
+                        format!("{acc} in ({set})"),
+                        Some(format!("{acc} not in ({set})")),
+                    )
+                }
+            }
+            ResolvedKind::Bool => {
+                let mut disj = AlloyF::False;
+                for lit in list {
+                    let b = match lit {
+                        SqlLit::Bool(b) => *b,
+                        SqlLit::Num(0) => false,
+                        SqlLit::Num(1) => true,
+                        _ => {
+                            return Err(format!(
+                                "non-boolean literal in IN list for boolean column `{}`",
+                                col.sql_name
+                            ));
+                        }
+                    };
+                    let bname = if b { "SqlTrue" } else { "SqlFalse" };
+                    disj = disj.or(AlloyF::atom(
+                        format!("{acc} = {bname}"),
+                        Some(format!("{acc} != {bname}")),
+                    ));
+                }
+                disj
+            }
+            _ => {
+                return Err(format!(
+                    "IN list is not supported on column `{}`",
+                    col.sql_name
+                ));
+            }
+        };
+        let t = nonnull.clone().and(in_set.clone());
+        let f = nonnull.and(in_set.not());
+        if negated {
+            Ok(Tv { t: f, f: t })
+        } else {
+            Ok(Tv { t, f })
+        }
+    }
+
+    fn emit_tv_text_check(
+        &mut self,
+        col: &SqlExpr,
+        kind: &SqlTextCheckKind,
+        negated: bool,
+    ) -> Result<Tv, String> {
+        if self.is_complex_value(col) {
+            let kind_c = kind.clone();
+            return self.emit_with_value(col, &mut |ctx, val| {
+                ctx.emit_tv(&SqlExpr::TextCheck {
+                    col: Box::new(val.clone()),
+                    kind: kind_c.clone(),
+                    negated,
+                })
+            });
+        }
+        let SqlExpr::Col { qual, name } = col else {
+            return Err("text check requires a column operand".to_string());
+        };
+        let r = self.resolve_col(qual, name)?;
+        let col_def = &self.tables[r.binding.table_idx].columns[r.col_idx];
+        let acc = r.binding.col_access(self.tables, r.col_idx);
+        let nonnull = r.binding.col_nonnull(self.tables, r.col_idx);
+        let in_set = match &col_def.kind {
+            ResolvedKind::Enum { values, .. } => {
+                let matched: Vec<String> = values
+                    .iter()
+                    .filter(|(raw, _)| eval_sql_text_check(raw, kind))
+                    .map(|(_, sym)| sym.clone())
+                    .collect();
+                if matched.is_empty() {
+                    AlloyF::False
+                } else {
+                    let set = matched.join(" + ");
+                    AlloyF::atom(
+                        format!("{acc} in ({set})"),
+                        Some(format!("{acc} not in ({set})")),
+                    )
+                }
+            }
+            ResolvedKind::Domain { sig_name, .. } => {
+                let Some(chk_sig) = self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
+                else {
+                    return Err(format!(
+                        "text check subset signature missing for column `{}`",
+                        col_def.sql_name
+                    ));
+                };
+                AlloyF::atom(
+                    format!("{acc} in {chk_sig}"),
+                    Some(format!("{acc} not in {chk_sig}")),
+                )
+            }
+            ResolvedKind::Ordered(gid) => {
+                let sig_name = &self.ordered[*gid].sig_name;
+                let Some(chk_sig) = self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
+                else {
+                    return Err(format!(
+                        "text check on non-text column `{}` is not supported",
+                        col_def.sql_name
+                    ));
+                };
+                AlloyF::atom(
+                    format!("{acc} in {chk_sig}"),
+                    Some(format!("{acc} not in {chk_sig}")),
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "text check on non-text column `{}` is not supported",
+                    col_def.sql_name
+                ));
+            }
+        };
+        let t = nonnull.clone().and(in_set.clone());
+        let f = nonnull.and(in_set.not());
+        if negated {
+            Ok(Tv { t: f, f: t })
+        } else {
+            Ok(Tv { t, f })
+        }
+    }
+
+    fn emit_tv_in_subquery(
+        &mut self,
+        expr: &SqlExpr,
+        select: &SqlSelect,
+        negated: bool,
+    ) -> Result<Tv, String> {
+        if !self.allow_exists {
+            return Err("IN (SELECT ...) subqueries are only supported in triggers".to_string());
+        }
+        if self.is_complex_value(expr) {
+            let sel_c = select.clone();
+            return self.emit_with_value(expr, &mut |ctx, val| {
+                ctx.emit_tv(&SqlExpr::InSubquery {
+                    expr: Box::new(val.clone()),
+                    select: Box::new(sel_c.clone()),
+                    negated,
+                })
+            });
+        }
+        let SqlSelectProj::Expr(proj_expr) = &select.proj else {
+            return Err("IN (SELECT ...) requires a column projection in SELECT".to_string());
+        };
+        let (decls, match_cond, mut sub_ctx) = self.build_select_scope(select)?;
+        let cmp_tv = sub_ctx.emit_tv(&SqlExpr::Cmp(
+            Box::new(expr.clone()),
+            "=".to_string(),
+            proj_expr.clone(),
+        ))?;
+        let proj_null = sub_ctx
+            .emit_tv(&SqlExpr::IsNull(proj_expr.clone(), true))?
+            .t;
+        self.merge_sub_ctx(&sub_ctx);
+        let decl_str = decls.join(", ");
+        let empty_sub = AlloyF::atom(
+            format!("(no {decl_str} | {})", match_cond.render()),
+            Some(format!("(some {decl_str} | {})", match_cond.render())),
+        );
+        let match_eq = match_cond.clone().and(cmp_tv.t.clone());
+        let some_eq = AlloyF::atom(
+            format!("(some {decl_str} | {})", match_eq.render()),
+            Some(format!("(no {decl_str} | {})", match_eq.render())),
+        );
+        let match_eq_or_null = match_cond.and(cmp_tv.t.or(proj_null));
+        let no_eq_or_null = AlloyF::atom(
+            format!("(no {decl_str} | {})", match_eq_or_null.render()),
+            Some(format!("(some {decl_str} | {})", match_eq_or_null.render())),
+        );
+        let lhs_nn = self
+            .emit_tv(&SqlExpr::IsNull(Box::new(expr.clone()), false))?
+            .t;
+        // SQL 3-valued IN semantics:
+        // TRUE  iff some row matches and equals lhs;
+        // FALSE iff subquery is empty OR (lhs is non-null and no matching row equals lhs or is NULL).
+        let t = some_eq;
+        let f = empty_sub.or(lhs_nn.and(no_eq_or_null));
+        if negated {
+            Ok(Tv { t: f, f: t })
+        } else {
+            Ok(Tv { t, f })
+        }
+    }
+
     fn emit_tv(&mut self, expr: &SqlExpr) -> Result<Tv, String> {
         match expr {
             SqlExpr::And(a, b) => {
@@ -5685,334 +6031,16 @@ impl<'a> EmitCtx<'a> {
                 expr,
                 list,
                 negated,
-            } => {
-                if self.is_complex_value(expr) {
-                    let list_c = list.clone();
-                    let neg = *negated;
-                    return self.emit_with_value(expr, &mut |ctx, val| {
-                        ctx.emit_tv(&SqlExpr::InList {
-                            expr: Box::new(val.clone()),
-                            list: list_c.clone(),
-                            negated: neg,
-                        })
-                    });
-                }
-                if matches!(expr.as_ref(), SqlExpr::Lit(SqlLit::Null)) {
-                    return Ok(Tv {
-                        t: AlloyF::False,
-                        f: AlloyF::False,
-                    });
-                }
-                let SqlExpr::Col { qual, name } = expr.as_ref() else {
-                    return Err("IN requires a column on the left-hand side".to_string());
-                };
-                let cr = self.resolve_col(qual, name)?;
-                let has_null = list.iter().any(|l| matches!(l, SqlLit::Null));
-                if has_null {
-                    // Desugar to OR of comparisons so NULL in the IN list keeps SQL semantics.
-                    let mut iter = list.iter();
-                    let first = iter.next().expect("non-empty IN list");
-                    let mut acc = SqlExpr::Cmp(
-                        expr.clone(),
-                        "=".to_string(),
-                        Box::new(SqlExpr::Lit(first.clone())),
-                    );
-                    for item in iter {
-                        let c = SqlExpr::Cmp(
-                            expr.clone(),
-                            "=".to_string(),
-                            Box::new(SqlExpr::Lit(item.clone())),
-                        );
-                        acc = SqlExpr::Or(Box::new(acc), Box::new(c));
-                    }
-                    let full = if *negated {
-                        SqlExpr::Not(Box::new(acc))
-                    } else {
-                        acc
-                    };
-                    return self.emit_tv(&full);
-                }
-                let nonnull = cr.binding.col_nonnull(self.tables, cr.col_idx);
-                let col = &self.tables[cr.binding.table_idx].columns[cr.col_idx];
-                let acc = cr.binding.col_access(self.tables, cr.col_idx);
-                let in_set = match &col.kind {
-                    ResolvedKind::Enum { values, .. } => {
-                        let mut names = Vec::new();
-                        for lit in list {
-                            let SqlLit::Str(s) = lit else {
-                                return Err(format!(
-                                    "non-string literal in IN list for enum column `{}`",
-                                    col.sql_name
-                                ));
-                            };
-                            let Some(ev) = values.get(s) else {
-                                return Err(format!(
-                                    "string `{s}` is not in column `{}`'s declared values",
-                                    col.sql_name
-                                ));
-                            };
-                            names.push(ev.clone());
-                        }
-                        let set = names.join(" + ");
-                        AlloyF::atom(
-                            format!("{acc} in ({set})"),
-                            Some(format!("{acc} not in ({set})")),
-                        )
-                    }
-                    ResolvedKind::Domain { literals, .. } => {
-                        let mut names = Vec::new();
-                        for lit in list {
-                            let SqlLit::Str(s) = lit else {
-                                return Err(format!(
-                                    "non-string literal in IN list for text column `{}`",
-                                    col.sql_name
-                                ));
-                            };
-                            let Some(ev) = literals.get(s) else {
-                                return Err(format!(
-                                    "string `{s}` was not registered for column `{}`",
-                                    col.sql_name
-                                ));
-                            };
-                            names.push(ev.clone());
-                        }
-                        let set = names.join(" + ");
-                        AlloyF::atom(
-                            format!("{acc} in ({set})"),
-                            Some(format!("{acc} not in ({set})")),
-                        )
-                    }
-                    ResolvedKind::Int => {
-                        let mut eqs = Vec::new();
-                        for lit in list {
-                            let SqlLit::Num(n) = lit else {
-                                return Err(format!(
-                                    "non-integer literal in IN list for integer column `{}`",
-                                    col.sql_name
-                                ));
-                            };
-                            self.note_int(*n)?;
-                            let eq = AlloyF::atom(
-                                format!("int[{acc}] = {n}"),
-                                Some(format!("int[{acc}] != {n}")),
-                            );
-                            eqs.push(eq);
-                        }
-                        AlloyF::or_all(eqs)
-                    }
-                    ResolvedKind::IntRegion { intervals, .. } => {
-                        let mut names = Vec::new();
-                        for lit in list {
-                            let SqlLit::Num(n) = lit else {
-                                return Err(format!(
-                                    "non-integer literal in IN list for integer column `{}`",
-                                    col.sql_name
-                                ));
-                            };
-                            if let Some((_, _, atom)) = intervals
-                                .iter()
-                                .find(|(lo, hi, _)| *lo == Some(*n) && *hi == Some(*n))
-                            {
-                                names.push(atom.clone());
-                            } else if let Some((_, _, atom)) =
-                                intervals.iter().find(|(lo, hi, _)| {
-                                    lo.is_none_or(|l| *n >= l) && hi.is_none_or(|h| *n <= h)
-                                })
-                            {
-                                names.push(atom.clone());
-                            }
-                        }
-                        if names.is_empty() {
-                            AlloyF::False
-                        } else {
-                            let set = names.join(" + ");
-                            AlloyF::atom(
-                                format!("{acc} in ({set})"),
-                                Some(format!("{acc} not in ({set})")),
-                            )
-                        }
-                    }
-                    ResolvedKind::Bool => {
-                        let mut disj = AlloyF::False;
-                        for lit in list {
-                            let b = match lit {
-                                SqlLit::Bool(b) => *b,
-                                SqlLit::Num(0) => false,
-                                SqlLit::Num(1) => true,
-                                _ => {
-                                    return Err(format!(
-                                        "non-boolean literal in IN list for boolean column `{}`",
-                                        col.sql_name
-                                    ));
-                                }
-                            };
-                            let bname = if b { "SqlTrue" } else { "SqlFalse" };
-                            disj = disj.or(AlloyF::atom(
-                                format!("{acc} = {bname}"),
-                                Some(format!("{acc} != {bname}")),
-                            ));
-                        }
-                        disj
-                    }
-                    _ => {
-                        return Err(format!(
-                            "IN list is not supported on column `{}`",
-                            col.sql_name
-                        ));
-                    }
-                };
-                let t = nonnull.clone().and(in_set.clone());
-                let f = nonnull.and(in_set.not());
-                if *negated {
-                    Ok(Tv { t: f, f: t })
-                } else {
-                    Ok(Tv { t, f })
-                }
-            }
+            } => self.emit_tv_in_list(expr, list, *negated),
             SqlExpr::TextCheck { col, kind, negated } => {
-                if self.is_complex_value(col) {
-                    let kind_c = kind.clone();
-                    let neg = *negated;
-                    return self.emit_with_value(col, &mut |ctx, val| {
-                        ctx.emit_tv(&SqlExpr::TextCheck {
-                            col: Box::new(val.clone()),
-                            kind: kind_c.clone(),
-                            negated: neg,
-                        })
-                    });
-                }
-                let SqlExpr::Col { qual, name } = col.as_ref() else {
-                    return Err("text check requires a column operand".to_string());
-                };
-                let r = self.resolve_col(qual, name)?;
-                let col_def = &self.tables[r.binding.table_idx].columns[r.col_idx];
-                let acc = r.binding.col_access(self.tables, r.col_idx);
-                let nonnull = r.binding.col_nonnull(self.tables, r.col_idx);
-                let in_set = match &col_def.kind {
-                    ResolvedKind::Enum { values, .. } => {
-                        let matched: Vec<String> = values
-                            .iter()
-                            .filter(|(raw, _)| eval_sql_text_check(raw, kind))
-                            .map(|(_, sym)| sym.clone())
-                            .collect();
-                        if matched.is_empty() {
-                            AlloyF::False
-                        } else {
-                            let set = matched.join(" + ");
-                            AlloyF::atom(
-                                format!("{acc} in ({set})"),
-                                Some(format!("{acc} not in ({set})")),
-                            )
-                        }
-                    }
-                    ResolvedKind::Domain { sig_name, .. } => {
-                        let Some(chk_sig) =
-                            self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
-                        else {
-                            return Err(format!(
-                                "text check subset signature missing for column `{}`",
-                                col_def.sql_name
-                            ));
-                        };
-                        AlloyF::atom(
-                            format!("{acc} in {chk_sig}"),
-                            Some(format!("{acc} not in {chk_sig}")),
-                        )
-                    }
-                    ResolvedKind::Ordered(gid) => {
-                        let sig_name = &self.ordered[*gid].sig_name;
-                        let Some(chk_sig) =
-                            self.text_check_sigs.get(&(sig_name.clone(), kind.clone()))
-                        else {
-                            return Err(format!(
-                                "text check on non-text column `{}` is not supported",
-                                col_def.sql_name
-                            ));
-                        };
-                        AlloyF::atom(
-                            format!("{acc} in {chk_sig}"),
-                            Some(format!("{acc} not in {chk_sig}")),
-                        )
-                    }
-                    _ => {
-                        return Err(format!(
-                            "text check on non-text column `{}` is not supported",
-                            col_def.sql_name
-                        ));
-                    }
-                };
-                let t = nonnull.clone().and(in_set.clone());
-                let f = nonnull.and(in_set.not());
-                if *negated {
-                    Ok(Tv { t: f, f: t })
-                } else {
-                    Ok(Tv { t, f })
-                }
+                self.emit_tv_text_check(col, kind, *negated)
             }
             SqlExpr::TextFn { .. } => Err("unsupported text function expression".to_string()),
             SqlExpr::InSubquery {
                 expr,
                 select,
                 negated,
-            } => {
-                if !self.allow_exists {
-                    return Err(
-                        "IN (SELECT ...) subqueries are only supported in triggers".to_string()
-                    );
-                }
-                if self.is_complex_value(expr) {
-                    let sel_c = select.clone();
-                    let neg = *negated;
-                    return self.emit_with_value(expr, &mut |ctx, val| {
-                        ctx.emit_tv(&SqlExpr::InSubquery {
-                            expr: Box::new(val.clone()),
-                            select: sel_c.clone(),
-                            negated: neg,
-                        })
-                    });
-                }
-                let SqlSelectProj::Expr(proj_expr) = &select.proj else {
-                    return Err(
-                        "IN (SELECT ...) requires a column projection in SELECT".to_string()
-                    );
-                };
-                let (decls, match_cond, mut sub_ctx) = self.build_select_scope(select)?;
-                let cmp_tv = sub_ctx.emit_tv(&SqlExpr::Cmp(
-                    expr.clone(),
-                    "=".to_string(),
-                    proj_expr.clone(),
-                ))?;
-                let proj_null = sub_ctx
-                    .emit_tv(&SqlExpr::IsNull(proj_expr.clone(), true))?
-                    .t;
-                self.merge_sub_ctx(&sub_ctx);
-                let decl_str = decls.join(", ");
-                let empty_sub = AlloyF::atom(
-                    format!("(no {decl_str} | {})", match_cond.render()),
-                    Some(format!("(some {decl_str} | {})", match_cond.render())),
-                );
-                let match_eq = match_cond.clone().and(cmp_tv.t.clone());
-                let some_eq = AlloyF::atom(
-                    format!("(some {decl_str} | {})", match_eq.render()),
-                    Some(format!("(no {decl_str} | {})", match_eq.render())),
-                );
-                let match_eq_or_null = match_cond.and(cmp_tv.t.or(proj_null));
-                let no_eq_or_null = AlloyF::atom(
-                    format!("(no {decl_str} | {})", match_eq_or_null.render()),
-                    Some(format!("(some {decl_str} | {})", match_eq_or_null.render())),
-                );
-                let lhs_nn = self.emit_tv(&SqlExpr::IsNull(expr.clone(), false))?.t;
-                // SQL 3-valued IN semantics:
-                // TRUE  iff some row matches and equals lhs;
-                // FALSE iff subquery is empty OR (lhs is non-null and no matching row equals lhs or is NULL).
-                let t = some_eq;
-                let f = empty_sub.or(lhs_nn.and(no_eq_or_null));
-                if *negated {
-                    Ok(Tv { t: f, f: t })
-                } else {
-                    Ok(Tv { t, f })
-                }
-            }
+            } => self.emit_tv_in_subquery(expr, select, *negated),
             SqlExpr::Is(a, b, positive) => {
                 if self.is_complex_value(a) {
                     let b_c = b.clone();
@@ -14028,5 +14056,74 @@ fn fold_text_check_cmp(lhs: &SqlExpr, op: &str, rhs: &SqlExpr) -> Option<SqlExpr
             negated: false,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alter_table_actions_update_schema_and_record_ignored_or_skipped() {
+        let sql = r#"
+CREATE TABLE users (
+    id INT,
+    email TEXT,
+    age INT
+);
+CREATE TABLE posts (
+    id INT PRIMARY KEY,
+    author_id INT,
+    title TEXT
+);
+ALTER TABLE users ADD CONSTRAINT pk_users PRIMARY KEY (id);
+ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email);
+ALTER TABLE users ADD CONSTRAINT chk_age CHECK (age >= 0);
+ALTER TABLE users ADD COLUMN bio TEXT;
+ALTER TABLE posts ADD CONSTRAINT fk_author FOREIGN KEY (author_id) REFERENCES users (id) ON DELETE CASCADE;
+ALTER TABLE users ALTER COLUMN email SET NOT NULL;
+ALTER TABLE users ALTER COLUMN age SET DEFAULT 18;
+ALTER TABLE users ALTER COLUMN age SET DEFAULT nextval('seq');
+ALTER TABLE users ALTER COLUMN age DROP DEFAULT;
+ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
+ALTER TABLE users RENAME COLUMN bio TO summary;
+ALTER TABLE users RENAME TO accounts;
+ALTER TABLE accounts OWNER TO postgres;
+ALTER TABLE accounts VALIDATE CONSTRAINT chk_age;
+ALTER TABLE accounts DROP CONSTRAINT chk_age;
+ALTER TABLE accounts DROP CONSTRAINT uq_email;
+ALTER TABLE accounts DROP COLUMN summary;
+ALTER TABLE missing_tbl OWNER TO postgres;
+ALTER TABLE missing_tbl ADD COLUMN x INT;
+ALTER TABLE accounts ADD PRIMARY KEY;
+ALTER TABLE accounts ADD UNIQUE;
+ALTER TABLE accounts ADD FOREIGN KEY;
+ALTER TABLE accounts ALTER COLUMN age TYPE BIGINT;
+ALTER TABLE accounts SET LOGGED;
+"#;
+        let res = import_sql("alter_test.sql", sql).expect("import");
+        assert!(res.tables.iter().any(|t| t == "accounts"));
+        assert!(!res.tables.iter().any(|t| t == "users"));
+        assert!(!res.ignored.is_empty());
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("unknown table"))
+        );
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("malformed ALTER TABLE ADD PRIMARY KEY"))
+        );
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("unsupported ALTER COLUMN clause"))
+        );
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("unsupported ALTER TABLE clause"))
+        );
     }
 }

@@ -824,6 +824,18 @@ fn default_expect(kind: &str) -> &'static str {
     }
 }
 
+struct EntryCtx<'a> {
+    entry: &'a ManifestEntry,
+    name: &'a str,
+    kind: &'a str,
+    base_dir: Option<&'a Path>,
+    expected: String,
+    with_paths: Vec<String>,
+    tables: Vec<String>,
+    with_ref: bool,
+    over: Overrides,
+}
+
 fn run_single_entry(
     entry: &ManifestEntry,
     name: &str,
@@ -835,322 +847,336 @@ fn run_single_entry(
     let expected = field_str(entry, "expect")?
         .unwrap_or(default_expect(kind))
         .to_ascii_lowercase();
-    let with_paths = field_str_list(entry, "with")?;
-    let tables = field_str_list(entry, "tables")?;
-    let with_ref = field_bool(entry, "with_referencing")?;
-    let over = Overrides {
-        scope: field_usize(entry, "scope")?.or(defaults.scope),
-        steps: field_usize(entry, "steps")?.or(defaults.steps),
-        budget: field_u64(entry, "budget")?.or(defaults.budget),
-        timeout_ms: remaining_ms,
-        explain: field_bool(entry, "explain")?,
-        inductive: field_usize(entry, "induction")?,
-        ignore_unread: field_bool(entry, "ignore_unread")?,
-        ..Overrides::default()
+    let ctx = EntryCtx {
+        entry,
+        name,
+        kind,
+        base_dir,
+        expected,
+        with_paths: field_str_list(entry, "with")?,
+        tables: field_str_list(entry, "tables")?,
+        with_ref: field_bool(entry, "with_referencing")?,
+        over: Overrides {
+            scope: field_usize(entry, "scope")?.or(defaults.scope),
+            steps: field_usize(entry, "steps")?.or(defaults.steps),
+            budget: field_u64(entry, "budget")?.or(defaults.budget),
+            timeout_ms: remaining_ms,
+            explain: field_bool(entry, "explain")?,
+            inductive: field_usize(entry, "induction")?,
+            ignore_unread: field_bool(entry, "ignore_unread")?,
+            ..Overrides::default()
+        },
     };
 
     match kind {
-        "check" | "run" => {
-            let raw_file = field_str(entry, "file")?
-                .ok_or_else(|| format!("line {}: `[[{kind}]]` requires `file`", entry.line))?;
-            let path = resolve_rel(base_dir, raw_file);
-            let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
-            let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
-            let cmd_name = field_str(entry, "command")?;
-            let verb_static: &'static str = if kind == "check" { "check" } else { "run" };
-            let mut over = over;
-            let text = if is_sql {
-                let full_sql = if extra_sql.is_empty() {
-                    raw_text
-                } else {
-                    format!("{raw_text}\n{extra_sql}")
-                };
-                match verbs::compose_sql_model_with_bitwidth(
-                    verb_static,
-                    &disp,
-                    &full_sql,
-                    extra_als.as_deref(),
-                    &tables,
-                    with_ref,
-                    !over.from_any,
-                ) {
-                    Ok((m, bw)) => {
-                        over.default_bitwidth = Some(bw);
-                        m
-                    }
-                    Err(out) => {
-                        return Ok(EntryResult {
-                            name: name.to_string(),
-                            kind: kind.to_string(),
-                            file: raw_file.to_string(),
-                            expected,
-                            actual: "error".to_string(),
-                            outcome: "failed",
-                            elapsed_ms: 0,
-                            message: Some(out.text),
-                        });
-                    }
-                }
-            } else if let Some(extra) = extra_als {
-                format!("{raw_text}\n{extra}\n")
-            } else {
-                raw_text
-            };
-            let out = verbs::solve_with_progress(
-                verb_static,
-                &disp,
-                &text,
-                cmd_name,
-                over,
-                !is_sql,
-                &|_| {},
-            );
-            let actual = extract_solve_verdict(&out);
-            let (outcome, msg) = if actual == "unknown" && expected != "unknown" {
-                ("unknown", Some(out.text))
-            } else if check_verdict_matches(&expected, &actual) {
-                ("passed", None)
-            } else {
-                ("failed", Some(out.text))
-            };
-            Ok(EntryResult {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                file: raw_file.to_string(),
-                expected,
-                actual,
-                outcome,
-                elapsed_ms: 0,
-                message: msg,
-            })
-        }
-        "accepts" => {
-            let raw_file = field_str(entry, "file")?
-                .ok_or_else(|| format!("line {}: `[[accepts]]` requires `file`", entry.line))?;
-            let raw_trace = field_str(entry, "trace")?
-                .ok_or_else(|| format!("line {}: `[[accepts]]` requires `trace`", entry.line))?;
-            let path = resolve_rel(base_dir, raw_file);
-            let trace_path = resolve_rel(base_dir, raw_trace);
-            let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
-            let trace_text = std::fs::read_to_string(&trace_path)
-                .map_err(|e| format!("cannot read `{}`: {e}", trace_path.display()))?;
-            let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
-            let text = if is_sql && !extra_sql.is_empty() {
-                format!("{raw_text}\n{extra_sql}")
-            } else {
-                raw_text
-            };
-            let out = verbs::accepts_with_options(
-                &disp,
-                &text,
-                &trace_text,
-                !is_sql,
-                extra_als.as_deref(),
-                &tables,
-                with_ref,
-            );
-            let actual = if out.status == 3 {
-                "error".to_string()
-            } else if out.json.get("allowed").and_then(Value::as_bool) == Some(true) {
-                "allowed".to_string()
-            } else {
-                "refused".to_string()
-            };
-            let (outcome, msg) = if actual == expected {
-                ("passed", None)
-            } else {
-                ("failed", Some(out.text))
-            };
-            Ok(EntryResult {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                file: raw_file.to_string(),
-                expected,
-                actual,
-                outcome,
-                elapsed_ms: 0,
-                message: msg,
-            })
-        }
-        "diff" => {
-            let raw_old = field_str(entry, "old")?
-                .ok_or_else(|| format!("line {}: `[[diff]]` requires `old`", entry.line))?;
-            let old_path = resolve_rel(base_dir, raw_old);
-            let (raw_old_text, old_is_sql, old_disp) = read_file_or_sql_dir(&old_path)?;
-            let (raw_new_text, new_is_sql, new_disp) =
-                if let Some(mig) = field_str(entry, "migration")? {
-                    let mig_path = resolve_rel(base_dir, mig);
-                    let mig_sql = std::fs::read_to_string(&mig_path)
-                        .map_err(|e| format!("cannot read `{}`: {e}", mig_path.display()))?;
-                    let combined = format!("{raw_old_text}\n-- migration: {mig}\n{mig_sql}\n");
-                    let nd = format!(
-                        "{}+{}.sql",
-                        old_disp.trim_end_matches(".sql"),
-                        mig.trim_end_matches(".sql")
-                    );
-                    (combined, true, nd)
-                } else {
-                    let raw_new = field_str(entry, "new")?.ok_or_else(|| {
-                        format!(
-                            "line {}: `[[diff]]` requires `new` or `migration`",
-                            entry.line
-                        )
-                    })?;
-                    let new_path = resolve_rel(base_dir, raw_new);
-                    read_file_or_sql_dir(&new_path)?
-                };
-            let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
-            let old_text = if old_is_sql && !extra_sql.is_empty() {
-                format!("{raw_old_text}\n{extra_sql}")
-            } else {
-                raw_old_text
-            };
-            let new_text = if new_is_sql && !extra_sql.is_empty() {
-                format!("{raw_new_text}\n{extra_sql}")
-            } else {
-                raw_new_text
-            };
-            let out = if let Some(fun_name) = field_str(entry, "of")? {
-                verbs::diff_of_with_extra(
-                    &old_disp,
-                    &old_text,
-                    !old_is_sql,
-                    &new_disp,
-                    &new_text,
-                    !new_is_sql,
-                    fun_name,
-                    extra_als.as_deref(),
-                    over,
-                )
-            } else {
-                verbs::diff_with_options_and_extra(
-                    &old_disp,
-                    &old_text,
-                    !old_is_sql,
-                    &new_disp,
-                    &new_text,
-                    !new_is_sql,
-                    &tables,
-                    with_ref,
-                    extra_als.as_deref(),
-                    over,
-                )
-            };
-            let actual = out
-                .json
-                .get("verdict")
-                .and_then(Value::as_str)
-                .unwrap_or("error")
-                .to_string();
-            let (outcome, msg) = if actual == "unknown" && expected != "unknown" {
-                ("unknown", Some(out.text))
-            } else if actual == expected {
-                ("passed", None)
-            } else {
-                ("failed", Some(out.text))
-            };
-            Ok(EntryResult {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                file: raw_old.to_string(),
-                expected,
-                actual,
-                outcome,
-                elapsed_ms: 0,
-                message: msg,
-            })
-        }
-        "discover" => {
-            let raw_file = field_str(entry, "file")?
-                .ok_or_else(|| format!("line {}: `[[discover]]` requires `file`", entry.line))?;
-            let path = resolve_rel(base_dir, raw_file);
-            let (raw_sql, _, disp) = read_file_or_sql_dir(&path)?;
-            let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
-            let full_sql = if extra_sql.is_empty() {
-                raw_sql
-            } else {
-                format!("{raw_sql}\n{extra_sql}")
-            };
-            let dopts = DiscoverOptions {
-                tables,
-                with_referencing: with_ref,
-                extra_als,
-                scope: over.scope.unwrap_or(3),
-                budget: over.budget,
-                timeout_ms: over.timeout_ms,
-                show_rejected: false,
-            };
-            let out = discover::discover(&disp, &full_sql, &dopts, None);
-            let actual = match out.status {
-                0 => "completed".to_string(),
-                2 => "unknown".to_string(),
-                _ => "error".to_string(),
-            };
-            let (outcome, msg) = if actual == "unknown" && expected != "unknown" {
-                ("unknown", Some(out.text))
-            } else if actual == expected {
-                ("passed", None)
-            } else {
-                ("failed", Some(out.text))
-            };
-            Ok(EntryResult {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                file: raw_file.to_string(),
-                expected,
-                actual,
-                outcome,
-                elapsed_ms: 0,
-                message: msg,
-            })
-        }
-        "tests" => {
-            let raw_file = field_str(entry, "file")?
-                .ok_or_else(|| format!("line {}: `[[tests]]` requires `file`", entry.line))?;
-            let path = resolve_rel(base_dir, raw_file);
-            let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
-            let (extra_sql, extra_als) = load_sidecars_rel(base_dir, &with_paths)?;
-            let text = if is_sql && !extra_sql.is_empty() {
-                format!("{raw_text}\n{extra_sql}")
-            } else {
-                raw_text
-            };
-            let allow_dead = field_str_list(entry, "allow_dead")?;
-            let topts = TestsOptions {
-                as_sql: false,
-                tables,
-                with_referencing: with_ref,
-                sample_values: BTreeMap::new(),
-                allow_dead,
-                extra_als,
-            };
-            let out = verbs::tests_with_options(&disp, &text, over, &topts, !is_sql, None);
-            let actual = match out.status {
-                0 => "passed".to_string(),
-                1 => "failed".to_string(),
-                2 => "unknown".to_string(),
-                _ => "error".to_string(),
-            };
-            let (outcome, msg) = if actual == "unknown" && expected != "unknown" {
-                ("unknown", Some(out.text))
-            } else if actual == expected {
-                ("passed", None)
-            } else {
-                ("failed", Some(out.text))
-            };
-            Ok(EntryResult {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                file: raw_file.to_string(),
-                expected,
-                actual,
-                outcome,
-                elapsed_ms: 0,
-                message: msg,
-            })
-        }
+        "check" | "run" => run_check_or_run_entry(ctx),
+        "accepts" => run_accepts_entry(ctx),
+        "diff" => run_diff_entry(ctx),
+        "discover" => run_discover_entry(ctx),
+        "tests" => run_tests_entry(ctx),
         _ => Err(format!("unknown manifest section `[[{kind}]]`")),
     }
+}
+
+fn run_check_or_run_entry(ctx: EntryCtx<'_>) -> Result<EntryResult, String> {
+    let raw_file = field_str(ctx.entry, "file")?.ok_or_else(|| {
+        format!(
+            "line {}: `[[{}]]` requires `file`",
+            ctx.entry.line, ctx.kind
+        )
+    })?;
+    let path = resolve_rel(ctx.base_dir, raw_file);
+    let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
+    let (extra_sql, extra_als) = load_sidecars_rel(ctx.base_dir, &ctx.with_paths)?;
+    let cmd_name = field_str(ctx.entry, "command")?;
+    let verb_static: &'static str = if ctx.kind == "check" { "check" } else { "run" };
+    let mut over = ctx.over;
+    let text = if is_sql {
+        let full_sql = if extra_sql.is_empty() {
+            raw_text
+        } else {
+            format!("{raw_text}\n{extra_sql}")
+        };
+        match verbs::compose_sql_model_with_bitwidth(
+            verb_static,
+            &disp,
+            &full_sql,
+            extra_als.as_deref(),
+            &ctx.tables,
+            ctx.with_ref,
+            !over.from_any,
+        ) {
+            Ok((m, bw)) => {
+                over.default_bitwidth = Some(bw);
+                m
+            }
+            Err(out) => {
+                return Ok(EntryResult {
+                    name: ctx.name.to_string(),
+                    kind: ctx.kind.to_string(),
+                    file: raw_file.to_string(),
+                    expected: ctx.expected,
+                    actual: "error".to_string(),
+                    outcome: "failed",
+                    elapsed_ms: 0,
+                    message: Some(out.text),
+                });
+            }
+        }
+    } else if let Some(extra) = extra_als {
+        format!("{raw_text}\n{extra}\n")
+    } else {
+        raw_text
+    };
+    let out =
+        verbs::solve_with_progress(verb_static, &disp, &text, cmd_name, over, !is_sql, &|_| {});
+    let actual = extract_solve_verdict(&out);
+    let (outcome, msg) = if actual == "unknown" && ctx.expected != "unknown" {
+        ("unknown", Some(out.text))
+    } else if check_verdict_matches(&ctx.expected, &actual) {
+        ("passed", None)
+    } else {
+        ("failed", Some(out.text))
+    };
+    Ok(EntryResult {
+        name: ctx.name.to_string(),
+        kind: ctx.kind.to_string(),
+        file: raw_file.to_string(),
+        expected: ctx.expected,
+        actual,
+        outcome,
+        elapsed_ms: 0,
+        message: msg,
+    })
+}
+
+fn run_accepts_entry(ctx: EntryCtx<'_>) -> Result<EntryResult, String> {
+    let raw_file = field_str(ctx.entry, "file")?
+        .ok_or_else(|| format!("line {}: `[[accepts]]` requires `file`", ctx.entry.line))?;
+    let raw_trace = field_str(ctx.entry, "trace")?
+        .ok_or_else(|| format!("line {}: `[[accepts]]` requires `trace`", ctx.entry.line))?;
+    let path = resolve_rel(ctx.base_dir, raw_file);
+    let trace_path = resolve_rel(ctx.base_dir, raw_trace);
+    let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
+    let trace_text = std::fs::read_to_string(&trace_path)
+        .map_err(|e| format!("cannot read `{}`: {e}", trace_path.display()))?;
+    let (extra_sql, extra_als) = load_sidecars_rel(ctx.base_dir, &ctx.with_paths)?;
+    let text = if is_sql && !extra_sql.is_empty() {
+        format!("{raw_text}\n{extra_sql}")
+    } else {
+        raw_text
+    };
+    let out = verbs::accepts_with_options(
+        &disp,
+        &text,
+        &trace_text,
+        !is_sql,
+        extra_als.as_deref(),
+        &ctx.tables,
+        ctx.with_ref,
+    );
+    let actual = if out.status == 3 {
+        "error".to_string()
+    } else if out.json.get("allowed").and_then(Value::as_bool) == Some(true) {
+        "allowed".to_string()
+    } else {
+        "refused".to_string()
+    };
+    let (outcome, msg) = if actual == ctx.expected {
+        ("passed", None)
+    } else {
+        ("failed", Some(out.text))
+    };
+    Ok(EntryResult {
+        name: ctx.name.to_string(),
+        kind: ctx.kind.to_string(),
+        file: raw_file.to_string(),
+        expected: ctx.expected,
+        actual,
+        outcome,
+        elapsed_ms: 0,
+        message: msg,
+    })
+}
+
+fn run_diff_entry(ctx: EntryCtx<'_>) -> Result<EntryResult, String> {
+    let raw_old = field_str(ctx.entry, "old")?
+        .ok_or_else(|| format!("line {}: `[[diff]]` requires `old`", ctx.entry.line))?;
+    let old_path = resolve_rel(ctx.base_dir, raw_old);
+    let (raw_old_text, old_is_sql, old_disp) = read_file_or_sql_dir(&old_path)?;
+    let (raw_new_text, new_is_sql, new_disp) = if let Some(mig) = field_str(ctx.entry, "migration")?
+    {
+        let mig_path = resolve_rel(ctx.base_dir, mig);
+        let mig_sql = std::fs::read_to_string(&mig_path)
+            .map_err(|e| format!("cannot read `{}`: {e}", mig_path.display()))?;
+        let combined = format!("{raw_old_text}\n-- migration: {mig}\n{mig_sql}\n");
+        let nd = format!(
+            "{}+{}.sql",
+            old_disp.trim_end_matches(".sql"),
+            mig.trim_end_matches(".sql")
+        );
+        (combined, true, nd)
+    } else {
+        let raw_new = field_str(ctx.entry, "new")?.ok_or_else(|| {
+            format!(
+                "line {}: `[[diff]]` requires `new` or `migration`",
+                ctx.entry.line
+            )
+        })?;
+        let new_path = resolve_rel(ctx.base_dir, raw_new);
+        read_file_or_sql_dir(&new_path)?
+    };
+    let (extra_sql, extra_als) = load_sidecars_rel(ctx.base_dir, &ctx.with_paths)?;
+    let old_text = if old_is_sql && !extra_sql.is_empty() {
+        format!("{raw_old_text}\n{extra_sql}")
+    } else {
+        raw_old_text
+    };
+    let new_text = if new_is_sql && !extra_sql.is_empty() {
+        format!("{raw_new_text}\n{extra_sql}")
+    } else {
+        raw_new_text
+    };
+    let out = if let Some(fun_name) = field_str(ctx.entry, "of")? {
+        verbs::diff_of_with_extra(
+            &old_disp,
+            &old_text,
+            !old_is_sql,
+            &new_disp,
+            &new_text,
+            !new_is_sql,
+            fun_name,
+            extra_als.as_deref(),
+            ctx.over,
+        )
+    } else {
+        verbs::diff_with_options_and_extra(
+            &old_disp,
+            &old_text,
+            !old_is_sql,
+            &new_disp,
+            &new_text,
+            !new_is_sql,
+            &ctx.tables,
+            ctx.with_ref,
+            extra_als.as_deref(),
+            ctx.over,
+        )
+    };
+    let actual = out
+        .json
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("error")
+        .to_string();
+    let (outcome, msg) = if actual == "unknown" && ctx.expected != "unknown" {
+        ("unknown", Some(out.text))
+    } else if actual == ctx.expected {
+        ("passed", None)
+    } else {
+        ("failed", Some(out.text))
+    };
+    Ok(EntryResult {
+        name: ctx.name.to_string(),
+        kind: ctx.kind.to_string(),
+        file: raw_old.to_string(),
+        expected: ctx.expected,
+        actual,
+        outcome,
+        elapsed_ms: 0,
+        message: msg,
+    })
+}
+
+fn run_discover_entry(ctx: EntryCtx<'_>) -> Result<EntryResult, String> {
+    let raw_file = field_str(ctx.entry, "file")?
+        .ok_or_else(|| format!("line {}: `[[discover]]` requires `file`", ctx.entry.line))?;
+    let path = resolve_rel(ctx.base_dir, raw_file);
+    let (raw_sql, _, disp) = read_file_or_sql_dir(&path)?;
+    let (extra_sql, extra_als) = load_sidecars_rel(ctx.base_dir, &ctx.with_paths)?;
+    let full_sql = if extra_sql.is_empty() {
+        raw_sql
+    } else {
+        format!("{raw_sql}\n{extra_sql}")
+    };
+    let dopts = DiscoverOptions {
+        tables: ctx.tables,
+        with_referencing: ctx.with_ref,
+        extra_als,
+        scope: ctx.over.scope.unwrap_or(3),
+        budget: ctx.over.budget,
+        timeout_ms: ctx.over.timeout_ms,
+        show_rejected: false,
+    };
+    let out = discover::discover(&disp, &full_sql, &dopts, None);
+    let actual = match out.status {
+        0 => "completed".to_string(),
+        2 => "unknown".to_string(),
+        _ => "error".to_string(),
+    };
+    let (outcome, msg) = if actual == "unknown" && ctx.expected != "unknown" {
+        ("unknown", Some(out.text))
+    } else if actual == ctx.expected {
+        ("passed", None)
+    } else {
+        ("failed", Some(out.text))
+    };
+    Ok(EntryResult {
+        name: ctx.name.to_string(),
+        kind: ctx.kind.to_string(),
+        file: raw_file.to_string(),
+        expected: ctx.expected,
+        actual,
+        outcome,
+        elapsed_ms: 0,
+        message: msg,
+    })
+}
+
+fn run_tests_entry(ctx: EntryCtx<'_>) -> Result<EntryResult, String> {
+    let raw_file = field_str(ctx.entry, "file")?
+        .ok_or_else(|| format!("line {}: `[[tests]]` requires `file`", ctx.entry.line))?;
+    let path = resolve_rel(ctx.base_dir, raw_file);
+    let (raw_text, is_sql, disp) = read_file_or_sql_dir(&path)?;
+    let (extra_sql, extra_als) = load_sidecars_rel(ctx.base_dir, &ctx.with_paths)?;
+    let text = if is_sql && !extra_sql.is_empty() {
+        format!("{raw_text}\n{extra_sql}")
+    } else {
+        raw_text
+    };
+    let allow_dead = field_str_list(ctx.entry, "allow_dead")?;
+    let topts = TestsOptions {
+        as_sql: false,
+        tables: ctx.tables,
+        with_referencing: ctx.with_ref,
+        sample_values: BTreeMap::new(),
+        allow_dead,
+        extra_als,
+    };
+    let out = verbs::tests_with_options(&disp, &text, ctx.over, &topts, !is_sql, None);
+    let actual = match out.status {
+        0 => "passed".to_string(),
+        1 => "failed".to_string(),
+        2 => "unknown".to_string(),
+        _ => "error".to_string(),
+    };
+    let (outcome, msg) = if actual == "unknown" && ctx.expected != "unknown" {
+        ("unknown", Some(out.text))
+    } else if actual == ctx.expected {
+        ("passed", None)
+    } else {
+        ("failed", Some(out.text))
+    };
+    Ok(EntryResult {
+        name: ctx.name.to_string(),
+        kind: ctx.kind.to_string(),
+        file: raw_file.to_string(),
+        expected: ctx.expected,
+        actual,
+        outcome,
+        elapsed_ms: 0,
+        message: msg,
+    })
 }
 
 fn extract_solve_verdict(out: &Output) -> String {
