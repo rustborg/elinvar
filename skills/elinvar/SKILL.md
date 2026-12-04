@@ -36,7 +36,9 @@ reading them one at a time does not find.
    transition invariants for any number of steps within scope), `--climb --budget N`
    (climb scopes automatically until a hole appears or budget runs out), `--timeout DUR`
    (wall-clock time limit alongside `--budget`, distinguishing which limit ended an
-   `unknown` search), `--summary` (one compact table across all checks), and `--brief`.
+   `unknown` search), `--no-overflow` (forbid signed integer overflow, matching Alloy's
+   `noOverflow`), `--symmetry N` / `--no-symmetry` (symmetry-breaking predicate length,
+   default `20`), `--summary` (one compact table across all checks), and `--brief`.
 3. Read the verdict and any `warnings` (`als.int_wrap`, `als.unframed_var`,
    `als.empty_by_type`, `model.trivial_holds`, `model.vacuous_premise`). On a
    counterexample, read its `story`: the steps that break the promise and the failing

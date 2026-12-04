@@ -533,7 +533,10 @@ A frame read as fixing more than it does once gave a wrong `holds`; each
 such model is a planted hole ([CORPUS.md section 5](CORPUS.md#5-planted-holes)).
 
 Slicing can be switched off (`Options::slicing`, `--no-slicing` on `check`
-and `diff`). Off, every check is solved whole, and so are `diff`'s
+and `diff`). Symmetry breaking (`Options::symmetry_breaking`,
+`Options::predicate_length`, `--symmetry N` / `--no-symmetry`) and Alloy's
+`noOverflow` (`Options::no_overflow`, `--no-overflow`) are exposed on `check`,
+`run`, and `diff` (and MCP). Off, every check is solved whole, and so are `diff`'s
 reductions of a transition fact. That is the reference answer: a test
 draws small temporal models from a seeded generator over these frame
 shapes and requires the same verdict with slicing on and off, and no
