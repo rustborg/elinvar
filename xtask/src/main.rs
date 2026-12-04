@@ -220,13 +220,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    use std::io::Write as _;
     match outcome {
         Ok(()) => {
-            println!("cargo x {verb}: ok");
+            let _ = writeln!(std::io::stdout(), "cargo x {verb}: ok");
             ExitCode::SUCCESS
         }
         Err(step) => {
-            println!("cargo x {verb}: FAILED at {step}");
+            let _ = writeln!(std::io::stdout(), "cargo x {verb}: FAILED at {step}");
             ExitCode::FAILURE
         }
     }

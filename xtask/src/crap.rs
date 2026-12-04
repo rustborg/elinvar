@@ -7,6 +7,7 @@
 use crate::{Outcome, coverage};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// One function's complexity, coverage, and CRAP score.
@@ -106,18 +107,8 @@ pub fn run_crap(root: &Path, max_crap: Option<f64>) -> Outcome {
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
 
-    println!("{:>7} {:>5} {:>7}  location", "crap", "comp", "cov%");
-    for e in entries.iter().take(25) {
-        let pct = if e.instrumented == 0 {
-            100.0
-        } else {
-            100.0 * e.covered as f64 / e.instrumented as f64
-        };
-        println!(
-            "{:>7.1} {:>5} {:>6.1}%  {}:{} `{}` ({}/{})",
-            e.crap, e.complexity, pct, e.file, e.start_line, e.name, e.covered, e.instrumented
-        );
-    }
+    let mut out = io::stdout().lock();
+    let _ = write_table(&mut out, &entries);
 
     if let Some(limit) = max_crap {
         let over: Vec<&Entry> = entries.iter().filter(|e| e.crap > limit).collect();
@@ -133,6 +124,24 @@ pub fn run_crap(root: &Path, max_crap: Option<f64>) -> Outcome {
             );
             return Err("crap".to_string());
         }
+    }
+    Ok(())
+}
+
+/// Writes the top 25 CRAP entries to `out`, returning early on `BrokenPipe`.
+fn write_table(out: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
+    writeln!(out, "{:>7} {:>5} {:>7}  location", "crap", "comp", "cov%")?;
+    for e in entries.iter().take(25) {
+        let pct = if e.instrumented == 0 {
+            100.0
+        } else {
+            100.0 * e.covered as f64 / e.instrumented as f64
+        };
+        writeln!(
+            out,
+            "{:>7.1} {:>5} {:>6.1}%  {}:{} `{}` ({}/{})",
+            e.crap, e.complexity, pct, e.file, e.start_line, e.name, e.covered, e.instrumented
+        )?;
     }
     Ok(())
 }
