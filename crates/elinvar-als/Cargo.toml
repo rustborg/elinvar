@@ -13,7 +13,7 @@ keywords = ["alloy", "parser", "model-checking", "formal-methods", "verification
 categories = ["development-tools::testing", "parsing"]
 
 [dependencies]
-elinvar-engine = { path = "../elinvar-engine", version = "0.1.1" }
+elinvar-engine = { path = "../elinvar-engine", version = "0.1.2" }
 
 [lints]
 workspace = true

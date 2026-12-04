@@ -12,8 +12,8 @@ abstract: >-
 authors:
   - family-names: Tadjibaev
     given-names: Dilshod
-version: 0.1.1
-date-released: 2026-12-03
+version: 0.1.2
+date-released: 2026-12-04
 license:
   - MIT
   - Apache-2.0

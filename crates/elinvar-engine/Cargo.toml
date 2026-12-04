@@ -17,7 +17,7 @@ default = []
 bitslice = ["dep:macerator"]
 
 [dependencies]
-elinvar-logic = { path = "../elinvar-logic", version = "0.1.1" }
+elinvar-logic = { path = "../elinvar-logic", version = "0.1.2" }
 serde = { version = "1.0.228", features = ["derive"] }
 # SIMD bit operations for the bit-sliced brute-force counter (bitslice.rs).
 macerator = { version = "=0.6.0", default-features = false, features = ["std", "avx512"], optional = true }
